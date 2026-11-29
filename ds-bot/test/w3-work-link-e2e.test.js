@@ -301,6 +301,47 @@ test('a node can ask the caller for a decision and continue the same work in Mai
   assert.equal((n10.w.rt.botOf('e10').tasks ?? []).length, 0)
 })
 
+test('an upgraded node resumes a legacy linked question without a clarification record', { skip }, async t => {
+  const { hub, n10, goDown, comeBack } = await cluster(t, { splitMain: true })
+  const sid = 'e10-live'
+  const caller = userTurn(hub, 'chief', 'Delegate one work.')
+  await messageBot(hub.rt, 'chief', 'Exec10', 'Request the missing value.')
+  caller.end('Assigned.')
+  await until(() => n10.w.followups.length === 1, 'the original work reaches Main')
+  const request = n10.w.followups[0].message
+  const id = request.source.exchangeId
+  const worker = runTurn(n10.w, sid, request)
+  goDown('node010')
+  assert.equal(n10.w.rt.askBackWork(id, 'Which value?').status, 'asked')
+  worker.end('')
+  await n10.w.rt.save({ required: true })
+  const work = n10.w.rt.state.works[id]
+  assert.equal(work.clarification, undefined)
+  assert.equal(hub.rt.state.works[id].state, 'open')
+  await until(() => work.clarification?.sequence === 1, 'the legacy question is recovered even while the caller is offline', 8500)
+  const sequence = work.clarification.sequence
+  comeBack('node010')
+  await until(() => delivered(hub).some(d => d.message.source.role === 'ask_back'), 'the original caller receives the legacy question')
+  const question = delivered(hub).find(d => d.message.source.role === 'ask_back').message
+  assert.equal(question.source.askWork, id)
+  assert.match(textOf(question), /Which value\?$/)
+  const answering = runTurn(hub, 'chief', question)
+  await hub.rt.teamTools.find(tool => tool.name === 'answer_work').execute(
+    { answer: 'Use 42.', work_id: id }, { agent: { id: 'chief' }, callId: 'answer_work', signal: new AbortController().signal },
+  )
+  answering.end('')
+  await until(() => delivered(n10.w).some(d => d.message.source.role === 'answer'), 'the answer returns to the original node')
+  const answer = delivered(n10.w).find(d => d.message.source.role === 'answer')
+  assert.equal(answer.sessionId, sid)
+  assert.equal(answer.message.source.work, id)
+  assert.equal(work.clarification.sequence, sequence)
+  assert.equal(work.rounds, 1)
+  runTurn(n10.w, sid, answer.message, 'The result is 42.')
+  await until(() => hub.rt.state.closedWorks[id]?.status === 'completed', 'the original work closes')
+  assert.equal(delivered(hub).filter(d => d.message.source.role === 'ask_back').length, 1)
+  assert.equal(n10.w.followups.filter(d => d.message.source.role === 'request').length, 1)
+})
+
 test('a late cross-machine question settles when the calling task was stopped', { skip }, async t => {
   const { hub, n10 } = await cluster(t, { splitMain: true })
   const sid = 'e10-live'

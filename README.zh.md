@@ -161,6 +161,12 @@ Bot 可直接创建、检查和编辑 Word（`.docx`）、PowerPoint（`.pptx`�
 
 ![用量页](docs/images/usage.zh.png)
 
+### 分享团队名单
+
+启用本机外部 API 后，使用具有 `read` 权限的令牌运行 `ds-bot team export team.json`。JSON 文件包含公开 Bot 的名称和角色、成员全部可见的群聊，以及群管理员。文件不含提示词、凭据、私有 Bot、模型配置、本机路径或会话记录。
+
+在目标端运行 `ds-bot team import team.json` 预览。确认后使用具有 `read` 和 `team:manage` 权限的令牌，加上 `--apply` 创建缺少的条目。目标端的同名条目会保留。如果导入中断，重新预览即可查看剩余条目。
+
 ## 数据与隐私
 
 所有数据都留在你自己的电脑上：桌面应用存在首次启动选定的数据目录（默认 `~/.ds-bot`），插件版存在 DSH 主目录（默认 `~/.dsh`）的 `bot/` 和 `sessions/` 下。卸载应用或插件不会删除这些数据。

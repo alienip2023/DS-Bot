@@ -24,7 +24,7 @@ export function sectionFoldWrites() {
 // source), requests to the host, and the notes the transcript keeps. The shell around the
 // views adds navigation and its own panels. `after` reads the team again once a request
 // is done; `partFor` maps a Bot id, or any part of its chat, to its current part.
-export function teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites, openSession, sessionListed, refreshSessions, hostHasSession }) {
+export function teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites, openSession, sessionListed, refreshSessions, hostHasSession, claimJoinedNavigation }) {
   // A failed action away from any form (a menu, the palette) shows as a toast.
   const reportError = (error, where = 'action') => {
     noteClientError(where, error)
@@ -72,6 +72,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     return 'missing'                                             // no direct read available: the old verdict
   }
   const openJoinedHome = async (botId) => {
+    const navigation = claimJoinedNavigation?.(botId)
     try {
       if (!botHasHome(botId)) {
         await after(call('joined-ensure', { botId }))
@@ -82,12 +83,20 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
         if (state === 'unknown') throw new Error(t('The conversation list could not be refreshed, so the mirror conversation of this remote Bot could not be checked. Try again in a moment.'))
         if (state === 'missing') throw new Error(t('The mirror conversation file of this remote Bot is damaged or cannot be read, so it cannot be opened here. The conversation on the node is not affected. Ask the maintainer to rebuild the mirror (the cause is in the DS Bot log).'))
       }
+      if (navigation?.isCurrent() === false) return false
+    } catch (error) {
+      if (navigation?.isCurrent() !== false) reportError(error, 'joined-home')
+      return false
+    } finally {
+      navigation?.finish()
+    }
+    try {
       openSession(botId)
+      return true
     } catch (error) {
       reportError(error, 'joined-home')
       return false
     }
-    return true
   }
   // A memory is a Bot's or a group chat's; both are opened by id.
   const memoryOf = id => (roster.getSnapshot().roomsById[id] ? { roomId: id } : { botId: id })

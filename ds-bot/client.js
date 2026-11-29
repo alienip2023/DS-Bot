@@ -24143,7 +24143,7 @@ function sectionFoldWrites() {
     }
   };
 }
-function teamActions({ call: call2, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites, openSession, sessionListed, refreshSessions, hostHasSession: hostHasSession2 }) {
+function teamActions({ call: call2, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites, openSession, sessionListed, refreshSessions, hostHasSession: hostHasSession2, claimJoinedNavigation }) {
   const reportError2 = (error, where = "action") => {
     noteClientError(where, error);
     ui.set((state) => ({ ...state, toast: { text: error?.message ?? String(error), token: Date.now() } }));
@@ -24171,6 +24171,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     return "missing";
   };
   const openJoinedHome = async (botId) => {
+    const navigation = claimJoinedNavigation?.(botId);
     try {
       if (!botHasHome(botId)) {
         await after(call2("joined-ensure", { botId }));
@@ -24180,12 +24181,20 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
         if (state === "unknown") throw new Error(t("The conversation list could not be refreshed, so the mirror conversation of this remote Bot could not be checked. Try again in a moment."));
         if (state === "missing") throw new Error(t("The mirror conversation file of this remote Bot is damaged or cannot be read, so it cannot be opened here. The conversation on the node is not affected. Ask the maintainer to rebuild the mirror (the cause is in the DS Bot log)."));
       }
+      if (navigation?.isCurrent() === false) return false;
+    } catch (error) {
+      if (navigation?.isCurrent() !== false) reportError2(error, "joined-home");
+      return false;
+    } finally {
+      navigation?.finish();
+    }
+    try {
       openSession(botId);
+      return true;
     } catch (error) {
       reportError2(error, "joined-home");
       return false;
     }
-    return true;
   };
   const memoryOf = (id) => roster.getSnapshot().roomsById[id] ? { roomId: id } : { botId: id };
   const subjectOf = (snap, id) => snap.byId?.[id]?.id ?? snap.roomsById?.[id]?.id ?? id;
@@ -53130,7 +53139,7 @@ function threadTargetOf(thread, botId) {
 }
 
 // src/client/thread-home.js
-function threadHomeGuard({ roster, mainView, threadBotOfSession, threadOwnerOf, threadPage, openSession }) {
+function threadHomeGuard({ roster, mainView, threadBotOfSession, threadOwnerOf, threadPage, openSession, navigationVersion }) {
   return async function homeToMainBot() {
     const snapshot = roster.getSnapshot();
     const home = homeOf(snapshot);
@@ -53139,10 +53148,11 @@ function threadHomeGuard({ roster, mainView, threadBotOfSession, threadOwnerOf, 
     if (threadBotOfSession(main) !== void 0) return;
     if (main === void 0) return;
     if (snapshot.byId[main] !== void 0 || snapshot.roomsById[main] !== void 0) return;
+    const version = navigationVersion?.();
     const owner = await Promise.resolve(threadOwnerOf(main)).catch(() => void 0);
     if (owner !== null) return;
     if (threadPage?.() !== void 0) return;
-    if (mainView() !== main) return;
+    if (mainView() !== main || navigationVersion?.() !== version) return;
     openSession(home);
   };
 }
@@ -78154,7 +78164,7 @@ function listedOpener({ list, open, refresh, current: current2, begin, done, fai
   let drop = () => {
   };
   let waitingTarget = null;
-  return (target, { startup = false } = {}) => {
+  const show2 = (target, { startup = false } = {}) => {
     if (waitingTarget === target) return;
     drop();
     drop = () => {
@@ -78246,6 +78256,10 @@ function listedOpener({ list, open, refresh, current: current2, begin, done, fai
     }
     refresh?.();
   };
+  show2.cancel = () => {
+    drop();
+  };
+  return show2;
 }
 
 // src/client/branding.js
@@ -79533,6 +79547,7 @@ function apply(ctx) {
     return Object.values(snapshot.byId).find((bot) => currentPart(bot) === sessionId) ?? Object.values(snapshot.roomsById).find((room2) => (room2.sessionId ?? room2.id) === sessionId);
   };
   let navSeq = 0;
+  let pendingJoinedNav;
   const openingWait = bindOpeningWait(ui, {
     onSlow: () => {
       void Promise.resolve(ctx.sessions.refresh?.()).catch(quietly("refresh sessions"));
@@ -79559,6 +79574,22 @@ function apply(ctx) {
     expected2 = target;
     ctx.uiWorkspace.openSession(target);
   }, current: mainView, begin: beginOpening, done: endOpening, fail: failOpening, gone: lostSession });
+  const claimJoinedNavigation = (id) => {
+    const seq = ++navSeq;
+    pendingJoinedNav = seq;
+    show2.cancel();
+    const target = partFor(id);
+    if (mainView() === target) endOpening();
+    else beginOpening(target);
+    return {
+      isCurrent: () => seq === navSeq,
+      finish: () => {
+        if (pendingJoinedNav !== seq) return;
+        pendingJoinedNav = void 0;
+        if (seq === navSeq) endOpening();
+      }
+    };
+  };
   const panelFolded = (view) => {
     const state = ui.getSnapshot();
     if (state.details === null) return false;
@@ -79592,7 +79623,10 @@ function apply(ctx) {
     // Read-only: the landing check yields while a Thread page waits to be restored.
     hasThreadPage: () => readThreadPage() !== void 0,
     threadPage: () => readThreadPage(),
-    openSession: (id) => actions.openSession(id, { startup: true })
+    navigationVersion: () => navSeq,
+    openSession: (id) => {
+      if (pendingJoinedNav !== navSeq) actions.openSession(id, { startup: true });
+    }
   });
   ctx.effect(() => {
     const page = readThreadPage();
@@ -79653,7 +79687,7 @@ function apply(ctx) {
     };
   }, "ds-bot: restore the last Thread page");
   const actions = {
-    ...teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites, openSession: (id) => actions.openSession(id), ...sessionProbes(ctx, quietly) }),
+    ...teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites, openSession: (id) => actions.openSession(id), claimJoinedNavigation, ...sessionProbes(ctx, quietly) }),
     // The files a group row names open DSH's own review tab for that turn. The tab reads
     // the changes of the Session the shell shows, so that Session is opened first; the same
     // call then retries until its right column is mounted. This jump is the one place a
@@ -79808,6 +79842,7 @@ function apply(ctx) {
     // `last` is the Bot or group conversation the view held before it cleared: when that
     // part was archived for a fresh one, the view goes on in the fresh one.
     landOn: async (id, last, expectedSeq) => {
+      if (pendingJoinedNav === navSeq) return;
       if (expectedSeq !== void 0 && expectedSeq !== navSeq) return;
       const seq = ++navSeq;
       const currentOfLast = (snap) => {

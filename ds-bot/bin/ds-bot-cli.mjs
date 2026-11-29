@@ -16,6 +16,7 @@ import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isLoopbackHost } from '../src/host/api/auth.js'
+import { runTeamCommand } from './ds-bot-team.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DOCTOR_BIN = join(HERE, 'ds-bot-doctor.mjs')
@@ -124,6 +125,8 @@ function usage() {
     '  send                    Send a message or background task to a Bot or group',
     '  bots                    List authorized Bots',
     '  groups                  List authorized group chats',
+    '  team export <new-file>  Save public Bot and group structure as portable JSON',
+    '  team import <file>      Preview a team import. Add --apply to create missing entries',
     '  run <runId>             Inspect, --wait <seconds>, or --cancel a Run',
     '                          --export <new-directory> saves verified deliverables from a completed Run',
     '  event                   Submit an external event to /v1/events',
@@ -370,6 +373,19 @@ export async function main(argv) {
       const data = await apiRequest({ endpoint, token, path: '/v1/groups' })
       if (asJson) console.log(JSON.stringify(data, null, 2))
       else for (const g of data.groups ?? []) console.log(`${g.id}\t${g.name}\t${(g.members ?? []).length} members\t${g.busy ? 'busy' : 'idle'}`)
+      return 0
+    }
+    if (command === 'team') {
+      const [action, file] = positional
+      if (positional.length !== 2 || !['export', 'import'].includes(action) || flags.apply !== undefined && (action !== 'import' || flags.apply !== true)) {
+        console.error('Usage: ds-bot team export <new-file> | ds-bot team import <file> [--apply]')
+        return 2
+      }
+      const result = await runTeamCommand({
+        action, file, apply: flags.apply === true,
+        request: (path, method, body) => apiRequest({ endpoint, token, path, method, body }),
+      })
+      console.log(JSON.stringify(result, null, 2))
       return 0
     }
     if (command === 'run') {

@@ -621,6 +621,13 @@ export function install(rt) {
       if (work?.clarification?.pending !== undefined) {
         void sendPendingClarification(rt, id, work, work.clarification.pending)
           .catch(error => rt.warn?.('ds-bot: retrying work clarification %s: %s', id, error?.message ?? error))
+      } else if (work?.state === 'need_input' && work.clarification === undefined
+        && typeof work.link?.nodeId === 'string' && work.link.nodeId !== ''
+        && work.link.pendingResult === undefined && typeof work.question === 'string' && work.question.trim() !== ''
+        && rt.readOnly?.() === undefined && !rt.isStoppedWork?.(id)) {
+        // Older workers saved the question before the cross-machine clarification protocol existed.
+        void clarify(rt, id, 'question', work.question)
+          .catch(error => rt.warn?.('ds-bot: recovering work clarification %s: %s', id, error?.message ?? error))
       }
       if (work?.remote?.pendingHandoff !== undefined) {
         void sendPendingHandoff(rt, id, work).catch(error => rt.warn?.('ds-bot: retrying work handoff %s: %s', id, error?.message ?? error))

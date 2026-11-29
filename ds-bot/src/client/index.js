@@ -704,6 +704,7 @@ export function apply(ctx) {
   }
   // Monotonic counter so a slower async `landOn` pull never overrides a newer navigation.
   let navSeq = 0
+  let pendingJoinedNav
   const openingWait = bindOpeningWait(ui, {
     onSlow: () => { void Promise.resolve(ctx.sessions.refresh?.()).catch(quietly('refresh sessions')) },
   })
@@ -727,6 +728,22 @@ export function apply(ctx) {
   const lostSession = (target) => (roster.getSnapshot().bots ?? []).some(bot => bot.sessionMissing === target)
   const recovering = new Set()
   const show = listedOpener({ list: ctx.sessions.list, refresh: () => Promise.resolve(ctx.sessions.refresh?.()).catch(quietly('refresh sessions')), open: (target) => { expected = target; ctx.uiWorkspace.openSession(target) }, current: mainView, begin: beginOpening, done: endOpening, fail: failOpening, gone: lostSession })
+  const claimJoinedNavigation = (id) => {
+    const seq = ++navSeq
+    pendingJoinedNav = seq
+    show.cancel()
+    const target = partFor(id)
+    if (mainView() === target) endOpening()
+    else beginOpening(target)
+    return {
+      isCurrent: () => seq === navSeq,
+      finish: () => {
+        if (pendingJoinedNav !== seq) return
+        pendingJoinedNav = undefined
+        if (seq === navSeq) endOpening()
+      },
+    }
+  }
   // Whether the open Bot panel is folded away for lack of room: its opener then
   // means "show it" (the column yields), not "close it". A panel shown because
   // the column already yielded is not folded, so its opener closes it.
@@ -771,7 +788,10 @@ export function apply(ctx) {
     // Read-only: the landing check yields while a Thread page waits to be restored.
     hasThreadPage: () => readThreadPage() !== undefined,
     threadPage: () => readThreadPage(),
-    openSession: (id) => actions.openSession(id, { startup: true }),
+    navigationVersion: () => navSeq,
+    openSession: (id) => {
+      if (pendingJoinedNav !== navSeq) actions.openSession(id, { startup: true })
+    },
   })
   // The core's restore only reopens a Session its list already shows, so the Thread
   // page the user left can still be replaced by a fresh workspace Session. Once the
@@ -843,7 +863,7 @@ export function apply(ctx) {
     return () => { done = true; offList(); clearTimeout(timer) }
   }, 'ds-bot: restore the last Thread page')
   const actions = {
-    ...teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites, openSession: id => actions.openSession(id), ...sessionProbes(ctx, quietly) }),
+    ...teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites, openSession: id => actions.openSession(id), claimJoinedNavigation, ...sessionProbes(ctx, quietly) }),
     // The files a group row names open DSH's own review tab for that turn. The tab reads
     // the changes of the Session the shell shows, so that Session is opened first; the same
     // call then retries until its right column is mounted. This jump is the one place a
@@ -991,6 +1011,7 @@ export function apply(ctx) {
     // `last` is the Bot or group conversation the view held before it cleared: when that
     // part was archived for a fresh one, the view goes on in the fresh one.
     landOn: async (id, last, expectedSeq) => {
+      if (pendingJoinedNav === navSeq) return
       if (expectedSeq !== undefined && expectedSeq !== navSeq) return
       const seq = ++navSeq
       const currentOfLast = (snap) => {

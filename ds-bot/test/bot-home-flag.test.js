@@ -52,7 +52,7 @@ describe('S23b: a joined Bot click opens its Bot page, never the dialog', () => 
 describe('S23b: openJoinedHome (real teamActions)', () => {
   // The real host shape: the roster comes from a real runtime's chatOf; `joined-ensure`
   // is answered like channel.js does, by giving the Bot its mirror sessionId.
-  function harness({ mirrorSessionId, ensure = 'ok', refresh = true, listed } = {}) {
+  function harness({ mirrorSessionId, ensure = 'ok', refresh = true, listed, claimNavigation } = {}) {
     const rt = joinedRuntime({ mirrorSessionId })
     let roster = hostRoster(rt)
     const calls = []
@@ -72,14 +72,43 @@ describe('S23b: openJoinedHome (real teamActions)', () => {
       live: { getSnapshot: () => ({}) }, cards: { getSnapshot: () => ({}) }, heldCards: { getSnapshot: () => ({}) },
       turnClock: { getSnapshot: () => ({}) }, panelFolded: () => false,
       openSession: id => calls.push(['openSession', id]),
+      claimJoinedNavigation: claimNavigation,
       // `listed`: undefined = no list wired; { now, afterRefresh } = what the core's session list holds
       ...(listed === undefined ? {} : {
         sessionListed: id => { calls.push(['listed?', id]); return listed.refreshed ? listed.afterRefresh : listed.now },
-        refreshSessions: async () => { calls.push(['refreshSessions']); if (listed.refreshFails) return false; listed.refreshed = true; return true },
+        refreshSessions: async () => {
+          calls.push(['refreshSessions'])
+          await listed.waitForRefresh
+          if (listed.refreshFails) return false
+          listed.refreshed = true
+          return true
+        },
       }),
     })
     return { actions, calls, ui }
   }
+
+  it('claims a manual node click before the mirror refresh and ignores a superseded result', async () => {
+    const events = []
+    const { promise, resolve } = Promise.withResolvers()
+    let current = true
+    const { actions, calls } = harness({
+      mirrorSessionId: 'sess-mirror',
+      listed: { now: false, afterRefresh: true, waitForRefresh: promise },
+      claimNavigation(id) {
+        events.push(['claim', id])
+        return { isCurrent: () => current, finish: () => events.push(['finish', id]) }
+      },
+    })
+    const pending = actions.openJoinedHome('bot-j1')
+    const immediate = [...events]
+    current = false
+    resolve()
+    assert.equal(await pending, false)
+    assert.deepEqual(immediate, [['claim', 'bot-j1']])
+    assert.deepEqual(events, [['claim', 'bot-j1'], ['finish', 'bot-j1']])
+    assert.equal(calls.some(([name]) => name === 'openSession'), false)
+  })
 
   it('S23b-home-existing: a Bot with a mirror session opens at once, no ensure call', async () => {
     const { actions, calls } = harness({ mirrorSessionId: 'sess-mirror' })

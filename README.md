@@ -161,6 +161,12 @@ In **Settings → Usage**, track token usage by time range, bot and model. In **
 
 ![Usage page](docs/images/usage.png)
 
+### Share a team roster
+
+With the local External API enabled, run `ds-bot team export team.json` using a token with the `read` scope. The JSON file contains public Bot names and roles, visible groups with fully visible membership, and their named admins. It omits prompts, credentials, private Bots, model settings, local paths, and conversation history.
+
+On the destination, run `ds-bot team import team.json` to preview the changes. Add `--apply` with a token that has `read` and `team:manage` to create the missing entries. Existing names are kept. After a partial import, rerun the preview to see what is still missing.
+
 ## Data & privacy
 
 All data stays on your computer: in the data folder chosen for the desktop app (`~/.ds-bot` by default), or in `bot/` and `sessions/` inside your DSH home folder (`~/.dsh` by default) for the plugin. Uninstalling the app or plugin does not delete your data.

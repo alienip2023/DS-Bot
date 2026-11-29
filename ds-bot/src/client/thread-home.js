@@ -4,7 +4,7 @@ import { homeOf } from './sources.js'
 // neither the roster nor the cache recognizes is put to the Host before it is
 // treated as an outside one — and a question that could not be asked is not an
 // answer, so the view stays rather than bouncing on a guess.
-export function threadHomeGuard({ roster, mainView, threadBotOfSession, threadOwnerOf, threadPage, openSession }) {
+export function threadHomeGuard({ roster, mainView, threadBotOfSession, threadOwnerOf, threadPage, openSession, navigationVersion }) {
   return async function homeToMainBot() {
     const snapshot = roster.getSnapshot()
     const home = homeOf(snapshot)
@@ -15,6 +15,7 @@ export function threadHomeGuard({ roster, mainView, threadBotOfSession, threadOw
     if (threadBotOfSession(main) !== undefined) return
     if (main === undefined) return
     if (snapshot.byId[main] !== undefined || snapshot.roomsById[main] !== undefined) return
+    const version = navigationVersion?.()
     const owner = await Promise.resolve(threadOwnerOf(main)).catch(() => undefined)
     // null is the Host's answer that nothing owns it; a Thread, or no answer at
     // all, is a reason to stay.
@@ -24,7 +25,7 @@ export function threadHomeGuard({ roster, mainView, threadBotOfSession, threadOw
     // restore pass puts it back, so this check must not send it home first.
     if (threadPage?.() !== undefined) return
     // The user may have moved on while the question was in flight.
-    if (mainView() !== main) return
+    if (mainView() !== main || navigationVersion?.() !== version) return
     openSession(home)
   }
 }

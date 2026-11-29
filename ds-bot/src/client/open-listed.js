@@ -16,7 +16,7 @@ const STARTUP_FAIL_MS = 60_000
 export function listedOpener({ list, open, refresh, current, begin, done, fail, gone, waitMs = OPENING_FAIL_MS, schedule = setTimeout, clear = clearTimeout }) {
   let drop = () => {}
   let waitingTarget = null
-  return (target, { startup = false } = {}) => {
+  const show = (target, { startup = false } = {}) => {
     // Re-requesting the Session we are already waiting for keeps the wait and its
     // cover steady instead of tearing them down and flashing them back in. Once a wait
     // has failed, `waitingTarget` is cleared so clicking the same target retries.
@@ -94,4 +94,6 @@ export function listedOpener({ list, open, refresh, current, begin, done, fail, 
     }
     refresh?.()
   }
+  show.cancel = () => { drop() }
+  return show
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -27,7 +27,7 @@ test('endpoint discovery refuses non-loopback URLs before credentials are sent',
 
 const CLI_PATH = fileURLToPath(new URL('../bin/ds-bot-cli.mjs', import.meta.url))
 
-function startApiServer() {
+function startApiServer(seed) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-apicli-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify({
     version: 1,
@@ -37,6 +37,7 @@ function startApiServer() {
     exchanges: [],
     exchangeTurns: {},
     revision: 1,
+    ...seed,
   }))
   const ctx = fakeContext()
   ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
@@ -70,6 +71,72 @@ function startApiServer() {
     },
   }
 }
+
+test('portable team export previews and imports public Bot and group structure', async t => {
+  const chief = { id: 'b1', name: 'Chief', role: 'Chief of Staff', createdAt: 1 }
+  const source = startApiServer({
+    bots: {
+      b1: chief,
+      b2: { id: 'b2', name: '质检员', role: 'QA', instructions: 'PRIVATE_FIXTURE_PROMPT', workDir: '/private/fixture', createdAt: 2 },
+      b3: { id: 'b3', name: 'Hidden Fixture', private: true, createdAt: 3 },
+    },
+    rooms: { r1: { id: 'r1', name: 'Review: 质检', named: true, members: ['b1', 'b2'], admin: 'b2' } },
+  })
+  const target = startApiServer()
+  for (const host of [source, target]) t.after(host.stop)
+  target.rt.createBot = async input => {
+    const bot = { ...input, id: 'fresh-bot' }
+    target.rt.state.bots[bot.id] = bot
+    return bot
+  }
+  target.rt.createRoom = async input => {
+    const room = { ...input, id: 'fresh-room' }
+    target.rt.state.rooms[room.id] = room
+    return room
+  }
+  const client = async host => {
+    await host.rt.load()
+    await host.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await host.rt.apiEndpoint('api-token-create', {
+      name: 'Portable fixture', scopes: ['read', 'team:manage'], confirmHighRisk: true, targetScope: 'all_public',
+    })
+    return args => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [CLI_PATH, ...args], { env: { ...process.env, DS_BOT_HOME: host.home, DS_BOT_API_TOKEN: token } })
+      let stdout = '', stderr = ''
+      child.stdout.on('data', chunk => { stdout += chunk })
+      child.stderr.on('data', chunk => { stderr += chunk })
+      child.on('error', reject)
+      child.on('close', code => resolve({ code, stdout, stderr }))
+    })
+  }
+  const from = await client(source)
+  const to = await client(target)
+  const file = join(source.home, 'team.json')
+  const exported = await from(['team', 'export', file])
+  assert.equal(exported.code, 0, exported.stderr)
+  const raw = readFileSync(file, 'utf8')
+  assert.doesNotMatch(raw, /PRIVATE_FIXTURE_PROMPT|Hidden Fixture|\/private\/fixture|"b2"/)
+  assert.deepEqual(JSON.parse(raw), {
+    format: 'ds-bot-team', version: 1,
+    bots: [{ name: 'Chief', role: 'Chief of Staff' }, { name: '质检员', role: 'QA' }],
+    groups: [{ name: 'Review: 质检', members: ['Chief', '质检员'], admin: '质检员' }],
+  })
+  assert.notEqual((await from(['team', 'export', file])).code, 0)
+  const preview = await to(['team', 'import', file, '--json'])
+  assert.equal(preview.code, 0, preview.stderr)
+  assert.equal(JSON.parse(preview.stdout).mode, 'preview')
+  assert.deepEqual(Object.keys(target.rt.state.bots), ['b1'])
+  assert.deepEqual(Object.keys(target.rt.state.rooms), [])
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const applied = await to(['team', 'import', file, '--apply'])
+    assert.equal(applied.code, 0, applied.stderr)
+  }
+  assert.equal(target.rt.state.bots['fresh-bot'].name, '质检员')
+  assert.deepEqual(target.rt.state.rooms['fresh-room'].members, ['b1', 'fresh-bot'])
+  assert.equal(target.rt.state.rooms['fresh-room'].admin, 'fresh-bot')
+  assert.equal(Object.keys(target.rt.state.bots).length, 2)
+  assert.equal(Object.keys(target.rt.state.rooms).length, 1)
+})
 
 test('ds-bot CLI subcommands (health, bots, send, event, mcp stdio bridge) work end to end', async (t) => {
   const h = startApiServer()
