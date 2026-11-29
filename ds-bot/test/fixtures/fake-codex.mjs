@@ -28,12 +28,17 @@ const recordAt = process.argv.indexOf('--record')
 const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
 const resolvedSandboxAt = process.argv.indexOf('--resolved-sandbox')
 const resolvedSandbox = resolvedSandboxAt === -1 ? undefined : JSON.parse(process.argv[resolvedSandboxAt + 1])
+const topLevelSandboxAt = process.argv.indexOf('--top-level-sandbox')
+const topLevelSandbox = topLevelSandboxAt === -1 ? undefined : JSON.parse(process.argv[topLevelSandboxAt + 1])
 const sandboxTypes = new Map([
   ['read-only', 'readOnly'],
   ['workspace-write', 'workspaceWrite'],
   ['danger-full-access', 'dangerFullAccess'],
 ])
 const threadResult = (id, requestedSandbox) => {
+  if (topLevelSandboxAt !== -1) {
+    return { thread: { id, ...(resolvedSandboxAt === -1 ? {} : { sandbox: resolvedSandbox }) }, sandbox: topLevelSandbox }
+  }
   const type = sandboxTypes.get(requestedSandbox)
   const sandbox = resolvedSandboxAt === -1 && type !== undefined ? { type } : resolvedSandbox
   return { thread: { id, ...(sandbox === undefined ? {} : { sandbox }) } }

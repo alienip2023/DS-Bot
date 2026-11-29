@@ -27,7 +27,9 @@ const RESOLVED_SANDBOX_TYPES = new Map([
 
 export function assertResolvedSandbox(requested, reply) {
   if (requested === undefined || requested === null || requested === '') return
-  const sandbox = reply?.thread?.sandbox
+  const topLevel = reply?.sandbox
+  // An explicit null is an unverified result, not a reason to trust the legacy field.
+  const sandbox = topLevel === undefined ? reply?.thread?.sandbox : topLevel
   if (sandbox === null || typeof sandbox !== 'object' || typeof sandbox.type !== 'string') {
     throw Object.assign(new Error('Codex did not return its resolved sandbox'), { code: 'bot/sandbox-unverified' })
   }

@@ -41,9 +41,10 @@ function setup(t) {
   const messages = [user('m1', 'hello')]
   return {
     records,
-    async turn(name, { resolvedSandbox, presetFor = () => 'workspace-write', history = messages } = {}) {
+    async turn(name, { resolvedSandbox, topLevelSandbox, presetFor = () => 'workspace-write', history = messages } = {}) {
       const codexArgs = ['--record', recordPath(name)]
       if (resolvedSandbox !== undefined) codexArgs.push('--resolved-sandbox', JSON.stringify(resolvedSandbox))
+      if (topLevelSandbox !== undefined) codexArgs.push('--top-level-sandbox', JSON.stringify(topLevelSandbox))
       const adapter = makeAdapter({ cwd, records, presetFor, codexArgs })
       try {
         return await collect(adapter.stream(options(history)))
@@ -56,12 +57,50 @@ function setup(t) {
 }
 
 const missingSandbox = { code: 'bot/sandbox-unverified', message: /did not return its resolved sandbox/ }
+const mismatchedSandbox = { code: 'bot/sandbox-unverified', message: /did not apply the requested sandbox/ }
+const workspaceWrite = { type: 'workspaceWrite' }
 
 test('SANDBOX-MATCH', async (t) => {
   const { turn, methods } = setup(t)
   assert.equal((await turn('start')).kind, 'stop')
   assert.deepEqual(methods('start'), ['thread/start', 'turn/start'])
 })
+
+test('Codex accepts a top-level sandbox on thread start', async (t) => {
+  const { turn, methods } = setup(t)
+  assert.equal((await turn('start', { topLevelSandbox: workspaceWrite })).kind, 'stop')
+  assert.deepEqual(methods('start'), ['thread/start', 'turn/start'])
+})
+
+test('Codex accepts a top-level sandbox on thread resume', async (t) => {
+  const { turn, methods, records } = setup(t)
+  const history = [user('m1', 'hello'), user('m2', 'again')]
+  assert.equal((await turn('first', { history: history.slice(0, 1) })).kind, 'stop')
+  const threadId = records.s1?.cliSessionId
+  assert.ok(threadId)
+  assert.equal((await turn('second', { topLevelSandbox: workspaceWrite, history })).kind, 'stop')
+  assert.equal(records.s1?.cliSessionId, threadId)
+  assert.deepEqual(methods('second'), ['thread/resume', 'turn/start'])
+})
+
+test('Codex prefers a valid top-level sandbox over a conflicting legacy value', async (t) => {
+  const { turn, methods } = setup(t)
+  const finish = await turn('start', { topLevelSandbox: workspaceWrite, resolvedSandbox: { type: 'readOnly' } })
+  assert.equal(finish.kind, 'stop')
+  assert.deepEqual(methods('start'), ['thread/start', 'turn/start'])
+})
+
+for (const [name, sandbox, expectedError] of [
+  ['null', null, missingSandbox],
+  ['malformed', { type: 7 }, missingSandbox],
+  ['mismatched', { type: 'dangerFullAccess' }, mismatchedSandbox],
+]) {
+  test(`Codex blocks a ${name} top-level sandbox even if the legacy value matches`, async (t) => {
+    const { turn, methods } = setup(t)
+    await assert.rejects(turn('start', { topLevelSandbox: sandbox, resolvedSandbox: workspaceWrite }), expectedError)
+    assert.deepEqual(methods('start'), ['thread/start'])
+  })
+}
 
 test('SANDBOX-MISSING', async (t) => {
   const { turn, methods } = setup(t)
@@ -71,10 +110,7 @@ test('SANDBOX-MISSING', async (t) => {
 
 test('SANDBOX-MISMATCH', async (t) => {
   const { turn, methods } = setup(t)
-  await assert.rejects(turn('start', { resolvedSandbox: { type: 'dangerFullAccess' } }), {
-    code: 'bot/sandbox-unverified',
-    message: /did not apply the requested sandbox/,
-  })
+  await assert.rejects(turn('start', { resolvedSandbox: { type: 'dangerFullAccess' } }), mismatchedSandbox)
   assert.deepEqual(methods('start'), ['thread/start'])
 })
 
