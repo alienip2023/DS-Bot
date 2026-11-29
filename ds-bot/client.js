@@ -47000,7 +47000,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
       if (source.role === "results") return (0, import_react40.createElement)(ResultsLine, { key: relay.seq, source, roster, selfId, actions });
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t("a Bot"), color: "gray" };
       if (source.role === "request" && source.foregroundWork === true) {
-        return (0, import_react40.createElement)(GroupMessage, { key: relay.seq, bot: sender, text: stripHeader(contentText(relay.content)), sessionId, roster, actions, time: relay.time });
+        return (0, import_react40.createElement)(ReceivedMessage, { key: relay.seq, bot: sender, text: stripHeader(contentText(relay.content)), sessionId, selfId, roster, actions, time: relay.time });
       }
       return (0, import_react40.createElement)(EventLine, {
         key: relay.seq,
@@ -47064,6 +47064,21 @@ function EventLine({ prefix, bots, joiner = t("and"), onOpen, whole: whole2 = fa
     ));
   });
   return (0, import_react40.createElement)("div", { className: "bt-event" }, parts);
+}
+function ReceivedMessage({ bot, selfId, actions, ...message }) {
+  return (0, import_react40.createElement)(
+    import_react40.Fragment,
+    null,
+    (0, import_react40.createElement)(EventLine, {
+      prefix: t("Message from"),
+      bots: [bot],
+      whole: true,
+      onOpen: () => {
+        if (selfId && bot.id) actions.openExchange(selfId, bot.id);
+      }
+    }),
+    (0, import_react40.createElement)(GroupMessage, { ...message, bot, actions })
+  );
 }
 function SpeakerHead({ bot, time }) {
   return (0, import_react40.createElement)(
@@ -47522,7 +47537,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
       if (row.role === "report") return (0, import_react40.createElement)(GroupEvent, { key, prefix: t("Replies from"), room: roster.roomsById[row.roomId], name: t("a group chat"), roster, actions });
       const other = roster.byId[row.botId] ?? { id: row.botId, name: row.name ?? t("a Bot"), color: "gray" };
       if (row.role === "request" && typeof row.text === "string") {
-        return (0, import_react40.createElement)(GroupMessage, { key, bot: other, text: row.text, sessionId, roster, actions, time: row.time });
+        return (0, import_react40.createElement)(ReceivedMessage, { key, bot: other, text: row.text, sessionId, selfId, roster, actions, time: row.time });
       }
       if (row.role === "reply" && row.joinedTurn === true) {
         return (0, import_react40.createElement)(EventLine, { key, prefix: t("ReplyFrom"), bots: [other], onOpen: () => {
@@ -47605,7 +47620,7 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
       if (source.role === "continue") return (0, import_react40.createElement)("div", { className: "bt-event" }, t("Went on after the failed turn"));
       if (source.role === "request" && source.foregroundWork === true) {
         const sender2 = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t("a Bot"), color: "gray" };
-        return (0, import_react40.createElement)(GroupMessage, { bot: sender2, text: stripHeader(contentText(data.content)), sessionId, roster, actions, time: data.time });
+        return (0, import_react40.createElement)(ReceivedMessage, { bot: sender2, text: stripHeader(contentText(data.content)), sessionId, selfId, roster, actions, time: data.time });
       }
       const run2 = relayed ? commRunOf(
         order.split(",").filter(Boolean).map(Number),
@@ -70353,7 +70368,9 @@ function ComposerPlus({ sessionId, inputActions, useInput, useRoster, useWork, a
     inputNow.current = state;
     return steerable(state);
   }) === true && enterToSend;
-  const target = roster.byId?.[sessionId]?.id ?? roster.roomsById?.[sessionId]?.id;
+  const bot = roster.byId?.[sessionId];
+  const target = bot?.id ?? roster.roomsById?.[sessionId]?.id;
+  const placeholder = ready ? t("Press Enter to steer queued messages") : bot?.name ? t("Message {name}", { name: bot.name }) : void 0;
   (0, import_react87.useEffect)(() => {
     if (!open) return void 0;
     const onDown = (event) => {
@@ -70375,13 +70392,13 @@ function ComposerPlus({ sessionId, inputActions, useInput, useRoster, useWork, a
   }, [open]);
   (0, import_react87.useEffect)(() => {
     const card = button.current?.closest("[data-composer-card]");
-    if (!ready || card === null || card === void 0) return void 0;
-    const next = JSON.stringify(t("Press Enter to steer queued messages"));
+    if (placeholder === void 0 || card === null || card === void 0) return void 0;
+    const next = JSON.stringify(placeholder);
     if (card.style.getPropertyValue("--bt-placeholder") !== next) card.style.setProperty("--bt-placeholder", next);
     return () => {
       if (card.style.getPropertyValue("--bt-placeholder") === next) card.style.removeProperty("--bt-placeholder");
     };
-  }, [ready, sessionId, target]);
+  }, [placeholder, sessionId, target]);
   (0, import_react87.useEffect)(() => {
     let steering = false;
     const onKey = (event) => {

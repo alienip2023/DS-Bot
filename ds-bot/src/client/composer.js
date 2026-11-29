@@ -304,7 +304,9 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, use
   // handler while `ready` re-renders only when steerability flips.
   const inputNow = useRef(undefined)
   const ready = useInput?.((state) => { inputNow.current = state; return steerable(state) }) === true && enterToSend
-  const target = roster.byId?.[sessionId]?.id ?? roster.roomsById?.[sessionId]?.id
+  const bot = roster.byId?.[sessionId]
+  const target = bot?.id ?? roster.roomsById?.[sessionId]?.id
+  const placeholder = ready ? t('Press Enter to steer queued messages') : bot?.name ? t('Message {name}', { name: bot.name }) : undefined
   useEffect(() => {
     if (!open) return undefined
     const onDown = (event) => { if (![button.current, menu.current].some(node => node?.contains(event.target))) setOpen(null) }
@@ -318,13 +320,13 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, use
   }, [open])
   useEffect(() => {
     const card = button.current?.closest('[data-composer-card]')
-    if (!ready || card === null || card === undefined) return undefined
-    const next = JSON.stringify(t('Press Enter to steer queued messages'))
+    if (placeholder === undefined || card === null || card === undefined) return undefined
+    const next = JSON.stringify(placeholder)
     if (card.style.getPropertyValue('--bt-placeholder') !== next) card.style.setProperty('--bt-placeholder', next)
     return () => {
       if (card.style.getPropertyValue('--bt-placeholder') === next) card.style.removeProperty('--bt-placeholder')
     }
-  }, [ready, sessionId, target])
+  }, [placeholder, sessionId, target])
   useEffect(() => {
     let steering = false
     const onKey = (event) => {

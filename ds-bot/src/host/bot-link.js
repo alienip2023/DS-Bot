@@ -12,10 +12,12 @@
 import { randomUUID } from 'node:crypto'
 import { LATE_ANSWER, WORK_DEPTH_MAX } from './constants.js'
 import { joinedShadow, shadowId } from './roster-join.js'
-import { threadCurrentOfPart } from './threads.js'
+import { addressedSession, returnAddress, threadCurrentOfPart } from './threads.js'
 
 const HUB = 'hub'
 const TEXT_MAX = 65_536
+// Match the reliable link's limit for the serialized inner data.
+const CLARIFICATION_DATA_MAX = 262_144
 const IDENTITY_ID = /^[0-9a-f]{16}$/
 const ATTACH_MS = 5_000
 const OUTCOMES = new Set(['done', 'failed', 'stopped'])
@@ -26,6 +28,7 @@ const sendingHandoffs = new WeakMap()
 const sendingCancels = new WeakSet()
 const admittingHandoffs = new WeakMap()
 const closingResults = new WeakMap()
+const sendingClarifications = new WeakSet()
 
 /** The Bots waiting above work `parent`, root first, as team refs (fork.125): what came from another machine, then
  *  each asker here, then `sender`. Sent with `work/handoff` so the other machine can refuse loops and depth. */
@@ -352,6 +355,130 @@ async function onStatus(rt, msg) {
   await rt.save?.()
 }
 
+export function validateClarification({ id, kind, sequence, text }) {
+  if (typeof text !== 'string' || text.trim() === '' || text.length > TEXT_MAX) {
+    throw Object.assign(new Error(`A remote clarification must contain 1–${TEXT_MAX} characters`), { delivered: false })
+  }
+  if (JSON.stringify({ id, kind, sequence, text }).length > CLARIFICATION_DATA_MAX) {
+    throw Object.assign(new Error('The remote clarification is too large to send'), { delivered: false })
+  }
+}
+
+async function clarify(rt, id, kind, text) {
+  const work = rt.state.works?.[id]
+  const nodeId = kind === 'question' ? work?.link?.nodeId : work?.remote?.nodeId
+  if (nodeId === undefined) throw Object.assign(new Error('No remote clarification route'), { delivered: false })
+  const previous = work.clarification
+  const sequence = (previous?.sequence ?? 0) + (kind === 'question' ? 1 : 0)
+  validateClarification({ id, kind, sequence, text })
+  if (sequence < 1) throw Object.assign(new Error('No remote question to answer'), { delivered: false })
+  const pending = { rid: randomUUID(), nodeId, kind, sequence, text }
+  work.clarification = { ...previous, sequence, pending }
+  try {
+    await rt.save({ required: true })
+  } catch (error) {
+    if (previous === undefined) delete work.clarification
+    else work.clarification = previous
+    throw Object.assign(new Error('Could not save remote clarification', { cause: error }), { delivered: false })
+  }
+  await sendPendingClarification(rt, id, work, pending).catch(error => {
+    rt.warn?.('ds-bot: work clarification %s is waiting for the link: %s', id, error?.message ?? error)
+  })
+}
+
+async function sendPendingClarification(rt, id, work, pending) {
+  if (sendingClarifications.has(pending)) return
+  sendingClarifications.add(pending)
+  try {
+    await rt.save({ required: true })
+    if (rt.state.works?.[id] !== work || rt.isStoppedWork?.(id) || work.clarification?.pending !== pending) return
+    const { nodeId, rid, kind, sequence, text } = pending
+    if (!post(rt, nodeId, 'work/clarification', { id, kind, sequence, text }, { rid })) return
+    if (work.clarification?.pending !== pending) return
+    delete work.clarification.pending
+    try { await rt.save({ required: true }) } catch (error) {
+      if (work.clarification?.sequence === sequence && work.clarification.pending === undefined) work.clarification.pending = pending
+      throw error
+    }
+  } finally {
+    sendingClarifications.delete(pending)
+  }
+}
+
+async function onClarification(rt, msg) {
+  const { id, kind, sequence, text } = msg.data ?? {}
+  if (typeof id !== 'string' || typeof msg.rid !== 'string' || !Number.isSafeInteger(sequence) || sequence < 1
+    || typeof text !== 'string' || text.trim() === '' || text.length > TEXT_MAX || !['question', 'answer'].includes(kind)) return
+  await rt.load?.()
+  if (rt.readOnly?.() !== undefined) throw new Error('read-only Bot team')
+  const work = rt.state.works?.[id]
+  const question = kind === 'question'
+  const expectedNode = question ? work?.remote?.nodeId : work?.link?.nodeId
+  if (expectedNode === undefined || expectedNode !== msg.from || rt.isStoppedWork?.(id)) return
+  const fromId = question ? work.to : work.from
+  const toId = question ? work.from : work.to
+  const bot = rt.botOf(toId)
+  if (bot === undefined || isRemoteBot(bot)) throw new Error('The local Bot for this work clarification is unavailable')
+  const part = question ? work.fromPart : work.toSession
+  const room = question ? work.fromRoom : undefined
+  const address = !question && work.toTaskId ? { taskId: work.toTaskId } : returnAddress(bot, part, room)
+  const callerTaskEnded = () => question && (address.retired === true
+    || (address.taskId !== undefined && addressedSession(rt, toId, address) === undefined))
+  const cancelForEndedCaller = async () => {
+    if (rt.state.works?.[id] !== work) return
+    const reason = 'The task that delegated this work has ended.'
+    const snapshot = rt.cancelWork(id, { reason })
+    await rt.abortWorkExecution(snapshot, { reason })
+  }
+  if (callerTaskEnded()) {
+    await cancelForEndedCaller()
+    return
+  }
+  const sessionId = rt.roomOf?.(room)?.sessions?.[toId] ?? threadCurrentOfPart(bot, part) ?? rt.chatOf(toId)
+  const last = work.clarification?.sequence ?? 0
+  let receipt = work.clarification?.received
+  if (receipt?.rid === msg.rid) {
+    if (receipt.admitted) {
+      await rt.save({ required: true })
+      return
+    }
+  } else {
+    if (question ? sequence !== last + 1 || (work.state ?? 'open') !== 'open' : sequence !== last || work.state !== 'need_input') return
+    if (question) {
+      work.state = 'need_input'
+      work.question = text.slice(0, 400)
+      work.rounds = (work.rounds ?? 0) + 1
+    } else if (rt.answerWork?.(id, { persist: false })?.status !== 'answered') return
+    receipt = { rid: msg.rid, sessionId, admitted: false }
+    work.clarification = { ...work.clarification, sequence, received: receipt }
+  }
+  const wanted = () => rt.state.works?.[id] === work && !rt.isStoppedWork?.(id)
+  const args = {
+    fromId, toId, sessionId, address, text, exchangeId: msg.rid,
+    role: question ? 'ask_back' : 'answer',
+    ...(question ? { askWork: id, ...(work.parent ? { work: work.parent } : {}) } : { work: id }),
+    ...(work.ref ? { workRef: work.ref } : {}),
+    requireDurable: true, untilSent: true, stillWanted: wanted,
+  }
+  await rt.save({ required: true })
+  const known = await rt.hasRecoverableDelivery?.(receipt.sessionId ?? sessionId, args, { requireAdmission: true })
+  if (!wanted()) return
+  if (!known) {
+    let result
+    try {
+      result = await rt.deliver(args)
+    } catch (error) {
+      if (error?.code !== 'bot/unresolved-return' || !callerTaskEnded()) throw error
+      await cancelForEndedCaller()
+      return
+    }
+    if (result?.ok === false) throw new Error(result.error ?? 'Bot did not accept the work clarification')
+  }
+  if (!wanted()) return
+  receipt.admitted = true
+  await rt.save({ required: true })
+}
+
 async function onResult(rt, msg) {
   const data = msg.data ?? {}
   const text = String(data.text ?? '')
@@ -461,7 +588,7 @@ async function onPair(rt, msg) {
   await rt.markPairDelivered?.(from.id, to.id, data.id)
 }
 
-const HANDLERS = { 'work/handoff': onHandoff, 'work/status': onStatus, 'work/result': onResult, 'work/cancel': onCancel, 'team/pair': onPair }
+const HANDLERS = { 'work/handoff': onHandoff, 'work/status': onStatus, 'work/clarification': onClarification, 'work/result': onResult, 'work/cancel': onCancel, 'team/pair': onPair }
 
 export function install(rt) {
   const { ctx } = rt
@@ -491,6 +618,10 @@ export function install(rt) {
       retryPendingCancel(rt, id, pending)
     }
     for (const [id, work] of Object.entries(rt.state.works ?? {})) {
+      if (work?.clarification?.pending !== undefined) {
+        void sendPendingClarification(rt, id, work, work.clarification.pending)
+          .catch(error => rt.warn?.('ds-bot: retrying work clarification %s: %s', id, error?.message ?? error))
+      }
       if (work?.remote?.pendingHandoff !== undefined) {
         void sendPendingHandoff(rt, id, work).catch(error => rt.warn?.('ds-bot: retrying work handoff %s: %s', id, error?.message ?? error))
       }
@@ -505,6 +636,7 @@ export function install(rt) {
     handoff: args => handoff(rt, args),
     owes: id => owes(rt, id),
     answer: args => answer(rt, args),
+    clarify: (id, kind, text) => clarify(rt, id, kind, text),
     cancel: id => cancel(rt, id),
     botOfRef: ref => botOfRef(rt, ref),
     available: () => typeof networkOf(rt)?.post === 'function',

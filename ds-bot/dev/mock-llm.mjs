@@ -145,6 +145,22 @@ function decide(body) {
   }
   if (process.env.MOCK_DESKTOP_CHECK === '1' && last?.role === 'user') {
     const line = textOf(last.content).trimStart()
+    const clarifyCommand = /^codex-clarify ([a-f0-9]{12}) (\S+)$/.exec(line.split(/\r?\n/, 1)[0].trimEnd())
+    if (clarifyCommand) {
+      const [, run, to] = clarifyCommand
+      const request_id = `codex-clarify-${run}`
+      return [tool('message_bot', { to, request_id, message: `Ask me which unit to use for ${request_id}.` })]
+    }
+    const clarification = /\bcodex-clarify-[a-f0-9]{12}\b/.exec(line)?.[0]
+    if (clarification && /^\[Message from [^\]]+\]/.test(line)) {
+      return [tool('ask_back', { question: `Confirm the unit for ${clarification}.` })]
+    }
+    if (clarification && /^\[Work[^\]]*asks before continuing/.test(line)) {
+      return [tool('answer_work', { answer: `Use meters for ${clarification}.` })]
+    }
+    if (clarification && /^\[Work[^\]]*answered your question/.test(line)) {
+      return [text(`Clarification completed: ${clarification}`)]
+    }
     // Harness can append workspace reminders to the original user command.
     const command = /^codex-batch ([a-f0-9]{12}) (\S+) (\S+)$/.exec(line.split(/\r?\n/, 1)[0].trimEnd())
     if (command) {

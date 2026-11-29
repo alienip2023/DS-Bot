@@ -1,6 +1,6 @@
 // Team tools: the roster, bot-to-bot messages, group chat settings and posts, and the
 // question and view cards. Group rounds and reading chats are in groups.js.
-import { isRemoteBot } from './bot-link.js'
+import { isRemoteBot, validateClarification } from './bot-link.js'
 import { randomUUID } from 'node:crypto'
 import { NODE_NO_MAIN } from './node-team.js'
 import { canManage as teamCanManage, forwardTeamAct } from './team-act.js'
@@ -471,6 +471,25 @@ export function install(rt) {
       rt.forgetDelivery?.(snapshot.id)
     }
     await rt.save({ required: true })
+    const question = snapshot.remote === undefined ? undefined : snapshot.clarification?.received
+    if (question?.sessionId !== undefined) {
+      // Retain the recovery journal until Harness persists the caller's inbox.
+      try {
+        const agent = await rt.resolveAgent(question.sessionId)
+        if (agent === undefined) throw new Error('The caller Session agent could not be opened')
+        let withdrew = true
+        for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
+          if (message.source?.role === 'ask_back' && message.source.askWork === snapshot.id) {
+            if (agent.inbox.remove?.(message.id) !== true) withdrew = false
+          }
+        }
+        await ctx.sessions.flush(agent.session)
+        if (!withdrew) throw new Error('The caller inbox refused withdrawal')
+      } catch (error) {
+        rt.warn('ds-bot: could not withdraw question for work %s: %s', snapshot.id, error)
+        return
+      }
+    }
     if (snapshot.to === undefined || snapshot.remote !== undefined) {
       forgetDeliveries()
       return
@@ -569,19 +588,23 @@ export function install(rt) {
       rt.resetPairLoop?.(work.from, work.to)
       work.rounds = 0
       if (paused.kind === 'ask_back') {
+        const remote = work.link !== undefined
+        const resumeQuestion = paused.text ?? paused.question ?? ''
+        const prevQuestion = work.question
         work.state = 'need_input'
         work.question = paused.question?.slice(0, 400)
         delete work.paused
-        await rt.save().catch(() => {})
+        if (!remote) await rt.save().catch(() => {})
         const backRoom = rt.roomOf(work.fromRoom)?.sessions?.[sender.id]
         const targetSession = backRoom ?? (work.fromPart ? threadCurrentOfPart(sender, work.fromPart) : undefined)
         const askExchangeId = randomUUID()
         try {
-          await rt.deliver({
+          if (remote) await rt.link.clarify(resolved.id, 'question', resumeQuestion)
+          else await rt.deliver({
             fromId: target.id,
             toId: sender.id,
             ...(targetSession ? { sessionId: targetSession } : {}),
-            text: paused.text ?? paused.question ?? '',
+            text: resumeQuestion,
             ...(Array.isArray(paused.files) && paused.files.length > 0 ? { files: paused.files } : {}),
             ...(paused.length !== undefined ? { length: paused.length } : {}),
             role: 'ask_back',
@@ -593,12 +616,13 @@ export function install(rt) {
             exchangeId: askExchangeId,
           })
         } catch (error) {
-          if (error?.delivered === false) {
+          if (error?.delivered === false && state.works?.[resolved.id] === work) {
             rt.forgetDelivery?.(askExchangeId)
             work.state = 'paused'
             work.paused = paused
             work.rounds = prevRounds
-            delete work.question
+            if (prevQuestion === undefined) delete work.question
+            else work.question = prevQuestion
             await rt.save().catch(() => {})
           }
           throw error
@@ -975,7 +999,9 @@ export function install(rt) {
       const caller = rt.botOf(resolved.work.from)
       if (caller === undefined) refuse('The calling Bot is no longer on the team.')
       const body = absoluteLinks(question, rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
-      const long = await rt.attachLong(body, `Question from ${sender.name}.txt`)
+      const remote = resolved.work.link !== undefined
+      if (remote) validateClarification({ id: resolved.id, kind: 'question', sequence: (resolved.work.clarification?.sequence ?? 0) + 1, text: body })
+      const long = remote ? { text: body } : await rt.attachLong(body, `Question from ${sender.name}.txt`)
       if (long === undefined) return tooLong(body)
       const prevState = resolved.work.state
       const prevRounds = resolved.work.rounds
@@ -987,10 +1013,24 @@ export function install(rt) {
         text: long.text,
         files: long.files,
         length: long.length,
+        persist: !remote,
       })
       if (outcome?.error !== undefined) refuse(`Cannot ask back on work #${resolved.work.ref ?? resolved.id}: ${outcome.error}.`)
       const ref = resolved.work.ref ? `#${resolved.work.ref}` : resolved.id
       if (outcome.status === 'paused') {
+        if (remote) {
+          try {
+            await rt.save({ required: true })
+          } catch (error) {
+            resolved.work.state = prevState
+            resolved.work.rounds = prevRounds
+            if (prevQuestion === undefined) delete resolved.work.question
+            else resolved.work.question = prevQuestion
+            if (prevPaused === undefined) delete resolved.work.paused
+            else resolved.work.paused = prevPaused
+            throw error
+          }
+        }
         if (turn !== undefined) turn.askedBackWork = resolved.id
         exec.concludeTurn?.()
         return `Paused your question on work ${ref} for the user: this work has already asked back ${outcome.work.rounds} times. End your turn and wait for the user to continue or cancel.`
@@ -1001,7 +1041,8 @@ export function install(rt) {
       const askExchangeId = randomUUID()
       if (turn !== undefined) turn.askedBackWork = resolved.id
       try {
-        await rt.deliver({
+        if (remote) await rt.link.clarify(resolved.id, 'question', body)
+        else await rt.deliver({
           fromId: sender.id,
           toId: caller.id,
           ...(targetSession ? { sessionId: targetSession } : {}),
@@ -1075,14 +1116,15 @@ export function install(rt) {
       const worker = rt.botOf(resolved.work.to)
       if (worker === undefined) refuse('The assigned Bot is no longer on the team.')
       const body = absoluteLinks(answerText, rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
-      const long = await rt.attachLong(body, `Answer from ${sender.name}.txt`)
+      const remote = resolved.work.remote !== undefined
+      const long = remote ? { text: body } : await rt.attachLong(body, `Answer from ${sender.name}.txt`)
       if (long === undefined) return tooLong(body)
       const prevState = resolved.work.state
       const prevQuestion = resolved.work.question
       const prevWorked = resolved.work.worked
       beginDispatchWork(resolved.id)
       try {
-        const outcome = rt.answerWork?.(resolved.id)
+        const outcome = rt.answerWork?.(resolved.id, { persist: !remote })
         if (outcome?.error !== undefined) refuse(`Could not answer work #${resolved.work.ref ?? resolved.id}: ${outcome.error}.`)
         const ref = resolved.work.ref ? `#${resolved.work.ref}` : resolved.id
         // If the work runs inside a bot-handoff background task, route the answer back to
@@ -1090,7 +1132,8 @@ export function install(rt) {
         const taskTarget = resolved.work.toSession ? threadCurrentOfPart(worker, resolved.work.toSession) : undefined
         const answerExchangeId = randomUUID()
         try {
-          await rt.deliver({
+          if (remote) await rt.link.clarify(resolved.id, 'answer', body)
+          else await rt.deliver({
             fromId: sender.id,
             toId: worker.id,
             ...(taskTarget ? { sessionId: taskTarget } : {}),

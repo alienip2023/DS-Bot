@@ -2479,7 +2479,8 @@ export function install(rt) {
   const stopWorkTurns = async (workId, work) => {
     const stopped = rt.isStoppedWork?.(workId) === true
     if (stopped) await rt.save({ required: true })
-    const targets = new Set([work.toSession, work.part, rt.chatOf(work.to)])
+    const clarification = work.link === undefined ? undefined : work.clarification?.received
+    const targets = new Set([work.toSession, work.part, clarification?.sessionId, rt.chatOf(work.to)])
     for (const task of state.bots?.[work.to]?.tasks ?? []) {
       if (task?.exchangeId === workId) targets.add(task.sessionId)
     }
@@ -2495,7 +2496,8 @@ export function install(rt) {
       for (const list of [agent.inbox?.nextTurn, agent.inbox?.nextStep]) {
         for (const message of Array.isArray(list) ? [...list] : []) {
           const source = message?.source
-          if ((source?.exchangeId === workId || (source?.role === 'results' && source.work === workId)) && message.id !== undefined) {
+          if ((source?.exchangeId === workId || (['results', 'answer'].includes(source?.role) && source.work === workId))
+            && message.id !== undefined) {
             if (agent.inbox.remove?.(message.id) === true) removed = true
             else withdrew = false
           }
@@ -2508,7 +2510,10 @@ export function install(rt) {
           rt.warn('ds-bot: could not flush withdrawn work %s: %s', workId, error)
         })
     }
-    if (stopped && withdrew) rt.forgetDelivery?.(workId)
+    if (stopped && withdrew) {
+      rt.forgetDelivery?.(workId)
+      if (clarification !== undefined) rt.forgetDelivery?.(clarification.rid)
+    }
     for (const [sessionId, entry] of live) {
       const turn = entry.turn
       if (turn === undefined || (entry.rootWork !== workId && rt.workOf?.(entry.info) !== workId)) continue

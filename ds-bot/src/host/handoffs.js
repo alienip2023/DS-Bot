@@ -364,7 +364,7 @@ export function install(rt) {
 
   // Worker asks the caller a blocking question without closing the work.
   // Bounded by WORK_ASK_BACK_LIMIT (and pauses earlier if bouncing with zero real work).
-  function askBackWork(id, question, { worked = false, text, files, length } = {}) {
+  function askBackWork(id, question, { worked = false, text, files, length, persist = true } = {}) {
     const work = own(works(), id)
     if (work === undefined) return { error: 'not_found' }
     const current = work.state ?? 'open'
@@ -388,23 +388,23 @@ export function install(rt) {
         rounds,
         at: Date.now(),
       }
-      save()
+      if (persist) save()
       return { status: 'paused', id, work }
     }
     work.state = 'need_input'
-    save()
+    if (persist) save()
     return { status: 'asked', id, work }
   }
 
   // Caller answers an ask_back question and hands control back to the worker.
-  function answerWork(id) {
+  function answerWork(id, { persist = true } = {}) {
     const work = own(works(), id)
     if (work === undefined) return { error: 'not_found' }
     if ((work.state ?? 'open') !== 'need_input') return { error: `state_${work.state ?? 'open'}`, work }
     work.state = 'open'
     delete work.question
     work.worked = false
-    save()
+    if (persist) save()
     return { status: 'answered', id, work }
   }
 

@@ -395,7 +395,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
       if (source.role === 'results') return h(ResultsLine, { key: relay.seq, source, roster, selfId, actions })
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
       if (source.role === 'request' && source.foregroundWork === true) {
-        return h(GroupMessage, { key: relay.seq, bot: sender, text: stripHeader(contentText(relay.content)), sessionId, roster, actions, time: relay.time })
+        return h(ReceivedMessage, { key: relay.seq, bot: sender, text: stripHeader(contentText(relay.content)), sessionId, selfId, roster, actions, time: relay.time })
       }
       return h(EventLine, {
         key: relay.seq,
@@ -446,6 +446,15 @@ function EventLine({ prefix, bots, joiner = t('and'), onOpen, whole = false }) {
       h(BotMark, { bot, size: 16 }), bot.name))
   })
   return h('div', { className: 'bt-event' }, parts)
+}
+
+function ReceivedMessage({ bot, selfId, actions, ...message }) {
+  return h(Fragment, null,
+    h(EventLine, {
+      prefix: t('Message from'), bots: [bot], whole: true,
+      onOpen: () => { if (selfId && bot.id) actions.openExchange(selfId, bot.id) },
+    }),
+    h(GroupMessage, { ...message, bot, actions }))
 }
 
 // The flat layout's head over a Bot's reply in its own chat: avatar, name, time.
@@ -908,7 +917,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
       if (row.role === 'report') return h(GroupEvent, { key, prefix: t('Replies from'), room: roster.roomsById[row.roomId], name: t('a group chat'), roster, actions })
       const other = roster.byId[row.botId] ?? { id: row.botId, name: row.name ?? t('a Bot'), color: 'gray' }
       if (row.role === 'request' && typeof row.text === 'string') {
-        return h(GroupMessage, { key, bot: other, text: row.text, sessionId, roster, actions, time: row.time })
+        return h(ReceivedMessage, { key, bot: other, text: row.text, sessionId, selfId, roster, actions, time: row.time })
       }
       if (row.role === 'reply' && row.joinedTurn === true) {
         return h(EventLine, { key, prefix: t('ReplyFrom'), bots: [other], onOpen: () => { if (selfId && other.id) actions.openExchange(selfId, other.id) }, whole: true })
@@ -1002,7 +1011,7 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
       if (source.role === 'continue') return h('div', { className: 'bt-event' }, t('Went on after the failed turn'))
       if (source.role === 'request' && source.foregroundWork === true) {
         const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
-        return h(GroupMessage, { bot: sender, text: stripHeader(contentText(data.content)), sessionId, roster, actions, time: data.time })
+        return h(ReceivedMessage, { bot: sender, text: stripHeader(contentText(data.content)), sessionId, selfId, roster, actions, time: data.time })
       }
       const run = relayed ? commRunOf(
         order.split(',').filter(Boolean).map(Number),

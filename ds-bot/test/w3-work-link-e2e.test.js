@@ -230,6 +230,174 @@ test('a remote explicit queue does not interrupt the target Main', { skip }, asy
   assert.equal((n10.w.rt.botOf('e10').tasks ?? []).length, 0)
 })
 
+test('a node can ask the caller for a decision and continue the same work in Main', { skip }, async t => {
+  const { hub, n10, goDown, comeBack } = await cluster(t, { splitMain: true })
+  const sid = 'e10-live'
+  const call = (world, name, agentId, args) => world.rt.teamTools.find(def => def.name === name)
+    .execute(args, { agent: { id: agentId }, callId: name, signal: new AbortController().signal })
+  const caller = userTurn(hub, 'chief', 'Delegate and handle any questions.')
+  await messageBot(hub.rt, 'chief', 'Exec10', 'Ask me which value to use, then return it.')
+  caller.end('Assigned.')
+  await until(() => n10.w.followups.length === 1, 'the remote request reaches Main')
+  const request = n10.w.followups[0].message
+  const id = request.source.exchangeId
+  const worker = runTurn(n10.w, sid, request)
+  await assert.rejects(() => call(n10.w, 'ask_back', sid, { question: 'x'.repeat(65_537) }), /must contain/)
+  await assert.rejects(() => call(n10.w, 'ask_back', sid, { question: String.fromCharCode(1).repeat(65_536) }), /too large/)
+  assert.equal(n10.w.rt.state.works[id].state, 'open')
+  assert.equal(n10.w.rt.state.works[id].rounds, 0)
+  const save = n10.w.rt.save
+  n10.w.rt.save = options => options?.required && n10.w.rt.state.works[id]?.clarification?.pending
+    ? Promise.reject(new Error('Disk unavailable')) : save(options)
+  try {
+    await assert.rejects(() => call(n10.w, 'ask_back', sid, { question: 'Could this be lost?' }), /Could not save remote clarification/)
+  } finally {
+    n10.w.rt.save = save
+  }
+  assert.equal(n10.w.rt.state.works[id].state, 'open')
+  assert.equal(n10.w.rt.state.works[id].clarification, undefined)
+  goDown('node010')
+  const longQuestion = 'Which value? ' + 'x'.repeat(30_000) + ' End of question.'
+  await call(n10.w, 'ask_back', sid, { question: longQuestion })
+  worker.end('')
+  assert.equal(n10.w.rt.state.works[id].state, 'need_input')
+  assert.equal(hub.rt.state.works[id].state, 'open')
+  comeBack('node010')
+  await until(() => delivered(hub).some(d => d.message.source.role === 'ask_back'), 'the caller receives the remote question')
+  assert.equal(hub.rt.state.works[id].state, 'need_input')
+  const question = delivered(hub).find(d => d.message.source.role === 'ask_back').message
+  assert.equal(question.source.askWork, id)
+  assert.ok(textOf(question).endsWith(longQuestion), 'the remote frame retains the whole model input')
+  const replying = runTurn(hub, 'chief', question)
+  await call(hub, 'answer_work', 'chief', { answer: 'Use the approved value.' })
+  replying.end('')
+  await until(() => delivered(n10.w).some(d => d.message.source.role === 'answer'), 'the same node Main receives the answer')
+  const answer = delivered(n10.w).find(d => d.message.source.role === 'answer')
+  assert.equal(answer.sessionId, sid)
+  assert.equal(answer.message.source.work, id)
+  n10.network.post('work/clarification', { id, kind: 'question', sequence: 1, text: 'Old question again' })
+  await until(() => n10.network.reliablePending().length === 0, 'the duplicate clarification is acknowledged')
+  assert.equal(delivered(hub).filter(d => d.message.source.role === 'ask_back').length, 1)
+  const secondWorker = runTurn(n10.w, sid, answer.message)
+  await assert.rejects(() => call(n10.w, 'ask_back', sid, { question: 'x'.repeat(65_537) }), /must contain/)
+  assert.equal(n10.w.rt.state.works[id].state, 'open')
+  assert.match(await call(n10.w, 'ask_back', sid, { question: 'Confirm the unit?' }), /Paused your question/)
+  secondWorker.end('')
+  assert.equal(n10.w.rt.state.works[id].state, 'paused')
+  assert.equal((await n10.w.call('resume-work', { id })).ok, true)
+  await until(() => delivered(hub).filter(d => d.message.source.role === 'ask_back').length === 2, 'the resumed question reaches the caller')
+  const secondQuestion = delivered(hub).filter(d => d.message.source.role === 'ask_back').at(-1).message
+  assert.equal(secondQuestion.source.askWork, id)
+  assert.match(textOf(secondQuestion), /Confirm the unit\?$/)
+  const secondReply = runTurn(hub, 'chief', secondQuestion)
+  await call(hub, 'answer_work', 'chief', { answer: 'Use meters.' })
+  secondReply.end('')
+  await until(() => delivered(n10.w).filter(d => d.message.source.role === 'answer').length === 2, 'the resumed answer reaches the same Main')
+  const secondAnswer = delivered(n10.w).filter(d => d.message.source.role === 'answer').at(-1)
+  assert.equal(secondAnswer.sessionId, sid)
+  assert.equal(secondAnswer.message.source.work, id)
+  runTurn(n10.w, sid, secondAnswer.message, 'The approved value in meters.')
+  await until(() => hub.rt.state.closedWorks[id]?.status === 'completed', 'the original work closes')
+  assert.equal((n10.w.rt.botOf('e10').tasks ?? []).length, 0)
+})
+
+test('a late cross-machine question settles when the calling task was stopped', { skip }, async t => {
+  const { hub, n10 } = await cluster(t, { splitMain: true })
+  const sid = 'e10-live'
+  const task = await hub.rt.startTask('chief', { title: 'Calling task', brief: 'Delegate work' }, undefined, { api: true })
+  const caller = userTurn(hub, task.sessionId, 'Assign one job.')
+  await messageBot(hub.rt, task.sessionId, 'Exec10', 'Ask for a value.')
+  caller.end('Assigned.')
+  await until(() => n10.w.followups.length === 1, 'the assignment reaches Main')
+  const request = n10.w.followups[0].message
+  const id = request.source.exchangeId
+  assert.equal(await hub.rt.stopTask('chief', task.id), true)
+  const worker = runTurn(n10.w, sid, request)
+  await n10.w.rt.teamTools.find(tool => tool.name === 'ask_back').execute(
+    { question: 'What value?' }, { agent: { id: sid }, callId: 'ask_back', signal: new AbortController().signal },
+  )
+  worker.end('')
+  await until(() => hub.rt.state.closedWorks[id]?.status === 'cancelled'
+    && n10.w.rt.state.works[id] === undefined && n10.network.reliablePending().length === 0, 'the late question is settled on both machines')
+  assert.equal(delivered(hub).some(d => d.message.source.askWork === id), false)
+})
+
+test('cancelling a cross-machine work withdraws its unread clarification answer', { skip }, async t => {
+  const { hub, n10 } = await cluster(t, { splitMain: true })
+  const sid = 'e10-live'
+  const call = (world, name, agentId, args) => world.rt.teamTools.find(def => def.name === name)
+    .execute(args, { agent: { id: agentId }, callId: name, signal: new AbortController().signal })
+  const caller = userTurn(hub, 'chief', 'Assign one job.')
+  await messageBot(hub.rt, 'chief', 'Exec10', 'Ask for a value.')
+  caller.end('Assigned.')
+  await until(() => n10.w.followups.length === 1, 'the assignment reaches Main')
+  const request = n10.w.followups[0].message
+  const id = request.source.exchangeId
+  const worker = runTurn(n10.w, sid, request)
+  await call(n10.w, 'ask_back', sid, { question: 'What value?' })
+  worker.end('')
+  await until(() => delivered(hub).some(d => d.message.source.role === 'ask_back'), 'the caller receives the question')
+  const agent = n10.w.agentOf(sid)
+  const pending = []
+  agent.inbox = {
+    nextTurn: pending,
+    nextStep: [],
+    remove(id) {
+      const at = pending.findIndex(message => message.id === id)
+      return at !== -1 && pending.splice(at, 1).length === 1
+    },
+  }
+  agent.followup = message => { pending.push(message) }
+  const question = delivered(hub).find(d => d.message.source.role === 'ask_back').message
+  const replying = runTurn(hub, 'chief', question)
+  await call(hub, 'answer_work', 'chief', { answer: 'Use 10.' })
+  replying.end('')
+  await until(() => pending.some(message => message.source.role === 'answer'), 'the answer is queued but has not been read')
+  assert.equal((await hub.call('cancel-work', { id })).ok, true)
+  await until(() => n10.w.rt.state.works[id] === undefined, 'the node removed the work')
+  assert.equal(pending.length, 0, 'the node withdrew the unread answer')
+  assert.equal(n10.w.rt.unreadOf(sid).some(entry => entry.work === id), false)
+})
+
+test('cancelling a cross-machine work withdraws the caller’s unread question', { skip }, async t => {
+  const { hub, n10 } = await cluster(t, { splitMain: true })
+  const sid = 'e10-live'
+  const caller = userTurn(hub, 'chief', 'Assign one job.')
+  await messageBot(hub.rt, 'chief', 'Exec10', 'Ask for a value.')
+  caller.end('Assigned.')
+  await until(() => n10.w.followups.length === 1, 'the assignment reaches Main')
+  const request = n10.w.followups[0].message
+  const id = request.source.exchangeId
+  const worker = runTurn(n10.w, sid, request)
+  const agent = hub.agentOf('chief')
+  const pending = []
+  agent.inbox = {
+    nextTurn: pending,
+    nextStep: [],
+    remove(id) {
+      const at = pending.findIndex(message => message.id === id)
+      return at !== -1 && pending.splice(at, 1).length === 1
+    },
+  }
+  agent.followup = message => { pending.push(message) }
+  const cancelled = []
+  agent.cancel = cause => { cancelled.push(cause) }
+  await n10.w.rt.teamTools.find(tool => tool.name === 'ask_back').execute(
+    { question: 'What value?' }, { agent: { id: sid }, callId: 'ask_back', signal: new AbortController().signal },
+  )
+  worker.end('')
+  await until(() => pending.some(message => message.source.askWork === id)
+    && hub.rt.state.works[id]?.clarification?.received?.admitted, 'the question is admitted but unread')
+  assert.equal(hub.rt.unreadOf('chief').some(args => args.askWork === id), true)
+  userTurn(hub, 'chief', 'Unrelated work.')
+  const before = hub.flushes.length
+  assert.equal((await hub.call('cancel-work', { id })).ok, true)
+  assert.equal(pending.some(message => message.source.askWork === id), false)
+  assert.equal(hub.rt.unreadOf('chief').some(args => args.askWork === id), false)
+  assert.ok(hub.flushes.slice(before).includes('chief'))
+  assert.deepEqual(cancelled, [])
+})
+
 async function withdrawRemoteMainAssignment(t, cancel) {
   const { hub, n10 } = await cluster(t, { splitMain: true })
   const sid = 'e10-live'

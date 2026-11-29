@@ -418,7 +418,7 @@ export function install(rt) {
     let changed = false
     const next = { ...queued }
     for (const [sessionId, list] of Object.entries(next)) {
-      const kept = list.filter(item => item.args?.exchangeId !== workId && item.args?.work !== workId)
+      const kept = list.filter(item => item.args?.exchangeId !== workId && item.args?.work !== workId && item.args?.askWork !== workId)
       if (kept.length === list.length) continue
       changed = true
       if (kept.length === 0) delete next[sessionId]
@@ -791,6 +791,10 @@ export function install(rt) {
       if (args.role === 'request' && rt.state.works?.[args.exchangeId]?.link?.pendingRequest !== undefined) continue
       if (args.role === 'reply' && args.requireDurable === true && args.exchangeId === `work-result:${args.replyTo}`
         && rt.state.works?.[args.replyTo]?.remote !== undefined) continue
+      if (args.role === 'ask_back' || args.role === 'answer') {
+        const receipt = rt.state.works?.[refWork]?.clarification?.received
+        if (receipt?.rid === args.exchangeId && !receipt.admitted) continue
+      }
       fresh.push(item)
     }
     if (fresh.length === 0) return active

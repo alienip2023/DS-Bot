@@ -9,7 +9,7 @@ import { build } from 'esbuild'
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { ToolCell, TriggerCell, ChatRows, callTree, CellEmpty, Bubbles } from './src/client/cells.js'",
+      "export { ToolCell, AssistantCell, TriggerCell, ChatRows, callTree, CellEmpty, Bubbles } from './src/client/cells.js'",
       "export { stackReplies } from './src/shared/group-replies.js'",
       "export { QuestionDock, SettledQuestion } from './src/client/questions.js'",
       "export { SecretDock } from './src/client/secret-card.js'",
@@ -70,7 +70,7 @@ runInNewContext(outputFiles[0].text, {
     throw new Error(`Unexpected platform module ${name}`)
   },
 })
-const { ToolCell, TriggerCell, ChatRows, callTree, stackReplies, CellEmpty, Bubbles, QuestionDock, SettledQuestion, SecretDock, countCards, ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } = module.exports
+const { ToolCell, AssistantCell, TriggerCell, ChatRows, callTree, stackReplies, CellEmpty, Bubbles, QuestionDock, SettledQuestion, SecretDock, countCards, ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } = module.exports
 
 // Runs the effects collected since the last render; returns the cleanups.
 const mount = () => {
@@ -852,6 +852,40 @@ test('PTC secret and question cards show at their sub-calls and act on their own
   assert.doesNotMatch(after, /Paste or type the key/)
   assert.doesNotMatch(shown(program([call('ask_user', 'call-0-1:ptc:1')]), { roster }), /Which draft\?/)
   assert.equal(shown(program([call('ask_user', 'call-1-2:ptc:1')]), { roster: team() }), '')
+})
+
+test('a foreground Bot request shows a receipt before its bubble in live and earlier chats', async t => {
+  const source = { kind: 'bot', role: 'request', senderSessionId: 'chief', senderName: 'Chief', foregroundWork: true }
+  const content = text$('[Message from Chief]\nPlease check the draft.')
+  const data = { turn: 2, step: 1, time: 200, status: 'settled', blocks: [{ kind: 'text', text: 'Draft checked.' }] }
+  const roster = team()
+  const opened = []
+  const actions = { openExchange: (...ids) => opened.push(ids) }
+  const common = { sessionId: 'writer', actions, useRoster: select => select(roster), useUi: select => select({ visits: {} }) }
+  const cases = {
+    idle: () => TriggerCell({
+      ...common, node: { key: 'trigger', data: { source, content, turn: 2, time: 90 } },
+      useSessions: select => select({ byId: {} }), useTurnClock: select => select({}),
+    }),
+    busy: () => AssistantCell({
+      ...common, node: { key: 'assistant', data },
+      useTurnSteps: () => [data], useTurnContext: () => [{ seq: 3, source, content, time: 100 }],
+    }),
+    history: () => ChatRows({
+      ...common, roster, items: [{ kind: 'event', role: 'request', botId: 'chief', name: 'Chief', text: 'Please check the draft.', time: 90 }],
+    }),
+  }
+  for (const [path, render] of Object.entries(cases)) {
+    await t.test(path, () => {
+      const out = expand(render())
+      const receipt = findAll(out, entry => entry.props?.className === 'bt-event-whole')
+      assert.deepEqual(receipt.map(text), ['Message fromChief'])
+      assert.match(text(out), /Message fromChief.*Please check the draft\./)
+      assert.equal(count(text(out), 'Please check the draft.'), 1)
+      receipt[0].props.onClick()
+      assert.deepEqual(opened.pop(), ['writer', 'chief'])
+    })
+  }
 })
 
 // #133: a DSH goal round showed its raw <goal_round> prompt as an event line.

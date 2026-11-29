@@ -87,6 +87,39 @@ test('the "+" calls the same hooks whether or not its roster knows the Bot yet',
   assert.equal(forgotten.hooks, unknown.hooks)
 })
 
+test('a blank composer shows the Bot for its current Session and keeps the queued-message hint', () => {
+  const effects = []
+  const mod = { exports: {} }
+  runInNewContext(outputFiles[0].text, {
+    module: mod, exports: mod.exports, document: { body: {} }, setTimeout, clearTimeout,
+    window: { addEventListener() {}, removeEventListener() {} },
+    require: name => name === 'react' ? { ...react, useEffect: fn => effects.push(fn) } : {},
+  })
+  const vars = new Map()
+  const card = { style: { getPropertyValue: key => vars.get(key) ?? '', setProperty: (key, value) => vars.set(key, value), removeProperty: key => vars.delete(key) } }
+  const local = { id: 'local', name: 'Local Bot' }
+  const node = { id: 'node', name: 'Node Bot', origin: 'joined' }
+  const room = { id: 'room', name: 'Ops' }
+  const roster = { byId: { 'local-main': local, 'node-mirror': node }, roomsById: { 'room-main': room }, prefs: { enterToSend: true } }
+  let clean = []
+  const show = (sessionId, queue = []) => {
+    clean.forEach(fn => fn?.())
+    effects.length = 0
+    const tree = mod.exports.ComposerPlus({
+      sessionId, useRoster: select => select(roster),
+      useInput: select => select({ phase: 'plain', draft: '', attachmentIds: [], queue }),
+      actions: { canReferenceChat: () => false },
+    })
+    if (tree) tree.children[0].props.ref.current = { closest: () => card }
+    clean = effects.map(fn => fn())
+    return vars.get('--bt-placeholder')
+  }
+  assert.equal(show('local-main'), JSON.stringify('Message Local Bot'))
+  assert.equal(show('node-mirror'), JSON.stringify('Message Node Bot'))
+  assert.equal(show('node-mirror', [{ id: 'u1', source: { kind: 'user' } }]), JSON.stringify('Press Enter to steer queued messages'))
+  assert.equal(show('room-main'), undefined)
+})
+
 test('rapid double Cmd/Ctrl+Enter on empty draft still intercepts second keydown while steerQueued is in flight', async () => {
   const listeners = new Map()
   const win = {
