@@ -72,6 +72,8 @@ const SUMMARY_DELAY = Number(process.env.MOCK_SUMMARY_DELAY_MS ?? DELAY)
 // How much of each call's last message the log keeps; raise it to read whole prompts.
 const LOG_CHARS = Number(process.env.MOCK_LOG_CHARS ?? 160)
 const WATCH = process.env.MOCK_WATCH ?? ''
+const TIMEOUT_ONCE = process.env.MOCK_TIMEOUT_ONCE ?? ''
+let timedOut = false
 const REJECT_IMAGES = process.env.MOCK_REJECT_IMAGES === '1'
 // MOCK_LOG_TOOLS=1 records the request's tool names, to compare two Sessions' tool views.
 const LOG_TOOLS = process.env.MOCK_LOG_TOOLS === '1'
@@ -830,6 +832,14 @@ const server = createServer((req, res) => {
     const images = (body.messages ?? []).reduce((count, message) => count
       + (Array.isArray(message.content) ? message.content.filter(block => block?.type === 'image').length : 0), 0)
     const id = ++seq
+    const last = textOf(body.messages?.at(-1)?.content)
+    if (TIMEOUT_ONCE && !timedOut && last.includes(TIMEOUT_ONCE)) {
+      timedOut = true
+      appendFileSync(LOG, JSON.stringify({ id, last: last.slice(0, LOG_CHARS), timeout: true }) + '\n')
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+      res.flushHeaders()
+      return
+    }
     if (REJECT_IMAGES && images > 0) {
       appendFileSync(LOG, JSON.stringify({ t: new Date().toISOString(), id, images, rejectedImages: true, messages: body.messages?.length ?? 0, last: textOf(body.messages?.at(-1)?.content).slice(0, LOG_CHARS) }) + '\n')
       res.writeHead(400, { 'content-type': 'application/json' })

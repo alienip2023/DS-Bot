@@ -8,6 +8,114 @@ import { test } from 'node:test'
 import { threadWorld } from './thread-t2-world.js'
 
 const bot = (id, name) => ({ id, sessionId: id, name, role: 'Bot', instructions: '', createdAt: 1 })
+
+async function acceptedLink(t, { events, status = 'ok', acceptResult = true, inputState, returnFiles } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-accepted-link-'))
+  const id = 'accepted-link'
+  const frames = []
+  const network = {
+    nodeId: 'node-b',
+    post(type, data, options) {
+      frames.push({ type, data, rid: options?.rid })
+      return acceptResult
+    },
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 2, whaleStored: true, mainBotIds: [], revision: 1, rooms: {}, exchanges: [], exchangeTurns: {}, questions: {},
+    bots: { writer: bot('writer', 'Writer') },
+    works: { [id]: {
+      to: 'writer', from: 'absent-peer', state: inputState ?? 'open', open: [], results: [], at: Date.now(),
+      link: { nodeId: 'hub', foreground: true, returnFiles },
+    } },
+  }))
+  const w = threadWorld({ home, services: { 'remote-agent:bot-network': network } })
+  t.after(async () => { await w.ctx.dispose?.(); rmSync(home, { force: true, recursive: true }) })
+  w.rt.readSessionEvidence = async sid => sid === 'writer' ? { status, events: events ?? [] } : { status: 'not_found', events: [] }
+  await w.rt.load()
+  return { ...w, id, frames, results: () => frames.filter(frame => frame.type === 'work/result') }
+}
+
+const linkedTurn = (turn, source, text, reason, mid = []) => [
+  { type: 'turn/start', data: { turn } },
+  { type: 'user/message', data: { source, content: [] } },
+  ...mid,
+  ...(text === '' ? [] : [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } }]),
+  { type: 'turn/end', data: { turn, reason: { kind: reason } } },
+]
+
+const linkedSource = { kind: 'bot', role: 'request', exchangeId: 'accepted-link', senderSessionId: 'absent-peer' }
+
+test('startup returns a completed linked continuation to the original caller once, even without its peer row', async t => {
+  const w = await acceptedLink(t, { events: [
+    ...linkedTurn(1, linkedSource, 'incomplete draft', 'interrupted'),
+    ...linkedTurn(2, { kind: 'bot', role: 'resume', work: 'accepted-link', exchangeId: 'continuation' }, 'the recovered result', 'completed'),
+    ...linkedTurn(3, { kind: 'user' }, 'unrelated status message', 'completed'),
+  ] })
+  await w.rt.reconcileOrphanWorks()
+  await w.rt.reconcileOrphanWorks()
+  assert.deepEqual(w.results().map(frame => frame.data), [{ id: w.id, text: 'the recovered result', outcome: 'done' }])
+  assert.equal(w.rt.state.works[w.id], undefined)
+  assert.equal(w.followups.length, 0)
+})
+
+test('startup reports the interrupted linked work without replaying an uncertain tool or returning an unrelated turn', async t => {
+  const w = await acceptedLink(t, { acceptResult: false, events: [
+    ...linkedTurn(1, linkedSource, 'partial draft', 'interrupted', [
+      { type: 'tool/call', data: { callId: 'tool-1', name: 'run' } },
+      { type: 'tool/result', data: { message: { toolCallId: 'tool-1' }, error: { code: 'TOOL_OUTCOME_UNKNOWN' } } },
+    ]),
+    ...linkedTurn(2, { kind: 'user' }, 'generic auto-continue output', 'completed'),
+  ] })
+  await w.rt.reconcileOrphanWorks()
+  await w.rt.reconcileOrphanWorks()
+  assert.equal(w.results().length, 1)
+  assert.equal(w.results()[0].data.id, w.id)
+  assert.equal(w.results()[0].data.outcome, 'failed')
+  assert.match(w.results()[0].data.text, /verify.*before retrying/i)
+  assert.doesNotMatch(w.results()[0].data.text, /generic auto-continue output|partial draft/)
+  assert.equal(w.rt.state.works[w.id].link.pendingResult.rid, w.results()[0].rid)
+  assert.equal(w.followups.length, 0)
+})
+
+test('startup holds accepted linked work when its history cannot be read', async t => {
+  const w = await acceptedLink(t, { status: 'error' })
+  await w.rt.reconcileOrphanWorks()
+  assert.equal(w.results().length, 0)
+  assert.ok(w.rt.state.works[w.id])
+  assert.equal(w.followups.length, 0)
+})
+
+test('startup returns the authorized artifact for a completed file-only linked work', async t => {
+  const w = await acceptedLink(t, { returnFiles: true, events: linkedTurn(1, linkedSource, '', 'completed', [
+    { type: 'deliverables/presented', seq: 3, data: { files: [{ path: 'proof.txt' }] } },
+  ]) })
+  w.rt.mobileEndpoint = async (method, locator) => {
+    assert.equal(method, 'file-download')
+    assert.deepEqual(locator, { sessionId: 'writer', seq: 3, index: 0 })
+    return { bytes: Buffer.from('proof').toString('base64'), name: 'proof.txt', mime: 'text/plain' }
+  }
+  await w.rt.reconcileOrphanWorks()
+  await w.rt.reconcileOrphanWorks()
+  assert.equal(w.results().length, 1)
+  assert.equal(w.results()[0].data.outcome, 'done')
+  assert.equal(w.results()[0].data.artifacts?.[0]?.name, 'proof.txt')
+  assert.equal(w.results()[0].data.artifacts?.[0]?.size, 5)
+  assert.equal(w.results()[0].data.artifacts?.[0]?.sha256, 'c1cda26362828b69266512052b97cb3729e3b052e4ade47c0a1e3383defe73c7')
+})
+
+test('startup never returns an unrelated turn following a cut linked work', async t => {
+  const cut = linkedTurn(1, linkedSource, 'interrupted draft', 'aborted')
+  cut.at(-1).data.reason.reason = { kind: 'hook', reason: 'ds-bot/steer' }
+  const w = await acceptedLink(t, { events: [
+    ...cut,
+    ...linkedTurn(2, { kind: 'user' }, 'unrelated ordinary chat', 'completed'),
+  ] })
+  await w.rt.reconcileOrphanWorks()
+  assert.equal(w.results().length, 1)
+  assert.equal(w.results()[0].data.outcome, 'failed')
+  assert.doesNotMatch(w.results()[0].data.text, /unrelated ordinary chat|interrupted draft/)
+})
+
 async function world(t, { inSession, marked = true, batch = false, partial = false, remote = false, stopped = false, pendingLink = false, beforeLoad, artifacts }) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-resume-lost-'))
   const open = batch ? ['r1', 'r2'] : ['r1']

@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync, renameSync } from 'node:fs'
 import { mkdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { HISTORY_TIMEOUT_MS, isWorkTool, MESSAGE_INLINE_MAX, SOURCE_KIND, STEER_CUT } from './constants.js'
+import { HISTORY_TIMEOUT_MS, isWorkTool, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { isReplicaPage } from './conv-replica.js'
 import { eventMatchesReceipt, receiptKeyOf } from './coordination.js'
 import { replaceFile } from './files.js'
@@ -63,6 +63,7 @@ export function turnsOf(events) {
     }
     if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') {
       if (isWorkTool(String(event.data?.name ?? ''))) current.toolCount += 1
+      current.lastToolTextIndex = current.texts.length
       const callId = event.data?.subCallId ?? event.data?.callId
       if (callId) (current.unconfirmedCalls ??= new Set()).add(callId)
       continue
@@ -70,10 +71,17 @@ export function turnsOf(events) {
     if (event.type === 'tool/result' || event.type === 'tool/ptc-dispatch') {
       const callId = event.data?.subCallId ?? event.data?.callId ?? event.data?.message?.toolCallId
       if (callId) current.unconfirmedCalls?.delete(callId)
+      if (event.data?.error?.code === 'TOOL_OUTCOME_UNKNOWN') current.unknownToolOutcome = true
       continue
     }
     if (event.type === 'user/message') {
       const source = event.data?.source
+      const botTrigger = source?.kind === SOURCE_KIND && source.silent !== true
+        && !['task-handoff', 'note', 'cancelled'].includes(source.role)
+        && !(source.handoff === true && source.resume !== true)
+      if (current.trigger === undefined && (botTrigger || ['user', REPLY_KIND, 'schedule'].includes(source?.kind))) {
+        current.trigger = source
+      }
       if (source?.exchangeId !== undefined) {
         current.took.push(source)
         // What the message held, for handing it back when its turn completed and no
@@ -134,6 +142,8 @@ function chainSteerCuts(turns, startAt) {
       ...((found.presented?.length || follow.presented?.length) ? { presented: [...(found.presented ?? []), ...(follow.presented ?? [])].slice(0, 16) } : {}),
       toolCount: (found.toolCount ?? 0) + (follow.toolCount ?? 0),
       stepFrom: kept.length + (follow.stepFrom ?? follow.texts.length),
+      lastToolTextIndex: follow.lastToolTextIndex === undefined
+        ? Math.min(found.lastToolTextIndex ?? 0, kept.length) : kept.length + follow.lastToolTextIndex,
     }
     next += 1
   }
@@ -1676,6 +1686,48 @@ export function install(rt) {
   // Outgoing work has no local inbox. Pending incoming requests/results are also owned by the reliable link.
   const hasLinkRecovery = work => work.remote?.nodeId !== undefined
     || work.link?.pendingRequest !== undefined || work.link?.pendingResult !== undefined
+  const acceptedLink = work => typeof work?.link?.nodeId === 'string' && work.link.nodeId !== '' && !hasLinkRecovery(work)
+
+  async function readLinkedResult(workId, sessions) {
+    // Only a primary request or continuation carrying the exact work ID can supply its
+    // reply. A generic Harness auto-continue or a steered-in request does not own it.
+    for (const sessionId of sessions) {
+      const history = await readSessionEvidence(sessionId)
+      if (history.status === 'error') return undefined
+      if (history.status !== 'ok') continue
+      const sessionTurns = turnsOf(history.events)
+      const turn = sessionTurns.findLast(turn => {
+        const trigger = turn.trigger
+        return trigger?.kind === SOURCE_KIND && trigger.audience !== 'user'
+          && (trigger.role === 'request' ? trigger.exchangeId === workId : trigger.work === workId)
+      })
+      // Steer carry is in memory. An adjacent turn alone cannot prove ownership
+      // of a reply that will be sent to another machine after a restart.
+      if (turn !== undefined) return { sessionId, turn }
+    }
+    return {}
+  }
+
+  async function returnLinkedResult(workId, bot, evidence) {
+    const { sessionId, turn } = evidence
+    const kind = turn?.reason?.kind
+    if (kind === 'blocked') return
+    const text = turn?.texts.slice(turn.lastToolTextIndex ?? 0).join('\n\n').trim() ?? ''
+    if (kind === 'completed' || (kind === 'max-tokens' && text !== '')) {
+      rememberWorkPresentations(rt, workId, turn.presented?.flatMap(event => presentationLocators(sessionId, event)))
+      const result = kind === 'max-tokens' ? cutOffText(text) : text
+      await rt.link.answer({ id: workId, text: rt.answerText(workId, result, bot.name) })
+      return
+    }
+    const why = kind === 'error' ? `its model call failed (${failureLine(turnFailure(turn.reason.error))})`
+      : 'the worker restarted and no final reply attributable to this work was saved'
+    await rt.link.answer({
+      id: workId,
+      outcome: 'failed',
+      text: `${bot.name} could not return a result: ${why}. Some actions may already have taken effect. Verify what was done before retrying this work.`,
+    })
+  }
+
   async function reconcileOrphanWorks(keptWorks = new Set(), openedHere) {
     if (stopped || rt.readOnly?.() !== undefined) return 0
     const wokenWorks = new Set()
@@ -1816,7 +1868,15 @@ export function install(rt) {
         }
         if (blockedByAgent) continue
 
-        const delivered = await deliveredAnswer(work.to, work.from, workId)
+        const linked = acceptedLink(work)
+        const historySessions = linked ? new Set([
+          ...syncCheck.inspectSids, work.part, work.toSession,
+          ...(targetBot.segments ?? []).slice().reverse().map(segment => segment.sessionId),
+        ].filter(Boolean)) : undefined
+        const linkedResult = linked
+          ? await readLinkedResult(workId, historySessions)
+          : undefined
+        const delivered = linked ? undefined : await deliveredAnswer(work.to, work.from, workId)
 
         // Re-verify synchronously after awaits in case a live turn, delivery, or closure arrived.
         if (stopped || rt.readOnly?.() !== undefined) return totalSettled
@@ -1829,6 +1889,18 @@ export function install(rt) {
         if (recheck.activeTaskWorks.has(workId) || (current.toTaskId !== undefined && recheck.activeTaskIds.has(current.toTaskId))) continue
         if (recheck.roomTrackedWorks.has(workId) || recheck.inflightWorks.has(workId)) continue
         if (checkSyncActivity(targetBot, current, workId).active) continue
+
+        if (linked) {
+          if (current !== work || linkedResult === undefined || rt.isStoppedWork?.(workId) || rt.link?.answer === undefined) continue
+          await returnLinkedResult(workId, targetBot, linkedResult).catch(error => {
+            rt.warn('ds-bot: returning recovered work %s failed: %s', workId, error)
+          })
+          if (works[workId] === undefined) {
+            settledInPass += 1
+            totalSettled += 1
+          }
+          continue
+        }
 
         if (delivered.answered) {
           const targetName = targetBot.name ?? current.name ?? 'The other Bot'
@@ -2132,7 +2204,13 @@ export function install(rt) {
           inspectedTurn = inspectedEvents === undefined ? undefined : findRecordedTurn(inspectedEvents, record)
           const unknownTool = !isTerminalReason(inspectedTurn?.reason)
             && record.approval === undefined
-            && (inspectedTurn?.unconfirmedCalls?.size ?? 0) > 0
+            && ((inspectedTurn?.unconfirmedCalls?.size ?? 0) > 0 || inspectedTurn?.unknownToolOutcome === true)
+          const workId = rt.workOf?.(record.trigger)
+          if (unknownTool && acceptedLink(rt.state.works?.[workId])) {
+            // The linked-work sweep returns an uncertainty receipt, without replaying tools.
+            retireRecovered(sessionId, record)
+            continue
+          }
           if (history.status === 'error' || unknownTool) {
             recoveringTurns = { ...recoveringTurns, [sessionId]: { ...record, unverified: true } }
             coord?.upsertTurn?.(sessionId, recoveringTurns[sessionId])

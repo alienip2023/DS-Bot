@@ -3,7 +3,8 @@
 //
 // Turn tracking: which turns were triggered by another Bot, and what they said.
 import { createHash, randomUUID } from 'node:crypto'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { setTimeout as delay } from 'node:timers/promises'
+import { createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
 import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import { CONSECUTIVE_TOOL_ERROR_PAUSE, HANDOFF_ACK, isSilentTurnText, isWorkTool, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPEAT_TOOL_CALL_PAUSE, REPEAT_TOOL_CYCLE_PAUSE, REPLY_KIND, SOURCE_KIND, STEER_CUT, USER_UI_TOOLS } from './constants.js'
 import { cleanText } from './diagnostics.js'
@@ -506,12 +507,47 @@ export function install(rt) {
     return retryTurn(id, info, note, MODEL_RETRY_TEXT, { role: 'continue' })
   }
 
+  // The Harness driver stops on an error even when a separate next-turn input
+  // is already admitted. Wake it after it retires without resubmitting that input.
+  const wakeQueuedAfterTimeout = (id) => {
+    const agents = ctx.get?.('agents')
+    const agent = agents?.get(id)
+    const pending = agent?.inbox?.nextTurn?.[0]?.id
+    if (pending === undefined || typeof agent.whenIdle !== 'function' || typeof agent.steer !== 'function') return
+    void agent.whenIdle().then(() => {
+      if (agents.get(id) !== agent || agent.status !== 'idle' || agent.inbox.nextTurn[0]?.id !== pending) return
+      agent.steer(createUserMessage({ content: [], source: { kind: SOURCE_KIND, role: 'note', silent: true } }))
+    }).catch(error => rt.warn('ds-bot: could not wake queued input for %s after a model timeout: %s', id, error))
+  }
+
   // Per-session sliding-window failure counts for retryDecision (P3).
   // Keys are session ids (the `id` parameter, which is a sessionId in this file).
   const attemptStore = new Map()
 
   /** @type {Map<string, {turn?:number, pending?:any, pendingText?:string, info?:any, texts:string[], opened?:boolean, joined?:{info:any, from:number}[]}>} */
   const live = new Map()
+  const timeoutRetries = new WeakMap()
+  ctx.on('agent/request-error', async (payload, next) => {
+    const decision = await next()
+    const { agent, signal, failure, retryPolicy, turn } = payload
+    if (failure?.code !== 'TIMEOUT' || signal?.aborted) return decision
+    const entry = live.get(agent.id)
+    const work = rt.workOf?.(entry?.info) ?? entry?.rootWork
+    if (entry?.turn !== turn || work === undefined || !rt.ownsWork?.(rt.selfOf(agent.id), work)) return decision
+    if (timeoutRetries.get(agent) === turn) return decision
+    if (decision !== undefined) {
+      if (decision.kind === 'retry') timeoutRetries.set(agent, turn)
+      return decision
+    }
+    if (retryPolicy?.mode === 'normal' && (retryPolicy.maxRetries === 0 || !retryPolicy.retryableCodes?.includes('TIMEOUT'))) return
+    // Retry only the model request. A fresh turn would repeat or close the work
+    // and could discard the already delivered results it was summarizing.
+    timeoutRetries.set(agent, turn)
+    await delay(250, undefined, { signal }).catch(error => {
+      if (!signal?.aborted) throw error
+    })
+    if (!signal?.aborted && !rt.isStoppedWork?.(work)) return { kind: 'retry' }
+  })
   // Highest numbered turn/start seen per Session in this process, so mobile clients
   // can tell a stopped retry superseded an earlier turn failure just like desktop's outline.
   /** @type {Map<string, number>} */
@@ -2070,6 +2106,7 @@ export function install(rt) {
           // scheduled wake) must not throw when checking expectsReply.
           const isJoinedRequest = info !== undefined && expectsReply(info) && !answersUser(info)
           const classified = classifyLlmFailure(failure)
+          if (watched && failure.code === 'TIMEOUT' && rt.chatOwners.has(id) && !rt.taskOwners?.has(id)) wakeQueuedAfterTimeout(id)
           const attemptCount = nextRequestAttempt(attemptStore, id)
           const bot = rt.botOf(rt.selfOf(id))
           const fallbacks = Array.isArray(bot?.fallbacks) ? bot.fallbacks : []

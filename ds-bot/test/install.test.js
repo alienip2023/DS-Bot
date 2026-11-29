@@ -99,6 +99,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on agent/disposed',
     'effect ds-bot: auxiliary llm retry',
     'on tools/pre-execute (prepend)',
+    'on agent/request-error',
     'on subagent/start',
     'on subagent/end',
     'on agent/inbox/claimed',

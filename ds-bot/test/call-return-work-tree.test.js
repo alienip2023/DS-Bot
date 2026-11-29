@@ -329,6 +329,11 @@ async function createRealAgentRig(t, { bots, prefs = {}, streamHandler, preStepH
     return run(0)
   })
 
+  root.on('agent/request-error', async (payload, next) => {
+    const chain = ctx.listeners.get('agent/request-error') ?? []
+    const run = index => index < chain.length ? chain[index](payload, () => run(index + 1)) : next()
+    return run(0)
+  })
   const rigRt = createRuntime(ctx, { home })
   // Register team tools on root so real ReactLoopAgent tool calls execute them directly.
   for (const def of rigRt.teamTools) {
@@ -966,6 +971,136 @@ test('F8: worked propagates up 3-Bot chain, task_start sub-work, and group repor
 
   const bounce = await tool('delegate_work', { to: 'Chief', goal: 'Please review my drafted release summary.' }, 'dm-b')
   assert.match(bounce, /^Paused work #W.*before waking Chief/, 'pure-LLM 0-work ping-pong must still pause')
+})
+
+test('a timeout after a completed tool retries the model step without replaying the tool or closing its work', async (t) => {
+  let calls = 0
+  const rig = await createRealAgentRig(t, {
+    async *streamHandler(options) {
+      if (options.sessionId === 'dm-b' && ++calls === 1) {
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: 'call_once', name: 'list_bots', argumentsDelta: '{}' }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_once', name: 'list_bots', arguments: '{}' } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      if (options.sessionId === 'dm-b' && calls === 2) {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT', message: 'model stream idle timeout' } } }
+        return
+      }
+      const reply = options.sessionId === 'dm-b' ? 'Original work complete.' : 'Received.'
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: reply }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  })
+  await rig.tool('delegate_work', { to: 'Writer', goal: 'Complete the original assignment' }, 'dm-a')
+  const writer = rig.agents.get('dm-b')
+  const original = writer.session.snapshotEvents().find(event => event.type === 'user/message' && event.data?.source?.role === 'request')
+  const [workId] = original ? [original.data.source.exchangeId] : Object.keys(rig.rt.state.works)
+  assert.ok(workId)
+  const receipts = () => rig.agents.get('dm-a').session.snapshotEvents()
+    .filter(event => event.type === 'user/message' && event.data?.source?.replyTo === workId)
+  await settle(() => receipts().length === 1, 4000, 'original work receives a receipt')
+  assert.match(textOf(receipts()[0].data.content), /Original work complete/)
+  assert.equal(writer.session.snapshotEvents().filter(event => event.type === 'user/message' && event.data?.source?.exchangeId === workId).length, 1)
+  const events = writer.session.snapshotEvents()
+  assert.equal(events.filter(event => event.type === 'tool/call' && event.data?.callId === 'call_once').length, 1)
+  const results = events.filter(event => event.type === 'tool/result' && event.data?.message?.toolCallId === 'call_once')
+  assert.equal(results.length, 1)
+  assert.equal(results[0].data.message.isError, false)
+  assert.equal(calls, 3)
+})
+
+test('a model timeout leaves queued peer work runnable without another message', async (t) => {
+  const entered = Promise.withResolvers()
+  const fail = Promise.withResolvers()
+  let calls = 0
+  t.after(() => fail.resolve())
+  const rig = await createRealAgentRig(t, {
+    async *streamHandler(options) {
+      if (options.sessionId === 'dm-b' && ++calls <= 2) {
+        if (calls === 1) {
+          entered.resolve()
+          await fail.promise
+        }
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT', message: 'model stream idle timeout' } } }
+        return
+      }
+      const reply = options.sessionId === 'dm-b' ? 'Queued assignment done.' : 'Received.'
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: reply }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  })
+
+  await rig.tool('delegate_work', { to: 'Writer', goal: 'First assignment' }, 'dm-a')
+  await entered.promise
+  const [firstId] = Object.keys(rig.rt.state.works)
+  await rig.tool('delegate_work', { to: 'Writer', goal: 'Queued assignment' }, 'dm-c')
+  const queuedId = Object.keys(rig.rt.state.works).find(id => id !== firstId)
+  assert.ok(queuedId)
+  const writer = rig.agents.get('dm-b')
+  await settle(() => writer.inbox.nextTurn.some(item => item.source?.exchangeId === queuedId), 4000, 'second assignment is queued before timeout')
+  fail.resolve()
+
+  const receipts = (session, id) => rig.agents.get(session).session.snapshotEvents()
+    .filter(event => event.type === 'user/message' && event.data?.source?.role === 'reply' && event.data.source.replyTo === id)
+  await settle(() => receipts('dm-a', firstId).length === 1, 4000, 'first assignment gets its timeout receipt')
+  assert.match(textOf(receipts('dm-a', firstId)[0].data.content), /TIMEOUT/)
+  await settle(() => receipts('dm-c', queuedId).length === 1, 4000, 'the queued assignment finishes without external input')
+  assert.match(textOf(receipts('dm-c', queuedId)[0].data.content), /Queued assignment done/)
+  assert.equal(writer.session.snapshotEvents().filter(event => event.type === 'user/message' && event.data?.source?.exchangeId === queuedId).length, 1)
+  assert.equal(calls, 3)
+})
+
+test('a timeout while summarizing a returned work retries the summary without dispatching again', async (t) => {
+  let summaryCalls = 0
+  let childCalls = 0
+  const rig = await createRealAgentRig(t, {
+    async *streamHandler(options) {
+      const messages = options.messages.map(message => textOf(message.content)).join('\n')
+      if (options.sessionId === 'dm-a' && messages.includes('Delegate and summarize')
+        && !options.messages.some(message => message.role === 'tool') && !messages.includes('Child fixture done.')) {
+        const args = '{"to":"Writer","goal":"Return the fixture result"}'
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: 'summary_delegate', name: 'delegate_work', argumentsDelta: args }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'summary_delegate', name: 'delegate_work', arguments: args } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      if (options.sessionId === 'dm-b') childCalls += 1
+      const summarizing = options.sessionId === 'dm-a' && messages.includes('Child fixture done.')
+      if (summarizing && ++summaryCalls === 1) {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT', message: 'summary stream idle timeout' } } }
+        return
+      }
+      const reply = options.sessionId === 'dm-b' ? 'Child fixture done.' : summarizing ? 'Summary of the child fixture.' : 'Waiting for the child.'
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: reply }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  })
+  const chief = rig.agents.get('dm-a')
+  chief.followup(createUserMessage({ content: textBlock('Delegate and summarize'), source: { kind: 'user' } }))
+  const summaries = () => chief.session.snapshotEvents().filter(event => event.type === 'assistant/message'
+    && textOf(event.data?.message?.content) === 'Summary of the child fixture.')
+  const describe = () => JSON.stringify({ childCalls, summaryCalls, events: chief.session.snapshotEvents()
+    .filter(event => ['user/message', 'tool/call', 'tool/result', 'turn/end'].includes(event.type))
+    .map(event => ({ type: event.type, reason: event.data?.reason?.kind, role: event.data?.source?.role, name: event.data?.name })) })
+  await settle(() => summaries().length === 1, 6000, 'Chief writes the summary after the timeout').catch(error => {
+    throw new Error(describe(), { cause: error })
+  })
+  await chief.whenIdle()
+  const events = chief.session.snapshotEvents()
+  assert.equal(events.filter(event => event.type === 'tool/call' && event.data?.callId === 'summary_delegate').length, 1)
+  assert.equal(events.filter(event => event.type === 'user/message' && event.data?.source?.role === 'results').length, 1)
+  assert.equal(childCalls, 1)
+  assert.equal(summaryCalls, 2)
+  assert.equal(summaries().length, 1)
 })
 
 test('Empirical #1 (real ReactLoopAgent): preStep hard error (info === undefined) and BLOCKING_CODES settle claimed & queued leaf works', async (t) => {
