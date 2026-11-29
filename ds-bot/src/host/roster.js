@@ -10,6 +10,7 @@ import { MAX_THREADS_PER_BOT, MEMORY_BACKENDS, ROOM_MAX_MEMBERS, ROOM_MODES, ROO
 import { ensureMainThread, threadsOfBot } from './bot-store.js'
 import { currentColor, isColor, normalize, unquote } from './text.js'
 import { nameProblem } from '../shared/mentions.js'
+import { MINIMAL_BOT_CONTEXT, MINIMAL_BOT_CONTEXT_PROBE } from './prompt.js'
 
 const BROWSER_GRANT_KINDS = new Set(['post', 'upload', 'download', 'delete', '*'])
 export const API_ACTOR = Symbol('external API')
@@ -141,11 +142,8 @@ export function install(rt) {
       return checked.fits ? row : { ...row, broken: checked.reason }
     }))
   }
-  // A preset DS Bot can run keeps the Bot's own prompt. A composition whose persona is
-  // complete replaces every global section — the Bot's identity, its instructions and
-  // the Main Bot rules included — so DS Bot does not offer it. The check goes through
-  // the public registry and prompt services and reads no declaration; a DSH without
-  // them cannot answer, and that baseline is left as it was.
+  // Verify that the preset retains the Bot's prompt. The built-in minimal preset
+  // uses required runtime context because its complete persona replaces static sections.
   const BOT_IDENTITY_SECTION = 'bot-identity'
   async function presetFits(id) {
     const presets = ctx.get?.('agentPresets')
@@ -154,10 +152,14 @@ export function install(rt) {
     let lease
     try {
       lease = await presets.acquireScope(id)
-      const assembly = await prompt.assemble({ scope: lease.key })
-      return (assembly?.sections ?? []).some(section => section?.name === BOT_IDENTITY_SECTION)
-        ? { fits: true }
-        : { fits: false, reason: 'DS Bot needs the Bot\'s own prompt, which this preset replaces' }
+      const minimal = id === 'minimal'
+      const assembly = await prompt.assemble({ scope: lease.key, ...(minimal ? { [MINIMAL_BOT_CONTEXT_PROBE]: true } : {}) })
+      const hasIdentity = (assembly?.sections ?? []).some(section => section?.name === BOT_IDENTITY_SECTION)
+      const hasMinimalContext = minimal && (assembly?.contexts ?? []).some(context => (
+        context?.name === MINIMAL_BOT_CONTEXT && context.text === MINIMAL_BOT_CONTEXT
+      ))
+      if (hasIdentity || hasMinimalContext) return { fits: true }
+      return { fits: false, reason: 'DS Bot needs the Bot\'s own prompt, which this preset replaces' }
     } catch (error) {
       // The probe exists but failed: the preset cannot be verified, so it is refused
       // rather than offered and possibly replacing the Bot's own prompt.

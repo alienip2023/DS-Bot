@@ -238,7 +238,8 @@ test('P1b1-e2e: real source → real hub revision → real node apply: the key l
   const first = apply({ DEEPSEEK_API_KEY: DS_KEY, ALPHA_KEY: PI_KEY })
   assert.equal(first.acks.at(-1)?.ok, true, JSON.stringify(first.acks))
   assert.match(readFileSync(cred, 'utf8'), /DEEPSEEK_API_KEY:/)
-  assert.equal(statSync(cred).mode & 0o777, 0o600)
+  // Windows exposes the read-only bit through Node's mode API, rather than POSIX owner/group permissions.
+  if (process.platform !== 'win32') assert.equal(statSync(cred).mode & 0o777, 0o600)
   const patchText = readFileSync(patch, 'utf8')
   assert.match(patchText, /- id: llm-deepseek/)
   assert.match(patchText, /name: "@deepseek-ai\/dsh-llm-deepseek-api-key"/)

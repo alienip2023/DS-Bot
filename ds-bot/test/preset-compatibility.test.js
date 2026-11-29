@@ -36,7 +36,7 @@ async function mountPersona(parent, { prefix, complete }) {
   const scope = createScope(parent, key)
   const plugin = {
     inject: ['systemPrompt'],
-    apply: inner => applyPersona(inner, { prefix, complete }),
+    apply: inner => applyPersona(inner, { prefix, complete, includeRuntimeContext: !complete }),
   }
   await scope.ctx.plugin(plugin)
   return { key, scope }
@@ -139,12 +139,12 @@ function hostWithRealPrompt({ acquireScope, presets }) {
   })
 }
 
-test('presetFits marks only the complete preset broken and createSession refuses it', async (t) => {
+test('presetFits refuses an unsupported complete preset but preserves Bot instructions in minimal', async (t) => {
   const keys = {}
   const host = await hostWithRealPrompt({
-    presets: [{ id: 'standard', name: 'Standard' }, { id: 'minimal', name: 'Minimal' }],
+    presets: [{ id: 'standard', name: 'Standard' }, { id: 'minimal', name: 'Minimal' }, { id: 'other', name: 'Other' }],
     acquireScope: async (id) => {
-      const key = id === 'standard' ? keys.ordinary : id === 'minimal' ? keys.complete : undefined
+      const key = id === 'standard' ? keys.ordinary : keys.complete
       if (key === undefined) throw new Error(`no scope for ${id}`)
       return { key, [Symbol.asyncDispose]: async () => {} }
     },
@@ -158,19 +158,39 @@ test('presetFits marks only the complete preset broken and createSession refuses
   const standard = listed.value.presets.find(row => row.id === 'standard')
   const minimal = listed.value.presets.find(row => row.id === 'minimal')
   assert.equal(standard.broken, undefined)
-  assert.match(minimal.broken, /replaces/)
+  assert.equal(minimal.broken, undefined)
+  assert.match(listed.value.presets.find(row => row.id === 'other').broken, /replaces/)
 
   await host.call('state')
   const before = host.created.length
-  const refused = await host.call('create-bot', { name: 'Writer', agentPreset: 'minimal' })
+  const refused = await host.call('create-bot', { name: 'Writer', agentPreset: 'other' })
   assert.equal(refused.ok, false, JSON.stringify(refused))
   assert.match(refused.error.message, /cannot be used for a Bot/)
   assert.match(refused.error.message, /replaces/)
   assert.equal(host.created.length, before, 'a complete preset must not create a Session')
 
-  const made = await host.call('create-bot', { name: 'Writer', agentPreset: 'standard' })
+  const made = await host.call('create-bot', { name: 'Writer', agentPreset: 'minimal', instructions: 'Keep a tidy journal.' })
   assert.equal(made.ok, true, JSON.stringify(made))
-  assert.equal(host.created.at(-1).agentPreset, 'standard')
+  const sessionId = host.created.at(-1).sessionId
+  assert.equal(host.created.at(-1).agentPreset, 'minimal')
+  const scoped = await host.root.systemPrompt.assemble({
+    scope: host.complete.key, agent: { id: sessionId, session: { header: { agentPreset: 'minimal' } } },
+  })
+  assert.deepEqual(sectionNames(scoped), [PERSONA_PREFIX_SECTION])
+  const text = scoped.contexts.map(context => context.text).join('\n')
+  assert.match(text, /You are Writer, a Bot/)
+  assert.match(text, /Keep a tidy journal/)
+  assert.match(text, /How your Bot team works/)
+  assert.doesNotMatch(text, /You are the Main Bot/)
+  host.rt.state.mainBotIds.push(host.rt.selfOf(sessionId))
+  const main = await host.root.systemPrompt.assemble({
+    scope: host.complete.key, agent: { id: sessionId, session: { header: { agentPreset: 'minimal' } } },
+  })
+  assert.ok(main.contexts.some(context => context.text.includes('You are the Main Bot')))
+  const unrelated = await host.root.systemPrompt.assemble({
+    scope: host.complete.key, agent: { id: 'unmanaged-session', session: { header: { agentPreset: 'minimal' } } },
+  })
+  assert.ok(!unrelated.contexts.some(context => context.text.includes('You are Writer')))
 })
 
 test('a probe that throws is refused, and a registry without acquireScope stays usable', async (t) => {

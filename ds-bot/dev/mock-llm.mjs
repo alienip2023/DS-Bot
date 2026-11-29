@@ -72,6 +72,7 @@ const SUMMARY_DELAY = Number(process.env.MOCK_SUMMARY_DELAY_MS ?? DELAY)
 // How much of each call's last message the log keeps; raise it to read whole prompts.
 const LOG_CHARS = Number(process.env.MOCK_LOG_CHARS ?? 160)
 const WATCH = process.env.MOCK_WATCH ?? ''
+const CHECK_PRESET = process.env.MOCK_PRESET_CHECK === '1'
 const TIMEOUT_ONCE = process.env.MOCK_TIMEOUT_ONCE ?? ''
 let timedOut = false
 const REJECT_IMAGES = process.env.MOCK_REJECT_IMAGES === '1'
@@ -83,6 +84,26 @@ const textOf = content => typeof content === 'string' ? content
   : Array.isArray(content) ? content.map(block => (block.type === 'text' ? block.text : '')).join('\n') : ''
 const systemText = system => typeof system === 'string' ? system
   : Array.isArray(system) ? system.map(block => block.text ?? '').join('\n') : ''
+
+function inspectPresetInput(body) {
+  const userMessages = (body.messages ?? []).filter(message => message.role === 'user')
+  const input = userMessages.map(message => textOf(message.content)).join('\n')
+  const marker = /codex-minimal-(?:hub|node)-[a-f0-9]{12}/.exec(textOf(userMessages.at(-1)?.content))?.[0]
+  if (!marker) return {}
+  const main = marker.startsWith('codex-minimal-hub-')
+  const expected = main ? 'hub' : 'node'
+  const system = systemText(body.system)
+  return {
+    presetCheck: {
+      marker,
+      identity: input.includes(main ? 'You are IsolatedHubPresetCheck, a Bot' : 'You are IsolatedWorkerCheck, a Bot'),
+      instructions: input.includes('Keep the isolated ' + expected + ' journal tidy.'),
+      team: input.includes('## How your Bot team works'),
+      main: input.includes('## You are the Main Bot (Chief of Staff)'),
+      completePersona: system.length > 0 && !system.includes('# Your identity') && !system.includes('## How your Bot team works'),
+    },
+  }
+}
 
 const text = value => ({ type: 'text', text: value })
 // ask_user takes options as { label } objects; the scenarios below list plain labels.
@@ -874,6 +895,7 @@ const server = createServer((req, res) => {
     // Hashes of the system prompt and tools show whether two Sessions share a cacheable prefix.
     const digest = value => createHash('sha256').update(JSON.stringify(value ?? null)).digest('hex').slice(0, 12)
     const watch = WATCH ? { watchHit: JSON.stringify([body.system, body.tools, body.messages]).includes(WATCH) } : {}
+    if (CHECK_PRESET) Object.assign(watch, inspectPresetInput(body))
     appendFileSync(LOG, JSON.stringify({ t: new Date().toISOString(), id, tokens, images, session: req.headers['x-deepseek-harness-session-id'] ?? null, ...watch, ...LOG_TOOLS ? { toolNames: (body.tools ?? []).map(entry => entry.name ?? entry.type) } : {}, ...search ? { nativeSearch: { model: body.model, tools: body.tools, auth: [req.headers['x-api-key'] ? 'x-api-key' : '', req.headers.authorization ? 'bearer' : ''].filter(Boolean) } } : {}, system: digest(body.system), tools: digest(body.tools), messages: body.messages?.length ?? 0, first: textOf(body.messages?.[0]?.content).slice(0, 60), last: textOf(body.messages?.at(-1)?.content).slice(0, LOG_CHARS), out: out.map(block => (block.type === 'text' && block.text.length > 200 ? { ...block, text: `${block.text.slice(0, 200)}…(${block.text.length})` } : block)) }) + '\n')
     if (search) {
       setTimeout(() => {

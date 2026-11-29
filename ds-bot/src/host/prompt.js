@@ -3,6 +3,9 @@
 import { join } from 'node:path'
 import { manualDirectory } from './manual-skills.js'
 
+export const MINIMAL_BOT_CONTEXT = 'bot-minimal-identity'
+export const MINIMAL_BOT_CONTEXT_PROBE = Symbol('minimal Bot context probe')
+
 const TEAM_RULES = [
   '## How your Bot team works',
   '- Every Bot is its own long-lived conversation with the user, with its own memory and computer.',
@@ -97,7 +100,22 @@ export function install(rt) {
       interpolate: false,
       text: context => identityFor(context?.agent?.id),
     })
+    // Minimal's complete persona drops static sections. Required runtime context
+    // preserves the Bot rules even when the persona suppresses other context.
+    const offMinimal = ctx.systemPrompt.context?.({
+      name: MINIMAL_BOT_CONTEXT,
+      order: 10300,
+      required: true,
+      interpolate: false,
+      text: (context) => {
+        if (context?.[MINIMAL_BOT_CONTEXT_PROBE] === true) return MINIMAL_BOT_CONTEXT
+        const agent = context?.agent
+        if (agent?.session?.header?.agentPreset !== 'minimal') return ''
+        return [rulesFor(agent.id), identityFor(agent.id)].filter(Boolean).join('\n\n')
+      },
+    })
     return () => {
+      offMinimal?.()
       offIdentity?.()
       offRules?.()
     }
