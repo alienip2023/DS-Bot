@@ -1,6 +1,5 @@
 // Shared fixture of the joined-prompt tests: a real install(rt) on a controller stand-in with
 // real Session events (test/joined-prompt.test.js, test/joined-stop-real.test.js).
-import assert from 'node:assert/strict'
 import EventEmitter from 'node:events'
 import { install } from '../src/host/joined-prompt.js'
 import { createTurnTracker } from '../src/host/turn-tracker.js'

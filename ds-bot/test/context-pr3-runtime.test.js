@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -426,7 +427,10 @@ test('L2: Codex and Claude receive instructions via their native channel without
 
   const adapter = make()
   t.after(async () => {
+    const children = [...adapter.engines.values()].flatMap(engine => [engine.child, ...[...engine.sessions.values()].map(session => session.child)])
+    const exits = children.filter(child => child && child.exitCode === null && child.signalCode === null).map(child => once(child, 'exit'))
     await adapter.dispose()
+    await Promise.all(exits)
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   })
   const sysText = 'UNIQUE_TEAM_INSTRUCTIONS_L2_MARKER'
@@ -759,6 +763,7 @@ test('regression: incremental memory-update and memory-recall messages with form
   const live = await adapter.liveFor({ sessionId: 's-mem', provider: 'local-codex-cli', model: 'gpt-5.1-codex' }, 'workspace-write')
   live.cliSessionId = 'cli-mem-order-1'
   live.handed = 'm1'
+  live.handedCliSessionId = live.cliSessionId
   live.state = 'idle'
 
   // Two consecutive real memory-update messages (both carry form: 'snapshot') arrive idle:

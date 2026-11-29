@@ -135,10 +135,7 @@ async function start(seed) {
 
 const textOf = content => content.map(block => block.text ?? '').join('\n')
 
-// Work model W2 (docs/plans/2026-11-24-work-model.md): a request goes to the work thread of the pair — one standing
-// background task of the recipient for this sender's conversation — never into the user's chat with the recipient.
-const threadOf = (rt, botId, senderId) => (rt.botOf(botId).tasks ?? []).find(task => task.origin === 'bot-work' && task.workFor?.botId === senderId)
-test('concurrent first requests of the same pair open just one work thread', async (t) => {
+test('the legacy work-thread allocator opens only one thread for concurrent callers of the same pair', async (t) => {
   const { rt, stop } = await start(team())
   t.after(stop)
   const open = rt.openTaskPart
@@ -157,65 +154,63 @@ test('concurrent first requests of the same pair open just one work thread', asy
   assert.equal(second.opened, false)
 })
 
-test('message_bot opens the pair\'s work thread; a request goes there, never into the user\'s chat with the Bot', async (t) => {
+test('message_bot opens the target Main; a busy peer accepts a request for its next turn', async (t) => {
   const { rt, agents, emit, tool, stop } = await start(team())
   t.after(stop)
 
-  // Idle: the request opens Writer's work thread for Chief and starts its next turn there.
+  // Idle: the request starts Writer's next turn in Main.
   const idle = await tool('message_bot', { to: 'Writer', message: 'how are you' }, 'a')
   assert.equal(idle, 'Delivered to Writer. What it hands back reaches you in one message once everything you handed on is back; do not wait for it, end your turn when you have handed on all you need.')
-  const thread = threadOf(rt, 'b', 'a')
-  assert.equal(thread.title, '@Chief · 工作')
-  assert.deepEqual(callsOf(agents, 'b').map(call => [call[0], call.sessionId]), [['followup', thread.sessionId]])
+  const sessionId = rt.chatOf('b')
+  assert.deepEqual(callsOf(agents, 'b').map(call => [call[0], call.sessionId]), [['followup', sessionId]])
   assert.match(textOf(callsOf(agents, 'b')[0][1].content), /^\[Message from Chief\]/)
   assert.equal(callsOf(agents, 'b')[0][1].source.role, 'request')
-  assert.equal(agents.get('b'), undefined, 'nothing reaches the chat the user reads')
+  assert.equal(callsOf(agents, 'b')[0][1].source.foregroundWork, true)
 
-  // While the thread works on it, Chief's next message is added to that work at its next step (the one steer).
-  emit(thread.sessionId, 'turn/start', { turn: 1 })
+  // While Main is working, Chief's next request is accepted but cannot run in this turn.
+  emit(sessionId, 'turn/start', { turn: 1 })
   // The turn takes the request up (upstream #2144: a task with delivered input still unread is not settled).
-  emit(thread.sessionId, 'user/message', { content: callsOf(agents, 'b')[0][1].content, source: callsOf(agents, 'b')[0][1].source })
+  emit(sessionId, 'user/message', { content: callsOf(agents, 'b')[0][1].content, source: callsOf(agents, 'b')[0][1].source })
   const busy = await tool('message_bot', { to: 'Writer', message: 'watch out' }, 'a')
-  assert.match(busy, /^Delivered to Writer while it is working: it reads your message at its next step and answers once that work is done\./)
-  assert.deepEqual(callsOf(agents, 'b').map(call => [call[0], call.sessionId]), [['followup', thread.sessionId], ['steer', thread.sessionId]])
-  // The turn reads the steer at its next step (a steer still unread when a turn ends starts another turn, so the
-  // thread is not standing by until that one ends too).
-  emit(thread.sessionId, 'user/message', { content: callsOf(agents, 'b')[1][1].content, source: callsOf(agents, 'b')[1][1].source })
+  assert.match(busy, /^Delivered to Writer\./)
+  assert.deepEqual(callsOf(agents, 'b').map(call => [call[0], call.sessionId]), [['followup', sessionId], ['followup', sessionId]])
 
-  // Its turn ends: the steer that joined it is handed back for a turn of its own, which then runs (upstream #2144:
-  // the thread is not idle while that delivery is unread). Then the thread stands by for the next work of the pair,
-  // and the next request goes to the same thread.
-  emit(thread.sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await settled(() => callsOf(agents, 'b').length === 3)
-  const deferred = callsOf(agents, 'b')[2][1]
-  assert.equal(deferred.source.deferred, true)
-  emit(thread.sessionId, 'turn/start', { turn: 2 })
-  emit(thread.sessionId, 'user/message', { content: deferred.content, source: deferred.source })
-  emit(thread.sessionId, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
-  await settled(() => thread.status === 'standing')
-  assert.equal(thread.status, 'standing')
+  // Main answers the joined request in a turn of its own.
+  emit(sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const admitted = callsOf(agents, 'b')[1][1]
+  assert.equal(admitted.source.deferred, undefined)
+  emit(sessionId, 'turn/start', { turn: 2 })
+  emit(sessionId, 'user/message', { content: admitted.content, source: admitted.source })
+  emit(sessionId, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
   assert.match(await tool('message_bot', { to: 'Writer', message: 'one more' }, 'a'), /^Delivered to Writer\./)
-  assert.equal(callsOf(agents, 'b').at(-1).sessionId, thread.sessionId)
-  assert.equal(rt.botOf('b').tasks.filter(task => task.origin === 'bot-work').length, 1)
+  assert.equal(callsOf(agents, 'b').at(-1).sessionId, sessionId)
+  assert.equal((rt.botOf('b').tasks ?? []).length, 0)
 })
 
-test('message_bot when "queue" waits for the work the thread is on, and reply_to "user" goes to the user\'s chat', async (t) => {
+test('message_bot when "queue" waits for Main, and reply_to "user" produces no work result', async (t) => {
   const { rt, agents, emit, tool, stop } = await start(team())
   t.after(stop)
   await tool('message_bot', { to: 'Writer', message: 'first' }, 'a')
-  const thread = threadOf(rt, 'b', 'a')
-  emit(thread.sessionId, 'turn/start', { turn: 1 })
+  const sid = rt.chatOf('b')
+  const [, first] = agents.get(sid).calls[0]
+  emit(sid, 'turn/start', { turn: 1 })
+  emit(sid, 'user/message', { content: first.content, source: first.source })
   const queued = await tool('message_bot', { to: 'Writer', message: 'later', when: 'queue' }, 'a')
   assert.match(queued, /^Queued for Writer: it reads your message after its current work\./)
-  assert.deepEqual(callsOf(agents, 'b').map(call => [call[0], call.sessionId]), [['followup', thread.sessionId], ['followup', thread.sessionId]])
+  assert.equal(agents.get(sid).calls.length, 1)
+  emit(sid, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settled(() => agents.get(sid).calls.length === 2)
+  assert.equal(textOf(agents.get(sid).calls[1][1].content), '[Message from Chief]\nlater')
 
   const toUser = await tool('message_bot', { to: 'Writer', message: 'tell them', reply_to: 'user', when: 'now' }, 'a')
   assert.match(toUser, /^Delivered to Writer\. It will answer the user in its own chat; nothing comes back to you, so point the user to Writer's chat instead of relaying\./)
-  assert.deepEqual(agents.get('b').calls.map(([kind]) => kind), ['followup'])
-  assert.equal(agents.get('b').calls[0][1].source.audience, 'user')
+  const calls = agents.get(sid).calls
+  await settled(() => calls.length === 3)
+  assert.deepEqual(calls.map(([kind]) => kind), ['followup', 'followup', 'followup'])
+  assert.equal(calls[2][1].source.audience, 'user')
 })
 
-test('a Bot busy in a group gets the request in its work thread, and the sender is told', async (t) => {
+test('a Bot busy in a group gets the request in Main, and the sender is told', async (t) => {
   const seed = team({ group: true })
   seed.rooms.r1.sessions.a = 'ga'
   const { rt, agents, emit, tool, stop } = await start(seed)
@@ -224,7 +219,7 @@ test('a Bot busy in a group gets the request in its work thread, and the sender 
   emit('gb', 'turn/start', { turn: 1 })
   const out = await tool('message_bot', { to: 'Writer', message: 'status?' }, 'a')
   assert.equal(out, 'Delivered to Writer. What it hands back reaches you in one message once everything you handed on is back; do not wait for it, end your turn when you have handed on all you need. Writer now: working in group "Ops" for less than a minute. Your message does not reach its work in group "Ops". If it must not go on there, use stop_bot.')
-  assert.deepEqual(callsOf(agents, 'b').map(call => [call[0], call.sessionId]), [['followup', threadOf(rt, 'b', 'a').sessionId]])
+  assert.deepEqual(callsOf(agents, 'b').map(call => [call[0], call.sessionId]), [['followup', rt.chatOf('b')]])
   assert.equal(agents.get('gb'), undefined)
 
   // A non-Main sender gets no stop_bot hint.
@@ -269,7 +264,7 @@ test('a request steered into a running turn is recorded once and answered in a t
   emit('b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
   for (let count = 0; count < 200 && (agents.get('a')?.calls ?? []).length < 1; count += 1) await delay(5)
   const reply = agents.get('a').calls[0][1]
-  assert.equal(textOf(reply.content), '[Reply from Writer]\n2025')
+  assert.equal(textOf(reply.content), '[Work #W1 completed by Writer · closed; reply [PASS] if nothing needs to be told to the user]\n2025')
   assert.equal(reply.source.replyTo, steered.source.exchangeId)
   assert.deepEqual((await exchanges()).map(entry => entry.role), ['request', 'reply'])
 })
@@ -328,55 +323,58 @@ test('a request from a name with brackets keeps its body when replayed after the
 test('a request its recipient has not read yet takes in the next one of the pair, however many come', async (t) => {
   const { rt, ctx, agentOf, emit, tool, exchanges, stop } = await start(team())
   t.after(stop)
-  // The first request opens Writer's work thread for Chief; Writer takes it up, and that turn waits on something.
+  // Writer takes up the first request in Main; the rest wait for the next turn.
   await tool('message_bot', { to: 'Writer', message: 'task 0' }, 'a')
-  const thread = threadOf(rt, 'b', 'a')
-  const writer = agentOf(thread.sessionId)
+  const sid = rt.chatOf('b')
+  const writer = agentOf(sid)
   const first = writer.calls[0][1]
-  emit(thread.sessionId, 'turn/start', { turn: 1 })
-  emit(thread.sessionId, 'user/message', { content: first.content, source: first.source })
-  writer.steer = (message) => { writer.calls.push(['steer', message]); writer.inbox.nextStep.push(message) }
+  emit(sid, 'turn/start', { turn: 1 })
+  emit(sid, 'user/message', { content: first.content, source: first.source })
+  const followup = writer.followup
+  writer.followup = (message) => { followup(message); writer.inbox.nextTurn.push(message) }
 
   await tool('message_bot', { to: 'Writer', message: 'task 1' }, 'a')
-  const second = await tool('message_bot', { to: 'Writer', message: 'task 2', when: 'queue' }, 'a')
+  const second = await tool('message_bot', { to: 'Writer', message: 'task 2' }, 'a')
   assert.match(second, /Writer had not read your earlier message yet, so this one was added to it, and it answers both at once\./)
   for (let index = 3; index <= 12; index += 1) await tool('message_bot', { to: 'Writer', message: `task ${index}` }, 'a')
-  // One message, still steered, under the first unread one's exchange.
-  assert.equal(writer.inbox.nextStep.length, 1)
-  const [waiting] = writer.inbox.nextStep
+  // One message in the next-turn inbox under the first unread exchange.
+  assert.equal(writer.inbox.nextTurn.length, 1)
+  assert.deepEqual(writer.inbox.nextStep, [])
+  const [waiting] = writer.inbox.nextTurn
   assert.equal(textOf(waiting.content), `[Message from Chief]\n${Array.from({ length: 12 }, (_, index) => `task ${index + 1}`).join('\n\n')}`)
   assert.equal(waiting.source.exchangeId, writer.calls[1][1].source.exchangeId)
   assert.deepEqual((await exchanges()).map(entry => entry.text.split('\n\n').length), [1, 12])
 
-  // Once a step takes it up, the next message is a new one.
-  emit(thread.sessionId, 'user/message', { content: waiting.content, source: waiting.source })
-  writer.inbox.nextStep.length = 0
-  assert.match(await tool('message_bot', { to: 'Writer', message: 'task 13' }, 'a'), /^Delivered to Writer while it is working/)
-  assert.equal((await exchanges()).length, 3)
+  // Once the next turn takes it up, a later message gets its own exchange.
+  emit(sid, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  writer.inbox.nextTurn.shift()
+  emit(sid, 'turn/start', { turn: 2 })
+  emit(sid, 'user/message', { content: waiting.content, source: waiting.source })
+  assert.match(await tool('message_bot', { to: 'Writer', message: 'task 13' }, 'a'), /^Delivered to Writer\./)
+  assert.deepEqual((await exchanges()).filter(entry => entry.role === 'request').map(entry => entry.text.split('\n\n')[0]), ['task 0', 'task 1', 'task 13'])
 
-  // An approval the Bot waits for in that thread shows in what the sender is told.
-  for (const listener of ctx.listeners.get('approval/request')) void listener({ agent: { session: { id: thread.sessionId } }, toolName: 'bash', reason: 'rm' }, () => new Promise(() => {}))
-  assert.match(await tool('message_bot', { to: 'Writer', message: 'task 14' }, 'a'), /Writer now: waiting for the user's approval to run bash in background task "@Chief · 工作" \(for less than a minute\)/)
+  for (const listener of ctx.listeners.get('approval/request')) void listener({ agent: { session: { id: sid } }, toolName: 'bash', reason: 'rm' }, () => new Promise(() => {}))
+  assert.match(await tool('message_bot', { to: 'Writer', message: 'task 14' }, 'a'), /Writer now: waiting for the user's approval to run bash/)
 })
 
-test('requests from two Bots, or from two conversations of one Bot, go to work threads of their own', async (t) => {
+test('requests from different Bots or different works share Main without sharing an exchange', async (t) => {
   const seed = team()
   seed.bots.c = { id: 'c', name: 'Tester', role: 'Test', sessionId: 'c', createdAt: 3 }
   const { rt, agents, emit, tool, stop } = await start(seed)
   t.after(stop)
   await tool('message_bot', { to: 'Writer', message: 'from Chief' }, 'a')
   await tool('message_bot', { to: 'Writer', message: 'from Tester' }, 'c')
-  // Tester, now working on what Chief asked it for (in its thread for Chief), writes for that work.
+  // Tester now writes to Writer again, but as part of a separate work.
   await tool('message_bot', { to: 'Tester', message: 'check it' }, 'a')
-  const testerThread = threadOf(rt, 'c', 'a')
+  const testerSession = rt.chatOf('c')
   const ask = callsOf(agents, 'c').at(-1)[1]
-  emit(testerThread.sessionId, 'turn/start', { turn: 1 })
-  emit(testerThread.sessionId, 'user/message', { content: ask.content, source: ask.source })
+  emit(testerSession, 'turn/start', { turn: 1 })
+  emit(testerSession, 'user/message', { content: ask.content, source: ask.source })
   await tool('message_bot', { to: 'Writer', message: 'for that check' }, 'c')
-  const writerThreads = rt.botOf('b').tasks.filter(task => task.origin === 'bot-work')
-  assert.deepEqual(writerThreads.map(task => [task.workFor.botId, task.title]), [['a', '@Chief · 工作'], ['c', '@Tester · 工作'], ['c', '@Tester · 工作']])
-  assert.equal(new Set(writerThreads.map(task => task.sessionId)).size, 3)
-  assert.equal(new Set(callsOf(agents, 'b').map(call => call.sessionId)).size, 3)
+  const deliveries = callsOf(agents, 'b')
+  assert.deepEqual(deliveries.map(call => call.sessionId), Array(3).fill(rt.chatOf('b')))
+  assert.equal(new Set(deliveries.map(([, message]) => message.source.exchangeId)).size, 3)
+  assert.equal((rt.botOf('b').tasks ?? []).length, 0)
 })
 
 test('a non-Main Bot can hand work to a Main Bot', async (t) => {
@@ -385,7 +383,7 @@ test('a non-Main Bot can hand work to a Main Bot', async (t) => {
 
   const out = await tool('message_bot', { to: 'Chief', message: 'heads up' }, 'b')
   assert.equal(out, 'Delivered to Chief. What it hands back reaches you in one message once everything you handed on is back; do not wait for it, end your turn when you have handed on all you need.')
-  assert.deepEqual(callsOf(agents, 'a').map(call => [call[0], call.sessionId]), [['followup', threadOf(rt, 'a', 'b').sessionId]])
+  assert.deepEqual(callsOf(agents, 'a').map(call => [call[0], call.sessionId]), [['followup', rt.chatOf('a')]])
   assert.equal(callsOf(agents, 'a')[0][1].source.senderSessionId, 'b')
 })
 
@@ -663,7 +661,7 @@ test('a joined request crosses a part switch and is handed back in the new part'
   for (let count = 0; count < 200 && ((agents.get('a')?.calls ?? []).length < 1 || handedBack() === undefined); count += 1) await delay(5)
   const replies = (agents.get('a')?.calls ?? []).filter(([, message]) => message.source?.role === 'reply')
   assert.deepEqual(replies.map(([, message]) => message.source.replyTo), ['e0'])
-  assert.equal(textOf(replies[0][1].content), '[Reply from Writer]\ndone')
+  assert.equal(textOf(replies[0][1].content), '[Work completed by Writer · closed; reply [PASS] if nothing needs to be told to the user]\ndone')
   assert.equal(handedBack()[0], 'followup')
   assert.equal(handedBack()[1].source.exchangeId, 'e1')
   assert.equal(textOf(handedBack()[1].content), '[Message from Chief · you read it during your last task; answer it now]\nmore')
@@ -746,9 +744,9 @@ test('a Bot\'s answer waits for the work it handed on, and carries what came bac
   assert.equal(waits.length, 1)
   assert.equal(typeof waits[0].id, 'string')
   assert.deepEqual([waits[0].to, waits[0].name], ['c', 'Tester'])
-  delete waitingWork.b.waits
-  delete waitingWork.a.waits
-  assert.deepEqual(waitingWork, { a: { bots: ['b'], rooms: [], for: [] }, b: { bots: ['c'], rooms: [], for: ['a'] } })
+  const { a, b } = waitingWork
+  assert.deepEqual([a.bots, a.rooms, a.for, b.bots, b.rooms, b.for], [['b'], [], [], ['c'], [], ['a']])
+  assert.deepEqual([a.batches[0].pending.length, b.batches[0].pending.length], [1, 1])
 
   take('c')
   end('c', 'two things to fix')
@@ -792,8 +790,7 @@ test('a Bot may take part in the same work again, but not message one that waits
   await settled(() => callsOf(agents, 'a').length === 1)
   take('a')
   // With the result in hand, Chief asks Tester again, and Tester may ask Writer.
-  const result = callsOf(agents, 'a').at(-1)[1].source
-  assert.match(await tool('message_bot', { to: 'Tester', message: 'check the last part once more', follow_up_to: result.resultRef ?? result.workRef }, 'a'), /^Delivered to Tester/)
+  assert.match(await tool('message_bot', { to: 'Tester', message: 'check the last part once more' }, 'a'), /^Delivered to Tester/)
   end('a')
   take('c')
   assert.match(await tool('message_bot', { to: 'Writer', message: 'what did you change last?' }, 'c'), /^Delivered to Writer/)
@@ -1034,21 +1031,27 @@ test('Stop on a Bot that only waits stops what it handed on; a request still wai
   assert.deepEqual(callsOf(agents, 'a'), [], 'nothing comes back to Chief')
 })
 
-test('a request stopped while it still waits in the work thread\'s inbox is taken out, so it never starts', async (t) => {
+test('stopping a requester withdraws its unread assignment from a busy Main without stopping the current turn', async (t) => {
   const team = await start(threeBots())
   t.after(team.stop)
   const { agents, emit, tool, call } = team
   const turns = turnTaker(agents, emit)
+  turns.userTurn('b', 'keep working on my letter')
+  const writer = agents.get('b')
+  const followup = writer.followup
+  writer.followup = (message) => {
+    followup(message)
+    writer.inbox.nextTurn.push(message)
+  }
   turns.userTurn('a', 'have Writer do it')
   await tool('message_bot', { to: 'Writer', message: 'carry out the plan' }, 'a')
   turns.end('a', 'asked Writer')
-  // The request waits in the work thread's inbox (its Session is busy), as DSH keeps it.
-  const delivery = callsOf(agents, 'b').find(([kind]) => kind === 'followup')
-  const thread = agents.get(delivery.sessionId)
-  thread.inbox.nextTurn.push({ ...delivery[1], id: 'queued-1' })
+  assert.equal(writer.inbox.nextTurn.length, 1)
+  assert.equal(writer.inbox.nextTurn[0].source.foregroundWork, true)
   assert.equal((await call('stop-chat', { botId: 'a' })).value, true)
-  await settled(() => thread.inbox.nextTurn.length === 0)
-  assert.deepEqual(thread.inbox.nextTurn, [], 'taken out of the inbox')
+  await settled(() => writer.inbox.nextTurn.length === 0)
+  assert.deepEqual(writer.inbox.nextTurn, [], 'taken out of the inbox')
+  assert.deepEqual(writer.calls.map(([kind]) => kind), ['followup'], 'unrelated Main turn was not cancelled')
 })
 
 test('DSH shutting down mid-turn is not a Stop: what the turn handed on goes on', async (t) => {
@@ -1891,7 +1894,7 @@ test('W1-4 no clock runs on a work: an unanswered request stays open, and nobody
 
 // ── Work model W2: one standing work thread per (recipient, asker, the asker's conversation). Real turns only.
 
-test('W2-1 three rounds of one pair run in one work thread, and the user\'s chat with the recipient stays untouched', async (t) => {
+test('three rounds of one pair use the same Main without creating background tasks', async (t) => {
   const team = await start(threeBots())
   t.after(team.stop)
   const { rt, agents, emit, tool } = team
@@ -1909,83 +1912,68 @@ test('W2-1 three rounds of one pair run in one work thread, and the user\'s chat
     turns.take('a')
     turns.end('a', `part ${round} is in`)
   }
-  assert.equal(new Set(sessions).size, 1, 'one Session for the pair')
-  assert.notEqual(sessions[0], 'b', 'not the user\'s chat with Writer')
-  assert.equal(agents.get('b'), undefined, 'nothing was written into the chat the user reads')
-  const threads = rt.botOf('b').tasks.filter(task => task.origin === 'bot-work')
-  assert.deepEqual(threads.map(task => [task.status, task.title]), [['standing', '@Chief · 工作']])
+  assert.deepEqual(sessions, Array(3).fill(rt.chatOf('b')))
+  assert.equal((rt.botOf('b').tasks ?? []).length, 0)
   assert.deepEqual(await worksIn(team), {})
 })
 
-test('W2-2 what Writer hands on from its work thread comes back to that thread, once', async (t) => {
+test('what Writer hands on from Main comes back to Main once', async (t) => {
   const team = await start(threeBots())
   t.after(team.stop)
   const { agents } = team
   const { take, end, sessionOf } = await handedOn(team)
-  const writerThread = sessionOf('b')
+  const writerMain = sessionOf('b')
   end('b', 'handed it to Tester')
   take('c')
   end('c', 'two things to fix')
   await settled(() => callsOf(agents, 'b').length === 2)
   const resume = callsOf(agents, 'b')[1]
-  assert.equal(resume.sessionId, writerThread)
+  assert.equal(resume.sessionId, writerMain)
   assert.equal(resume[1].source.role, 'results')
 })
 
-test('W2-3 a Bot keeps at most ten work threads: the one idle longest makes room', async (t) => {
+test('the legacy allocator evicts the oldest standing work thread', async (t) => {
   const seed = team()
   for (let at = 0; at < 11; at += 1) seed.bots[`x${at}`] = { id: `x${at}`, name: `Asker ${at}`, role: 'Ask', sessionId: `x${at}`, createdAt: 10 + at }
-  const { rt, agents, emit, tool, stop } = await start(seed)
+  const { rt, stop } = await start(seed)
   t.after(stop)
-  for (let at = 0; at < 10; at += 1) await tool('message_bot', { to: 'Writer', message: `from ${at}` }, `x${at}`)
-  const threads = () => rt.botOf('b').tasks.filter(task => task.origin === 'bot-work' && task.status !== 'completed')
-  assert.equal(threads().length, 10)
-  // Writer answers each in its thread; all ten go idle, the first one idle longest.
-  for (const [at, task] of threads().entries()) {
-    const [, request] = agents.get(task.sessionId).calls.at(-1)
-    emit(task.sessionId, 'turn/start', { turn: 1 })
-    emit(task.sessionId, 'user/message', { content: request.content, source: request.source })
-    emit(task.sessionId, 'assistant/message', assistantText(`answer ${at}`))
-    emit(task.sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-    await settled(() => task.status === 'standing')
+  const pick = at => rt.workThreadFor(rt.botOf('b'), rt.botOf(`x${at}`), `x${at}`)
+  for (let at = 0; at < 10; at += 1) {
+    const { task } = await pick(at)
     task.updatedAt = 1000 + at
   }
-  await tool('message_bot', { to: 'Writer', message: 'from 10' }, 'x10')
+  const threads = () => rt.botOf('b').tasks.filter(task => task.origin === 'bot-work' && task.status !== 'completed')
+  assert.equal(threads().length, 10)
+  await pick(10)
   assert.equal(threads().length, 10)
   assert.equal(threads().some(task => task.workFor.botId === 'x0'), false, 'Asker 0\'s thread made room')
   assert.ok(threads().some(task => task.workFor.botId === 'x10'))
 })
 
-test('W2-4 the user stopping a work thread ends it; the next request of the pair opens a new one', async (t) => {
+test('stopping a legacy work thread leaves the next message free to use Main', async (t) => {
   const team = await start(threeBots())
   t.after(team.stop)
-  const { rt, agents, emit, tool } = team
-  const turns = turnTaker(agents, emit)
-  turns.userTurn('a', 'go')
-  await tool('message_bot', { to: 'Writer', message: 'part 1' }, 'a')
-  turns.end('a', 'asked')
-  turns.take('b')
-  turns.end('b', 'done')
-  const first = rt.botOf('b').tasks.find(task => task.origin === 'bot-work')
-  await settled(() => first.status === 'standing')
+  const { rt, agents, tool } = team
+  const { task: first } = await rt.workThreadFor(rt.botOf('b'), rt.botOf('a'), 'a')
   await rt.stopTask('b', first.id)
   assert.equal(first.status, 'stopped')
   await tool('message_bot', { to: 'Writer', message: 'part 2' }, 'a')
   const open = rt.botOf('b').tasks.filter(task => task.origin === 'bot-work' && task.status !== 'stopped')
-  assert.equal(open.length, 1)
-  assert.notEqual(open[0].sessionId, first.sessionId)
+  assert.equal(open.length, 0)
+  assert.equal(callsOf(agents, 'b').at(-1).sessionId, rt.chatOf('b'))
 })
 
-test('W2-5 the user stopping a work thread in the middle of a work tells the asker, and nothing goes into the user\'s chat', async (t) => {
+test('stopping an active legacy work thread tells the requester without writing to Main', async (t) => {
   const team = await start(threeBots())
   t.after(team.stop)
-  const { rt, agents, emit, tool } = team
+  const { rt, agents, emit } = team
   const turns = turnTaker(agents, emit)
-  turns.userTurn('a', 'go')
-  await tool('message_bot', { to: 'Writer', message: 'part 1' }, 'a')
-  turns.end('a', 'asked')
+  const { task: thread, sessionId } = await rt.workThreadFor(rt.botOf('b'), rt.botOf('a'), 'a')
+  const exchangeId = randomUUID()
+  rt.openWork(exchangeId, { from: 'a', to: 'b', fromPart: 'a', toSession: sessionId, toTaskId: thread.id })
+  await rt.workThreadTakes(thread, exchangeId)
+  await rt.deliver({ fromId: 'a', toId: 'b', sessionId, text: 'part 1', role: 'request', exchangeId })
   turns.take('b')
-  const thread = rt.botOf('b').tasks.find(task => task.origin === 'bot-work')
   await rt.stopTask('b', thread.id)
   await settled(() => callsOf(agents, 'a').length === 1)
   assert.match(textOf(callsOf(agents, 'a')[0][1].content), /Writer was stopped before it could answer your message\./)

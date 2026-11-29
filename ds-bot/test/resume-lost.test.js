@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { threadWorld } from './thread-t2-world.js'
 
 const bot = (id, name) => ({ id, sessionId: id, name, role: 'Bot', instructions: '', createdAt: 1 })
-async function world(t, { inSession, marked = true, batch = false, partial = false }) {
+async function world(t, { inSession, marked = true, batch = false, partial = false, remote = false, stopped = false, pendingLink = false, beforeLoad }) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-resume-lost-'))
   const open = batch ? ['r1', 'r2'] : ['r1']
   const results = [{ id: 'r1', name: 'Writer', from: 'writer', text: 'the plan', at: 1, resume: true }]
@@ -16,14 +16,28 @@ async function world(t, { inSession, marked = true, batch = false, partial = fal
   writeFileSync(join(home, 'state.json'), JSON.stringify({
     version: 2, whaleStored: true, mainBotIds: [], revision: 1, rooms: {}, exchanges: [], exchangeTurns: {}, questions: {},
     bots: { chief: bot('chief', 'Chief'), writer: bot('writer', 'Writer') },
+    ...(stopped ? { stoppedWorks: { 'cancelled-request': Date.now() } } : {}),
     works: {
       w1: { to: 'chief', origin: 'person', part: 'chief', open, results, ...(marked ? { resume: open } : {}), at: 1 },
-      ...(partial ? { r2: { to: 'writer', from: 'chief', parent: 'w1', open: [], results: [], at: 1 } } : {}),
+      ...(partial ? { r2: { to: 'writer', from: 'chief', parent: 'w1', open: [], results: [], at: 1, ...(remote ? { remote: { nodeId: 'node-b' } } : {}) } } : {}),
+      ...(pendingLink ? { 'linked-request': {
+        to: 'writer', from: 'chief', open: [], results: [], at: Date.now(),
+        link: { nodeId: 'node-b', foreground: true, pendingRequest: { text: 'Deferred assignment', sessionId: 'writer', when: 'queue' } },
+      } } : {}),
     },
   }))
+  if (stopped) {
+    const args = { fromId: 'chief', toId: 'writer', role: 'request', exchangeId: 'cancelled-request', address: { foreground: true }, requireDurable: true, text: 'Do not execute' }
+    writeFileSync(join(home, 'inflight.json'), JSON.stringify({ turns: {}, queued: { writer: [{ at: Date.now(), args }] } }))
+  }
+  if (pendingLink) {
+    const args = { fromId: 'chief', toId: 'writer', role: 'request', exchangeId: 'linked-request', address: { foreground: true }, requireDurable: true, text: 'Deferred assignment' }
+    writeFileSync(join(home, 'inflight.json'), JSON.stringify({ turns: {}, queued: { writer: [{ at: Date.now(), args }] } }))
+  }
   const w = threadWorld({ home })
   t.after(async () => { await w.ctx.dispose?.(); rmSync(home, { force: true, recursive: true }) })
   if (inSession) w.agentOf('chief').session.log.push({ type: 'user/message', seq: 1, data: { content: [], source: { kind: 'bot', role: 'results', work: 'w1', results: inSession } } })
+  beforeLoad?.(w)
   await w.rt.load()
   for (let i = 0; i < 100 && ![...w.followups, ...w.steers].some(d => d.sessionId === 'chief'); i += 1) await new Promise(r => setTimeout(r, 10))
   return w
@@ -64,8 +78,158 @@ test('the matching batch already in the conversation is not resent if its marker
 })
 
 test('startup does not wake a parent whose batch still has an outstanding result', async t => {
-  const w = await world(t, { batch: true, partial: true, marked: false })
+  const w = await world(t, { batch: true, partial: true, remote: true, marked: false })
   assert.equal([...w.followups, ...w.steers].some(d => d.sessionId === 'chief'), false)
   assert.equal(w.rt.state.works.w1.results.length, 1)
   assert.equal(w.rt.state.works.w1.open.length, 2)
+})
+
+test('a rejected result steer falls back to the same receipt in the serial queue', async t => {
+  const w = await world(t, { batch: true, partial: true, remote: true, marked: false })
+  const work = w.rt.state.works.w1
+  work.results.push({ id: 'r2', name: 'Reviewer', text: 'review finished', at: 2, resume: true })
+  w.rt.busyWithWork = () => true
+  w.rt.workTurnSessionOf = () => 'chief'
+  const sent = []
+  const second = Promise.withResolvers()
+  w.rt.deliver = async (args) => {
+    sent.push(args)
+    if (sent.length === 1) throw Object.assign(new Error('steer was not admitted'), { delivered: false })
+    second.resolve()
+  }
+  assert.equal(w.rt.resumeWork('w1'), true)
+  await second.promise
+  assert.deepEqual(sent.map(args => args.steer === true), [true, false])
+  assert.equal(sent[1].exchangeId, sent[0].exchangeId)
+  assert.deepEqual(sent[1].results, ['r1', 'r2'])
+  assert.deepEqual(sent[1].address, { foreground: true })
+  assert.equal(w.rt.resumeWork('w1'), false)
+})
+
+test('an uncertain result steer does not resend a potentially admitted batch', async t => {
+  const w = await world(t, { batch: true, partial: true, remote: true, marked: false })
+  const work = w.rt.state.works.w1
+  work.results.push({ id: 'r2', name: 'Reviewer', text: 'review finished', at: 2, resume: true })
+  w.rt.busyWithWork = () => true
+  w.rt.workTurnSessionOf = () => 'chief'
+  const reported = Promise.withResolvers()
+  w.rt.warn = (...args) => {
+    if (args[0] === 'ds-bot: work handed back to %s did not reach it: %s') reported.resolve()
+  }
+  const deliver = t.mock.method(w.rt, 'deliver', async () => {
+    if (deliver.mock.callCount() <= 1) throw new Error('session flush outcome unknown')
+  })
+  assert.equal(w.rt.resumeWork('w1'), true)
+  await reported.promise
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(deliver.mock.callCount(), 1)
+  assert.deepEqual(work.resume, ['r1', 'r2'])
+})
+
+test('an admitted result with an uncertain flush is not retried through the serial queue', async t => {
+  const w = await world(t, { batch: true, partial: true, remote: true, marked: false })
+  const work = w.rt.state.works.w1
+  work.results.push({ id: 'r2', name: 'Reviewer', text: 'review finished', at: 2, resume: true })
+  const reported = Promise.withResolvers()
+  w.rt.warn = (...args) => {
+    if (args[0] === 'ds-bot: work handed back to %s did not reach it: %s') reported.resolve()
+  }
+  const deliver = t.mock.method(w.rt, 'deliver', async () => {
+    if (deliver.mock.callCount() <= 1) throw Object.assign(new Error('session flush failed'), { delivered: true })
+  })
+  assert.equal(w.rt.resumeWork('w1'), true)
+  await reported.promise
+  assert.notEqual(deliver.mock.calls[0].arguments[0].steer, true)
+  await new Promise(resolve => setTimeout(resolve, 1150))
+  assert.equal(deliver.mock.callCount(), 1)
+  assert.deepEqual(work.resume, ['r1', 'r2'])
+})
+
+test('a remote child is not an orphan just because the hub has no local turn for it', async t => {
+  const w = await world(t, { batch: true, partial: true, remote: true, marked: false })
+  assert.equal(await w.rt.reconcileOrphanWorks(), 0)
+  assert.equal(w.rt.state.works.r2?.remote.nodeId, 'node-b')
+  assert.deepEqual(w.rt.state.works.w1.results.map(r => r.id), ['r1'])
+  assert.equal(w.rt.state.works.w1.resume, undefined)
+})
+
+test('delivery recovery recognises a receipt in either live inbox', async t => {
+  const w = await world(t, {})
+  const args = { toId: 'writer', role: 'request', exchangeId: 'already-admitted', address: { foreground: true } }
+  const agent = w.agentOf('writer')
+  for (const queue of ['nextStep', 'nextTurn']) {
+    agent.inbox = { [queue]: [{ source: { kind: 'bot', ...args } }] }
+    assert.equal(await w.rt.hasRecoverableDelivery('writer', args), true, queue)
+  }
+  agent.inbox = { nextTurn: [{ source: { kind: 'bot', ...args, role: 'reply' } }] }
+  assert.equal(await w.rt.hasRecoverableDelivery('writer', args), false)
+})
+
+test('linked admission distinguishes the durable journal from a Harness receipt', async t => {
+  const w = await world(t, {})
+  const args = { fromId: 'chief', toId: 'writer', role: 'request', exchangeId: 'linked-not-yet-sent', address: { foreground: true }, text: 'assignment', requireDurable: true }
+  t.mock.method(w.rt, 'ensureCapabilities', async () => { throw new Error('temporarily unavailable') })
+  await assert.rejects(w.rt.deliver(args), /temporarily unavailable/)
+
+  assert.equal(await w.rt.hasRecoverableDelivery('writer', args), true, 'journal remains available for normal recovery')
+  assert.equal(await w.rt.hasRecoverableDelivery('writer', args, { requireAdmission: true }), false)
+  w.agentOf('writer').inbox = { nextTurn: [{ source: { kind: 'bot', role: 'request', exchangeId: args.exchangeId } }] }
+  assert.equal(await w.rt.hasRecoverableDelivery('writer', args, { requireAdmission: true }), true)
+})
+
+test('delivery recovery holds when history is unreadable and no receipt is known', async t => {
+  const w = await world(t, {})
+  w.rt.readSessionEvidence = async () => ({ status: 'error' })
+  await assert.rejects(w.rt.hasRecoverableDelivery('writer', { toId: 'writer', role: 'request', exchangeId: 'unknown' }), /could not verify delivery/)
+})
+
+test('startup does not wake a durably queued request for stopped work', async t => {
+  const pending = ['unrelated', 'cancelled-request'].map(exchangeId => ({
+    id: exchangeId, source: { kind: 'bot', role: 'request', exchangeId },
+  }))
+  const startup = Promise.withResolvers()
+  const w = await world(t, {
+    stopped: true, batch: true, partial: true, remote: true,
+    beforeLoad(w) {
+      w.agentOf('writer').inbox = {
+        nextStep: [],
+        nextTurn: pending,
+        remove(id) {
+          const at = pending.findIndex(message => message.id === id)
+          return at !== -1 && pending.splice(at, 1).length === 1
+        },
+      }
+      const reconcile = w.rt.reconcileTasksAfterRestart
+      t.mock.method(w.rt, 'reconcileTasksAfterRestart', (...args) => {
+        const result = reconcile(...args)
+        startup.resolve(result)
+        return result
+      })
+    },
+  })
+  assert.equal(w.rt.isStoppedWork('cancelled-request'), true)
+  await startup.promise
+  assert.deepEqual(pending.map(message => message.id), ['unrelated'])
+  assert.ok(w.flushes.includes(w.agentOf('writer').session.id))
+  assert.equal([...w.followups, ...w.steers].some(d => d.message.source?.exchangeId === 'cancelled-request'), false)
+  assert.equal(await w.rt.hasRecoverableDelivery('writer', { toId: 'writer', role: 'request', exchangeId: 'cancelled-request' }), false)
+})
+
+test('startup leaves an unacknowledged handoff to reliable link redelivery', async t => {
+  const startup = Promise.withResolvers()
+  const w = await world(t, {
+    pendingLink: true,
+    beforeLoad(w) {
+      const reconcile = w.rt.reconcileTasksAfterRestart
+      t.mock.method(w.rt, 'reconcileTasksAfterRestart', (...args) => {
+        const result = reconcile(...args)
+        startup.resolve(result)
+        return result
+      })
+    },
+  })
+  await startup.promise
+  assert.equal([...w.followups, ...w.steers].some(d => d.message.source?.exchangeId === 'linked-request'), false)
+  assert.equal(w.rt.state.works['linked-request']?.link?.pendingRequest?.text, 'Deferred assignment')
+  assert.ok(w.rt.unreadOf('writer').some(args => args.exchangeId === 'linked-request'))
 })

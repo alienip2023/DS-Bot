@@ -1642,7 +1642,7 @@ test('a Session gone from the library is marked once, and recover-session replac
     catalog: async () => [{ id: 'sch-1', status: 'active', target: { kind: 'session', sessionId: 'gone-session' } }],
     edit: async (req) => { movedSchedules.push(req) },
   }
-  const { call, stop, selected, attempts } = start(team, {
+  const { call, stop, selected, attempts, rt: runtime } = start(team, {
     models: ['deepseek-v4-flash', 'deepseek-v4-pro'],
     lost: new Set(['gone-session']),
     schedules,
@@ -1669,8 +1669,8 @@ test('a Session gone from the library is marked once, and recover-session replac
   assert.notEqual(chief.sessionId, 'gone-session')
   assert.equal(chief.sessionMissing, undefined)
   assert.deepEqual(chief.parts, ['earlier-ok'])
-  assert.equal(rt.chatOwners.has('gone-session'), false)
-  assert.equal(rt.pastOwners.has('gone-session'), false)
+  assert.equal(runtime.chatOwners.has('gone-session'), false)
+  assert.equal(runtime.pastOwners.has('gone-session'), false)
   assert.deepEqual(movedSchedules, [{ id: 'sch-1', action: 'update', patch: { target: { kind: 'session', sessionId: chief.sessionId } } }])
   const fresh = selected.filter(entry => entry.sessionId === chief.sessionId)
   assert.equal(fresh.length, 1)

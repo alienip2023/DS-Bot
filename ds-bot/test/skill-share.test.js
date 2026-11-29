@@ -198,9 +198,7 @@ test('snapshot uses a text-only whitelist and never includes memory, proposal co
 
 test('sharing refuses unsafe text and keeps the approval card open', async t => {
   for (const content of ['Read /Users/example/private/project', 'Read C:\\Users\\example\\private', 'Read \\\\server\\private\\file', 'Use $DSH_SECRET_EXAMPLE', 'User: private conversation\nAssistant: private answer', 'The root password is fixture-password']) {
-    const w = await world(t)
-    const path = join(w.home, 'learning/state.json')
-    writeFileSync(path, JSON.stringify({ proposals: { proposal: { ...proposal, content } } }))
+    const w = await world(t, { proposals: { proposal: { ...proposal, content } } })
     await assert.rejects(approve(w.rt), /shar|secret|private|path/i)
     assert.ok(w.rt.learningView().worker?.length)
     assert.equal(Object.keys(w.rt.state.capabilities.items).length, 0)

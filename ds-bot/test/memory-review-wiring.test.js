@@ -9,7 +9,7 @@ const read = name => readFileSync(new URL(`../src/host/${name}`, import.meta.url
 
 test('memory.js passes installReview every key memory-review.js reads from it', () => {
   const review = read('memory-review.js')
-  const wanted = /const \{([^}]+)\} = memory\n/.exec(review)
+  const wanted = /const \{([^}]+)\} = memory\r?\n/.exec(review)
   assert.ok(wanted, 'memory-review.js destructures its inputs from `memory`')
   const keys = wanted[1].split(',').map(key => key.trim()).filter(Boolean)
   const call = /installReview\(rt, \{([^}]+)\}\)/.exec(read('memory.js'))

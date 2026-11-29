@@ -1,7 +1,7 @@
 // Work across machines (work model W3, docs/plans/2026-11-24-work-model.md).
 //
 // A Bot handing work to a Bot of another machine opens a child work here, as it does for a Bot of this machine, and
-// sends one `work/handoff` frame. The other machine puts the request into the work thread of the pair (W2) and,
+// sends one `work/handoff` frame. The other machine queues the request in the Bot's foreground chat and,
 // when its turn has answered it, sends `work/result` back; here the result is written into the work and the asker
 // is resumed once everything it handed on is back (W1). Results are never delivered as messages, never steered.
 //
@@ -22,6 +22,10 @@ const OUTCOMES = new Set(['done', 'failed', 'stopped'])
 const CHAIN_MAX = 16
 const sameRef = (a, b) => a?.id === b?.id && a?.nodeId === b?.nodeId
 const sendingResults = new WeakSet()
+const sendingHandoffs = new WeakMap()
+const sendingCancels = new WeakSet()
+const admittingHandoffs = new WeakMap()
+const closingResults = new WeakMap()
 
 /** The Bots waiting above work `parent`, root first, as team refs (fork.125): what came from another machine, then
  *  each asker here, then `sender`. Sent with `work/handoff` so the other machine can refuse loops and depth. */
@@ -122,30 +126,58 @@ const notePair = async (rt, { from, to, id, role, text, replyTo }) => {
  * Hand work to a Bot of another machine. Opens the child work under `parent` and sends `work/handoff`.
  * Returns `{ ok: true, id, away }`, or `{ ok: false, error }` when it cannot be addressed or there is no link.
  */
-export async function handoff(rt, { sender, target, text, parent, fromPart }) {
+export async function handoff(rt, { sender, target, text, parent, fromPart, when = 'now', imOrigin }) {
   const fromRef = refOf(rt, sender)
   const toRef = refOf(rt, target)
   const machine = machineOf(target)
   if (fromRef === undefined || toRef === undefined || typeof machine !== 'string') return { ok: false, error: 'E_PEER_UNKNOWN' }
   if (typeof networkOf(rt)?.post !== 'function') return { ok: false, error: 'cross-machine work is not available on this machine' }
   const id = randomUUID()
-  rt.openWork(id, { from: sender.id, to: target.id, ...(parent ? { parent } : {}), ...(fromPart ? { fromPart } : {}) })
-  rt.state.works[id].remote = { nodeId: machine }
-  await rt.save?.({ immediate: true })
   const body = String(text ?? '').slice(0, TEXT_MAX)
-  // The asker's conversation, by a name the other machine keeps one work thread for.
+  // The asker's conversation, for peers that still route deliveries by part.
   const part = `${fromRef.nodeId}:${rt.partKeyOf?.(fromPart) ?? fromPart ?? 'main'}`
   const chain = chainFor(rt, parent, sender)
+  const remote = { nodeId: machine, pendingHandoff: { rid: id, frame: { id, from: fromRef, to: toRef, part, text: body, chain, when: when === 'queue' ? 'queue' : 'now' } } }
+  const work = rt.openWork(id, { from: sender.id, to: target.id, parent, fromPart, remote, imOrigin }) ?? rt.state.works[id]
   try {
-    post(rt, machine, 'work/handoff', { id, from: fromRef, to: toRef, part, text: body, chain })
+    await rt.save({ required: true })
   } catch (error) {
     rt.dropWork(id)
     return { ok: false, error: String(error?.message ?? error) }
   }
-  await notePair(rt, { from: sender.id, to: target.id, id, role: 'request', text: body })
-  copyToHub(rt, machine, { from: fromRef, to: toRef, id, role: 'request', text: body })
-  const away = target.worker?.online === false
+  const sent = await sendPendingHandoff(rt, id, work).catch(error => {
+    rt.warn?.('ds-bot: work handoff %s is waiting for the link: %s', id, error?.message ?? error)
+    return false
+  })
+  const away = !sent || target.worker?.online === false
   return { ok: true, id, away }
+}
+
+async function sendPendingHandoff(rt, id, work) {
+  const existing = sendingHandoffs.get(work)
+  if (existing !== undefined) return existing
+  const { remote } = work
+  const pending = remote.pendingHandoff
+  if (pending === undefined) return true
+  const send = Promise.resolve().then(async () => {
+    const wanted = () => rt.state.works?.[id] === work && !rt.isStoppedWork?.(id) && rt.state.pendingWorkCancels?.[id] === undefined
+    await rt.save({ required: true })
+    if (!wanted()) return false
+    const { rid, frame } = pending
+    await notePair(rt, { from: work.from, to: work.to, id, role: 'request', text: frame.text })
+    if (!wanted()) return false
+    if (!post(rt, remote.nodeId, 'work/handoff', frame, { rid })) return false
+    copyToHub(rt, remote.nodeId, { from: frame.from, to: frame.to, id, role: 'request', text: frame.text })
+    delete remote.pendingHandoff
+    await rt.save({ required: true })
+    return true
+  })
+  sendingHandoffs.set(work, send)
+  try {
+    return await send
+  } finally {
+    sendingHandoffs.delete(work)
+  }
 }
 
 /** Is work `id` one a Bot of another machine handed here (its answer goes back as `work/result`)? */
@@ -187,8 +219,29 @@ async function sendPendingResult(rt, id, work) {
 export function cancel(rt, id) {
   const work = rt.state.works?.[id]
   if (work?.remote?.nodeId === undefined) return false
-  try { post(rt, work.remote.nodeId, 'work/cancel', { id }) } catch (error) { rt.warn?.('ds-bot: cancelling %s was not sent: %s', id, error?.message ?? error) }
+  const pending = (rt.state.pendingWorkCancels ??= {})[id] ??= { nodeId: work.remote.nodeId }
+  retryPendingCancel(rt, id, pending)
   return true
+}
+
+function retryPendingCancel(rt, id, pending) {
+  void sendPendingCancel(rt, id, pending).catch(error => {
+    rt.warn?.('ds-bot: cancelling %s was not sent: %s', id, error?.message ?? error)
+  })
+}
+
+async function sendPendingCancel(rt, id, pending) {
+  if (sendingCancels.has(pending)) return
+  sendingCancels.add(pending)
+  try {
+    await rt.save({ required: true })
+    if (rt.state.pendingWorkCancels?.[id] !== pending) return
+    if (!post(rt, pending.nodeId, 'work/cancel', { id }, { rid: `${id}:cancel` })) return
+    delete rt.state.pendingWorkCancels[id]
+    await rt.save({ required: true })
+  } finally {
+    sendingCancels.delete(pending)
+  }
 }
 
 // ── Frames from the other machines ──
@@ -196,21 +249,43 @@ export function cancel(rt, id) {
 async function onHandoff(rt, msg) {
   const data = msg.data ?? {}
   // The link names the machine the frame came from; a frame that claims another is dropped (acked, not handled).
-  if (typeof data.id !== 'string' || data.from?.nodeId !== msg.from) {
+  if (typeof data.id !== 'string' || data.id === '' || data.from?.nodeId !== msg.from) {
     rt.warn?.('ds-bot: work/handoff from %s claims to be from %s; dropped', msg.from, data.from?.nodeId)
     return
   }
   await rt.load?.()
-  if (rt.state.works?.[data.id] !== undefined) return
+  if (rt.readOnly?.() !== undefined) throw new Error('read-only Bot team')
+  const existing = Object.hasOwn(rt.state.works ?? {}, data.id) ? rt.state.works[data.id] : undefined
+  if (existing !== undefined) {
+    if (existing.link?.nodeId === msg.from && existing.link.pendingRequest !== undefined) {
+      await admitPendingHandoff(rt, data.id, existing, true)
+    }
+    return
+  }
+  if (rt.isStoppedWork?.(data.id)) {
+    await rt.save({ required: true })
+    return
+  }
+  if (rt.closedWorkOf?.(data.id) !== undefined) return
+  const refuse = text => {
+    if (!post(rt, msg.from, 'work/result', { id: data.id, outcome: 'failed', text }, { rid: `${data.id}:failed` })) {
+      throw new Error('could not queue failed work result')
+    }
+  }
   // Its stop came first (the two took different ways, AC 0.4.40 direct links): it is not taken, and the asker hears so.
-  if (takeCancelAhead(rt, data.id, msg.from)) {
-    post(rt, msg.from, 'work/result', { id: data.id, outcome: 'stopped', text: 'Stopped before it started.' })
-    await rt.save?.()
+  if (wasCancelledAhead(rt, data.id, msg.from)) {
+    await rt.save({ required: true })
+    if (!post(rt, msg.from, 'work/result', { id: data.id, outcome: 'stopped', text: 'Stopped before it started.' }, { rid: `${data.id}:stopped` })) {
+      throw new Error('could not queue stopped work result')
+    }
+    ;(rt.state.stoppedWorks ??= {})[data.id] = Date.now()
+    delete rt.state.cancelledAhead[data.id]
+    await rt.save({ required: true })
     return
   }
   const to = botOfRef(rt, data.to)
   if (to === undefined || isRemoteBot(to)) {
-    post(rt, msg.from, 'work/result', { id: data.id, outcome: 'failed', text: `${data.to?.name ?? 'That Bot'} is not on ${ownNodeId(rt) ?? 'this machine'} any more.` })
+    refuse(`${data.to?.name ?? 'That Bot'} is not on ${ownNodeId(rt) ?? 'this machine'} any more.`)
     return
   }
   // Its stand-in may not be here yet (the team directory comes after the link): not handled, so not acked; the
@@ -222,19 +297,50 @@ async function onHandoff(rt, msg) {
   const chain = (Array.isArray(data.chain) ? data.chain : []).filter(ref => ref && typeof ref.id === 'string' && typeof ref.nodeId === 'string').slice(-CHAIN_MAX).map(ref => ({ id: ref.id, nodeId: ref.nodeId }))
   const own = refOf(rt, to)
   if (own !== undefined && chain.some(ref => sameRef(ref, own))) {
-    post(rt, msg.from, 'work/result', { id: data.id, outcome: 'failed', text: `Not taken: ${to.name} is already waiting for the result of this work, further up. It gets that answer by itself once the work is done; do not send the work back round.` })
+    refuse(`Not taken: ${to.name} is already waiting for the result of this work, further up. It gets that answer by itself once the work is done; do not send the work back round.`)
     return
   }
   if (chain.length > WORK_DEPTH_MAX) {
-    post(rt, msg.from, 'work/result', { id: data.id, outcome: 'failed', text: `Not taken: this work has already passed through ${chain.length} Bots, more than the ${WORK_DEPTH_MAX} the team allows. Do it yourself, or give the user what you have.` })
+    refuse(`Not taken: this work has already passed through ${chain.length} Bots, more than the ${WORK_DEPTH_MAX} the team allows. Do it yourself, or give the user what you have.`)
     return
   }
-  rt.openWork(data.id, { from: asker.id, to: to.id })
-  rt.state.works[data.id].link = { nodeId: msg.from, from: data.from, foreground: true }
-  if (chain.length > 0) rt.state.works[data.id].chain = chain
-  // The delivery gate serializes the assignment with the Bot's own chat turns.
-  await rt.deliver({ fromId: asker.id, toId: to.id, text: String(data.text ?? ''), role: 'request', exchangeId: data.id, stillWanted: () => !rt.isStoppedWork?.(data.id) })
-  post(rt, msg.from, 'work/status', { id: data.id, status: 'queued' })
+  const pendingRequest = {
+    text: String(data.text ?? '').slice(0, TEXT_MAX),
+    sessionId: rt.chatOf?.(to.id) ?? to.id,
+    // Older senders did not opt into next-step delivery.
+    when: data.when === 'now' ? 'now' : 'queue',
+  }
+  const link = { nodeId: msg.from, from: data.from, foreground: true, pendingRequest }
+  const work = rt.openWork(data.id, { from: asker.id, to: to.id, link, chain }) ?? rt.state.works?.[data.id]
+  if (work !== undefined) await admitPendingHandoff(rt, data.id, work, false)
+}
+
+async function admitPendingHandoff(rt, id, work, recovering) {
+  const active = admittingHandoffs.get(work)
+  if (active !== undefined) return active
+  const pending = work.link.pendingRequest
+  if (pending === undefined) return
+  const wanted = () => rt.state.works?.[id] === work && !rt.isStoppedWork?.(id)
+  const admit = (async () => {
+    await rt.save({ required: true })
+    if (!wanted()) return
+    const args = { fromId: work.from, toId: work.to, text: pending.text, role: 'request', exchangeId: id, address: { foreground: true }, steer: pending.when === 'now', requireDurable: true, untilSent: true, stillWanted: wanted }
+    const known = recovering && await rt.hasRecoverableDelivery?.(pending.sessionId, args, { requireAdmission: true })
+    if (!wanted()) return
+    if (!known) {
+      const result = await rt.deliver(args)
+      if (result?.ok === false) throw new Error(result.error ?? 'Bot did not accept work')
+    }
+    if (!wanted()) return
+    if (!post(rt, work.link.nodeId, 'work/status', { id, status: 'queued' }, { rid: `${id}:queued` })) throw new Error('could not queue work status')
+    delete work.link.pendingRequest
+    try { await rt.save({ required: true }) } catch (error) {
+      work.link.pendingRequest = pending
+      throw error
+    }
+  })()
+  admittingHandoffs.set(work, admit)
+  try { await admit } finally { admittingHandoffs.delete(work) }
 }
 
 async function onStatus(rt, msg) {
@@ -250,6 +356,11 @@ async function onResult(rt, msg) {
   const data = msg.data ?? {}
   const text = String(data.text ?? '')
   await rt.load?.()
+  const closing = closingResults.get(rt)?.get(data.id)
+  if (closing !== undefined && closing.nodeId === msg.from) {
+    await saveClosedResult(rt, data.id, closing)
+    return
+  }
   const work = rt.state.works?.[data.id]
   if (work === undefined) {
     // The wait was given up: the answer still reaches the Bot that waited, marked late, and settles nothing.
@@ -264,23 +375,45 @@ async function onResult(rt, msg) {
     return
   }
   const name = rt.botOf(work.to)?.name ?? 'the other Bot'
-  const replyId = randomUUID()
+  const replyId = `work-result:${data.id}`
   await notePair(rt, { from: work.to, to: work.from, id: replyId, role: 'reply', text, replyTo: data.id })
   await rt.markPairDelivered?.(work.to, work.from, replyId)
   const failed = data.outcome === 'failed' || data.outcome === 'stopped'
+  const imOrigin = rt.workImOrigin?.(data.id)
+  if (imOrigin !== undefined) rt.rememberImReplyOrigin?.(data.id, imOrigin)
   const parent = work.parent !== undefined && rt.state.works[work.parent] !== undefined ? work.parent : undefined
   if (parent !== undefined) {
     // One result among what its work waits for (W1): written into it; the asker goes on once all is back.
     rt.closeWork(data.id, name, text, { resume: true, ...(failed ? { outcome: data.outcome } : {}) })
-    rt.resumeWork(parent)
+    await saveClosedResult(rt, data.id, { nodeId: msg.from, parent })
     return
   }
   // Nothing waits under a work for it (the asker was not in a turn of its own): it reaches the asker once.
   const asker = rt.botOf(work.from)
+  if (asker !== undefined) {
+    const sessionId = work.fromPart === undefined ? undefined : threadCurrentOfPart(asker, work.fromPart) ?? (rt.chatOwners?.has(work.fromPart) ? work.fromPart : undefined)
+    const wanted = () => rt.state.works?.[data.id] === work && !rt.isStoppedWork?.(data.id)
+    const args = { fromId: work.to, toId: asker.id, ...(sessionId ? { sessionId } : {}), text, role: 'reply', replyTo: data.id, exchangeId: replyId, recordExchange: false, requireDurable: true, untilSent: true, stillWanted: wanted }
+    const known = await rt.hasRecoverableDelivery?.(sessionId ?? rt.chatOf(asker.id), args, { requireAdmission: true })
+    if (!wanted()) return
+    if (!known) {
+      const result = await rt.deliver(args)
+      if (result?.ok === false) throw new Error(result.error ?? 'Bot did not accept work result')
+    }
+    if (!wanted()) return
+  }
   rt.closeWork(data.id, name, text)
-  if (asker === undefined) return
-  const sessionId = work.fromPart === undefined ? undefined : threadCurrentOfPart(asker, work.fromPart) ?? (rt.chatOwners?.has(work.fromPart) ? work.fromPart : undefined)
-  await rt.deliver({ fromId: work.to, toId: asker.id, ...(sessionId ? { sessionId } : {}), text, role: 'reply', replyTo: data.id, exchangeId: replyId, recordExchange: false })
+  await saveClosedResult(rt, data.id, { nodeId: msg.from })
+}
+
+async function saveClosedResult(rt, id, closing) {
+  if (!closingResults.has(rt)) closingResults.set(rt, new Map())
+  const pending = closingResults.get(rt)
+  pending.set(id, closing)
+  await rt.save({ required: true })
+  if (pending.get(id) !== closing) return
+  pending.delete(id)
+  if (closing.parent !== undefined) rt.resumeWork(closing.parent)
 }
 
 // A stop for work that has not arrived yet, kept a day by the machine that sent it: its work/handoff may still be on the
@@ -292,33 +425,28 @@ function noteCancelAhead(rt, id, nodeId) {
   ahead[id] = { nodeId, at: now }
   rt.state.cancelledAhead = ahead
 }
-function takeCancelAhead(rt, id, nodeId) {
+function wasCancelledAhead(rt, id, nodeId) {
   const mark = rt.state.cancelledAhead?.[id]
-  if (mark?.nodeId !== nodeId || Date.now() - (mark.at ?? 0) >= CANCEL_AHEAD_MS) return false
-  delete rt.state.cancelledAhead[id]
-  return true
+  return mark?.nodeId === nodeId && Date.now() - (mark.at ?? 0) < CANCEL_AHEAD_MS
 }
 
 async function onCancel(rt, msg) {
   const id = msg.data?.id
   await rt.load?.()
+  if (rt.readOnly?.() !== undefined) throw new Error('read-only Bot team')
   const work = rt.state.works?.[id]
-  if (work === undefined && typeof id === 'string' && id !== '' && !rt.isStoppedWork?.(id)) {
-    noteCancelAhead(rt, id, msg.from)
-    await rt.save?.()
+  if (work === undefined && typeof id === 'string' && id !== '') {
+    if (!rt.isStoppedWork?.(id)) noteCancelAhead(rt, id, msg.from)
+    await rt.save({ required: true })
     return
   }
   if (work?.link?.nodeId !== msg.from) return
   // Answers nothing any more; what it handed on stops too (fork.125), and a turn doing it right now is stopped.
   rt.stopHandedOn?.(id)
   ;(rt.state.stoppedWorks ??= {})[id] = Date.now()
+  if (await rt.stopWorkTurns?.(id, work) === false) throw new Error('could not withdraw the work from its Session')
   rt.dropWork(id)
-  for (const [sessionId, entry] of rt.live ?? []) {
-    if (entry?.turn === undefined || entry.info?.exchangeId !== id) continue
-    entry.info = undefined
-    const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
-    agent?.cancel?.({ kind: 'hook', reason: 'ds-bot/cancelled' })
-  }
+  await rt.save({ required: true })
 }
 
 // On the hub: a copy of what two Bots of two nodes said to each other, for their pair's book here.
@@ -359,7 +487,13 @@ export function install(rt) {
   const tick = () => {
     attach()
     if (typeof attached?.post !== 'function') return
+    for (const [id, pending] of Object.entries(rt.state.pendingWorkCancels ?? {})) {
+      retryPendingCancel(rt, id, pending)
+    }
     for (const [id, work] of Object.entries(rt.state.works ?? {})) {
+      if (work?.remote?.pendingHandoff !== undefined) {
+        void sendPendingHandoff(rt, id, work).catch(error => rt.warn?.('ds-bot: retrying work handoff %s: %s', id, error?.message ?? error))
+      }
       if (work?.link?.pendingResult === undefined) continue
       void sendPendingResult(rt, id, work).catch(error => rt.warn?.('ds-bot: retrying work result %s: %s', id, error?.message ?? error))
     }

@@ -884,14 +884,16 @@ export function install(rt) {
   function droppedEntries(scope) {
     if (config.memoryReaddGuard === false) return []
     const cutoff = readdCutoff()
-    const key = scopeKey(scope)
-    const paths = new Set(botJournalPaths(key.startsWith('bot:') ? key.slice(4) : undefined))
+    const key = logKeyOf(scope)
+    const paths = scope.nodeId !== undefined
+      ? [journalFor(key, 'read', scope.nodeId).path]
+      : botJournalPaths(key?.startsWith('bot:') ? key.slice(4) : undefined)
     const journals = []
     for (const path of paths) {
       try {
         // The shared journal is filtered to this scope's rows; a journal inside the
         // scope's own folder holds only its rows and needs no filter.
-        if (existsSync(path)) journals.push(...droppedInFile(path, cutoff, 'journal', path === journalPath ? key : undefined))
+        if (existsSync(path)) journals.push(...droppedInFile(path, cutoff, 'journal', scope.nodeId !== undefined || path === journalPath ? key : undefined))
       } catch { /* advisory evidence: a log that cannot be read yields none */ }
     }
     const retired = join(dirOf(scope), 'retired.jsonl')
@@ -955,7 +957,7 @@ export function install(rt) {
   async function publish({ op, scope, steps, row }) {
     const id = randomUUID()
     const time = nextRowTime()
-    const record = pendingRecord({ id, time, op, scope, steps, row: { ...row, mainChanges: mainChanges(scope, steps, row) } })
+    const record = pendingRecord({ id, time, op, scope: scope ?? row.scope, steps, row: { ...row, mainChanges: mainChanges(scope, steps, row) } })
     // The record has to be readable back, so its size is checked before the change
     // is accepted: a record that cannot be read would stop the memory for good.
     const text = serializePending(record)

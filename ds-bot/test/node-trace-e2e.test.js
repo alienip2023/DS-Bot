@@ -243,11 +243,19 @@ test('every trace frame played twice by the link: the page is written once', { s
 
 test('the link is lost while the node is in the middle of a tool: the round\'s turn is closed as lost, nothing dangles, and the node\'s late answer still reaches the group', { skip }, async () => {
   // The late answer is written into the page as a note of its own.
-  const c = await cluster({ room: true, tick: 30 })
+  const finishFirstTool = Promise.withResolvers()
+  const c = await cluster({ room: true, steerAfter: () => finishFirstTool.promise })
   const round = groupRound(c, 'list the files')
-  await wait(45)   // step 1's call is out, its result is not
-  c.link.up = false
-  c.events.emit('nodeOffline', { nodeId: 'n1' })
+  try {
+    const received = () => groupOf(c)?.log.some(event => event.type === 'tool/call' && event.data.callId === 'call-1')
+    const deadline = Date.now() + 3000
+    while (!received() && Date.now() < deadline) await wait(10)
+    assert.ok(received(), 'the hub received the first in-flight tool call')
+    c.link.up = false
+    c.events.emit('nodeOffline', { nodeId: 'n1' })
+  } finally {
+    finishFirstTool.resolve()
+  }
   assert.equal((await round).error, 'bridge-down')
   await finish(c)
   const mirror = groupOf(c)

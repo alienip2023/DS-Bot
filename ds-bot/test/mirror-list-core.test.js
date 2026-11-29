@@ -169,7 +169,7 @@ describe('S42: openJoinedHome with the core\'s list-failure semantics', () => {
     const dicts = new Map()
     const restore = installLocale({
       register: (ns, locale, dict) => { dicts.set(`${ns}:${locale}`, dict); return () => dicts.delete(`${ns}:${locale}`) },
-      bind: ns => (key, params) => (dicts.get(`${ns}:zh`)?.[key] ?? key),
+      bind: ns => key => (dicts.get(`${ns}:zh`)?.[key] ?? key),
       getLocale: () => ({ active: 'zh' }),
     })
     try {

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 
 const { outputFiles } = await build({
-  stdin: { contents: "export { SchedulesPage } from './src/client/schedules.js'", resolveDir: new URL('../', import.meta.url).pathname },
+  stdin: { contents: "export { SchedulesPage } from './src/client/schedules.js'", resolveDir: fileURLToPath(new URL('../', import.meta.url)) },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })

@@ -348,16 +348,19 @@ async function createRealAgentRig(t, { bots, prefs = {}, streamHandler, preStepH
   return { rt: rigRt, ctx, root, agents, repliesBySession, tool, registerSession }
 }
 
-test('F1 (real ReactLoopAgent): user steer during <5s zero-tool hidden peer-Bot turn hands off immediately without STEER_CUT leak', async (t) => {
+test('F1 (real ReactLoopAgent): a steer queues behind peer work and both turns run in Main', async (t) => {
   const peerModelEntered = Promise.withResolvers()
   const peerModelRelease = Promise.withResolvers()
   let steerCutObserved = false
+  let workTurns = 0
+  t.after(() => peerModelRelease.resolve())
 
   const rig = await createRealAgentRig(t, {
     prefs: { backgroundAfterSec: 30 },
     async *streamHandler(options) {
       const allText = options.messages.filter(m => m.role === 'user').map(m => textOf(m.content)).join('\n')
-      if (options.sessionId === 'dm-b' && allText.includes('audit config')) {
+      if (options.sessionId === 'dm-b' && !allText.includes('Hello Writer') && allText.includes('audit config')) {
+        workTurns += 1
         peerModelEntered.resolve()
         await new Promise((resolve) => {
           if (options.signal?.aborted) { resolve(); return }
@@ -391,37 +394,29 @@ test('F1 (real ReactLoopAgent): user steer during <5s zero-tool hidden peer-Bot 
   assert.match(receipt, /#W1/)
   await peerModelEntered.promise
 
-  // Elapsed is ~10ms (< 30s) and toolCount === 0, yet shouldMoveForeground MUST be true for hidden peer work.
-  assert.equal(rig.rt.shouldMoveForeground(rig.rt.botOf('b'), 'dm-b'), true)
+  const writer = rig.agents.get('dm-b')
+  assert.equal(rig.rt.shouldMoveForeground(rig.rt.botOf('b'), 'dm-b'), false)
+  const steer = createUserMessage({ content: textBlock('Hello Writer'), source: { kind: 'user' } })
+  writer.steer(steer)
+  await settle(() => writer.inbox.nextTurn.some(item => item.id === steer.id), 4000, 'steer waits on Main')
+  assert.equal(writer.inbox.nextStep.some(item => item.id === steer.id), false)
+  assert.equal(rig.rt.botOf('b').sessionId, 'dm-b')
+  assert.equal(rig.rt.botOf('b').tasks?.length ?? 0, 0)
+  assert.equal(steerCutObserved, false)
 
-  // User sends a steer message to Writer's foreground dm-b while peer turn is in model phase.
-  rig.agents.get('dm-b').steer(createUserMessage({
-    content: textBlock('Hello Writer'),
-    source: { kind: 'user' },
-  }))
-
-  // Fresh foreground session receives the user's message and replies visibly.
-  await settle(() => {
-    const fgSid = rig.rt.botOf('b').sessionId
-    return fgSid !== 'dm-b' && (rig.repliesBySession.get(fgSid) ?? []).some(r => r.includes('Hi user'))
-  }, 4000, 'user message must be answered on a fresh visible foreground session')
-
-  const fgSid = rig.rt.botOf('b').sessionId
-  assert.equal(steerCutObserved, false, 'hidden peer-Bot turn must NOT be aborted via STEER_CUT')
-  assert.equal((rig.rt.state.exchangeTurns[fgSid] ?? []).length, 0, 'user foreground reply must remain visible (not hidden in exchangeTurns)')
-
-  // Moved work #W1 must record toSession = 'dm-b' so answer_work / cancel_work route to the background task.
-  const [workId, work] = Object.entries(rig.rt.state.works)[0]
-  assert.equal(work.toSession, 'dm-b', 'handoffForeground must update work.toSession to the moved task session')
-  assert.ok(work.toTaskId, 'handoffForeground must update work.toTaskId')
-
-  // Release the moved bot-handoff peer turn: its real answer returns to Chief, NOT the user's message.
+  const [workId] = Object.keys(rig.rt.state.works)
   peerModelRelease.resolve()
-  await settle(() => rig.rt.state.works[workId] === undefined, 4000, 'moved #W1 must finish and close')
+  await settle(() => rig.rt.state.works[workId] === undefined, 4000, 'the assignment closes')
+  await settle(() => (rig.repliesBySession.get('dm-b') ?? []).some(r => r.includes('Hi user')), 4000, 'the user receives a separate Main reply')
   await settle(() => {
     const events = rig.agents.get('dm-a').session.snapshotEvents()
     return events.some(ev => ev.type === 'user/message' && ev.data?.source?.role === 'reply' && textOf(ev.data?.content).includes('Config audit complete.'))
-  }, 4000, 'Chief must receive the real #W1 answer, not the user reply')
+  }, 4000, 'Chief receives the work reply')
+  assert.equal(workTurns, 1)
+  assert.equal(steerCutObserved, false)
+  assert.equal(rig.rt.botOf('b').sessionId, 'dm-b')
+  assert.equal(rig.rt.botOf('b').tasks?.length ?? 0, 0)
+  assert.equal((rig.rt.state.exchangeTurns['dm-b'] ?? []).length, 0, 'both turns are visible in Main')
   const chiefEvents = rig.agents.get('dm-a').session.snapshotEvents()
   assert.equal(
     chiefEvents.some(ev => textOf(ev.data?.content).includes('Hi user')),
@@ -430,7 +425,7 @@ test('F1 (real ReactLoopAgent): user steer during <5s zero-tool hidden peer-Bot 
   )
 })
 
-test('F1 (non-movable runtime): user next-step steer during hidden peer-Bot turn demotes to next-turn and steer.js refuses STEER_CUT', async (t) => {
+test('F1 (non-movable runtime): user next-step steer during legacy hidden peer-Bot turn demotes to next-turn and steer.js refuses STEER_CUT', async (t) => {
   const { rt, agents, emit, tool } = await startHost(t, {
     team: makeTeam({
       bots: {
@@ -450,7 +445,10 @@ test('F1 (non-movable runtime): user next-step steer during hidden peer-Bot turn
   dmB.inbox.nextStep.length = 0
   dmB.status = 'running'
   emit('dm-b', 'turn/start', { turn: 1 })
-  emit('dm-b', 'user/message', { content: req.content, source: req.source })
+  // Older inbox messages do not carry the explicit Main assignment marker.
+  const legacySource = { ...req.source }
+  delete legacySource.foregroundWork
+  emit('dm-b', 'user/message', { content: req.content, source: legacySource })
   emit('dm-b', 'step/start', { turn: 1, step: 1 })
 
   assert.equal(rt.shouldMoveForeground(rt.botOf('b'), 'dm-b'), true, 'local CLI Bot supports isolating hidden peer work to background')
@@ -468,7 +466,7 @@ test('F1 (non-movable runtime): user next-step steer during hidden peer-Bot turn
   assert.equal(dmB.calls.some(([kind]) => kind === 'cancel'), false, 'steer.js must NOT fire STEER_CUT on a hidden peer turn')
 })
 
-test('F2: handoffForeground updates toSession so answer_work routes to moved task; task_start joins work tree (cycle block, cancel wake, parent cancel, caller deletion)', async (t) => {
+test('F2: answer_work routes to the moved task', async (t) => {
   const { rt, agents, emit, tool } = await startHost(t)
 
   // 1) handoffForeground -> ask_back -> answer_work routes to moved task session, NOT new foreground.
@@ -497,8 +495,11 @@ test('F2: handoffForeground updates toSession so answer_work routes to moved tas
   emit('dm-b', 'assistant/message', assistantText('Patch ready.'))
   emit('dm-b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await settle(() => rt.state.works[req1.source.exchangeId] === undefined)
+})
 
-  // 2) Boss -> Writer (#W2) -> task_start (T1) -> cycle delegate_work(Chief) refused; delegate_work(Reviewer) (#W3) + cancel_work wakes T1; cancel_work(#W2) stops T1.
+test('F2: task_start joins the work tree and cancellation wakes the waiting task', async (t) => {
+  const { rt, agents, emit, tool } = await startHost(t)
+  // Boss -> Writer -> task_start -> Reviewer. A new delegation back to the Boss would be a cycle.
   const writerFg = rt.chatOf('b')
   await tool('delegate_work', { to: 'Writer', goal: 'coordinate release' }, 'dm-a')
   const req2 = agents.get(writerFg).calls.at(-1)[1]
@@ -510,7 +511,8 @@ test('F2: handoffForeground updates toSession so answer_work routes to moved tas
   assert.match(started, /Started background task/)
   const task1 = rt.botOf('b').tasks.at(-1)
   assert.equal(task1.parentWorkId, w2Id)
-  assert.equal(rt.state.works[task1.workId].toSession, task1.sessionId)
+  assert.equal(rt.state.works[task1.workId].parent, w2Id)
+  assert.equal(rt.state.works[task1.workId].child, task1.id)
 
   // Cycle refusal inside task_start: Chief is upstream via task:T1 -> W2 -> Chief.
   const aCallsBefore = agents.get('dm-a').calls.length
@@ -537,7 +539,7 @@ test('F2: handoffForeground updates toSession so answer_work routes to moved tas
   await tool('cancel_work', { target: w2Id, reason: 'release postponed' }, 'dm-a')
   assert.equal(task1.status, 'stopped', 'cancelling parent work must stop linked task_start task')
 
-  // 3) User-started task_start (no parent work) delegates #W4 -> external cancel_work wakes task!
+  // User-started task_start (no parent work) delegates #W4 -> external cancel_work wakes task!
   emit(writerFg, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
   emit(writerFg, 'turn/start', { turn: 3 })
   emit(writerFg, 'user/message', { content: textBlock('Run background check'), source: { kind: 'user' } })
@@ -551,30 +553,64 @@ test('F2: handoffForeground updates toSession so answer_work routes to moved tas
   assert.equal(await rt.cancelWorkByUser(w4Id, 'no longer needed'), true)
   await settle(() => agents.get(task2.sessionId).calls.length > t2CallsBefore, 2000, 'user-started task must wake when its delegated work is cancelled')
   assert.match(textOf(agents.get(task2.sessionId).calls.at(-1)[1].content), /cancelled by the user/)
+})
 
-  // 4) Deleting caller Bot aborts target's bot-handoff work/task instead of silently dropping it.
+test('F2: a completed delegation wakes its parent background task', async (t) => {
+  const { rt, agents, emit, tool } = await startHost(t)
+  await tool('delegate_work', { to: 'Writer', goal: 'coordinate release' }, 'dm-a')
+  const assignment = agents.get('dm-b').inbox.nextTurn.find(message => message.source?.role === 'request')
+  emit('dm-b', 'turn/start', { turn: 1 })
+  emit('dm-b', 'user/message', { content: assignment.content, source: assignment.source })
+  await tool('task_start', { title: 'Release task', brief: 'Delegate QA' }, 'dm-b')
+  const task = rt.botOf('b').tasks.at(-1)
+  const taskAgent = agents.get(task.sessionId)
+  const brief = taskAgent.inbox.nextTurn.find(message => message.source?.role === 'task')
+  emit(task.sessionId, 'turn/start', { turn: 1 })
+  emit(task.sessionId, 'user/message', { content: brief.content, source: brief.source })
+  await tool('delegate_work', { to: 'Reviewer', goal: 'run smoke tests' }, task.sessionId)
+  const child = agents.get('dm-c').inbox.nextTurn.find(message => message.source?.role === 'request')
+  emit(task.sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settle(() => task.status === 'waiting_work')
   emit('dm-c', 'turn/start', { turn: 1 })
-  emit('dm-c', 'tool/call', { callId: 'tc1', name: 'bash', arguments: '{}' })
-  await tool('delegate_work', { to: 'Reviewer', goal: 'long job for Chief' }, 'dm-a')
-  const reviewerHandoff = rt.botOf('c').tasks.find(item => item.origin === 'bot-handoff' && item.status === 'running')
-  assert.ok(reviewerHandoff, 'Reviewer should have a running bot-handoff task')
-  await rt.releaseBot('a', ['dm-a'])
-  assert.equal(reviewerHandoff.status, 'stopped', 'deleting caller Bot must stop target bot-handoff task')
-  assert.equal(rt.state.works[reviewerHandoff.exchangeId], undefined)
+  emit('dm-c', 'user/message', { content: child.content, source: child.source })
+  emit('dm-c', 'assistant/message', assistantText('Smoke tests passed.'))
+  emit('dm-c', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  const isResult = message => message.source?.role === 'results'
+    && message.source.work === task.workId && message.source.results?.includes(child.source.exchangeId)
+  await settle(() => taskAgent.inbox.nextTurn.some(isResult))
+  const results = taskAgent.inbox.nextTurn.filter(isResult)
+  assert.equal(results.length, 1)
+  assert.match(textOf(results[0].content), /Smoke tests passed/)
+  assert.equal(agents.get('dm-b').inbox.nextTurn.some(isResult), false)
+  emit(task.sessionId, 'turn/start', { turn: 2 })
+  emit(task.sessionId, 'user/message', { content: results[0].content, source: results[0].source })
+  emit(task.sessionId, 'assistant/message', assistantText('Release verification finished.'))
+  emit(task.sessionId, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await settle(() => task.status === 'completed')
+})
+
+test('F2: deleting the requester withdraws its queued work from the receiver Main', async (t) => {
+  const { rt, agents, emit, tool } = await startHost(t)
+  const reviewer = agents.get('dm-c')
+  reviewer.status = 'running'
+  emit('dm-c', 'turn/start', { turn: 1 })
+  emit('dm-c', 'user/message', { content: textBlock('Finish the current review'), source: { kind: 'user' } })
+  await tool('delegate_work', { to: 'Reviewer', goal: 'review the patch for Writer' }, 'dm-b')
+  const request = reviewer.inbox.nextTurn.find(message => message.source?.role === 'request')
+  assert.ok(request, 'Reviewer Main accepted the assignment during its current turn')
+  assert.equal(rt.botOf('c').tasks?.length ?? 0, 0)
+  await rt.deleteBot('b')
+  const { exchangeId } = request.source
+  assert.equal(rt.state.works[exchangeId], undefined)
+  assert.equal(reviewer.inbox.nextTurn.some(message => message.source?.exchangeId === exchangeId), false)
+  assert.equal(reviewer.calls.some(([kind]) => kind === 'cancel'), false, 'the active user turn continues')
 })
 
 test('F3 (atomic delivery rollback): pre-enqueue deliver failure rolls back ask_back, answer_work, delegate_work, resumePausedWork; post-enqueue flush failure does NOT roll back', async (t) => {
   const { rt, ctx, agents, emit, tool } = await startHost(t)
 
-  // 1) Pre-enqueue failure in delegate_work (resolveAgent throws before enqueue) -> dropWork + forgetDelivery.
-  const origResolve = ctx.sessionController.resolveAgent
-  let failResolveFor = 'dm-b'
-  ctx.sessionController.resolveAgent = async (sid) => {
-    if (sid === failResolveFor) throw new Error('agent resolution failed')
-    return origResolve(sid)
-  }
-  // Note: dispatchDelegation calls resolveAgent(chat) before openWork; test ensureCapabilities failure AFTER openWork!
-  ctx.sessionController.resolveAgent = origResolve
+  // Fail after openWork but before the request reaches the inbox.
   const origEnsure = rt.ensureCapabilities
   let failEnsureFor = 'dm-b'
   rt.ensureCapabilities = async (sid) => {
@@ -582,7 +618,7 @@ test('F3 (atomic delivery rollback): pre-enqueue deliver failure rolls back ask_
     return origEnsure(sid)
   }
 
-  await assert.rejects(() => tool('delegate_work', { to: 'Writer', goal: 'will fail pre-enqueue' }, 'dm-a'), /capability mount failed/)
+  await assert.rejects(() => tool('delegate_work', { to: 'Writer', goal: 'will fail pre-enqueue' }, 'dm-a'), { message: 'capability mount failed', delivered: false })
   assert.equal(Object.keys(rt.state.works).length, 0, 'pre-enqueue failure must drop opened work')
   assert.equal(rt.unreadOf('dm-b').length, 0, 'pre-enqueue failure must forget inflight delivery')
 
@@ -594,7 +630,7 @@ test('F3 (atomic delivery rollback): pre-enqueue deliver failure rolls back ask_
     if (session?.id === failFlushFor) throw new Error('disk flush failed')
     return origFlush(session)
   }
-  await assert.rejects(() => tool('delegate_work', { to: 'Writer', goal: 'enqueued then flush fails' }, 'dm-a'), /disk flush failed/)
+  await assert.rejects(() => tool('delegate_work', { to: 'Writer', goal: 'enqueued then flush fails' }, 'dm-a'), { message: 'disk flush failed', delivered: true })
   assert.equal(Object.keys(rt.state.works).length, 1, 'post-enqueue flush failure must keep work open')
   assert.equal(rt.unreadOf('dm-b').length, 1, 'post-enqueue flush failure must keep inflight entry')
   failFlushFor = undefined
@@ -644,48 +680,36 @@ test('F3 (atomic delivery rollback): pre-enqueue deliver failure rolls back ask_
   assert.equal(rt.unreadOf('dm-b').some(d => d.exchangeId === 'w-paused-fg'), false)
   failEnsureFor = undefined
 
-  // 4b) spawnInBackground (reuseWork: true) rollback: must NOT close/delete paused work, must roll back toSession/toTaskId, and must NOT send failure reply to caller!
-  // Also prove startup reconcileOrphanWorks() running concurrently during the openTaskPart/rollback await window never closes the work.
-  rt.openWork('w-paused-bg', {
+  // 4b) Busy Main still uses the existing work; reconciliation cannot close it during admission.
+  rt.openWork('w-paused-busy-main', {
     from: 'a',
     to: 'b',
-    goal: 'resume bg work',
+    goal: 'resume busy Main work',
     state: 'paused',
-    paused: { reason: 'idle_loop', kind: 'delegate', text: 'resume bg work', when: 'now', bounces: 2, at: Date.now() },
+    paused: { reason: 'idle_loop', kind: 'delegate', text: 'resume busy Main work', when: 'now', bounces: 2, at: Date.now() },
   })
-  rt.state.works['w-paused-bg'].rounds = 2
-  // Writer's foreground is busy running a tool -> resumePausedWork takes spawnInBackground = true -> spawnBotHandoffTask({ reuseWork: true }).
+  rt.state.works['w-paused-busy-main'].rounds = 2
   emit('dm-b', 'tool/call', { callId: 'busy-1', name: 'bash', arguments: '{}' })
-  const chiefCallsBeforeBgRollback = agents.get('dm-a').calls.length
-  let hitBgTaskSid
+  const chiefCallsBeforeRollback = agents.get('dm-a').calls.length
+  const tasksBeforeRollback = (rt.botOf('b').tasks ?? []).length
   let orphanSweepRanMidDispatch = false
-  const origOpenTaskPart = rt.openTaskPart
-  rt.openTaskPart = async (...args) => {
-    // Exercise the exact race window where work.state is already 'open' before any
-    // task exists in target.tasks and before any inflight delivery is recorded.
-    await rt.reconcileOrphanWorks()
-    orphanSweepRanMidDispatch = true
-    return origOpenTaskPart(...args)
-  }
   rt.ensureCapabilities = async (sid) => {
-    if (sid.startsWith('created-') || sid.startsWith('fork-')) {
-      hitBgTaskSid = sid
-      throw new Error('task capability mount failed')
+    if (sid === 'dm-b') {
+      await rt.reconcileOrphanWorks()
+      orphanSweepRanMidDispatch = true
+      throw new Error('Main capability mount failed')
     }
     return origEnsure(sid)
   }
-  await assert.rejects(() => rt.resumePausedWork('w-paused-bg'), /task capability mount failed/)
-  rt.openTaskPart = origOpenTaskPart
+  await assert.rejects(() => rt.resumePausedWork('w-paused-busy-main'), /Main capability mount failed/)
   rt.ensureCapabilities = origEnsure
   assert.equal(orphanSweepRanMidDispatch, true, 'test must exercise concurrent reconcileOrphanWorks during dispatch')
-  assert.ok(hitBgTaskSid, 'resumePausedWork must have entered spawnBotHandoffTask({ reuseWork: true })')
-  assert.ok(rt.state.works['w-paused-bg'], 'spawnInBackground reuseWork rollback must keep work in state.works')
-  assert.equal(rt.state.works['w-paused-bg'].state, 'paused', 'spawnInBackground reuseWork rollback must restore paused state')
-  assert.equal(rt.state.works['w-paused-bg'].paused?.kind, 'delegate', 'spawnInBackground reuseWork rollback must keep paused payload')
-  assert.equal(rt.state.works['w-paused-bg'].toSession, undefined, 'spawnInBackground reuseWork rollback must clear toSession')
-  assert.equal(rt.state.works['w-paused-bg'].toTaskId, undefined, 'spawnInBackground reuseWork rollback must clear toTaskId')
-  assert.equal(rt.state.works['w-paused-bg'].rounds, 2, 'spawnInBackground reuseWork rollback must restore rounds')
-  assert.equal(agents.get('dm-a').calls.length, chiefCallsBeforeBgRollback, 'spawnInBackground reuseWork rollback must NOT send failure reply to caller')
+  const pausedAgain = rt.state.works['w-paused-busy-main']
+  assert.equal(pausedAgain.state, 'paused')
+  assert.equal(pausedAgain.paused?.kind, 'delegate')
+  assert.equal(pausedAgain.rounds, 2)
+  assert.equal((rt.botOf('b').tasks ?? []).length, tasksBeforeRollback)
+  assert.equal(agents.get('dm-a').calls.length, chiefCallsBeforeRollback, 'failed resume must not send a failure reply to the caller')
   emit('dm-b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
 
   // 4c) Paused ask_back resume rollback.
@@ -708,9 +732,9 @@ test('F3 (atomic delivery rollback): pre-enqueue deliver failure rolls back ask_
   assert.equal(rt.state.works['w-paused-ask'].question, undefined)
   assert.equal(rt.state.works['w-paused-ask'].rounds, 2)
 
-  // 5) Pre-enqueue failure on merged unread delegation (joins === true): must restore earlier.message and unread tracking!
+  // 5) A separate delegation that fails does not touch an earlier unread request.
   rt.dropWork('w-paused-fg')
-  rt.dropWork('w-paused-bg')
+  rt.dropWork('w-paused-busy-main')
   rt.dropWork('w-paused-ask')
   const writerAgent = agents.get('dm-b')
   writerAgent.inbox.nextStep.length = 0
@@ -728,11 +752,11 @@ test('F3 (atomic delivery rollback): pre-enqueue deliver failure rolls back ask_
   assert.ok(rt.state.works[joinedExchangeId], 'failed merge must keep original work open')
   assert.ok(
     [...writerAgent.inbox.nextStep, ...writerAgent.inbox.nextTurn].some(m => m.source?.exchangeId === joinedExchangeId && textOf(m.content).includes('original unread task')),
-    'failed merge (joins === true) must restore original unread message back into agent.inbox',
+    'failed delegation must leave the original message in the inbox',
   )
   assert.ok(
     rt.unreadOf('dm-b').some(d => d.exchangeId === joinedExchangeId && d.text.includes('original unread task')),
-    'failed merge (joins === true) must restore original delivery tracking in resume.js',
+    'failed delegation must leave the original delivery tracked for recovery',
   )
 })
 
@@ -874,12 +898,15 @@ test('F8: worked propagates up 3-Bot chain, task_start sub-work, and group repor
     emit('dm-c', 'tool/result', { callId: `c${i}` })
     emit('dm-c', 'assistant/message', assistantText(`bash output ${i}`))
     emit('dm-c', 'turn/end', { turn: i, reason: { kind: 'completed' } })
-    await settle(() => agents.get('dm-b').calls.some(([, m]) => m?.source?.replyTo === reqR.source.exchangeId))
+    const isResult = ([, message]) => message?.source?.role === 'results'
+      && message.source.work === reqW.source.exchangeId
+      && message.source.results?.includes(reqR.source.exchangeId)
+    await settle(() => agents.get('dm-b').calls.some(isResult))
 
     // Writer's parent work MUST now have worked === true propagated from Reviewer!
     assert.equal(rt.state.works[reqW.source.exchangeId].worked, true, 'worked must propagate from Reviewer to Writer work')
 
-    const repR = agents.get('dm-b').calls.at(-1)[1]
+    const repR = agents.get('dm-b').calls.findLast(isResult)[1]
     emit('dm-b', 'turn/start', { turn: i * 10 + 2 })
     emit('dm-b', 'user/message', { content: repR.content, source: repR.source })
     emit('dm-b', 'assistant/message', assistantText(`summary ${i}`))
@@ -927,18 +954,18 @@ test('F8: worked propagates up 3-Bot chain, task_start sub-work, and group repor
   rt.resetBotLoops('a')
   rt.resetBotLoops('b')
   rt.resetBotLoops('c')
-  const goal = '收到，收工吧'
+  const goal = 'Draft the release summary for review.'
   await tool('delegate_work', { to: 'Writer', goal }, 'dm-a')
   const zeroW = agents.get('dm-b').calls.findLast(([, message]) => message?.source?.role === 'request' && textOf(message.content).endsWith(goal))?.[1]
   assert.ok(zeroW, 'Writer received the zero-work request')
   emit('dm-b', 'turn/start', { turn: 80 })
   emit('dm-b', 'user/message', { content: zeroW.content, source: zeroW.source })
-  emit('dm-b', 'assistant/message', assistantText('收到，已收工。'))
+  emit('dm-b', 'assistant/message', assistantText('Here is the drafted release summary ready for review.'))
   emit('dm-b', 'turn/end', { turn: 80, reason: { kind: 'completed' } })
   await settle(() => rt.state.works[zeroW.source.exchangeId] === undefined)
 
-  const bounce = await tool('delegate_work', { to: 'Writer', goal: '好。' }, 'dm-a')
-  assert.match(bounce, /^Paused work #W.*before waking Writer/, 'pure-LLM 0-work ping-pong must still pause')
+  const bounce = await tool('delegate_work', { to: 'Chief', goal: 'Please review my drafted release summary.' }, 'dm-b')
+  assert.match(bounce, /^Paused work #W.*before waking Chief/, 'pure-LLM 0-work ping-pong must still pause')
 })
 
 test('Empirical #1 (real ReactLoopAgent): preStep hard error (info === undefined) and BLOCKING_CODES settle claimed & queued leaf works', async (t) => {
@@ -1107,12 +1134,14 @@ test('Empirical #2 & ctx-arch P1-5: lightweight inheritedSegments without segmen
   assert.doesNotMatch(promptB, /automatically generated checkpoint/, 'paired compact-checkpoint user/message must not leak into transcript lines')
   assert.match(promptB, /User: Check v2 tests/)
 
-  // 5) handoffForeground and spawnBotHandoffTask also store lightweight inheritedSegments without note.
+  // 5) A busy Bot queues incoming work in its own conversation.
+  const taskCount = rt.botOf('b').tasks.length
   emit('dm-b', 'turn/start', { turn: 1 })
   emit('dm-b', 'tool/call', { callId: 'tc1', name: 'bash', arguments: '{}' })
-  await tool('delegate_work', { to: 'Writer', goal: 'bg work with slim segments' }, 'dm-a')
-  const botHandoffTask = rt.botOf('b').tasks.find(item => item.origin === 'bot-handoff')
-  assert.deepEqual(botHandoffTask.inheritedSegments, [{ sessionId: 'dm-b-p1', endedAt: 50 }])
+  await tool('delegate_work', { to: 'Writer', goal: 'check the API test results' }, 'dm-a')
+  assert.ok(agents.get('dm-b').inbox.nextTurn.some(message => message.source?.role === 'request'))
+  assert.equal(rt.botOf('b').tasks.length, taskCount)
+  assert.equal(rt.botOf('b').sessionId, 'dm-b')
 })
 
 test('P1 #3 (real ReactLoopAgent): non-waking agent.inject()/note_bot in inbox.nextStep does NOT deadlock background task settlement or restart reconciliation', async (t) => {
@@ -1200,11 +1229,14 @@ test('P1 #6: user-started background task (parent === undefined) wakes on abando
   assert.equal(rt.state.works[w1].parent, undefined)
   emit(task.sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await settle(() => task.status === 'waiting_work', 1000)
+  assert.ok(rt.waitingView().a.waits.some(wait => wait.id === w1), 'the work appears in the give-up menu')
   const callsBeforeAbandon = taskAgent.calls.length
   assert.equal(rt.abandonWork(w1), true, 'abandonWork must accept top-level work owned by an active task thread')
   assert.equal(rt.state.works[w1], undefined)
   await settle(() => taskAgent.calls.length > callsBeforeAbandon, 1000, 'abandonWork must wake waiting background task')
-  assert.equal(taskAgent.calls.at(-1)[1].source.abandoned, true)
+  assert.equal(taskAgent.calls.at(-1)[1].source.role, 'results')
+  assert.deepEqual(taskAgent.calls.at(-1)[1].source.results, [w1])
+  assert.match(textOf(taskAgent.calls.at(-1)[1].content), /the user gave up waiting/)
 
   // 2) forgetBot wakes user-started background task when a paused work's target Bot is deleted.
   rt.openWork('w-del-paused', {
@@ -1255,26 +1287,30 @@ test('P1 #6: user-started background task (parent === undefined) wakes on abando
     2000,
     'startup reconcileLostWorks must abandon both open and paused works for deleted targets and wake waiting task',
   )
-  assert.equal(restarted.agents.get('task-wait-1').calls.filter(([, m]) => m.source?.abandoned === true).length, 2)
+  const notices = restarted.agents.get('task-wait-1').calls.map(([, message]) => message)
+    .filter(message => message.source?.role === 'results')
+  assert.deepEqual(notices.flatMap(message => message.source.results).sort(), ['w-lost-open', 'w-lost-paused'])
+  assert.ok(notices.every(message => /is no longer on the team/.test(textOf(message.content))))
 })
 
-test('P2 #1: fast answer_work crossing actual Turn 1 -> Turn 2 boundary on bot-handoff task preserves work and waits without premature close', async (t) => {
+test('P2 #1: fast answer_work resumes an explicitly moved assignment in its next turn', async (t) => {
   const { rt, agents, emit, tool } = await startHost(t)
 
-  // Writer foreground is busy running a tool -> Chief delegation spawns a bot-handoff task.
-  emit('dm-b', 'turn/start', { turn: 1 })
-  emit('dm-b', 'tool/call', { callId: 'fg-1', name: 'bash', arguments: '{}' })
   await tool('delegate_work', { to: 'Writer', goal: 'deploy artifact' }, 'dm-a')
-  const task = rt.botOf('b').tasks.find(item => item.origin === 'bot-handoff')
-  const taskAgent = agents.get(task.sessionId)
-  const reqMsg = taskAgent.calls[0][1]
+  const writerMain = agents.get('dm-b')
+  const reqMsg = writerMain.inbox.nextTurn.find(message => message.source?.role === 'request')
   const workId = reqMsg.source.exchangeId
-  taskAgent.inbox.nextTurn.length = 0
-  taskAgent.inbox.nextStep.length = 0
+  assert.equal(rt.botOf('b').tasks?.length ?? 0, 0)
+  writerMain.status = 'running'
+  emit('dm-b', 'turn/start', { turn: 1 })
+  emit('dm-b', 'user/message', { content: reqMsg.content, source: reqMsg.source })
+  const newMain = await rt.handoffForeground(rt.botOf('b'), 'dm-b')
+  assert.notEqual(newMain, 'dm-b')
+  const task = rt.botOf('b').tasks.find(item => item.origin === 'bot-handoff')
+  assert.equal(task.sessionId, 'dm-b')
+  const taskAgent = writerMain
 
-  // Turn 1 starts on the bot-handoff task and calls ask_back.
-  emit(task.sessionId, 'turn/start', { turn: 1 })
-  emit(task.sessionId, 'user/message', { content: reqMsg.content, source: reqMsg.source })
+  // The moved turn remains live and can ask the original requester.
   await tool('ask_back', { question: 'Which region?' }, task.sessionId)
   const askMsg = agents.get('dm-a').calls.at(-1)[1]
 
@@ -1293,6 +1329,7 @@ test('P2 #1: fast answer_work crossing actual Turn 1 -> Turn 2 boundary on bot-h
   const chiefCallsBeforeEnd = agents.get('dm-a').calls.length
   emit(task.sessionId, 'assistant/message', { message: { role: 'assistant', content: textBlock('Asking Chief now.') } })
   emit(task.sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  taskAgent.status = 'idle'
   await realDelay(30)
 
   // turns.js:askedBackWork prevented premature finish(), and bot-tasks.js:lastAskedBackWork kept task in waiting_work!

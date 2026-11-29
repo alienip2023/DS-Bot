@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { request } from 'node:http'
 import { createRuntime } from '../index.js'
 import { isLoopbackHost } from '../src/host/api/auth.js'
+import { createRunCoordinator } from '../src/host/api/runs.js'
+import { install as installHandoffs } from '../src/host/handoffs.js'
 import { homeLock } from '../src/host/home-lock.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -448,6 +450,277 @@ test('persisted in-flight Runs settle cleanly as stopped on host restart', async
   assert.equal(oldRun.status, 'stopped')
   assert.equal(oldRun.error.code, 'api/host-restarted')
 })
+
+test('a Run and its idempotency key are stored before submission, including across an uncertain reply', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-api-admission-'))
+  const coordinators = []
+  t.after(() => {
+    for (const coordinator of coordinators) coordinator.dispose()
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  })
+  const principal = { keyId: 'k1', name: 'API' }
+  const bot = { id: 'b1', name: 'Bot' }
+  const request = { principal, bot, text: 'Run once', idempotencyKey: 'one' }
+  const sent = []
+  let savedRunId
+  const liveHome = join(root, 'live')
+  const restartedHome = join(root, 'restarted')
+  mkdirSync(restartedHome)
+  const auth = { acquireRunSlot: () => ({ ok: true, release() {} }) }
+  const rt = {
+    home: liveHome, ctx: {}, state: {}, chatOf: () => 'main-session',
+    async sendUser({ requestId }) {
+      sent.push(requestId)
+      const snapshot = readFileSync(join(liveHome, 'api-runs.json'), 'utf8')
+      const { runs, idempotency } = JSON.parse(snapshot)
+      savedRunId = runs[0].runId
+      assert.equal(idempotency[0][1].runId, savedRunId)
+      assert.equal(requestId, `api:k1:${savedRunId}`)
+      writeFileSync(join(restartedHome, 'api-runs.json'), snapshot)
+      throw new Error('submit reply lost')
+    },
+  }
+  const original = createRunCoordinator(rt, auth)
+  coordinators.push(original)
+  await assert.rejects(original.startBotRun(request), /submit reply lost/)
+  const sameHost = await original.startBotRun(request)
+  assert.equal(sameHost.replayed, true)
+  assert.equal(sameHost.run.runId, savedRunId)
+  const restarted = createRunCoordinator({ ...rt, home: restartedHome }, auth)
+  coordinators.push(restarted)
+  const afterRestart = await restarted.startBotRun(request)
+  assert.equal(afterRestart.replayed, true)
+  assert.equal(afterRestart.run.runId, savedRunId)
+  assert.equal(sent.length, 1)
+})
+
+test('a Run storage failure blocks dispatch and returns the slot', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-api-admission-fail-'))
+  const destination = join(root, 'api-runs.json')
+  mkdirSync(destination)
+  let sent = 0
+  let slots = 0
+  const runs = createRunCoordinator({
+    home: root, ctx: {}, state: {}, chatOf: () => 'main-session',
+    async sendUser() { sent += 1 },
+  }, { acquireRunSlot() { slots += 1; return { ok: true, release() { slots -= 1 } } } })
+  t.after(() => { runs.dispose(); rmSync(root, { recursive: true, force: true, maxRetries: 5 }) })
+  const request = { principal: { keyId: 'k1', name: 'API' }, bot: { id: 'b1', name: 'Bot' }, text: 'Run once', idempotencyKey: 'one' }
+  await assert.rejects(runs.startBotRun(request), { code: 'api/run-storage-unavailable', status: 503 })
+  assert.equal(sent, 0)
+  assert.equal(slots, 0)
+  rmdirSync(destination)
+  assert.equal((await runs.startBotRun(request)).replayed, false)
+  assert.equal(sent, 1)
+})
+
+test('an API Run starts collecting output when its own input enters the turn', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-api-turn-correlation-'))
+  const listeners = new Map()
+  const ctx = {
+    on(name, callback) {
+      listeners.set(name, callback)
+      return () => listeners.delete(name)
+    },
+  }
+  const session = { id: 'main-session' }
+  let seq = 0
+  let queuedRequest
+  const rt = {
+    home: root, ctx, state: {}, groupOwners: new Map(),
+    chatOf: () => session.id, roomOf: () => undefined, botOf: () => undefined,
+    own: (table, key) => table?.[key],
+    async sendUser(request) { queuedRequest = request },
+  }
+  const runs = createRunCoordinator(rt, { acquireRunSlot: () => ({ ok: true, release() {} }) })
+  t.after(() => { runs.dispose(); rmSync(root, { recursive: true, force: true, maxRetries: 5 }) })
+  runs.attachListeners()
+  const principal = { keyId: 'k1', name: 'API', assertBotAccess: () => ({ ok: true }) }
+  const started = await runs.startBotRun({ principal, bot: { id: 'b1', name: 'Bot' }, text: 'Run once' })
+  const get = () => runs.getRunForPrincipal(started.run.runId, principal).run
+  const emit = (type, data) => listeners.get('session/event')(session, { type, data, seq: ++seq })
+  const say = text => emit('assistant/message', { message: { content: [{ type: 'text', text }] } })
+  const finish = turn => emit('turn/end', { turn, reason: { kind: 'completed' } })
+  const delta = { agent: session, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Earlier reply' } } }
+  emit('turn/start', { turn: 1 })
+  listeners.get('agent/assistant-stream')(delta)
+  say('Earlier reply')
+  finish(1)
+  assert.equal(get().status, 'queued')
+  assert.equal(get().output.text, '')
+
+  emit('turn/start', { turn: 2 })
+  emit('user/message', { content: queuedRequest.content, source: { kind: 'user', rpcId: queuedRequest.requestId } })
+  assert.equal(get().status, 'running')
+  say('The Run reply')
+  finish(2)
+  assert.equal(get().status, 'completed')
+  assert.equal(get().output.text, 'The Run reply')
+  const events = []
+  runs.subscribeRun(started.run.runId, event => events.push(event.event))
+  assert.deepEqual(events, ['run.started', 'run.completed'])
+})
+
+test('a terminal Run stays pending until its result can be checkpointed', { timeout: 5_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-api-terminal-save-'))
+  const destination = join(root, 'api-runs.json')
+  const backup = join(root, 'previous-runs.json')
+  const session = { id: 'main-session' }
+  const listeners = new Map()
+  const ctx = { on(name, callback) {
+    listeners.set(name, callback)
+    return () => listeners.delete(name)
+  } }
+  let input
+  let sent = 0
+  const rt = {
+    home: root, ctx, state: {}, groupOwners: new Map(),
+    chatOf: () => session.id, roomOf: () => undefined, botOf: () => undefined,
+    own: (table, key) => table?.[key],
+    async sendUser(request) { sent += 1; input = request },
+  }
+  const auth = { acquireRunSlot: () => ({ ok: true, release() {} }) }
+  const runs = createRunCoordinator(rt, auth)
+  t.after(() => { runs.dispose(); rmSync(root, { recursive: true, force: true, maxRetries: 5 }) })
+  runs.attachListeners()
+  const principal = { keyId: 'k1', name: 'API', assertBotAccess: () => ({ ok: true }) }
+  const request = { principal, bot: { id: 'b1', name: 'Bot' }, text: 'Run once', idempotencyKey: 'one' }
+  const { run } = await runs.startBotRun(request)
+  let seq = 0
+  const emit = (type, data) => listeners.get('session/event')(session, { type, data, seq: ++seq })
+  emit('turn/start', { turn: 1 })
+  emit('user/message', { content: input.content, source: { kind: 'user', rpcId: input.requestId } })
+  emit('assistant/message', { message: { content: [{ type: 'text', text: 'Final answer' }] } })
+
+  renameSync(destination, backup)
+  mkdirSync(destination)
+  const events = []
+  runs.subscribeRun(run.runId, event => events.push(event.event))
+  const waiting = runs.waitForRun(run.runId, 3)
+  emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  assert.equal(runs.getRunForPrincipal(run.runId, principal).run.status, 'running')
+  assert.deepEqual(events, ['run.started'])
+  const replay = await runs.startBotRun(request)
+  assert.equal(replay.run.status, 'running')
+  assert.equal(replay.run.runId, run.runId)
+  assert.equal(sent, 1)
+
+  rmdirSync(destination)
+  renameSync(backup, destination)
+  const keepAlive = setTimeout(() => {}, 3_250)
+  t.after(() => clearTimeout(keepAlive))
+  const result = await waiting
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(events, ['run.started', 'run.completed'])
+  const checkpoint = JSON.parse(readFileSync(destination, 'utf8')).runs.find(item => item.runId === run.runId)
+  assert.equal(checkpoint.status, 'completed')
+  assert.equal(checkpoint.output.text, 'Final answer')
+})
+
+async function checkDelegatedRun(t, crashDuringSettlement) {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-api-root-work-'))
+  const bot = { id: 'b1', name: 'Chief' }
+  const principal = { keyId: 'k1', name: 'API', assertBotAccess: () => ({ ok: true }) }
+  const request = { principal, bot, text: 'Coordinate the work', idempotencyKey: 'group-once' }
+  const hosts = []
+  let sent = 0
+  let input
+  let persistedState
+  const markers = new Map()
+  const launch = (state = {}) => {
+    const events = new Map()
+    const ctx = { on(name, callback) {
+      events.set(name, callback)
+      return () => events.delete(name)
+    } }
+    const rt = {
+      home: root, ctx, state, botOf: () => bot, chatOf: () => 'main-session',
+      groupOwners: new Map(), roomOf: () => undefined,
+      coordination: {
+        writeTerminalMarker(kind, ownerId, snapshot) {
+          markers.set(ownerId, { kind, ownerId, snapshot: structuredClone(snapshot) })
+          return true
+        },
+        listTerminalMarkers: () => [...markers.values()],
+        clearTerminalMarker: (kind, ownerId) => markers.delete(ownerId),
+      },
+      own: (table, key) => table?.[key],
+      async sendUser(args) { sent += 1; input = args },
+      async save() { persistedState = structuredClone(state) },
+    }
+    installHandoffs(rt)
+    const runs = createRunCoordinator(rt, { acquireRunSlot: () => ({ ok: true, release() {} }) })
+    runs.attachListeners()
+    hosts.push(runs)
+    let seq = 0
+    const emit = (type, data) => events.get('session/event')({ id: 'main-session' }, { type, data, seq: ++seq })
+    return { rt, runs, emit, say: text => emit('assistant/message', { message: { content: [{ type: 'text', text }] } }) }
+  }
+  t.after(() => {
+    for (const host of hosts.reverse()) host.dispose()
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  })
+  const initial = launch()
+  const { run } = await initial.runs.startBotRun(request)
+  const view = host => host.runs.getRunForPrincipal(run.runId, principal).run
+  initial.emit('turn/start', { turn: 1 })
+  initial.emit('user/message', { source: { kind: 'user', rpcId: input.requestId } })
+  const workId = initial.rt.openRootWork({ to: bot.id, part: 'main-session', userRpcIds: [input.requestId] })
+  initial.rt.openWork('child-one', { from: bot.id, to: 'node-one', parent: workId })
+  initial.rt.openWork('child-two', { from: bot.id, to: 'node-two', parent: workId })
+  initial.say('Initial acknowledgement')
+  const completed = { kind: 'completed' }
+  assert.equal(initial.rt.workTurnEnded(workId, '', 'main-session'), 'waiting')
+  initial.emit('turn/end', { turn: 1, reason: completed })
+  assert.equal(view(initial).status, 'running')
+  initial.rt.closeWork('child-one', 'Node One', 'One result', { resume: true })
+  await initial.rt.save()
+  initial.runs.dispose()
+  hosts.pop()
+
+  const restored = launch(persistedState)
+  const replay = await restored.runs.startBotRun(request)
+  assert.equal(replay.replayed, true)
+  assert.equal(replay.run.runId, run.runId)
+  assert.equal(replay.run.status, 'running')
+  assert.equal(sent, 1)
+  restored.emit('turn/start', { turn: 2 })
+  restored.say('Unrelated conversation')
+  restored.emit('turn/end', { turn: 2, reason: completed })
+  assert.equal(view(restored).status, 'running')
+
+  restored.rt.closeWork('child-two', 'Node Two', 'Second result', { resume: true })
+  restored.rt.state.works[workId].open = []
+  restored.emit('turn/start', { turn: 3 })
+  restored.emit('user/message', { source: { role: 'results', work: workId } })
+  restored.say('Combined results')
+  const outcome = { status: 'completed', text: 'Combined results' }
+  if (crashDuringSettlement) {
+    t.mock.method(restored.rt, 'save', async () => { throw new Error('could not replace state.json') })
+    await assert.rejects(restored.rt.dropWork(workId, outcome), /could not replace state.json/)
+    assert.ok(persistedState.works[workId], 'the team file still has the unsettled root Work')
+    assert.equal(persistedState.apiWorkSettlements?.[run.runId], undefined)
+    assert.equal(view(restored).status, 'running', 'persisting the team must complete before notifying active listeners')
+    restored.runs.dispose()
+    hosts.pop()
+    const restarted = launch(persistedState)
+    const reused = await restarted.runs.startBotRun(request)
+    assert.equal(reused.run.runId, run.runId)
+    assert.equal(reused.run.status, 'completed')
+    assert.equal(reused.run.output.text, 'Combined results')
+    assert.equal(sent, 1)
+    return
+  }
+  restored.rt.dropWork(workId, outcome)
+  restored.emit('turn/end', { turn: 3, reason: completed })
+  const final = await restored.runs.waitForRun(run.runId, 1)
+  assert.equal(final.status, 'completed')
+  assert.match(final.output.text, /Combined results/)
+  assert.doesNotMatch(final.output.text, /Unrelated conversation/)
+}
+
+test('a delegated chat Run survives restart and completes when its root work settles', t => checkDelegatedRun(t, false))
+test('a delegated Run recovers its terminal result if saving the team fails before restart', t => checkDelegatedRun(t, true))
 
 test('legacy v0.3.9 mcp.json migrates seamlessly into api-config/api-tokens and keeps old tokens working', async (t) => {
   const { createHash } = await import('node:crypto')

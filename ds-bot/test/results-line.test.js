@@ -13,7 +13,7 @@ import { build } from 'esbuild'
 
 const PLUGIN = join(fileURLToPath(new URL('.', import.meta.url)), '..')
 const { outputFiles } = await build({
-  stdin: { contents: "export { ResultsLine } from './src/client/cells.js'", resolveDir: PLUGIN },
+  stdin: { contents: "export { ResultsLine, TriggerCell } from './src/client/cells.js'", resolveDir: PLUGIN },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
@@ -25,7 +25,7 @@ const react = new Proxy({
 }, { get: (target, key) => target[key] ?? (() => null) })
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, { module, exports: module.exports, require: name => (name === 'react' ? react : new Proxy({}, { get: () => () => null })), window: { innerWidth: 1280, matchMedia: () => ({ matches: false, addEventListener() {} }) }, document: { createElement: () => ({ style: {} }), head: { appendChild() {} }, body: { dataset: {} } }, navigator: { userAgent: '', platform: '' }, localStorage: { getItem: () => null, setItem() {} } })
-const { ResultsLine } = module.exports
+const { ResultsLine, TriggerCell } = module.exports
 
 function collect(node, out = []) {
   if (Array.isArray(node)) { node.forEach(child => collect(child, out)); return out }
@@ -59,4 +59,26 @@ test('a results message is a relay context, so a copied page draws it', () => {
   assert.equal(isRelayContext({ source: { kind: 'bot', role: 'results', resultFrom: ['x'] } }), true)
   assert.equal(isRelayContext({ source: { kind: 'bot', role: 'results', deferred: true } }), false)
   assert.equal(isRelayContext({ source: { kind: 'bot', role: 'request' } }), false, 'a request still needs its sender')
+})
+
+test('silent peer notices neither render in Main nor join a visible relay run', () => {
+  const roster = { byId: {}, roomsById: {}, exchangeTurns: {} }
+  const draw = (source, turn) => TriggerCell({
+    node: { data: { source, turn } }, sessionId: 'main',
+    useRoster: select => select(roster),
+    useSessions: select => select({ byId: {} }),
+    useTurnClock: select => select({}),
+    useUi: select => select({}),
+    actions: {},
+  })
+  for (const role of ['stopped', 'note', 'cancelled']) {
+    const source = { kind: 'bot', role, senderSessionId: 'writer' }
+    assert.equal(isRelayContext({ source: { ...source, silent: true } }), false, role)
+    for (const turn of [undefined, 1]) {
+      assert.equal(draw({ ...source, silent: true }, turn).props.bots, undefined, role)
+    }
+  }
+  const stopped = { kind: 'bot', role: 'stopped', senderSessionId: 'writer' }
+  assert.equal(isRelayContext({ source: stopped }), true)
+  assert.equal(draw(stopped).props.bots[0].id, 'writer')
 })

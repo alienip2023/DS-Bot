@@ -40,7 +40,9 @@ DS Bot 的 Bot 团队具备长期记忆、独立工作区、独立浏览器、�
 - 所有对外发起的执行返回统一 `Run` 资源：`queued` → `running` → `waiting_human`（审批 / 提问 / 交互视图 / 密钥 / 浏览器接管）→ `completed` / `stopped` / `failed`。
 - **投递模式**：`chat`（进入 Bot 主对话或群聊；群聊等待整批协作收口后进入 `completed`）、`task`（从前台 fork 后台任务执行）。
 - **消费方式**：异步立即返回 `202`、同步 `wait` 等待、或 `stream: true` / `Accept: text/event-stream` 直连 SSE；`GET /v1/runs/{runId}/events` 与 `GET /v1/events/stream` 支持 `Last-Event-ID` 断点续传。
-- **幂等与重启恢复**：支持 `Idempotency-Key`（同 key 同内容重放原 `Run`，不同内容返 `409`）；`api-runs.json` 持久化近期索引，宿主重启后未结束的旧 `Run` 收口为 `stopped`（`api/host-restarted`）且仍可查询。
+- 已有 Run 可通过 `GET /v1/runs/{runId}?wait=30`、`ds-bot run <runId> --wait 30` 或 MCP `dsbot_get_run` 的 `waitSeconds` 继续等待。省略时间则立即查询。等待范围为 0–300 秒，运行结束、需要人工介入或等待到期时返回最新状态。查询和等待使用相同的读取权限，且不会重新派单。
+- `ds-bot run <runId> --wait 30 --export <new-directory>` 导出已完成 Run 的可下载产物。在每个文件通过 `Content-Digest` 的 SHA-256 校验后，写入列出文件名、大小和哈希的 `manifest.json`。目标目录必须尚不存在。
+- **幂等与重启恢复**：支持 `Idempotency-Key`（同 key 同内容重放原 `Run`，不同内容返 `409`）；网关在派发前持久化近期索引与幂等键。本机 Bot 的主会话下派工作后，`Run` 跟随同一工作树，在最后汇报回合结束时收口。重启时恢复仍在等待的工作，或从持久化终态读回结果。未建立持久化工作关联且未结束的旧 `Run` 收口为 `stopped`（`api/host-restarted`），仍可查询。
 - **多协议同核复用**：
   - REST + SSE：`/v1/health`、`/v1/capabilities`、`/v1/bots*`、`/v1/groups*`、`/v1/runs*`、`/v1/uploads`、`/v1/files/{fileRef}`、`/v1/*/memory*`、`/v1/events/stream`、`/v1/events`（外部不可信事件入月度账本，带 `trust: 'external_untrusted'`、`(source, eventId)` 去重与 `dryRun`）。
   - MCP Streamable HTTP（`/mcp`）：按 Token Scope 动态裁剪工具与只读资源。

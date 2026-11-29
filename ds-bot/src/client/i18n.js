@@ -3195,6 +3195,25 @@ Object.assign(ES, { 'Other machines': 'Otras máquinas' })
 Object.assign(FR, { 'Other machines': 'Autres machines' })
 Object.assign(DE, { 'Other machines': 'Andere Rechner' })
 
+// The paused-work card uses the same text keys in every locale.
+for (const [key, zh, ja, ko, es, fr, de] of [
+  ['View returned work from {name}', '查看 {name} 已交回的工作', '{name} から戻った作業を見る', '{name}님이 반환한 작업 보기', 'Ver el trabajo devuelto por {name}', 'Voir le travail rendu par {name}', 'Von {name} zurückgegebenen Auftrag ansehen'],
+  ['Paused question from {from} to {to}', '{from} 向 {to} 提出的澄清问题已暂停', '{from} から {to} への質問を一時停止しました', '{from}님이 {to}님에게 보낸 질문이 일시 중지됨', 'Pregunta de {from} a {to} en pausa', 'Question de {from} à {to} en pause', 'Frage von {from} an {to} pausiert'],
+  ['Paused delegation from {from} to {to}', '{from} 派给 {to} 的任务已暂停', '{from} から {to} への委任を一時停止しました', '{from}님이 {to}님에게 위임한 작업이 일시 중지됨', 'Delegación de {from} a {to} en pausa', 'Délégation de {from} à {to} en pause', 'Auftrag von {from} an {to} pausiert'],
+  ['Went back and forth without running work tools', '反复往返，未调用工作工具', '作業ツールを使わずにやり取りを繰り返しました', '작업 도구를 실행하지 않고 메시지를 주고받았습니다', 'Intercambio repetido sin usar herramientas de trabajo', 'Échanges répétés sans utiliser les outils de travail', 'Wiederholter Austausch ohne Einsatz von Arbeitswerkzeugen'],
+  ['Asked back {count} times without resolving', '追问 {count} 次仍未解决', '{count} 回聞き返しましたが解決しませんでした', '{count}번 되물었지만 해결되지 않았습니다', 'Se pidieron aclaraciones {count} veces sin resolver la cuestión', '{count} demandes de clarification sans résolution', '{count} Rückfragen ohne Klärung'],
+  ['Repeated {count} consecutive hand-offs since your last message', '自上一条消息以来已连续交接 {count} 次', '最後のメッセージから引き継ぎが {count} 回続きました', '마지막 메시지 이후 {count}회 연속으로 인계했습니다', '{count} traspasos seguidos desde tu último mensaje', '{count} transferts consécutifs depuis votre dernier message', '{count} aufeinanderfolgende Übergaben seit Ihrer letzten Nachricht'],
+  ['Paused for your decision', '已暂停，等待决定', '判断を待つため一時停止しました', '결정을 기다리는 중', 'En pausa a la espera de tu decisión', 'En pause dans l’attente de votre décision', 'Pausiert bis zu Ihrer Entscheidung'],
+  ['View chat', '查看会话', 'チャットを見る', '대화 보기', 'Ver conversación', 'Voir la conversation', 'Chat ansehen'],
+]) {
+  ZH[key] = zh
+  JA[key] = ja
+  KO[key] = ko
+  ES[key] = es
+  FR[key] = fr
+  DE[key] = de
+}
+
 // The fork's Bot Market, Connected Apps and Credentials pages, in every supported dictionary
 // (zh-TW is converted from zh).
 Object.assign(ZH, {

@@ -184,6 +184,15 @@ export async function joinedUpdateBot(rt, botId, patch) {
     if (requestedMemory === null) return { ok: false, error: 'bot-update-memory-invalid' }
   }
   const caps = Array.isArray(node.hello?.caps) ? node.hello.caps : (Array.isArray(node.caps) ? node.caps : [])
+  const listAgentPresets = patch.listAgentPresets === true
+  const setAgentPreset = patch.agentPreset !== undefined
+  if ((listAgentPresets || setAgentPreset) && !caps.includes('bot-agent-preset/1')) {
+    return { ok: false, error: 'bot-agent-preset-unsupported' }
+  }
+  if (setAgentPreset && patch.agentPreset !== null &&
+    (typeof patch.agentPreset !== 'string' || patch.agentPreset.trim().length > 128)) {
+    return { ok: false, error: 'bot-update-agent-preset-invalid' }
+  }
   const nodeTakesMemory = caps.includes('bot-memory-update/1')
   const nodeTakesProfile = caps.includes('bot-profile-update/1')
   const requestedProfile = PROFILE_FIELDS.some(key => patch[key] !== undefined
@@ -209,6 +218,8 @@ export async function joinedUpdateBot(rt, botId, patch) {
     effort: patch.effort ?? null,
     instructions: patch.instructions ?? null,
     workDir: patch.workDir ?? null,
+    ...(listAgentPresets ? { listAgentPresets: true } : {}),
+    ...(setAgentPreset ? { agentPreset: patch.agentPreset?.trim() ?? '' } : {}),
   }
   if (sentMemory) frame.memoryConfig = requestedMemory
   if (sentProfile) {
@@ -233,6 +244,11 @@ export async function joinedUpdateBot(rt, botId, patch) {
 
   const result = await waiter.pending
   if (!result?.ok) return { ok: false, error: result?.error ?? 'bot-update-failed' }
+  if (listAgentPresets) {
+    if (!Array.isArray(result.agentPresets)) return { ok: false, error: 'bot-agent-preset-unsupported' }
+    return { ok: true, agentPresets: result.agentPresets, agentPreset: result.agentPreset || null }
+  }
+  if (setAgentPreset && result.agentPreset === undefined) return { ok: false, error: 'bot-agent-preset-unsupported' }
 
   // Sync shadow row — write bot.model, bot.appliedModel, and bot.worker.model
   if (result.model !== undefined && result.model !== null) {
@@ -244,6 +260,10 @@ export async function joinedUpdateBot(rt, botId, patch) {
   if (result.effort !== undefined) bot.effort = result.effort
   if (typeof result.instructions === 'string') bot.instructions = result.instructions
   if (typeof result.workDir === 'string') bot.workDir = result.workDir
+  if (setAgentPreset) {
+    if (result.agentPreset) bot.agentPreset = result.agentPreset
+    else delete bot.agentPreset
+  }
   const appliedProfile = {}
   if (sentProfile) {
     for (const key of PROFILE_FIELDS) {
@@ -269,6 +289,7 @@ export async function joinedUpdateBot(rt, botId, patch) {
     ok: true, model: result.model, effort: result.effort,
     instructions: result.instructions, workDir: result.workDir,
     ...appliedProfile,
+    ...(setAgentPreset ? { agentPreset: bot.agentPreset ?? null } : {}),
     ...(sentMemory ? { memoryConfig: bot.memoryConfig ?? null } : {}),
   }
 }
@@ -279,6 +300,13 @@ export function createBotUpdateReceiver(rt) {
     const remoteBotId = typeof spec?.remoteBotId === 'string' ? spec.remoteBotId.trim() : ''
     if (!remoteBotId) return { ok: false, error: 'bot-update-remoteBotId-missing' }
     if (typeof rt.updateBot !== 'function') return { ok: false, error: 'bot-update-no-roster' }
+
+    if (spec.listAgentPresets === true) {
+      await rt.load?.()
+      const bot = rt.botOf(remoteBotId)
+      if (bot === undefined || bot.origin === 'joined' || bot.origin === 'peer') return { ok: false, error: 'bot-update-not-found' }
+      return { ok: true, agentPreset: bot.agentPreset ?? null, agentPresets: await rt.agentPresetRows({ fit: true }) }
+    }
 
     const workDir = spec.workDir ?? null
     const modelRef = typeof spec.model === 'string' ? spec.model : null
@@ -333,6 +361,7 @@ export function createBotUpdateReceiver(rt) {
         if (spec[key] !== undefined && spec[key] !== null) patch[key] = spec[key]
       }
       if (spec.color === '') patch.color = null
+      if (typeof spec.agentPreset === 'string') patch.agentPreset = spec.agentPreset || null
       // The hub is the one writer allowed to change a managed Bot's model and level.
       const bot = await rt.updateBot(remoteBotId, patch, undefined, undefined, { allowManagedModel: true })
       if (!bot) return { ok: false, error: 'bot-update-not-found' }
@@ -347,6 +376,7 @@ export function createBotUpdateReceiver(rt) {
         role: bot.role ?? '',
         color: bot.color ?? null,
         avatar: bot.avatar ?? null,
+        ...(Object.hasOwn(patch, 'agentPreset') ? { agentPreset: bot.agentPreset ?? null } : {}),
       }
     } catch (err) {
       return { ok: false, error: 'bot-update-failed: ' + (err?.message ?? String(err)) }
@@ -391,14 +421,9 @@ function listenBotDeleteResult(registry, requestId, nodeId, timeoutMs) {
 
 /**
  * Hub side: send bot/delete to the node and await the result.
- * On success the caller (deleteBot) has already removed the shadow row from state;
- * this call is best-effort: a node offline / timeout is logged but doesn't block the
- * host-side delete.
+ * The caller keeps the shadow until the owning node confirms the deletion.
  */
 export async function joinedDeleteBot(rt, botIdOrBot) {
-  // Accept either a botId string (looked up via rt.botOf) or a pre-captured bot object.
-  // The pre-captured form is required when deleteBot has already removed the row from
-  // state.bots before calling us — rt.botOf would return undefined after that.
   const bot = typeof botIdOrBot === 'string' ? rt.botOf?.(botIdOrBot) : botIdOrBot
   if (!bot || bot.origin !== 'joined' || bot.worker?.home !== 'remote') return { ok: false, error: 'bot-not-joined' }
   const { nodeId, remoteBotId } = bot.worker ?? {}

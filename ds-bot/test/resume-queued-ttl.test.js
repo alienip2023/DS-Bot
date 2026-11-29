@@ -13,7 +13,7 @@ const minute = 60 * 1000
 const old = NOW - 2 * 24 * 60 * minute
 const recent = NOW - 10 * minute
 const warning = 'ds-bot: dropped %d stale queued notes older than 30 minutes'
-const note = (exchangeId, at, args = {}) => ({ at, args: { toId: 'a', exchangeId, role: 'request', text: exchangeId, ...args } })
+const note = (exchangeId, at, args = {}) => ({ at, args: { toId: 'a', exchangeId, role: 'request', text: exchangeId, address: { foreground: true }, ...args } })
 
 function fixture(t, queued, turns = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: NOW })
@@ -26,7 +26,7 @@ function fixture(t, queued, turns = {}) {
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
   const read = () => JSON.parse(readFileSync(file, 'utf8'))
-  const start = () => {
+  const start = (works = {}) => {
     const ctx = fakeContext()
     hosts.push(ctx)
     const finished = Promise.withResolvers()
@@ -34,8 +34,9 @@ function fixture(t, queued, turns = {}) {
     const warnings = []
     const late = []
     const inbox = { nextStep: [], nextTurn: [] }
+    ctx.sessions = { flush: async () => {} }
     const rt = {
-      ctx, home,
+      ctx, home, state: { works },
       load: async () => {},
       readOnly: () => undefined,
       botOf: id => (id === 'a' ? { id: 'a' } : undefined),
@@ -43,6 +44,7 @@ function fixture(t, queued, turns = {}) {
       isBotSession: id => id === 'chat-a',
       selfOf: id => (id === 'chat-a' ? 'a' : undefined),
       resolveAgent: async () => ({ inbox }),
+      readSessionEvidence: async () => ({ status: 'not_found', events: [] }),
       deliver: async args => { delivered.push(args) },
       lateWork: id => { late.push(id) },
       warn: (...args) => { warnings.push(args) },
@@ -111,6 +113,66 @@ test('resume drops every stale note across sessions, warns once, and persists an
   await restarted.recover()
   assert.deepEqual(restarted.delivered, [])
   assert.deepEqual(restarted.warnings, [])
+})
+
+test('resume does not expire a durably admitted cross-node request', async t => {
+  const kept = note('durable', old, { requireDurable: true })
+  const f = fixture(t, { 'chat-a': [note('expired', old), kept] })
+  const host = f.start()
+  await host.recover()
+  assert.deepEqual(host.delivered.map(args => args.exchangeId), ['durable'])
+  assert.deepEqual(f.read().queued, { 'chat-a': [kept] })
+  assert.deepEqual(host.warnings, [[warning, 1]])
+})
+
+test('startup leaves retry ownership with an outstanding reliable request', async t => {
+  const kept = note('durable', old, { requireDurable: true })
+  const f = fixture(t, { 'chat-a': [kept] })
+  const host = f.start({ durable: { link: { pendingRequest: { exchangeId: 'durable' } } } })
+  await host.recover()
+  assert.deepEqual(host.delivered, [])
+  assert.deepEqual(f.read().queued, { 'chat-a': [kept] })
+})
+
+test('startup keeps a cancellation in the journal until the inbox accepts the removal', async t => {
+  const cancelled = note('cancelled', recent)
+  const f = fixture(t, { 'chat-a': [cancelled] })
+  const host = f.start()
+  host.rt.isStoppedWork = id => id === cancelled.args.exchangeId
+  host.inbox.nextTurn.push({ id: 'message-id', source: { role: 'request', exchangeId: 'cancelled' } })
+  host.inbox.remove = () => false
+  await host.recover()
+  assert.deepEqual(host.delivered, [])
+  assert.deepEqual(f.read().queued, { 'chat-a': [cancelled] })
+
+  const next = f.start()
+  next.rt.isStoppedWork = host.rt.isStoppedWork
+  next.inbox.nextTurn.push(...host.inbox.nextTurn)
+  next.inbox.remove = id => {
+    assert.equal(id, 'message-id')
+    next.inbox.nextTurn.pop()
+    return true
+  }
+  await next.recover()
+  assert.deepEqual(next.delivered, [])
+  assert.deepEqual(next.inbox.nextTurn, [])
+  assert.deepEqual(f.read().queued, {})
+})
+
+test('cancelled deliveries still get withdrawn after the normal replay TTL', async t => {
+  const f = fixture(t, { 'chat-a': [note('cancelled', old)] })
+  const host = f.start()
+  host.rt.isStoppedWork = id => id === 'cancelled'
+  host.inbox.nextTurn.push({ id: 'message-id', source: { role: 'request', exchangeId: 'cancelled' } })
+  host.inbox.remove = id => {
+    assert.equal(id, 'message-id')
+    host.inbox.nextTurn.pop()
+    return true
+  }
+  await host.recover()
+  assert.deepEqual(host.delivered, [])
+  assert.deepEqual(host.inbox.nextTurn, [])
+  assert.deepEqual(f.read().queued, {})
 })
 
 test('resume expires only finite timestamps strictly older than the TTL', async t => {

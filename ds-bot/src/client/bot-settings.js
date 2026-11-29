@@ -222,8 +222,9 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
   const [editorShown, editorLeaving] = useLinger(editing, 120)
   const [confirming, setConfirming] = useState(false)
   const joined = isJoinedRemote(bot)
-  const presetAvailable = !joined && !bot.engine && bot.type !== 'remote-worker'
-  const { presets, error: presetError, refresh: refreshPresets } = useAgentPresets(presetAvailable ? actions : undefined)
+  const presetAvailable = !bot.engine && (joined || bot.type !== 'remote-worker')
+  const { presets, agentPreset, error: presetError, refresh: refreshPresets } = useAgentPresets(presetAvailable ? actions : undefined, joined ? bot.id : undefined)
+  const selectedPreset = joined && agentPreset !== undefined ? agentPreset : bot.agentPreset
   const [savingPreset, setSavingPreset] = useState(false)
   const closeEditor = useCallback(() => setEditing(false), [])
   useEffect(() => {
@@ -255,10 +256,12 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
   // The Agent preset saves on its own, and the picker waits for it: two preset
   // saves in a row could land out of order.
   const savePreset = (id) => {
-    const next = presetUpdate(id, bot.agentPreset)
+    const next = presetUpdate(id, selectedPreset)
     if (next === undefined || savingPreset) return
     setSavingPreset(true)
-    void Promise.resolve(run(actions.updateBot(bot.id, { agentPreset: next }))).finally(() => setSavingPreset(false))
+    void Promise.resolve(run(actions.updateBot(bot.id, { agentPreset: next }))).finally(async () => {
+      try { if (joined) await refreshPresets() } finally { setSavingPreset(false) }
+    })
   }
   const duplicate = () => run(actions.duplicateBot(bot.id).then(copy => actions.openSession(copy.id)))
   const remove = () => { if (confirming) void run(actions.deleteBot(bot.id)); else setConfirming(true) }
@@ -288,9 +291,9 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
         h(BotModelMenu, { bot, roster, actions, run }))),
     presetAvailable ? h(Card, { title: t('Agent preset') },
       h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Agent preset')), h('span', { className: 'bt-set-hint' }, presetHint(bot, presets, presetError))),
+        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Agent preset')), h('span', { className: 'bt-set-hint' }, presetHint({ ...bot, agentPreset: selectedPreset }, presets, presetError))),
         h(AgentPresetMenu, {
-          value: bot.agentPreset, presets, error: presetError, onRefresh: refreshPresets,
+          value: selectedPreset, presets, error: presetError, onRefresh: refreshPresets,
           disabled: savingPreset, onPick: savePreset,
         }))) : null,
     h(Card, { title: t('Working folder') },

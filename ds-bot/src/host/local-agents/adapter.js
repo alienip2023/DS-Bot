@@ -1098,6 +1098,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       ? live.forkFallbackContext
       : undefined
     let resumeDropped = false
+    let nativeOpenInstructions
     if (live.engineSession === undefined) {
       const isForkOpen = live.forkFrom === true && priorCliId !== undefined
       const openArgs = {
@@ -1120,6 +1121,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         instructions: live.spec.kind === 'codex'
           ? () => {
               if (!freshCli) refreshMemory()
+              nativeOpenInstructions = instructions
               return instructions
             }
           : undefined,
@@ -1182,6 +1184,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (live.pumpToken === token && !live.dead) live.push(event)
         }
       })()
+      if (live.spec.kind === 'claude') nativeOpenInstructions = openArgs.system
       if (live.spec.kind === 'claude' && instructions !== undefined) live.promptHash = promptHash
       else if (live.spec.kind === 'codex' && (freshCli || resumeDropped) && instructions !== undefined) live.promptHash = promptHash
       this.deps.saveRecord(sessionId, this.recordOf(live, { cwd, model: options.model }))
@@ -1263,11 +1266,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     const canSteer = live.engine.canSteer?.(live.engineSession) !== false
     const willDispatchNow = needsReplay || remaining.length > 0 || (settled.length > 0 && !canSteer)
     let flushedContext
-    let contextText = ''
+    let replayContext = []
     if (willDispatchNow) {
       const messagesInReplay = needsReplay ? new Set(messages.slice(0, inputAt()).map(message => message.id).filter(Boolean)) : undefined
       flushedContext = live.pendingContext.splice(0)
-      contextText = flushedContext.filter(entry => entry.id === undefined || messagesInReplay?.has(entry.id) !== true).map(entry => entry.text).join('\n')
+      replayContext = flushedContext.filter(entry => entry.id === undefined || messagesInReplay?.has(entry.id) !== true)
     }
     const supportsImages = live.spec.kind !== 'acp' || live.engine.supportsImages?.(live.engineSession) !== false
     const resolveImage = block => this.resolveImageBlock(block, { supportsImages, signal: options.signal })
@@ -1275,9 +1278,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     // The explicit handoff is already the context package of a deliberately new part.
     const openingPart = freshCli && live.record === undefined && live.handed === undefined && excluded.size === 0
       && history.some(message => message.source?.handoff === true)
+    const replaySystem = nativeOpenInstructions === instructions ? '' : system
+    const freshOwn = system.includes(OWN_HEADING) ? undefined : freshMemory?.own
     let promptBlocks = fresh
-      ? await renderRebuild(history, system, resolveImage, { contextText, remaining, currentCount: delta.length, openingPart, freshMemory, memoryNote: appliedMemory.note })
-      : await renderDelta(contextText, remaining, resolveImage)
+      ? await renderRebuild(history, replaySystem, resolveImage, { stagedContext: replayContext, remaining, currentCount: delta.length, openingPart, freshMemory, freshOwn, memoryNote: appliedMemory.note })
+      : await renderDelta(replayContext.map(entry => entry.text).join('\n'), remaining, resolveImage)
     if (forkFallback !== undefined) {
       promptBlocks = mergeTextBlocks([{ type: 'text', text: forkFallback }, ...promptBlocks])
       live.applyForkFallback = false
@@ -2153,7 +2158,7 @@ function applyFreshMemory(system, freshMemory) {
   }
   if (!system.includes(OWN_HEADING)) {
     // Dynamic resident memory lives in part-opening snapshot messages rather than
-    // the system prompt; renderReplay places freshMemory.own directly in the replay.
+    // the system prompt; renderRebuild places freshMemory.own directly in the replay.
     return { system, note: '' }
   }
   if (system.includes(freshMemory.own)) return { system, note: '' }
@@ -2168,25 +2173,29 @@ function applyFreshMemory(system, freshMemory) {
 // input. Stale clock lines are left out; of the group memory snapshots only the latest
 // is kept (none when the current memory carries the group's), and incremental memory
 // updates are bounded (none when the current memory replaced them).
-async function renderRebuild(messages, system, resolveImage, { contextText, remaining, currentCount, openingPart, freshMemory, memoryNote = '' }) {
+async function renderRebuild(messages, system, resolveImage, { stagedContext, remaining, currentCount, openingPart, freshMemory, freshOwn, memoryNote = '' }) {
   const headParts = []
   if (system !== '') headParts.push(`The team instructions for this conversation:\n${system}`)
   if (memoryNote !== '') headParts.push(memoryNote)
+  if (freshOwn !== undefined) headParts.push(freshOwn)
   if (freshMemory?.group !== undefined) headParts.push(freshMemory.group)
   const head = headParts.length === 0 ? '' : `${headParts.join('\n\n')}\n\n`
   // Memory snapshots and updates are pruned across the background and the unread input
   // together: newest first, so the caps keep the latest.
-  const pool = [...messages.filter(message => message.role !== 'system' && !isClockSource(message.source)), ...remaining]
-  const latestGroupMem = freshMemory?.group !== undefined ? undefined : pool.findLast(message => message.source?.kind === GROUP_MEMORY_SOURCE)
+  const background = messages.filter(message => message.role !== 'system' && !isClockSource(message.source))
+  const kindOf = entry => entry.source?.kind ?? entry.kind ?? entry.key
+  const pool = [...background, ...stagedContext, ...remaining]
+  const latestGroupMem = freshMemory?.group === undefined ? pool.findLast(entry => kindOf(entry) === GROUP_MEMORY_SOURCE) : undefined
+  const latestOwnMem = freshMemory?.own === undefined ? pool.findLast(entry => kindOf(entry) === OWN_MEMORY_SOURCE) : undefined
   const dropped = new Set()
   let memoryUpdates = 0
   let memoryUpdateBytes = 0
   for (let index = pool.length - 1; index >= 0; index -= 1) {
     const message = pool[index]
-    const kind = message.source?.kind
-    if (kind === GROUP_MEMORY_SOURCE && message !== latestGroupMem) dropped.add(message)
+    const kind = kindOf(message)
+    if ((kind === GROUP_MEMORY_SOURCE && message !== latestGroupMem) || (kind === OWN_MEMORY_SOURCE && message !== latestOwnMem)) dropped.add(message)
     if (kind !== MEMORY_UPDATE_SOURCE) continue
-    const len = textOf(message.content).length + 8
+    const len = utf8Bytes(message.text ?? textOf(message.content)) + 8
     if (freshMemory !== undefined || memoryUpdates >= MEMORY_UPDATE_REPLAY_MAX || (memoryUpdates > 0 && memoryUpdateBytes + len > MEMORY_UPDATE_REPLAY_BYTES)) {
       dropped.add(message)
       continue
@@ -2194,7 +2203,8 @@ async function renderRebuild(messages, system, resolveImage, { contextText, rema
     memoryUpdates += 1
     memoryUpdateBytes += len
   }
-  const history = pool.slice(0, pool.length - remaining.length).filter(message => !dropped.has(message))
+  const history = background.filter(message => !dropped.has(message))
+  const contextText = stagedContext.filter(entry => !dropped.has(entry)).map(entry => entry.text).join('\n')
   remaining = remaining.filter(message => !dropped.has(message))
   if (history.length === 0 && contextText === '') {
     const parts = [{ type: 'text', text: `${head}The conversation so far (oldest first):` }]
@@ -2208,16 +2218,18 @@ async function renderRebuild(messages, system, resolveImage, { contextText, rema
   for (let index = history.length - 1; index >= 0; index -= 1) {
     const message = history[index]
     const handoff = message.source?.handoff === true
-    const maxText = openingPart && !handoff ? 2_000 : undefined
-    if (maxText !== undefined) {
-      const cost = Math.min(textOf(message.content).length, maxText) + 32
-      if (index < recent || cost > budget) continue
-      budget -= cost
-    }
+    const keepWhole = handoff || message === latestOwnMem || message === latestGroupMem
+    if (!keepWhole && ((openingPart && index < recent) || budget <= 0)) continue
     // Keep older text without re-reading older image attachments.
     const image = index >= recent || handoff
       ? resolveImage : () => ({ type: 'text', text: '[older image omitted]' })
-    entries.push(await renderTranscriptMessage(message, image, maxText))
+    const entry = await renderTranscriptMessage(message, image, keepWhole ? undefined : 2_000)
+    if (!keepWhole) {
+      const cost = entry.reduce((bytes, block) => bytes + (block.type === 'text' ? utf8Bytes(block.text) + 2 : 0), 0)
+      if (cost > budget) continue
+      budget -= cost
+    }
+    entries.push(entry)
   }
   parts.push(...entries.reverse().flat(), { type: 'text', text: 'End of background. Current input follows.' })
   if (openingPart) {

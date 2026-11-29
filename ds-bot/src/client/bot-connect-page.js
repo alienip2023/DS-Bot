@@ -1,6 +1,6 @@
 import { createElement as h, useEffect, useState } from 'react'
 import { t } from './i18n.js'
-import { PlusIcon, CloseIcon } from './icons.js'
+import { PlusIcon } from './icons.js'
 
 const APP_TYPES = ['github', 'jira', 'slack', 'linear', 'http', 'custom']
 const blankForm = () => ({ name: '', type: 'custom', label: '', notes: '' })

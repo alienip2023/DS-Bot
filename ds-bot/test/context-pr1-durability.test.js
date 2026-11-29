@@ -1121,6 +1121,7 @@ test('same-part rollback keeps queued prompts durable on disk if host stops befo
       pausedOnce = true
       atCapsResolve()
       await capsPaused
+      throw new Error('cannot resolve capabilities in inactive context')
     }
     return origEnsure(sid)
   }
@@ -1142,8 +1143,8 @@ test('same-part rollback keeps queued prompts durable on disk if host stops befo
   assert.equal(diskTexts[1], 'Finish current draft')
   assert.equal(diskTexts[2], 'Also check the totals')
 
-  releaseCaps()
   await host.stop({ keep: true })
+  releaseCaps()
 
   // Reload from disk and verify handOnHeld wakes all three prompts in exact order.
   const second = makeSwitchFixture({ home: host.home })

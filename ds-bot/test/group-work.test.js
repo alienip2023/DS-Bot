@@ -206,7 +206,7 @@ test('message_bot from a group to one of its members calls it there, as "@Name" 
   await settle(() => host.agentOf('ga').calls.length === 2)
   const result = host.begin('ga').source
   assert.match(result.resultRef, /^G\d+$/)
-  await assert.rejects(host.tool('delegate_work', { to: 'Writer', goal: '好，收工' }, 'ga'), /this is a result/)
+  await assert.rejects(host.tool('delegate_work', { to: 'Writer', goal: '请核对附录中的引文是否齐全' }, 'ga'), /this is a result/)
   host.finish('ga', '[PASS]')
   await first.wait()
   assert.deepEqual(kinds(first()), [['message', 'Chief'], ['message', 'Chief'], ['message', 'Writer']])
@@ -437,8 +437,9 @@ test('late work the user asked for directly ends without a post once its result 
 test('replies a post waits for are work handed on: the answer to the Bot that asked waits for them and carries them', async (t) => {
   const host = await start(t)
   await host.tool('message_bot', { to: 'Chief', message: '让群里看一下文档' }, 'c')
-  // Tester's request is in Chief's work thread for Tester (work model W2): Chief works on it there.
-  const chief = rt.botOf('a').tasks.find(task => task.origin === 'bot-work').sessionId
+  // Tester's assignment runs in Chief's Main, not a separate work thread.
+  const chief = rt.chatOf('a')
+  assert.equal((rt.botOf('a').tasks ?? []).some(task => task.origin === 'bot-work'), false)
   host.begin(chief)
   const posted = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 看一下文档', report_back: true }, chief)
   assert.match(posted, /your answer goes to Tester once all of it is back\.$/)
@@ -459,7 +460,9 @@ test('replies a post waits for are work handed on: the answer to the Bot that as
   assert.match(text(report), /^\[Group chat "Ops" · replies to your post · for the work Tester asked you for; your answer goes to Tester once everything you handed on is back\]/)
   host.finish(chief, 'Writer 看过了，没问题。')
   await settle(() => host.agentOf('c').calls.length === 1)
-  assert.equal(text(host.agentOf('c').calls[0]), '[Reply from Chief]\nWriter 看过了，没问题。\n\n[Handed back to Chief for this work]\n\nGroup "Ops":\nReplies to your post (oldest first):\nWriter: 文档没问题。')
+  const [header, ...body] = text(host.agentOf('c').calls[0]).split('\n')
+  assert.match(header, /^\[Work #\w+ completed by Chief · closed;/)
+  assert.equal(body.join('\n'), 'Writer 看过了，没问题。\n\n[Handed back to Chief for this work]\n\nGroup "Ops":\nReplies to your post (oldest first):\nWriter: 文档没问题。')
 })
 
 // A group post's report comes back even after the user gave up the wait: it is the
@@ -468,8 +471,7 @@ test('replies a post waits for are work handed on: the answer to the Bot that as
 test('replies that arrive after the wait for a group was given up come back marked late', async (t) => {
   const host = await start(t)
   await host.tool('message_bot', { to: 'Chief', message: '让群里看一下文档' }, 'c')
-  // Tester's request is in Chief's work thread for Tester (work model W2): Chief works on it there.
-  const chief = rt.botOf('a').tasks.find(task => task.origin === 'bot-work').sessionId
+  const chief = rt.chatOf('a')
   host.begin(chief)
   await host.tool('post_to_group', { group: 'Ops', message: '@Writer 看一下文档', report_back: true }, chief)
   host.finish(chief, '已经让 Writer 去看了。')
@@ -1149,7 +1151,7 @@ test('a reply to a message a group Session sent comes back there, and its turn p
   host.emit('c', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await settle(() => host.agentOf('gb').calls.length === 1)
   assert.deepEqual(host.agentOf('b').calls, [])
-  assert.match(text(host.begin('gb')), /^\[Reply from Tester\]\nok/)
+  assert.match(text(host.begin('gb')), /^\[Work completed by Tester · closed[^\n]*\]\nok$/)
   host.finish('gb', 'Tester 说可以，我继续。')
   await settle(() => host.agentOf('r1').calls.length === 1)
   const post = host.takePost()
@@ -1769,7 +1771,7 @@ test('deleting a working Bot clears its activity and tells the Bots waiting for 
   for (const [to, exchangeId] of [['a', 'x1'], ['c', 'x2']]) {
     const reply = host.agentOf(to).calls[0]
     assert.deepEqual([reply.source.role, reply.source.replyTo], ['reply', exchangeId])
-    assert.equal(text(reply), '[Reply from Writer]\nWriter was deleted before it could answer your message.')
+    assert.match(text(reply), /^\[Work completed by Writer · closed;[^\n]+\]\nWriter was deleted before it could answer your message\.$/)
   }
   // The stopped turn ends after the delete; it brings nothing back.
   host.emit('b', 'turn/start', { turn: 2 })
@@ -3171,7 +3173,7 @@ test('a waiting reply that mentions the caller does not block its closing mentio
   await settle(() => result() !== undefined)
 })
 
-test('a zero-work Writer and Tester cycle parks a call on the next turn', async (t) => {
+test('a direct reply to the caller closes the exchange without re-delegating', async (t) => {
   const host = await start(t)
   const result = host.round('c1', host.say('@Writer check the document'))
   await settle(() => host.agentOf('gb').calls.length === 1)
@@ -3182,52 +3184,52 @@ test('a zero-work Writer and Tester cycle parks a call on the next turn', async 
   host.finish('gc', '@Writer the first section needs another example')
   await settle(() => host.agentOf('gb').calls.length === 2)
   host.begin('gb')
-  step(host, 'gb', 'I am checking the outline', 'k1', 'list_bots')
-  host.emit('gb', 'tool/result', { callId: 'k1' })
-  host.finish('gb', '@Tester please check the second section')
+  host.finish('gb', '@Tester understood, I will add an example')
   await settle(() => result() !== undefined)
 
-  assert.equal(rt.roomOf('r1').idlePaused?.cause, 'cycle')
-  assert.ok(rt.roomOf('r1').paused?.some(entry => entry.id === 'c' && entry.by === 'b'))
+  assert.equal(rt.roomOf('r1').idlePaused, undefined)
+  const lastReplies = rt.roomOf('r1').log.filter(line => line.botId).slice(-2)
+  assert.deepEqual(lastReplies.map(({ route }) => route.kind), ['result', 'note'])
   assert.equal(host.agentOf('gc').calls.length, 1)
 })
 
-test('consecutive 0-tool ack ping-pong relays pause after 2 turns and go on only when the user writes', async (t) => {
-  const host = await start(t)
+test('two zero-tool acknowledgement requests park the next destination until the user writes', async (t) => {
+  const host = await start(t, {}, undefined, {}, { d: {} })
+  const room = rt.roomOf('r1')
+  room.members.push('d')
+  room.sessions.d = 'gd'
+  rt.groupOwners.set('gd', { botId: 'd', roomId: 'r1' })
   const first = host.round('c1', host.say('@Chief 开始'))
   await settle(() => host.agentOf('ga').calls.length === 1)
   host.begin('ga')
   host.finish('ga', '@Writer 收到，辛苦了')
 
-  for (let step = 1; step <= 2; step += 1) {
-    const isWriter = step % 2 === 1
-    const sessionId = isWriter ? 'gb' : 'ga'
-    const target = isWriter ? '@Chief' : '@Writer'
-    const count = isWriter ? Math.ceil(step / 2) : Math.floor(step / 2) + 1
-    await settle(() => host.agentOf(sessionId).calls.length === count)
-    host.begin(sessionId)
-    host.finish(sessionId, `${target} 收到，谢谢！`)
-  }
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', '@Tester 收到，谢谢！')
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  host.begin('gc')
+  host.finish('gc', '@Reviewer 收到，谢谢！')
   await settle(() => first() !== undefined)
   const pausedReplies = first().replies.filter(reply => reply.kind === 'paused')
   assert.equal(pausedReplies.length, 1)
-  assert.deepEqual([pausedReplies[0].idle, pausedReplies[0].botId, pausedReplies[0].names], [true, 'a', ['Writer']])
+  assert.deepEqual([pausedReplies[0].idle, pausedReplies[0].botId, pausedReplies[0].names], [true, 'c', ['Reviewer']])
   const saved = () => JSON.parse(readFileSync(join(host.home, 'state.json'), 'utf8')).rooms.r1
-  assert.deepEqual(saved().paused.map(entry => [entry.id, entry.idle]), [['b', true]])
+  assert.deepEqual(saved().paused.map(entry => [entry.id, entry.idle]), [['d', true]])
   assert.match(await host.tool('read_group_chat', { group: 'Ops' }, 'a'),
-    /\[Paused: Chief and Writer went back and forth 2 times without progress \(no tool used, only thanks or repeats\)\. The calls to @Writer wait until the user writes here; do not call them again\.\]/)
+    /\[Paused: Tester and Reviewer went back and forth 2 times without progress \(no tool used, only thanks or repeats\)\. The calls to @Reviewer wait until the user writes here; do not call them again\.\]/)
 
   // A Bot's quiet late result opens a round, which leaves the parked call alone.
-  const second = host.round('c2', { content: [{ type: 'text', text: '[Group post from Tester]\n测试跑完了' }], source: { kind: 'bot', form: 'relay', role: 'post', exchangeId: 'x2', senderSessionId: 'c', senderName: 'Tester', roomId: 'r1', late: true, quiet: true } })
+  const second = host.round('c2', { content: [{ type: 'text', text: '[Group post from Chief]\n测试跑完了' }], source: { kind: 'bot', form: 'relay', role: 'post', exchangeId: 'x2', senderSessionId: 'a', senderName: 'Chief', roomId: 'r1', late: true, quiet: true } })
   await settle(() => second() !== undefined)
-  assert.equal(host.agentOf('gb').calls.length, 1)
+  assert.equal(host.agentOf('gd').calls.length, 0)
   assert.equal(saved().paused.length, 1)
 
   // The user's message brings the parked call back with the admin.
   const third = host.round('c3', host.say('好了，说正事'))
-  await settle(() => host.agentOf('gb').calls.length === 2 && host.agentOf('ga').calls.length === 3)
-  assert.match(text(host.begin('gb')), /Chief mentioned you/)
-  host.finish('gb', '[PASS]')
+  await settle(() => host.agentOf('gd').calls.length === 1 && host.agentOf('ga').calls.length === 2)
+  assert.match(text(host.begin('gd')), /Tester mentioned you/)
+  host.finish('gd', '[PASS]')
   host.begin('ga')
   host.finish('ga', '[PASS]')
   await settle(() => third() !== undefined)
@@ -4642,14 +4644,13 @@ test('message_bot callInGroup uses mention boundary check so @Bob2 does not supp
   host.begin('ga')
   const out = await host.tool('message_bot', { to: 'Bob', message: '@Bob2 already ran the build; please review' }, 'ga')
   assert.match(out, /Called Bob in "Ops"/)
-  // Both Bob and Bob2 should be called, and the posted step line must start with "@Bob @Bob2 ..."!
-  await settle(() => host.agentOf('gb').calls.length === 1 && host.agentOf('gc').calls.length === 1)
+  // Only Bob is an explicit target. The posted line keeps the incidental @Bob2.
+  await settle(() => host.agentOf('gb').calls.length === 1)
   host.finish('ga', '[PASS]')
   host.begin('gb')
   host.finish('gb', '[PASS]')
-  host.begin('gc')
-  host.finish('gc', '[PASS]')
   await settle(() => first() !== undefined)
+  assert.equal(host.agentOf('gc').calls.length, 0)
   const stepLine = logLines(host).find(line => line.who === 'Chief')
   assert.ok(stepLine?.text.startsWith('@Bob @Bob2 '), `expected @Bob prefix before @Bob2, got: ${stepLine?.text}`)
 })

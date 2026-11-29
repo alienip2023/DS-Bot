@@ -702,8 +702,9 @@ export function install(rt) {
     const route = { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) }
     const own = ownChatSessions(bot)
     const groups = rt.groupSessionsOf(bot.id)
+    const coveredSessions = new Set([...own, ...groups])
     // A Session of a group this Bot left, or a part moved on to a fresh one, owes nothing.
-    pruneSessionRetries(bot.id, new Set([...own, ...groups]))
+    pruneSessionRetries(bot.id, coveredSessions)
     const forced = sessionId => force === true || forceSessions?.has(sessionId) === true || sessionRetry.get(sessionId)?.force === true
     // A Session owes its write when the Bot record changed, a retry/force names it, or
     // its last applied selection in this process differs from the desired route (e.g. a
@@ -805,11 +806,13 @@ export function install(rt) {
         rt.warn('ds-bot: model for %s in a group not applied: %s', bot.name, error)
       }
     }
-    // P1 has no Thread-level model: a row whose `model` is null follows the Bot, and a new
-    // Thread Session starts on the Bot's route rather than DSH's profile default.
+    // An inheriting Thread starts on the Bot's route. The saved Main row also points
+    // at the Session above, where a missing Main is handled and marked for recovery.
     for (const thread of threadsOfBot(state, bot.id)) {
       if (thread.sessionId === null || thread.sessionId === undefined) continue
       if (thread.model !== null && thread.model !== undefined) continue
+      if (coveredSessions.has(thread.sessionId)) continue
+      coveredSessions.add(thread.sessionId)
       const applied = sessionSelections.get(thread.sessionId)
       if (!force && applied !== undefined && sameSelection(applied, route)) continue
       await selectSessionModel(thread.sessionId, route)
@@ -865,9 +868,10 @@ export function install(rt) {
   let roomSessions = new Set()
   function currentRoomSessions() {
     const current = new Set(Object.values(state.rooms ?? {}).map(room => rt.sessionOfRoom(room)).filter(Boolean))
-    for (const sessionId of new Set([...roomSessions, ...roomRetry.keys()])) {
+    for (const sessionId of new Set([...roomSessions, ...roomRetry.keys(), ...missingRoomSessions])) {
       if (current.has(sessionId)) continue
       roomRetry.delete(sessionId)
+      missingRoomSessions.delete(sessionId)
       sessionSelections.delete(sessionId)
     }
     roomSessions = current
@@ -896,6 +900,13 @@ export function install(rt) {
       rt.warn('ds-bot: model for the group Session %s not applied (attempt %d): stored session is corrupt; quarantined until deselected or reset. Move the group to a fresh Session.', sessionId, attempt.count)
       return
     }
+    if (isMissingSessionError(error)) {
+      missingRoomSessions.add(sessionId)
+      roomRetry.delete(sessionId)
+      sessionSelections.delete(sessionId)
+      rt.warn('ds-bot: model for the group Session %s not applied: Session missing; waiting for it to return to the library.', sessionId)
+      return
+    }
     const delay = attempt.count === 1 ? 0 : Math.min(ROOM_RETRY_MS * 2 ** Math.min(attempt.count - 2, 8), ROOM_RETRY_MAX_MS)
     attempt.nextAt = Date.now() + delay
     attempt.error = failure.key
@@ -903,29 +914,32 @@ export function install(rt) {
       rt.warn('ds-bot: model for the group Session %s not applied (attempt %d); next retry in %ds: %s', sessionId, attempt.count, delay / 1000, failure.message)
     }
   }
-  async function selectRoomSession(sessionId, room = rt.roomOf?.(sessionId)) {
-    if (!sessionId || (roomRetry.get(sessionId)?.nextAt ?? 0) > Date.now()) return
+  const roomSelectionDue = (sessionId) => !missingRoomSessions.has(sessionId) && (roomRetry.get(sessionId)?.nextAt ?? 0) <= Date.now()
+  async function selectRoomSession(sessionId, room = rt.roomOf?.(sessionId), { force = false } = {}) {
+    if (!sessionId || readOnly() || !roomSelectionDue(sessionId)) return
     let ref
     try {
       ref = await roomModel(sessionId, room)
     } catch (error) {
       // The model catalog could not be read: nothing was tried on the Session, so its retry
       // is kept as it was (due at the next sync, no back-off), and the caller is not rejected.
+      if (!roomSelectionDue(sessionId)) return
       const before = roomRetry.get(sessionId)
-      roomRetry.set(sessionId, { count: before?.count ?? 0, nextAt: before?.nextAt ?? 0, ...(before?.error === undefined ? {} : { error: before.error }) })
+      roomRetry.set(sessionId, { count: 0, nextAt: 0, ...before, force: force || before?.force === true })
       rt.warn('ds-bot: model for the group Session %s not applied: %s', sessionId, error)
       return
     }
     if (ref === undefined) return
+    if (!roomSelectionDue(sessionId)) return
     const retry = roomRetry.get(sessionId)
-    if ((retry?.nextAt ?? 0) > Date.now()) return
     const route = splitRef(ref)
     const applied = sessionSelections.get(sessionId)
-    if (applied !== undefined && sameSelection(applied, route)) return
-    const attempt = { count: (retry?.count ?? 0) + 1, nextAt: Infinity }
+    const forced = force || retry?.force === true
+    if (!forced && applied !== undefined && sameSelection(applied, route)) return
+    const attempt = { count: (retry?.count ?? 0) + 1, nextAt: Infinity, force: forced }
     // Also reserves this id while selectSessionModel waits behind another selection.
     roomRetry.set(sessionId, attempt)
-    await selectSessionModel(sessionId, route).then(
+    await selectSessionModel(sessionId, route, { force: forced }).then(
       () => { roomRetry.delete(sessionId) },
       error => roomAttemptFailed(sessionId, retry, attempt, error),
     )
@@ -971,7 +985,7 @@ export function install(rt) {
       syncedKey = key
       retryQueued = false
       modelsSynced = modelsSynced?.then(syncAll, syncAll) ?? syncAll()
-    } else if ([...currentRoomSessions()].some(id => ((roomRetry.get(id)?.nextAt ?? 0) <= Date.now()) && (roomRetry.has(id) || !sessionSelections.has(id))) || sessionRetry.size > 0 || healDue()) {
+    } else if ([...currentRoomSessions()].some(id => roomSelectionDue(id) && (roomRetry.has(id) || !sessionSelections.has(id))) || sessionRetry.size > 0 || healDue()) {
       if (!retryQueued) {
         retryQueued = true
         const run = () => { retryQueued = false; return syncRetry() }
@@ -1037,7 +1051,7 @@ export function install(rt) {
       for (const sessionId of [...missingRoomSessions]) {
         if (!records.has(sessionId)) continue
         missingRoomSessions.delete(sessionId)
-        roomRetry.set(sessionId, { count: 0, nextAt: 0 })
+        roomRetry.set(sessionId, { count: 0, nextAt: 0, force: true })
       }
     }
     if (changed && !readOnly()) await rt.save().catch(() => {})

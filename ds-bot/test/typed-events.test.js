@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, after } from 'node:test'
 import { LocalAgentAdapter, eventProblem } from '../src/host/local-agents/adapter.js'
-import { install as approvalsInstall, APPROVAL_OUTCOME_VALUES } from '../src/host/approvals.js'
+import { APPROVAL_OUTCOME_VALUES } from '../src/host/approvals.js'
 
 const SENTINEL = 'SECRET-TOKEN-sk-123456'
 const user = (id, text) => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } })

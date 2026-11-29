@@ -13,6 +13,5 @@ export function remoteHomeOf(bot) {
 }
 
 export function botRowClick(joined, id, actions) {
-  if (joined) { actions.openJoinedHome(id); return }
-  actions.openSession(id)
+  return joined ? actions.openJoinedHome(id) : actions.openSession(id)
 }

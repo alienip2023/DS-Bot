@@ -71,6 +71,12 @@ export const COMPUTER_ONLY_ENDPOINTS = new Set([
   'release-notes-claim',
   // Enables the host's DSH schedule plugin via pluginManager; engine plugin changes stay on this computer.
   'schedule-enable',
+  // Fork host surfaces: no remote device contract has been defined for these routes.
+  'remote-tasks', 'bot-create-targets', 'node-config', 'federation', 'joined-ensure',
+  'threads', 'thread-owner', 'thread-create', 'thread-rename', 'thread-archive', 'thread-queue', 'thread-queue-cancel',
+  'memory-hub-scopes', 'memory-hub-view', 'memory-hub-add', 'memory-hub-forget',
+  'list-talents', 'list-templates', 'market-browse', 'market-install',
+  'list-connected-apps', 'register-connected-app', 'unregister-connected-app', 'list-task-tokens',
 ])
 
 // The only computer-prefixed endpoints a paired phone may use. Every other computer-*

@@ -15,6 +15,7 @@ import { readFileSync, renameSync } from 'node:fs'
 import { mkdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { HISTORY_TIMEOUT_MS, isWorkTool, MESSAGE_INLINE_MAX, SOURCE_KIND, STEER_CUT } from './constants.js'
+import { isReplicaPage } from './conv-replica.js'
 import { eventMatchesReceipt, receiptKeyOf } from './coordination.js'
 import { replaceFile } from './files.js'
 import { stripOwnName } from './groups.js'
@@ -26,6 +27,12 @@ import { joinedShadow } from './roster-join.js'
 // Long enough for DSH to finish opening its workspaces after a start.
 export const RESUME_DELAY_MS = 3000
 export const QUEUED_TTL_MS = 30 * 60 * 1000
+
+const inboxReceipts = (agent, args) =>
+  [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])].filter(({ source } = {}) =>
+    source?.exchangeId === args.exchangeId && (source.role === undefined || receiptKeyOf(source) === receiptKeyOf(args)),
+  )
+const inboxHasReceipt = (agent, args) => inboxReceipts(agent, args).length > 0
 
 export const resumeText = record => [
   'DeepSeek Harness restarted while you were working on this, so your last turn stopped before it finished.',
@@ -481,8 +488,11 @@ export function install(rt) {
     const waiting = queued[sessionId] ?? []
     const idx = waiting.findIndex(item => item.args?.exchangeId === noted.exchangeId)
     const note = { at, args: noted }
+    const generation = coord?.upsertDelivery?.(sessionId, noted, at)
+    if (noted.requireDurable === true && !(generation > 0)) {
+      throw new Error('could not durably queue Bot delivery')
+    }
     queued = { ...queued, [sessionId]: idx === -1 ? [...waiting, note] : waiting.with(idx, note) }
-    coord?.upsertDelivery?.(sessionId, noted, at)
     persist()
     const run = (async () => {
       try {
@@ -533,10 +543,15 @@ export function install(rt) {
 
   // A message is done with once a turn takes it up, or once it leaves the inbox untaken
   // while DS Bot runs: the user stopped the Bot, or DS Bot moved or withdrew it.
+  const cancelledDelivery = (source) => {
+    const id = source.role === 'request' ? source.exchangeId : source.askWork ?? source.work
+    return id !== undefined && (rt.isStoppedWork?.(id) === true || rt.closedWorkOf?.(id)?.status === 'cancelled')
+  }
   ctx.on('agent/inbox/discarded', ({ agent, message } = {}) => {
     if (rt.isMovingInboxMessage?.(message?.id) === true) return
     const source = message?.source
-    if (source?.kind === SOURCE_KIND && source.exchangeId) forgetQueued(source.exchangeId)
+    // A withdrawal can emit this before the Harness inbox removal reaches disk.
+    if (source?.kind === SOURCE_KIND && source.exchangeId && !cancelledDelivery(source)) forgetQueued(source.exchangeId)
     if (source?.kind === SOURCE_KIND && (source.role === 'post' || source.role === 'goal') && typeof source.roomId === 'string') {
       rt.roomRelayDiscarded?.(source, agent?.id ?? agent?.session?.id)
     }
@@ -550,7 +565,7 @@ export function install(rt) {
   let firstTurn = (Object.keys(interrupted.turns).length > 0 || coord?.hadInitialReadFailure?.() === true) ? new Map() : undefined
   ctx.on('session/event', (session, event) => {
     const id = session?.id
-    if (id === undefined) return
+    if (id === undefined || isReplicaPage(session)) return
     if ((event.type === 'turn/start' || event.type === 'turn/end') && firstTurn?.has(id) === false) {
       firstTurn.set(id, { type: event.type, turn: event.data?.turn, reason: event.data?.reason })
     }
@@ -721,6 +736,12 @@ export function install(rt) {
         if (args?.exchangeId !== undefined) forgetQueued(args.exchangeId)
         continue
       }
+      const outgoing = rt.state?.works?.[args.exchangeId]
+      if (args.role === 'request' && outgoing?.to === args.toId && outgoing.remote?.nodeId !== undefined) {
+        // The reliable link already owns this assignment, even if a legacy note survived.
+        forgetQueued(args.exchangeId)
+        continue
+      }
       const target = resolveReplayTarget(sessionId, args)
       if (target === undefined) {
         forgetQueued(args.exchangeId)
@@ -735,17 +756,41 @@ export function install(rt) {
       }
       const isSilent = args.wake === false || ['note', 'cancelled', 'stopped'].includes(args.role)
       const refWork = args.role === 'request' ? args.exchangeId : args.askWork ?? args.work
-      const cancelled = refWork !== undefined && rt.closedWorkOf?.(refWork)?.status === 'cancelled'
+      const cancelled = cancelledDelivery(args)
       const workState = refWork === undefined ? undefined : rt.workStateOf?.(refWork)
       const staleWorkState = refWork !== undefined && (
         (args.role === 'request' && workState === 'paused')
         || (args.role === 'ask_back' && workState !== 'need_input')
         || (args.role === 'answer' && workState !== 'open')
       )
+      if (cancelled) {
+        // The cancellation may have been saved before the Session inbox removal.
+        try {
+          for (const sid of new Set([sessionId, target.sessionId])) {
+            if (typeof sid !== 'string' || !rt.isBotSession?.(sid)) continue
+            const agent = await rt.resolveAgent(sid)
+            if (agent === undefined) throw new Error('The Session agent could not be opened')
+            const messages = inboxReceipts(agent, args)
+            let refused = false
+            for (const message of messages) {
+              if (agent.inbox.remove?.(message.id) !== true) refused = true
+            }
+            if (messages.length > 0) await ctx.sessions.flush(agent.session)
+            if (refused) throw new Error('The Session inbox refused withdrawal')
+          }
+        } catch (error) {
+          rt.warn('ds-bot: could not reconcile cancelled delivery %s: %s', args.exchangeId, error)
+          continue
+        }
+      }
       if (isSilent || cancelled || staleWorkState) {
         forgetQueued(args.exchangeId)
         continue
       }
+      // While the reliable frame is still open, it owns the retry, not the startup journal.
+      if (args.role === 'request' && rt.state.works?.[args.exchangeId]?.link?.pendingRequest !== undefined) continue
+      if (args.role === 'reply' && args.requireDurable === true && args.exchangeId === `work-result:${args.replyTo}`
+        && rt.state.works?.[args.replyTo]?.remote !== undefined) continue
       fresh.push(item)
     }
     if (fresh.length === 0) return active
@@ -767,11 +812,7 @@ export function install(rt) {
       const dest = target.sessionId
       if (!agents.has(dest)) agents.set(dest, await rt.resolveAgent(dest))
       const agent = agents.get(dest)
-      const inInbox = [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])].some(m =>
-        m?.source?.exchangeId === args.exchangeId
-        && (m.source.role === undefined || receiptKeyOf(m.source) === receiptKeyOf(args)),
-      )
-      if (inInbox) {
+      if (inboxHasReceipt(agent, args)) {
         active.add(dest)
         continue
       }
@@ -809,6 +850,8 @@ export function install(rt) {
         ...(target.fellBackFromRoom ? { imOrigin: undefined } : {}),
         steer: false,
         resent: true,
+        ...(args.requireDurable === true && args.role === 'request'
+          ? { stillWanted: () => rt.isStoppedWork?.(args.exchangeId) !== true } : {}),
       }
       const ok = await deliver(effectiveArgs)
         .then(() => true, (error) => { rt.warn('ds-bot: sending again what %s was sent failed: %s', sessionId, error); return false })
@@ -819,7 +862,7 @@ export function install(rt) {
     return active
   }
 
-  // Applies committed SQLite terminal markers (`task`, `room_report`) to `state.json`
+  // Applies committed SQLite terminal markers to `state.json`
   // before obligation replay and orphan-task / room-report sweeps run. Closes the crash
   // window between committing SQLite WAL and persisting `state.json` so completed tasks
   // are never re-marked `interrupted` and settled group report watchers never fire twice.
@@ -834,7 +877,13 @@ export function install(rt) {
     for (const marker of markers) {
       if (stopped || rt.readOnly?.() !== undefined) return
       const snap = marker.snapshot ?? {}
-      if (marker.kind === 'task') {
+      if (marker.kind === 'api_work') {
+        try {
+          await rt.restoreApiWorkSettlement(marker.ownerId, snap)
+        } catch (error) {
+          rt.warn('ds-bot: restoring the terminal API work %s failed: %s', marker.ownerId, error)
+        }
+      } else if (marker.kind === 'task') {
         const bot = rt.botOf(snap.botId)
         const task = bot?.tasks?.find(item => item?.id === marker.ownerId)
         let changed = false
@@ -963,11 +1012,7 @@ export function install(rt) {
         continue
       }
       const agent = await rt.resolveAgent(dest).catch(() => undefined)
-      const inInbox = [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])].some(m =>
-        m?.source?.exchangeId === exchangeId
-        && (m.source.role === undefined || receiptKeyOf(m.source) === receiptKeyOf(deliverArgs)),
-      )
-      if (inInbox) {
+      if (inboxHasReceipt(agent, deliverArgs)) {
         keepTaskSessions.add(dest)
         coord.markObligation(obl.id, 'settled')
         continue
@@ -1341,7 +1386,9 @@ export function install(rt) {
           ...(validBotSender !== undefined ? { fromId: validBotSender } : {}),
           ...(source.senderName ? { fromName: source.senderName } : {}),
           toId: record.botId,
-          sessionId,
+          ...(source.foregroundWork === true
+            ? { address: { foreground: true }, stillWanted: () => rt.isStoppedWork?.(exchangeId) !== true }
+            : { sessionId }),
           text,
           role: source.role,
           exchangeId,
@@ -1615,6 +1662,9 @@ export function install(rt) {
   // or inbox-queued works. Recovers already-delivered replies from the pair ledger first,
   // otherwise settles visibly back to the caller/parent so upstream trees unblock.
   const MAX_ORPHAN_PASSES = 16
+  // Outgoing work has no local inbox. Pending incoming requests/results are also owned by the reliable link.
+  const hasLinkRecovery = work => work.remote?.nodeId !== undefined
+    || work.link?.pendingRequest !== undefined || work.link?.pendingResult !== undefined
   async function reconcileOrphanWorks(keptWorks = new Set(), openedHere) {
     if (stopped || rt.readOnly?.() !== undefined) return 0
     const wokenWorks = new Set()
@@ -1708,6 +1758,7 @@ export function install(rt) {
       for (const [workId, work] of entries) {
         if (stopped || rt.readOnly?.() !== undefined) return totalSettled
         if (!work || !Object.hasOwn(works, workId)) continue
+        if (hasLinkRecovery(work)) continue
         if (openedHere?.has(workId) || keptWorks.has(workId) || wokenWorks.has(workId)) continue
         if (rt.isDispatchingWork?.(workId) === true) continue
         if ((work.state ?? 'open') !== 'open') continue
@@ -1760,6 +1811,7 @@ export function install(rt) {
         if (stopped || rt.readOnly?.() !== undefined) return totalSettled
         const current = Object.hasOwn(works, workId) ? works[workId] : undefined
         if (current === undefined || (current.state ?? 'open') !== 'open' || (current.open?.length ?? 0) !== 0) continue
+        if (hasLinkRecovery(current)) continue
         if (openedHere?.has(workId) || keptWorks.has(workId) || wokenWorks.has(workId)) continue
         if (rt.isDispatchingWork?.(workId) === true) continue
         const recheck = collectProtectedSets()
@@ -1940,6 +1992,25 @@ export function install(rt) {
       coord?.syncLegacyInflight?.()
     }
   }
+  rt.hasRecoverableDelivery = async (originalSession, args, { requireAdmission = false } = {}) => {
+    ensureRecoveredBeforeReplay()
+    const matches = ({ args: stored } = {}) => stored?.toId === args.toId && receiptKeyOf(stored) === receiptKeyOf(args)
+    if (!requireAdmission && Object.values(queued).some(list => list.some(matches))) return true
+    const currentSession = addressedSession(rt, args.toId, args.address)
+    let unreadable = false
+    for (const id of new Set([originalSession, currentSession].filter(Boolean))) {
+      const agent = await rt.resolveAgent(id).catch(() => undefined)
+      if (inboxHasReceipt(agent, args)) {
+        if (requireAdmission) await ctx.sessions.flush(agent.session)
+        return true
+      }
+      const evidence = await readSessionEvidence(id)
+      if (evidence.status === 'error') unreadable = true
+      if (evidence.status === 'ok' && evidence.events.some(event => eventMatchesReceipt(event, args))) return true
+    }
+    if (unreadable) throw new Error('could not verify delivery after restart')
+    return false
+  }
   const peekStartupSilent = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return []
     ensureRecoveredBeforeReplay()
@@ -1975,7 +2046,9 @@ export function install(rt) {
       // A Bot that is gone takes its notes with it; what a turn already read here
       // is done with.
       const pending = queued
-      const isStale = item => Number.isFinite(item?.at) && Date.now() - item.at > QUEUED_TTL_MS
+      // Cancelled receipts index persisted inbox entries until withdrawal is flushed.
+      const isStale = item => item?.args?.requireDurable !== true && Number.isFinite(item?.at)
+        && Date.now() - item.at > QUEUED_TTL_MS && (item.args === undefined || !cancelledDelivery(item.args))
       let stale = 0
       queued = {}
       for (const [oldId, list] of Object.entries(pending)) {
@@ -2013,6 +2086,12 @@ export function install(rt) {
       const keepTaskSessions = new Set()
       for (const [sessionId, record] of Object.entries(noted)) {
         if (recoveringTurns[sessionId] !== record) continue
+        // Older hosts could checkpoint a read-only copy as a local turn.
+        // Reading that history for recovery can send the node its own work again.
+        if (joinedShadow(rt.botOf(record.botId))) {
+          retireRecovered(sessionId, record)
+          continue
+        }
         const agent = firstTurn?.get(sessionId) === undefined
           ? await rt.resolveAgent(sessionId).catch(() => undefined) : undefined
         if (recoveringTurns[sessionId] !== record) continue

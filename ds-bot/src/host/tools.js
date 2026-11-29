@@ -283,7 +283,9 @@ export function install(rt) {
   // that joined it. A turn with none hands on under a root work of its own (work model).
   const worksOf = (exec) => {
     const turn = rt.live.get(exec.agent?.id)
-    return [rt.workOf(turn?.info), ...(turn?.joined ?? []).map(joined => rt.workOf(joined.info))].filter(Boolean)
+    const taskWork = rt.taskBySession?.(exec.agent?.id)?.task?.workId
+    const taskParent = taskWork !== undefined && state.works?.[taskWork] !== undefined ? taskWork : undefined
+    return [rt.workOf(turn?.info) ?? taskParent, ...(turn?.joined ?? []).map(joined => rt.workOf(joined.info))].filter(Boolean)
   }
   const tooLong = text => `Not sent: the message has ${text.length} characters, more than ${MESSAGE_INLINE_MAX}, and this DeepSeek Harness cannot send it as a file. Write it to a file in your working folder and send its path instead.`
 
@@ -395,46 +397,6 @@ export function install(rt) {
     const exchangeId = existingWork?.id ?? randomUUID()
     beginDispatchWork(exchangeId)
     try {
-      const spawnInBackground = working && !toUser && when !== 'queue'
-        && rt.shouldMoveForeground?.(target, chat, { forPeer: true }) === true
-        && typeof rt.spawnBotHandoffTask === 'function'
-      if (spawnInBackground) {
-        const prevState = existingWork?.work?.state
-        const prevPaused = existingWork?.work?.paused
-        if (existingWork !== undefined) {
-          existingWork.work.state = 'open'
-          delete existingWork.work.paused
-          void rt.save().catch(() => {})
-        }
-        try {
-          await rt.spawnBotHandoffTask(target, chat, {
-            fromBot: sender,
-            follows,
-            fromPart,
-            parentWork,
-            ...(imOrigin ? { imOrigin } : {}),
-            text: long.text,
-            files: long.files,
-            length: long.length,
-            exchangeId,
-            ...(existingWork !== undefined ? { reuseWork: true } : {}),
-          })
-        } catch (error) {
-          if (existingWork !== undefined && error?.delivered !== true) {
-            existingWork.work.state = prevState
-            if (prevPaused !== undefined) existingWork.work.paused = prevPaused
-            void rt.save().catch(() => {})
-          }
-          throw error
-        }
-        const ref = rt.workRefOf?.(exchangeId)
-        const asker = rt.ownsWork(sender.id, parentWork) ? rt.botOf(state.works[parentWork].from)?.name : undefined
-        const notes = [
-          `Delegated${ref ? ` work #${ref}` : ''} to ${target.name} in a background task while its foreground chat is busy. Its result will return automatically when done; do not poll or message back to acknowledge.`,
-          asker ? `When you have handed on everything, end your turn: each completed sub-work brings you back, and your answer goes to ${asker} once all of it is back.` : '',
-        ].filter(Boolean)
-        return notes.join(' ')
-      }
       let workRef = existingWork?.work?.ref
       const prevState = existingWork?.work?.state
       const prevPaused = existingWork?.work?.paused
@@ -456,7 +418,8 @@ export function install(rt) {
           length: long.length,
           role: 'request',
           ...(follows ? { follows } : {}),
-          steer: !working && when !== 'queue' && !toUser,
+          address: { foreground: true },
+          steer: when !== 'queue' && !toUser,
           exchangeId,
           ...(workRef ? { workRef } : {}),
           ...(toUser ? { audience: 'user' } : {}),
@@ -464,7 +427,7 @@ export function install(rt) {
       } catch (error) {
         if (error?.delivered === false) rt.forgetDelivery?.(exchangeId)
         if (existingWork !== undefined && !toUser) {
-          if (error?.delivered !== true) {
+          if (error?.delivered === false) {
             existingWork.work.state = prevState
             if (prevPaused !== undefined) existingWork.work.paused = prevPaused
             void rt.save().catch(() => {})
@@ -481,7 +444,7 @@ export function install(rt) {
       const label = workRef ? ` work #${workRef}` : ''
       const sent = toUser
         ? `Delegated to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
-        : working
+        : working && when === 'queue'
           ? `Queued${label} for ${target.name}: it starts after its current work and returns the result once done. Do not wait or poll.`
           : `Delegated${label} to ${target.name}. Its result returns automatically and closes${label || ' the work'} when done; do not wait or poll.`
       const asker = rt.ownsWork(sender.id, parentWork) ? rt.botOf(state.works[parentWork].from)?.name : undefined
@@ -502,13 +465,21 @@ export function install(rt) {
   // Stops any in-flight turn, queued inbox item, or background handoff task for a
   // cancelled work, and injects a silent (zero-wake) cancellation notice into the target.
   async function abortWorkExecution(snapshot, { sender, reason = '' } = {}) {
-    if (snapshot?.id !== undefined) {
+    if (snapshot?.id === undefined) return
+    const forgetDeliveries = () => {
       rt.forgetWorkDeliveries?.(snapshot.id)
       rt.forgetDelivery?.(snapshot.id)
     }
-    if (snapshot?.to === undefined) return
+    await rt.save({ required: true })
+    if (snapshot.to === undefined || snapshot.remote !== undefined) {
+      forgetDeliveries()
+      return
+    }
     const target = rt.botOf(snapshot.to)
-    if (target === undefined) return
+    if (target === undefined) {
+      forgetDeliveries()
+      return
+    }
     const note = reason.trim() || `Work ${snapshot.ref ? `#${snapshot.ref} ` : ''}was cancelled.`
     // Stop any running bot-handoff task or child task_start task linked to this work.
     for (const task of target.tasks ?? []) {
@@ -523,20 +494,33 @@ export function install(rt) {
       ...(snapshot.toSession ? [threadCurrentOfPart(target, snapshot.toSession) ?? snapshot.toSession] : []),
     ].filter(Boolean))]
     let cancelledAny = false
+    let withdrew = true
     for (const sid of sessionIds) {
       const agent = await rt.resolveAgent(sid).catch(() => undefined)
-      if (agent === undefined) continue
+      if (agent === undefined) {
+        withdrew = false
+        continue
+      }
       const liveEntry = rt.live.get(sid)
       if (liveEntry?.turn !== undefined && rt.workOf?.(liveEntry.info) === snapshot.id) {
         agent.cancel({ kind: 'hook', reason: 'ds-bot/cancelled' })
         cancelledAny = true
       }
+      let removed = false
       for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
         if (message?.source?.exchangeId === snapshot.id || message?.source?.work === snapshot.id || message?.source?.askWork === snapshot.id) {
-          agent.inbox?.remove?.(message.id)
+          if (agent.inbox?.remove?.(message.id) === true) removed = true
+          else withdrew = false
+        }
+      }
+      if (removed) {
+        try { await ctx.sessions.flush(agent.session) } catch (error) {
+          withdrew = false
+          rt.warn('ds-bot: could not flush withdrawn work %s: %s', snapshot.id, error)
         }
       }
     }
+    if (withdrew) forgetDeliveries()
     // Only notify targets that actually received the work (a paused delegation was never sent).
     if (snapshot.state !== 'paused') {
       const cancelSession = snapshot.toSession
@@ -609,8 +593,8 @@ export function install(rt) {
             exchangeId: askExchangeId,
           })
         } catch (error) {
-          if (error?.delivered !== true) {
-            if (error?.delivered === false) rt.forgetDelivery?.(askExchangeId)
+          if (error?.delivered === false) {
+            rt.forgetDelivery?.(askExchangeId)
             work.state = 'paused'
             work.paused = paused
             work.rounds = prevRounds
@@ -633,11 +617,11 @@ export function install(rt) {
           follows: paused.follows,
           ...(work.imOrigin ? { imOrigin: work.imOrigin } : {}),
           toUser: paused.toUser === true,
-          when: paused.when ?? 'now',
+          when: paused.when,
           existingWork: resolved,
         })
       } catch (error) {
-        if (error?.delivered !== true) {
+        if (error?.delivered === false) {
           work.rounds = prevRounds
           await rt.save().catch(() => {})
         }
@@ -680,7 +664,7 @@ export function install(rt) {
 
   const messageBot = {
     name: 'message_bot',
-    description: 'Send a message to another Bot on the team. If that Bot is working, it reads your message at its next step and can change course, then answers once that work is done; if it is idle, it starts on it right away. What it hands back reaches you in one message once everything you handed on in this work is back (end your turn meanwhile); with reply_to "user" it answers the user in its own chat instead. Do not message a Bot that is waiting for the result of the work you are doing (the Bot that asked you for it, or one above that): your answer reaches it by itself once you end your turn and everything you handed on is back. In a group chat it reaches only members of that group, as writing "@Name" there does. With request_id you name the request yourself: a repeat of that name with the same message is not sent again, but gives the receipt of the first call back.',
+    description: 'Send a message to another Bot on the team. It runs as a new turn in that Bot\'s own chat, after the current turn if the Bot is busy. What it hands back reaches you in one message once everything you handed on in this work is back (end your turn meanwhile); with reply_to "user" it answers the user instead. Do not message a Bot that is waiting for the result of the work you are doing (the Bot that asked you for it, or one above that): your answer reaches it by itself once you end your turn and everything you handed on is back. From a group chat, this calls a member in the group instead, as writing "@Name" there does. With request_id you name the request yourself: a repeat of that name with the same message is not sent again, but gives the receipt of the first call back.',
     parameters: {
       to: { type: 'string', required: true, description: 'Exact Bot name from list_bots' },
       message: { type: 'string', required: true, description: 'Self-contained message; the other Bot cannot see this conversation' },
@@ -688,12 +672,12 @@ export function install(rt) {
       reply_to: {
         type: 'string',
         enum: ['me', 'user'],
-        description: '"me" (default): the reply comes back to you and the user does not see it. "user": the Bot answers the user in its own chat, where the user reads it, and nothing comes back to you. Use "user" whenever the user wants to hear from that Bot directly or asks Bots to say something in their own chats.',
+        description: '"me" (default): the reply is visible in the target Bot\'s chat and comes back to you as a work result. "user": the Bot answers the user in its own chat and no work result comes back to you. Use "user" when the user wants to hear from that Bot directly.',
       },
       when: {
         type: 'string',
         enum: ['now', 'queue'],
-        description: '"now" (default): a working Bot reads your message at its next step, between its current actions, and answers once its current work is done; use it for questions, information it needs, corrections and warnings. "queue": it reads your message only after its current work is done, as a separate task; use it only for a new task unrelated to what it is doing now. With reply_to "user" the message always queues.',
+        description: '"now" (default): admits the message to the target Bot\'s Main immediately for its next turn. "queue": waits for the current turn to finish before admission. Requests addressed to the user always queue.',
       },
       request_id: {
         type: 'string',
@@ -752,30 +736,7 @@ export function install(rt) {
         const seen = await rt.knownRequest(request)
         if (seen !== undefined) return answer(seen)
       }
-      if (isRemoteBot(target) && room === undefined) {
-        if (args.reply_to === 'user' && target.origin === 'peer') refuse(`Not sent: ${target.name} is on another machine, where the user does not read its chat from here. Send it the work (reply_to "me"), or ask the user to talk to it there.`)
-        if (args.reply_to !== 'user') {
-          if (typeof rt.link?.handoff !== 'function') refuse(`Not sent to ${target.name}: work across machines is not available on this machine.`)
-          const works = worksOf(exec)
-          if (rt.upstreamOf(works).has(target.id)) return upstreamRefusal(exec, sender, target, String(args.message).trim(), args)
-          const work = works[0] ?? rt.rootWorkOf?.(exec.agent?.id)
-          const deep = depthRefusal(work)
-          if (deep !== undefined) return deep
-          const { fromPart } = callerPart(exec)
-          const send = async () => {
-            const result = await rt.link.handoff({ sender, target, text, parent: work, fromPart })
-            if (result?.ok !== true) refuse(`Not sent to ${target.name}: ${result?.error ?? 'not delivered'}.`)
-            const machine = target.worker?.hostname || target.homeNodeId || target.worker?.nodeId
-            const asker = rt.ownsWork(sender.id, work) ? rt.botOf(state.works[work].from)?.name : undefined
-            const sent = result.away === true
-              ? `${target.name}'s machine (${machine}) is not connected right now. The work waits and reaches it when it is back; no time limit runs meanwhile. ${BACK}`
-              : `Handed to ${target.name} on ${machine}. ${BACK}`
-            return asker ? `${sent} Your answer goes to ${asker} after that.` : sent
-          }
-          return request === undefined ? await send() : answer(await rt.admitRequest(request, send))
-        }
-      }
-      if (target.origin === 'peer') refuse(`Not sent: ${target.name} is on another machine, and work for this group stays in it.`)
+      if (target.origin === 'peer' && room !== undefined) refuse(`Not sent: ${target.name} is on another machine, and work for this group stays in it.`)
       const fromResult = (trigger?.role === 'reply' || Boolean(trigger?.resultRef)) && !trigger?.work
       const userTurn = rt.live.get(exec.agent?.id)?.userInput === true
       if (fromResult && !userTurn && resultRef !== undefined) {
@@ -787,6 +748,30 @@ export function install(rt) {
         }
         if (isAckLikeText(rawGoal)) {
           refuse('Not sent: an acknowledgement does not open a follow-up task. The work is already closed.')
+        }
+      }
+      if (isRemoteBot(target) && room === undefined) {
+        if (args.reply_to === 'user' && target.origin === 'peer') refuse(`Not sent: ${target.name} is on another machine, where the user does not read its chat from here. Send it the work (reply_to "me"), or ask the user to talk to it there.`)
+        if (args.reply_to !== 'user') {
+          if (typeof rt.link?.handoff !== 'function') refuse(`Not sent to ${target.name}: work across machines is not available on this machine.`)
+          const works = worksOf(exec)
+          if (rt.upstreamOf(works).has(target.id)) return upstreamRefusal(exec, sender, target, String(args.message).trim(), args)
+          const work = works[0] ?? rt.rootWorkOf?.(exec.agent?.id)
+          const deep = depthRefusal(work)
+          if (deep !== undefined) return deep
+          const { fromPart } = callerPart(exec)
+          const imOrigin = callerImOrigin(exec)
+          const send = async () => {
+            const result = await rt.link.handoff({ sender, target, text, parent: work, fromPart, when, imOrigin })
+            if (result?.ok !== true) refuse(`Not sent to ${target.name}: ${result?.error ?? 'not delivered'}.`)
+            const machine = target.worker?.hostname || target.homeNodeId || target.worker?.nodeId
+            const asker = rt.ownsWork(sender.id, work) ? rt.botOf(state.works[work].from)?.name : undefined
+            const sent = result.away === true
+              ? `${target.name}'s machine (${machine}) is not connected right now. The work waits and reaches it when it is back; no time limit runs meanwhile. ${BACK}`
+              : `Handed to ${target.name} on ${machine}. ${BACK}`
+            return asker ? `${sent} Your answer goes to ${asker} after that.` : sent
+          }
+          return request === undefined ? await send() : answer(await rt.admitRequest(request, send))
         }
       }
       if (room !== undefined) {
@@ -824,10 +809,11 @@ export function install(rt) {
       }
       const send = async () => {
         const toUser = args.reply_to === 'user'
+        const imOrigin = toUser ? undefined : callerImOrigin(exec)
+        const callerWorked = (rt.live.get(exec.agent?.id)?.workToolCount ?? 0) > 0
         // A turn the user started hands on under a root work of its own (work model): what comes back resumes it once.
         const work = toUser ? undefined : (works[0] ?? rt.rootWorkOf?.(exec.agent?.id))
         if (explicit && !isRemoteBot(target)) {
-          const callerWorked = (rt.live.get(exec.agent?.id)?.workToolCount ?? 0) > 0
           const loop = rt.checkPairLoop?.(sender.id, target.id, { callerWorked, text, followUp: Boolean(followUp) })
           if (loop?.blocked === 'already_paused') {
             if (request !== undefined) request.unsent = true
@@ -841,7 +827,7 @@ export function install(rt) {
             }
             const { fromPart } = callerPart(exec)
             const paused = rt.openWork(randomUUID(), {
-              from: sender.id, to: target.id, parent: work, fromPart, goal: text, state: 'paused',
+              from: sender.id, to: target.id, parent: work, fromPart, imOrigin, goal: text, state: 'paused',
               paused: { reason: loop.pause, kind: 'delegate', text: long.text, files: long.files, length: long.length, when,
                 ...(followUp ? { follows: followUp } : {}), ...(toUser ? { toUser: true } : {}), bounces: loop.bounces, at: Date.now() },
             })
@@ -855,7 +841,7 @@ export function install(rt) {
         if (target.origin === 'joined' || (target.type === 'remote-worker' && target.origin !== 'joined')) {
           const exchangeId = randomUUID()
           const { fromPart } = callerPart(exec)
-          if (!toUser) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work, ...(fromPart ? { fromPart } : {}) })
+          if (!toUser) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work, fromPart, imOrigin })
           let delivered
           try {
             delivered = await rt.deliver({
@@ -882,10 +868,8 @@ export function install(rt) {
         // The part of the sender's own chat this request comes from: its answer goes back
         // to that part's thread.
         const fromPart = callerPart(exec).fromPart
-        // A request goes to the work thread of this pair (work model W2): one standing conversation of the target
-        // with this sender's conversation, apart from the user's chat. "reply_to: user" still goes to that chat.
-        const thread = !toUser && typeof rt.workThreadFor === 'function' ? await rt.workThreadFor(target, sender, fromPart) : undefined
-        const chat = thread?.sessionId ?? rt.chatOf(target.id)
+        // An assignment runs as a turn of the target's own conversation, never as a new background task.
+        const chat = rt.chatOf(target.id)
         const agent = await rt.resolveAgent(chat)
         const status = rt.statusOf(target.id)
         // A request it has not read yet, sent for the same work, takes this one in, so
@@ -902,33 +886,26 @@ export function install(rt) {
         if (long === undefined) { if (request !== undefined) request.unsent = true; return tooLong(text) }
         const joins = before !== undefined && agent.inbox?.remove?.(earlier.message.id) === true
         if (before !== undefined && !joins) long = await rt.attachLong(text, `Message from ${sender.name}.txt`) ?? long
-        const working = rt.live.get(chat)?.turn !== undefined
-        // In a work thread a running turn is this pair's own earlier work: a message for it is added to that turn
-        // at its next step (the one steer the work model has), unless it is a new task ("queue"). It never steers
-        // into a turn of anything else.
-        const steer = thread !== undefined
-          ? (working && args.when !== 'queue') || (joins && earlier.steered)
-          : (args.when !== 'queue' && !toUser) || (joins && earlier.steered)
+        const working = rt.live.get(chat)?.turn !== undefined || agent.status === 'running'
         const exchangeId = joins ? earlier.message.source.exchangeId : randomUUID()
-        if (joins) rt.forgetDelivery?.(exchangeId)
-        else if (!toUser) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work, goal: text, ...(fromPart ? { fromPart } : {}) })
+        if (joins) {
+          rt.forgetDelivery?.(exchangeId)
+          if (!toUser) rt.mergeWorkImOrigin?.(exchangeId, imOrigin)
+        } else if (!toUser) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work, goal: text, fromPart, imOrigin })
         const workRef = !toUser ? rt.workRefOf?.(exchangeId) : undefined
-        if (thread !== undefined && !joins) await rt.workThreadTakes(thread.task, exchangeId)
-        if (thread !== undefined && workRef !== undefined) rt.setWorkTargetSession?.(exchangeId, chat, thread.task.id)
         try {
-          await rt.deliver({ fromId: sender.id, toId: target.id, ...(thread !== undefined ? { sessionId: chat } : {}), ...(fromPart ? { fromPart } : {}), text: long.text, files: [...long.files, ...(joins ? before.files : [])], length: long.length, role: 'request', steer, exchangeId, ...(workRef ? { workRef } : {}), ...(followUp ? { follows: followUp } : {}), ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
+          await rt.deliver({ fromId: sender.id, toId: target.id, address: { foreground: true }, steer: when !== 'queue' && !toUser, ...(fromPart ? { fromPart } : {}), text: long.text, files: [...long.files, ...(joins ? before.files : [])], length: long.length, role: 'request', exchangeId, ...(workRef ? { workRef } : {}), ...(followUp ? { follows: followUp } : {}), ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
         } catch (error) {
-          // The delivery stays noted for the next start while its Bot exists
-          // (resume.js), and the resent request still answers up the tree, so the
-          // work it opened stays too. Only a target that is gone drops the work.
-          if (!joins && rt.botOf(target.id) === undefined) rt.dropWork(exchangeId)
+          // A new request that never entered the inbox can be rolled back. A merged
+          // request or an uncertain delivery still needs the durable receipt.
+          if (!joins && error?.delivered === false) rt.forgetDelivery?.(exchangeId)
+          if (!joins && (error?.delivered === false || rt.botOf(target.id) === undefined)) rt.dropWork(exchangeId)
           throw error
         }
+        if (explicit && toUser) rt.noteWorkCompleted?.(sender.id, target.id, { worked: callerWorked, id: exchangeId, text })
         const sent = toUser
           ? `Delivered to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
-          : working && steer
-            ? `Delivered to ${target.name} while it is working: it reads your message at its next step and answers once that work is done. ${BACK}`
-            : working
+          : working && when === 'queue'
               ? `Queued for ${target.name}: it reads your message after its current work. ${BACK}`
               : `Delivered to ${target.name}. ${BACK}`
         const asker = rt.ownsWork(sender.id, work) ? rt.botOf(state.works[work].from)?.name : undefined
@@ -1040,8 +1017,8 @@ export function install(rt) {
           exchangeId: askExchangeId,
         })
       } catch (error) {
-        if (error?.delivered !== true) {
-          if (error?.delivered === false) rt.forgetDelivery?.(askExchangeId)
+        if (error?.delivered === false) {
+          rt.forgetDelivery?.(askExchangeId)
           if (turn !== undefined) turn.askedBackWork = prevAskedBack
           if (state.works?.[resolved.id] === resolved.work) {
             resolved.work.state = prevState
@@ -1128,8 +1105,8 @@ export function install(rt) {
             exchangeId: answerExchangeId,
           })
         } catch (error) {
-          if (error?.delivered !== true) {
-            if (error?.delivered === false) rt.forgetDelivery?.(answerExchangeId)
+          if (error?.delivered === false) {
+            rt.forgetDelivery?.(answerExchangeId)
             if (state.works?.[resolved.id] === resolved.work) {
               resolved.work.state = prevState
               if (prevQuestion === undefined) delete resolved.work.question
@@ -3061,17 +3038,6 @@ export function install(rt) {
     }))
   }
 
-  // 一个 Bot 的设置（记忆后端、类型）可能在一个活着的 Session 底下改：先撤掉它已经
-  // 登记的团队工具，再按现在的设置登记一次，不必等新会话或重启。
-  const refreshBotTools = (id) => {
-    if (id === undefined) return
-    unscope(id)
-    for (const agent of ctx.get?.('agents')?.list?.() ?? []) {
-      if (agent?.session?.id !== id) continue
-      shareBotTools(agent)
-      hideBotUnusedTools(agent)
-    }
-  }
   for (const name of ['use_pack', 'drop_pack']) {
     rt.teamTools.push(defineTool({
       name,
@@ -3108,7 +3074,6 @@ export function install(rt) {
     output,
     async execute(args, exec) {
       await rt.load()
-      const self = rt.selfOf(exec.agent?.id)
       const botName = String(args.bot ?? '').trim()
       const subtasks = Array.isArray(args.subtasks) ? args.subtasks.filter(s => typeof s === 'string' && s.trim() !== '') : []
       const timeoutMs = Math.min(Math.max(Number(args.timeoutMs) || 10 * 60_000, 1_000), 60 * 60_000)

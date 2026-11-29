@@ -2,7 +2,7 @@
 // Knife: delete any field from Object.assign(rt, ...) → corresponding assertion goes red.
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { mkdirSync, writeFileSync, rmSync, mkdtempSync } from "node:fs"
+import { writeFileSync, rmSync, mkdtempSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { install } from "../src/host/store.js"

@@ -1409,7 +1409,7 @@ export function install(rt) {
       return 'stale'
     }
     try {
-      rt.answerApproval(held.cardKey.slice(2), choice, { sessionId, fingerprint })
+      await rt.answerApproval(held.cardKey.slice(2), choice, { sessionId, fingerprint })
     } catch (error) {
       if (error?.code === 'bot/stale') {
         await sendCardReply(conn, chat, text('stale'))
@@ -2523,6 +2523,7 @@ export function install(rt) {
         // previous turn's origin.
         const isTaskReport = source?.kind === SOURCE_KIND && source.role === 'task-report' && typeof source.taskId === 'string'
         const isDispatchReturn = source?.kind === SOURCE_KIND && (source.role === 'reply' || source.role === 'report') && typeof source.replyTo === 'string'
+        const isWorkResults = source?.kind === SOURCE_KIND && source.role === 'results'
         const isOpeningPost = source?.kind === SOURCE_KIND && source.role === 'post' && source.openingPost === true
         const continuesRoomWork = typeof imOrigin === 'string' || isTaskReport
           || (source?.kind === SOURCE_KIND && source.role === 'post' && !isOpeningPost)
@@ -2556,12 +2557,17 @@ export function install(rt) {
           const saved = rt.taskById?.(source.taskId)?.task?.imOrigin
           const roomId = typeof source.roomId === 'string' && source.roomId !== '' ? source.roomId : undefined
           restoreSavedOrigin(session.id, saved, { roomId, requireBinding: false, dropWhenUnsaved: false })
-        } else if (isDispatchReturn) {
+        } else if (isDispatchReturn || isWorkResults) {
           // Restore the originating IM chat when a Bot reply or group report returns for
           // work dispatched from an IM turn (#1836, #1894), with pairing, binding and
           // anti-mix checks. Non-IM dispatch returns joining an IM turn drop origin, and
           // IM dispatch returns joining a non-IM turn never hijack it.
-          const saved = rt.imReplyOrigin?.(source.replyTo)
+          let saved = isDispatchReturn ? rt.imReplyOrigin?.(source.replyTo) : undefined
+          if (isWorkResults && Array.isArray(source.results) && source.results.length > 0) {
+            const [first, ...rest] = source.results
+            const origin = rt.imReplyOrigin?.(first)
+            if (origin !== undefined && origin.mixed !== true && rest.every(id => sameImOrigin(origin, rt.imReplyOrigin?.(id)))) saved = origin
+          }
           const owner = rt.groupOwners.get(session.id)
           restoreSavedOrigin(session.id, saved, { roomId: owner?.roomId, requireBinding: true, dropWhenUnsaved: true })
         } else if (typeof rpcId === 'string' && rpcId.startsWith('im:')) {

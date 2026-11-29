@@ -188,7 +188,7 @@ test('the panel sees a remote scope in the same shape as the local memory panel'
 })
 
 test('a replace that matches more than one entry is refused as ambiguous, not guessed', async (t) => {
-  const { rt, registry, dir, close } = await hub({ roster: [rosterFor('n1', ['rb1'])] })
+  const { registry, dir, close } = await hub({ roster: [rosterFor('n1', ['rb1'])] })
   t.after(close)
 
   await registry.emitAsync('memoryWrite', writeFrame('n1', 'rb1', 'amb-1', { text: 'alpha shared' }))

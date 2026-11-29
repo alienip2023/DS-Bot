@@ -7,11 +7,10 @@ import { IDENTITY_ID_RE, LEASE_RENEWAL_MS, LEASE_DURATION_MS } from '../src/host
 import { grantLease, renewLease, hasValidLease, migrateLease, revokeLease, leaseOf, noLease } from '../src/host/lease.js'
 import {
   ensureDirectory, applyMachineHello, markMachineOffline, applyBotIdentity,
-  removeBotFromDirectory, botByIdentityId, allMachines, shadowByIdentityId,
+  removeBotFromDirectory, botByIdentityId, shadowByIdentityId,
 } from '../src/host/team-directory.js'
 import { applyRosterReport, shadowId, reportableBots } from '../src/host/roster-join.js'
 
-const IDENTITY_ID = 'ab12cd34ef56gh78'.slice(0, 16).replace(/[^0-9a-f]/g, '0').padEnd(16, '0')
 // valid 16-hex id
 const ID1 = '0123456789abcdef'
 const ID2 = 'fedcba9876543210'

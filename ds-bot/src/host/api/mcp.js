@@ -1,7 +1,7 @@
 // Standard MCP Streamable HTTP endpoint (/mcp) sharing the exact same Bearer auth,
 // scopes, target whitelist, privacy filters, and Run coordinator as /v1/*.
 import { readFileSync } from 'node:fs'
-import { httpError, readJsonBody, sendJson } from './routes.js'
+import { httpError, readJsonBody, sendJson, withResponseAbort } from './routes.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'))
 const MCP_PROTOCOL_VERSION = '2025-03-26'
@@ -57,11 +57,12 @@ const TOOL_SPECS = [
   {
     name: 'dsbot_get_run',
     scope: 'read',
-    description: 'Inspect a Run status, final output, deliverables, usage, and any pendingAction requiring human input.',
+    description: 'Inspect a Run, optionally waiting for completion or a pending action requiring human input.',
     inputSchema: {
       type: 'object',
       properties: {
         runId: { type: 'string', description: 'Run ID returned by dsbot_send_to_bot or dsbot_send_to_group' },
+        waitSeconds: { type: 'number', minimum: 0, maximum: 300, description: 'Maximum time to wait for the existing Run' },
       },
       required: ['runId'],
       additionalProperties: false,
@@ -254,7 +255,7 @@ export function createMcpHandler({ service }) {
     throw httpError(404, 'mcp/resource-not-found', `Unknown resource URI: ${raw}`)
   }
 
-  async function callTool(principal, name, args = {}, audit) {
+  async function callTool(principal, name, args = {}, audit, signal) {
     if (name === 'send_to_bot' || name === 'send_to_group') {
       const mapped = name === 'send_to_bot' ? 'dsbot_send_to_bot' : 'dsbot_send_to_group'
       const result = await callTool(principal, mapped, args, audit)
@@ -326,7 +327,9 @@ export function createMcpHandler({ service }) {
         return toolOk(run)
       }
       case 'dsbot_get_run': {
-        const run = service.getRun(principal, args.runId)
+        const run = args.waitSeconds === undefined
+          ? service.getRun(principal, args.runId)
+          : await service.waitForRun(principal, args.runId, args.waitSeconds, signal)
         audit.runId = run.runId
         return toolOk(run)
       }
@@ -381,7 +384,7 @@ export function createMcpHandler({ service }) {
     }
   }
 
-  async function processMessage(msg, principal, audit) {
+  async function processMessage(msg, principal, audit, signal) {
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
       return rpcError(msg?.id, -32600, 'Invalid JSON-RPC request')
     }
@@ -410,7 +413,7 @@ export function createMcpHandler({ service }) {
     }
     if (method === 'tools/call') {
       try {
-        const result = await callTool(principal, String(params.name ?? ''), params.arguments ?? {}, audit)
+        const result = await callTool(principal, String(params.name ?? ''), params.arguments ?? {}, audit, signal)
         return isNotification ? null : rpcResult(msg.id, result)
       } catch (error) {
         return isNotification ? null : rpcResult(msg.id, toolErr(error))
@@ -441,7 +444,7 @@ export function createMcpHandler({ service }) {
       throw httpError(405, 'api/method-not-allowed', 'Use POST for MCP Streamable HTTP')
     }
     const raw = await readJsonBody(req)
-    const response = await processMessage(raw, principal, audit)
+    const response = await withResponseAbort(res, signal => processMessage(raw, principal, audit, signal))
     if (response === null) {
       res.writeHead(202)
       res.end()

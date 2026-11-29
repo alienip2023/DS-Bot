@@ -6,16 +6,7 @@
 //   3. 用 rt.getSecret('task-token:<name>') 换出真实值，注入到参数副本里。
 //   4. 任何错误只记录警告，不阻塞工具执行（安全降级：传 original token）。
 //
-// 只拦截已注册为 HTTP / external 相关的工具名（避免误替换内部工具）。
-// 未来可在 allowedTools 里扩展。
-
 const TOKEN_RE = /tt_[0-9a-f]{24}/g
-const HTTP_TOOLS = new Set([
-  'web_search', 'web_fetch', 'http_request', 'fetch', 'curl',
-  'github_api', 'jira_api', 'slack_api', 'linear_api',
-  // capabilities / MCP tools registered by name also pass through here
-])
-
 function deepReplace(value, replacer) {
   if (typeof value === 'string') return replacer(value)
   if (Array.isArray(value)) return value.map(item => deepReplace(item, replacer))
@@ -32,8 +23,6 @@ export function installCredentialInterceptor(rt) {
   const { ctx } = rt
 
   ctx.on('tools/pre-execute', async (exec, next) => {
-    // Only intercept for external/HTTP-flavoured tools; skip internals.
-    const toolName = exec.name ?? ''
     // Check if any string arg contains a tt_* token.
     const argsStr = JSON.stringify(exec.arguments ?? '')
     if (!argsStr.includes('tt_')) return next()

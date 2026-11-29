@@ -212,10 +212,10 @@ test('a request whose delivery failed is not sent again', async (t) => {
   const { ctx, rt, agents, tool, stop } = await boot(home, team())
   t.after(async () => { await stop(); cleanup(home) })
 
-  // Writer's work thread for Chief (W2) cannot take it.
+  // Writer's Main takes it, then fails to flush. The caller must not repeat it.
   const flush = ctx.sessions.flush
   ctx.sessions.flush = async (session) => {
-    if (rt.taskOwners?.get(session?.id)?.botId === 'b') throw new Error('dsh is down')
+    if (session?.id === rt.chatOf('b')) throw new Error('dsh is down')
     return flush(session)
   }
   await assert.rejects(tool('message_bot', { to: 'Writer', message: 'do the thing', request_id: 'r-1' }, 'a'), /dsh is down/)
@@ -231,25 +231,27 @@ test('separate request IDs can merge unread messages; retrying one does not enqu
   const { rt, agentOf, emit, tool, stop } = await boot(home, team())
   t.after(async () => { await stop(); cleanup(home) })
 
-  // Writer takes up Chief's first request in its work thread for Chief (W2); that turn waits on something.
+  // Writer takes up Chief's first request in Main; that turn waits on something.
   await tool('message_bot', { to: 'Writer', message: 'task 0' }, 'a')
-  const thread = rt.botOf('b').tasks.find(task => task.origin === 'bot-work').sessionId
+  const thread = rt.chatOf('b')
   const writer = agentOf(thread)
   emit(thread, 'turn/start', { turn: 1 })
   emit(thread, 'user/message', { content: writer.calls[0][1].content, source: writer.calls[0][1].source })
   writer.calls.length = 0
-  writer.steer = (message) => { writer.calls.push(['steer', message]); writer.inbox.nextStep.push(message) }
+  const followup = writer.followup
+  writer.followup = (message) => { followup(message); writer.inbox.nextTurn.push(message) }
 
   const first = await tool('message_bot', { to: 'Writer', message: 'task 1', request_id: 'r-1' }, 'a')
   const second = await tool('message_bot', { to: 'Writer', message: 'task 2', request_id: 'r-2' }, 'a')
   assert.match(second, /had not read your earlier message yet/)
-  assert.equal(writer.inbox.nextStep.length, 1)
+  assert.deepEqual(writer.inbox.nextStep, [])
+  assert.equal(writer.inbox.nextTurn.length, 1)
 
   const again = await tool('message_bot', { to: 'Writer', message: 'task 1', request_id: 'r-1' }, 'a')
   assert.equal(again, first)
-  assert.equal(writer.inbox.nextStep.length, 1)
-  assert.equal(writer.inbox.nextStep[0].source.exchangeId, writer.calls[0][1].source.exchangeId)
-  assert.match(writer.inbox.nextStep[0].content[0].text, /\ntask 1\n\ntask 2$/)
+  assert.equal(writer.inbox.nextTurn.length, 1)
+  assert.equal(writer.inbox.nextTurn[0].source.exchangeId, writer.calls[0][1].source.exchangeId)
+  assert.match(writer.inbox.nextTurn[0].content[0].text, /\ntask 1\n\ntask 2$/)
 })
 
 test('a request with an id that queues, or that answers the user, goes out once', async (t) => {
@@ -257,18 +259,27 @@ test('a request with an id that queues, or that answers the user, goes out once'
   const { agents, emit, tool, stop } = await boot(home, team())
   t.after(async () => { await stop(); cleanup(home) })
 
-  // Writer is working on Chief's work in its thread, so a request that waits for that work is queued.
+  // Writer is working in Main, so both requests wait for the current turn.
   await tool('message_bot', { to: 'Writer', message: 'first' }, 'a')
-  emit(agents.botCalls('b')[0].sessionId, 'turn/start', { turn: 1 })
+  const first = agents.botCalls('b')[0]
+  const { sessionId } = first
+  emit(sessionId, 'turn/start', { turn: 1 })
+  emit(sessionId, 'user/message', { content: first[1].content, source: first[1].source })
   const queued = await tool('message_bot', { to: 'Writer', message: 'later', when: 'queue', request_id: 'r-1' }, 'a')
   assert.match(queued, /^Queued for Writer/)
-  assert.deepEqual(agents.botCalls('b').map(([kind]) => kind), ['followup', 'followup'])
+  assert.equal(agents.botCalls('b').length, 1)
   assert.equal(await tool('message_bot', { to: 'Writer', message: 'later', when: 'queue', request_id: 'r-1' }, 'a'), queued)
 
   const toUser = await tool('message_bot', { to: 'Writer', message: 'tell them', reply_to: 'user', request_id: 'r-2' }, 'a')
   assert.match(toUser, /It will answer the user in its own chat/)
   assert.equal(await tool('message_bot', { to: 'Writer', message: 'tell them', reply_to: 'user', request_id: 'r-2' }, 'a'), toUser)
-  assert.equal(agents.botCalls('b').length, 3)
+  assert.equal(agents.botCalls('b').length, 1)
+  emit(sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  for (let count = 0; count < 100 && agents.botCalls('b').length < 3; count += 1) await delay(10)
+  const deliveries = agents.botCalls('b')
+  assert.deepEqual(deliveries.map(([kind]) => kind), ['followup', 'followup', 'followup'])
+  assert.match(deliveries[1][1].content[0].text, /\nlater$/)
+  assert.equal(deliveries[2][1].source.audience, 'user')
 })
 
 test('a request with an id in a group calls the member once', async (t) => {

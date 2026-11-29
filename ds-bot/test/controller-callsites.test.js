@@ -6,7 +6,7 @@
 // no call site (measured), so after the merge this table must still hold; a deliberate change updates it here.
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 
@@ -27,7 +27,7 @@ function scan() {
   const wraps = {}
   for (const path of [join(ROOT, 'index.js'), ...sources(join(ROOT, 'src'))]) {
     const text = code(readFileSync(path, 'utf8'))
-    const file = relative(ROOT, path)
+    const file = relative(ROOT, path).split(sep).join('/')
     for (const match of text.matchAll(/sessionController\??\.([A-Za-z]+)\(/g)) (direct[`${file} ${match[1]}`] ??= []).push(match.index)
     for (const match of text.matchAll(/wrapControllerMethod\(\s*[^,]+,\s*[^,]+,\s*'([A-Za-z]+)'/g)) (wraps[`${file} ${match[1]}`] ??= []).push(match.index)
   }
@@ -49,11 +49,13 @@ const DIRECT = {
   'src/host/channel.js prompt': 2,
   'src/host/chat-index.js page': 1,
   'src/host/delivery.js resolveAgent': 1,
+  'src/host/engine-settings.js list': 1,
   'src/host/groups.js page': 1,
   'src/host/models.js selectModel': 1,
-  'src/host/mobile.js page': 3,
+  'src/host/mobile.js page': 4,
   'src/host/parts.js fork': 2,
   'src/host/parts.js page': 3,
+  'src/host/parts.js projections': 1,
   'src/host/roster.js create': 1,
   'src/host/usage.js list': 1,
   'src/host/usage.js page': 1,

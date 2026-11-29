@@ -4,7 +4,7 @@
 // Knife: change JOINED_TURN_TIMEOUT_MS back to 60*60*1000 → test goes red.
 
 import assert from 'node:assert/strict'
-import { describe, it, before, after } from 'node:test'
+import { describe, it, after } from 'node:test'
 import { mock } from 'node:test'
 import { listenBotTurnResult, JOINED_TURN_TIMEOUT_MS } from '../src/host/joined-turn.js'
 

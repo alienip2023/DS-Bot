@@ -32,7 +32,7 @@ function makeRt(bot, overrides = {}) {
       if (newSid) bySessionIdMap.set(newSid, botOfMap.get(botId))
     },
     chatOf: (botId) => botOfMap.get(botId)?.sessionId ?? botId,
-    createSession: async (title) => {
+    createSession: async () => {
       const sid = 'mirror-sid-' + created.length
       created.push(sid)
       sessions.set(sid, { sessionId: sid, append: () => {} })
@@ -163,7 +163,7 @@ function makeChannelRt(bot, registryOptions = {}) {
       if (newSid) bySessionIdMap.set(newSid, botOfMap.get(botId))
     },
     chatOf: (botId) => botOfMap.get(botId)?.sessionId ?? botId,
-    createSession: async (title) => {
+    createSession: async () => {
       const sid = 'msid-' + created.length
       created.push(sid)
       const session = { sessionId: sid, events: appendedEvents, append: (t, d) => appendedEvents.push({ t, d }) }
@@ -175,8 +175,8 @@ function makeChannelRt(bot, registryOptions = {}) {
       if (!session) { session = { sessionId, events: appendedEvents, append: (t, d) => appendedEvents.push({ t, d }) }; sessions.set(sessionId, session) }
       return { session }
     },
-    chatPage: async (sessionId, cursor) => ({ sessionId, items: [{ kind: 'bot', text: 'local', sessionId }], cursor: null }),
-    joinedChatPage: async (botId, cursor) => {
+    chatPage: async sessionId => ({ sessionId, items: [{ kind: 'bot', text: 'local', sessionId }], cursor: null }),
+    joinedChatPage: async () => {
       throw new Error('joinedChatPage must NOT be called in S2-2')
     },
     save: async () => { saves.push(1) },

@@ -27,7 +27,6 @@ import { nodeCan } from './node-compat.js'
 import { stopOnNode } from './joined-turn.js'
 import { collectPrompt, forgetAttachments, hasAttachments, holdAttachments, stashAttachments } from './joined-attachments.js'
 
-const BUSY = '副机 Bot 正在回复上一条，请稍候再发'
 // A node refuses a message it cannot take (its Bot is not on its roster, an attachment it rejects…) right after it got
 // it. The composer waits this long for such a refusal and shows it; a message still running by then is accepted.
 export const REFUSAL_WAIT_MS = 1_500

@@ -3,7 +3,6 @@
 //
 // Turn tracking: which turns were triggered by another Bot, and what they said.
 import { createHash, randomUUID } from 'node:crypto'
-import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import { CONSECUTIVE_TOOL_ERROR_PAUSE, HANDOFF_ACK, isSilentTurnText, isWorkTool, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPEAT_TOOL_CALL_PAUSE, REPEAT_TOOL_CYCLE_PAUSE, REPLY_KIND, SOURCE_KIND, STEER_CUT, USER_UI_TOOLS } from './constants.js'
@@ -11,6 +10,7 @@ import { cleanText } from './diagnostics.js'
 import { wrapControllerMethod } from './controller-wrap.js'
 import { joinedShadow } from './roster-join.js'
 import { isRemoteBot } from './bot-link.js'
+import { isReplicaPage } from './conv-replica.js'
 import { absoluteLinks } from './links.js'
 import { splitRef, textOf } from './text.js'
 import { addressedSession, returnAddress, sameConversation, threadCurrentOfPart } from './threads.js'
@@ -199,7 +199,7 @@ export function answerSender(rt, id, source, text, long, options = {}) {
   const askerBot = rt.botOf(toId)
   const localAsker = askerBot !== undefined && askerBot.origin !== 'peer' && !joinedShadow(askerBot) && askerBot.type !== 'remote-worker'
   if (ownParent !== undefined && back === undefined && localAsker && typeof rt.resumeWork === 'function') {
-    const parentWork = rt.closeWork(source.exchangeId, name, text, { resume: true })
+    const parentWork = rt.closeWork(source.exchangeId, name, text, { resume: true, ...(workWorked ? { worked: true } : {}) })
     if (exchangeKey !== undefined) {
       guards.exchanges.add(exchangeKey)
       if (guards.exchanges.size > MAX_REPLY_GUARDS) guards.exchanges.delete(guards.exchanges.values().next().value)
@@ -678,23 +678,40 @@ export function install(rt) {
       // Its input was consumed before the reload; a later request joins this turn.
       entry.opened = true
       entry.since ??= Date.now()
-      // Restore routing info for an adopted `bot-handoff` task so its completion
-      // still delivers the real reply (including async `attachLong` for >20k outputs).
+      // A legacy background task carries its exchange on the task record. A Main
+      // assignment carries it on the input that opened the current turn.
       const adoptedTask = rt.taskBySession?.(sessionId)?.task
-      // A work thread (W2) carries the request it is on the same way.
-      if ((adoptedTask?.origin === 'bot-handoff' || adoptedTask?.origin === 'bot-work') && adoptedTask.exchangeId !== undefined && rt.ownsWork?.(rt.selfOf(sessionId), adoptedTask.exchangeId)) {
-        const asker = rt.workAsker?.(adoptedTask.exchangeId)
-        if (asker !== undefined) {
-          entry.info = asker
-          if (entry.texts.length === 0 && typeof agent.session?.snapshotEvents === 'function') {
-            const events = agent.session.snapshotEvents()
-            const startAt = events.findLastIndex(ev => ev?.type === 'turn/start')
-            for (const ev of events.slice(startAt + 1)) {
-              if (ev?.type !== 'assistant/message') continue
-              const said = textOf(ev.data?.message?.content).trim()
-              if (said !== '' && said !== HANDOFF_ACK) entry.texts.push(absoluteLinks(said, rt.sessionFolder?.(agent.session)))
-            }
+      const botId = rt.selfOf(sessionId)
+      const events = agent.session?.snapshotEvents?.() ?? []
+      const boundary = events.findLastIndex(ev => ev?.type === 'turn/start' || ev?.type === 'turn/end')
+      const activeEvents = events[boundary]?.type === 'turn/start' ? events.slice(boundary + 1) : []
+      let exchangeId
+      let foregroundSource
+      if (adoptedTask?.origin === 'bot-handoff' || adoptedTask?.origin === 'bot-work') {
+        exchangeId = adoptedTask.exchangeId
+      } else if (rt.chatOf?.(botId) === sessionId) {
+        const opening = activeEvents.find(ev => {
+          if (ev?.type !== 'user/message') return false
+          const source = ev.data?.source
+          if (source?.handoff === true && source.resume !== true) return false
+          if (source?.kind === SOURCE_KIND) {
+            return source.silent !== true && !['task-handoff', 'note', 'cancelled'].includes(source.role)
           }
+          return source?.kind === 'user' || source?.kind === REPLY_KIND || source?.kind === 'schedule'
+        })?.data?.source
+        if (opening?.kind === SOURCE_KIND && opening.role === 'request'
+          && (opening.foregroundWork === true || state.works?.[opening.exchangeId]?.link?.foreground === true)) {
+          exchangeId = opening.exchangeId
+          foregroundSource = opening
+        }
+      }
+      if (exchangeId !== undefined && rt.ownsWork?.(botId, exchangeId)) {
+        const asker = rt.workAsker?.(exchangeId)
+        if (asker !== undefined) entry.info = { ...foregroundSource, ...asker }
+        for (const ev of activeEvents) {
+          if (ev?.type !== 'assistant/message') continue
+          const said = textOf(ev.data?.message?.content).trim()
+          if (said !== '' && said !== HANDOFF_ACK) entry.texts.push(absoluteLinks(said, rt.sessionFolder?.(agent.session)))
         }
       }
       setActivity(sessionId, 'thinking')
@@ -943,7 +960,7 @@ export function install(rt) {
       setActivity(id, undefined)
     }
     // Work it was asked for and still waits on, outside any running turn.
-    for (const source of rt.forgetBotWork?.(botId) ?? []) {
+    for (const source of (await rt.forgetBotWork?.(botId)) ?? []) {
       if (!waiting.has(source.exchangeId)) waiting.set(source.exchangeId, [rt.chatOf(botId), source])
     }
     for (const [id, source] of waiting.values()) tellSender(id, source, text)
@@ -959,7 +976,7 @@ export function install(rt) {
     }
     if (rt.groupOwners.has(sessionId)) return
     const work = rt.workOf?.(info)
-    if (state.works?.[work]?.link?.foreground === true) return
+    if (info.foregroundWork === true || state.works?.[work]?.link?.foreground === true) return
     const internalWork = !answersUser(info) && rt.ownsWork?.(rt.selfOf(sessionId), work)
       && rt.workAsker(work)?.senderSessionId !== undefined
     if (internalWork || (expectsReply(info) && !answersUser(info)) || info.role === 'room' || (info.role === 'handoff' && info.resume !== true)) {
@@ -1397,7 +1414,8 @@ export function install(rt) {
 
   ctx.on('session/event', (session, event) => {
     const id = session?.id
-    if (id === undefined) return
+    // Only the source machine owns this turn. Its copy must not hide or settle it again.
+    if (id === undefined || isReplicaPage(session)) return
     const switchedEnd = event.type === 'turn/end' && live.get(id)?.switched === true && rt.pastOwners?.has(id)
     // A DSH Agent's plain Session is only watched for its running turn, for the phone's Stop.
     if (rt.agentOf?.(id) !== undefined && !rt.isBotSession(id)) {
@@ -2048,7 +2066,6 @@ export function install(rt) {
           const decision = retryDecision(classified, { fallback: fallbacks, maxAttempts: 3 }, attemptCount)
           if (!isJoinedRequest && decision.action === 'fallback' && decision.fallbackRef && bot) {
             // Switch to fallback model for the next turn.
-            const prevModel = bot.model
             bot.model = decision.fallbackRef
             void rt.save().catch(() => {})
             rt.warn?.('ds-bot: %s falling back to %s (%s)', bot.name, decision.fallbackRef, decision.reason)
@@ -2162,12 +2179,19 @@ export function install(rt) {
         // stopRequester stops every child of that conversation).
         if (stoppedByUser) rt.stopWaitingIn?.(id)
         const endRootWork = (work, reply) => {
+          const apiRoot = (state.works?.[work]?.apiRunIds?.length ?? 0) > 0
           if (reason?.kind === 'aborted') {
+            // Leave a delegated Run for the existing recovery path on shutdown.
+            if (apiRoot && !stoppedByUser && reason.reason?.kind === 'shutdown') return
             if (stoppedByUser) rt.stopHandedOn?.(work)
             rt.dropWork?.(work)
             return
           }
-          if (rt.workTurnEnded?.(work, failure !== undefined ? '' : reply, id) === 'done') rt.dropWork?.(work)
+          if (rt.workTurnEnded?.(work, failure !== undefined ? '' : reply, id) !== 'done') return
+          const outcome = failure === undefined
+            ? { status: 'completed', text: reply }
+            : { status: 'failed', error: { code: failure.code ?? 'bot/turn-failed', message: failure.message ?? 'Turn failed' } }
+          rt.dropWork?.(work, outcome)
         }
         // Work a Bot asked for, also when what came back for it opens the turn: while
         // anything handed on for it is still out, the answer waits; then it goes up with
@@ -2199,7 +2223,7 @@ export function install(rt) {
         if (!retry && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)
           && info?.kind === SOURCE_KIND && !answersUser(info)
           && failure === undefined && reason?.kind === 'completed'
-          && ['reply', 'report', 'task-report'].includes(info.role)
+          && ['reply', 'report', 'task-report', 'ask_back'].includes(info.role)
           && uiToolCount === 0
           && state.questions?.[id] === undefined
           && state.views?.[id] === undefined
@@ -2298,6 +2322,8 @@ export function install(rt) {
         // calls (which never open a batch) coalesce whenever any live or newer call exists for the room.
         const activeJoined = []
         for (const request of joined) {
+          const { role, exchangeId } = request.info
+          if (role === 'request' && (rt.isStoppedWork?.(exchangeId) === true || rt.closedWorkOf?.(exchangeId)?.status === 'cancelled')) continue
           if (request.info.role === 'room' && stoppedRoomTurns.delete(request.info.exchangeId)) {
             const waiter = roomWaiters.get(request.info.exchangeId)
             roomWaiters.delete(request.info.exchangeId)
@@ -2374,7 +2400,9 @@ export function install(rt) {
           void rt.deliver({
             fromId: request.info.senderSessionId,
             toId: rt.selfOf(id),
-            sessionId: id,
+            ...(request.info.foregroundWork === true
+              ? { address: { foreground: true }, stillWanted: () => rt.isStoppedWork?.(request.info.exchangeId) !== true }
+              : { sessionId: id }),
             text: request.text,
             ...(request.images?.length ? { images: request.images } : {}),
             ...(request.files?.length ? { files: request.files } : {}),
@@ -2436,7 +2464,7 @@ export function install(rt) {
     if (!rt.chatOwners.has(sessionId) || rt.taskOwners?.has(sessionId) || rt.groupOwners.has(sessionId)) return undefined
     const self = rt.selfOf(sessionId)
     if (self === undefined || typeof rt.openRootWork !== 'function') return undefined
-    entry.rootWork = rt.openRootWork({ to: self, part: sessionId })
+    entry.rootWork = rt.openRootWork({ to: self, part: sessionId, userRpcIds: entry.userRpcIds })
     return entry.rootWork
   }
   // A turn is doing work `id` right now: what comes back for it waits for that turn to end.
@@ -2447,25 +2475,49 @@ export function install(rt) {
     return undefined
   }
 
-  // Stops every turn doing work `workId` on this machine (fork.125: its asker was stopped), and takes the request out
-  // of the inbox of the work thread it waits in, so it never starts.
-  const stopWorkTurns = async (workId) => {
-    for (const [sessionId, entry] of live) {
-      if (entry.turn === undefined || (entry.rootWork !== workId && rt.workOf?.(entry.info) !== workId)) continue
-      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
-      agent?.cancel?.({ kind: 'hook', reason: 'ds-bot/cancelled' })
+  // Withdraw unread work from Main or a legacy task without cancelling unrelated turns.
+  const stopWorkTurns = async (workId, work) => {
+    const stopped = rt.isStoppedWork?.(workId) === true
+    if (stopped) await rt.save({ required: true })
+    const targets = new Set([work.toSession, work.part, rt.chatOf(work.to)])
+    for (const task of state.bots?.[work.to]?.tasks ?? []) {
+      if (task?.exchangeId === workId) targets.add(task.sessionId)
     }
-    for (const bot of Object.values(state.bots ?? {})) {
-      for (const task of Array.isArray(bot?.tasks) ? bot.tasks : []) {
-        if (task?.exchangeId !== workId || typeof task.sessionId !== 'string') continue
-        const agent = await rt.resolveAgent(task.sessionId).catch(() => undefined)
-        for (const list of [agent?.inbox?.nextTurn, agent?.inbox?.nextStep]) {
-          for (const message of Array.isArray(list) ? [...list] : []) {
-            if (message?.source?.exchangeId === workId && message.id !== undefined) agent.inbox.remove?.(message.id)
+    let withdrew = true
+    for (const sessionId of targets) {
+      if (typeof sessionId !== 'string') continue
+      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+      if (agent === undefined) {
+        withdrew = false
+        continue
+      }
+      let removed = false
+      for (const list of [agent.inbox?.nextTurn, agent.inbox?.nextStep]) {
+        for (const message of Array.isArray(list) ? [...list] : []) {
+          const source = message?.source
+          if ((source?.exchangeId === workId || (source?.role === 'results' && source.work === workId)) && message.id !== undefined) {
+            if (agent.inbox.remove?.(message.id) === true) removed = true
+            else withdrew = false
           }
         }
       }
+      // The last attempt may have removed the message but failed to flush it.
+      if (removed || stopped) await ctx.sessions.flush(agent.session)
+        .catch(error => {
+          withdrew = false
+          rt.warn('ds-bot: could not flush withdrawn work %s: %s', workId, error)
+        })
     }
+    if (stopped && withdrew) rt.forgetDelivery?.(workId)
+    for (const [sessionId, entry] of live) {
+      const turn = entry.turn
+      if (turn === undefined || (entry.rootWork !== workId && rt.workOf?.(entry.info) !== workId)) continue
+      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+      if (live.get(sessionId) !== entry || entry.turn !== turn
+        || (entry.rootWork !== workId && rt.workOf?.(entry.info) !== workId)) continue
+      agent?.cancel?.({ kind: 'hook', reason: 'ds-bot/cancelled' })
+    }
+    return withdrew
   }
 
   const markSteerCut = (id) => {

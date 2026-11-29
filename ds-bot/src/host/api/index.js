@@ -250,7 +250,10 @@ export function install(rt) {
   }
 
   // Reconcile on startup and whenever state.lock ownership changes (read-only takeover).
-  rt.onApiStoreSync = () => { void reconcile() }
+  rt.onApiStoreSync = () => {
+    runs.restoreRuns()
+    void reconcile()
+  }
   rt.apiView = apiView
   rt.apiViaView = () => runs.apiViaView()
   rt.apiEndpoint = apiEndpoint

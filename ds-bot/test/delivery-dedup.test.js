@@ -156,6 +156,9 @@ async function createLoopRig(t, seed = baseSeed()) {
   root.on('agent/inbox/discarded', (payload) => {
     for (const listener of ctx.listeners.get('agent/inbox/discarded') ?? []) listener(payload)
   })
+  root.on('agent/status', (payload) => {
+    for (const listener of ctx.listeners.get('agent/status') ?? []) listener(payload)
+  })
 
   const rt = createRuntime(ctx, { home })
   // Exercise the in-turn steering path, not busy-foreground task spawning.
@@ -217,36 +220,54 @@ async function createRestartHost(t, home, logs, services, inspectOverride) {
   const host = { ctx, rt, agentOf, emit, stop: () => ctx.dispose() }
   return host
 }
-for (const legacy of [false, true]) test(`a failed turn with ${legacy ? 'a pre-upgrade' : 'a current'} steered follow-up reports each failure once and settles open works`, async (t) => {
+for (const legacy of [false, true]) test(`a failed turn with a ${legacy ? 'pre-upgrade steered' : 'queued Main'} follow-up reports each failure once and settles open works`, async (t) => {
   const { home, rt, agents, tool, stepGate, modes, deliveries } = await createLoopRig(t)
-  // Chief's requests go to Writer's work thread for Chief (work model W2).
-  const writer = () => [...agents.keys()].find(id => id.startsWith('bw-')) ?? 'b'
+  const writer = agents.get('b')
 
   // Chief sends an initial task to Writer; Writer starts working and pauses in wait_step.
   await tool('message_bot', { to: 'Writer', message: 'Run task 1' }, 'a')
-  await settle(() => modes.callCount >= 1 && rt.live.get(writer())?.tool === 'wait_step')
+  await settle(() => modes.callCount >= 1 && rt.live.get(writer.id)?.tool === 'wait_step')
 
+  let followUpId
   if (legacy) {
     // Upgrade can leave a previously steered request in the inbox.
-    const recipient = agents.get(writer())
-    const previous = recipient.session.snapshotEvents().find(event => event.type === 'user/message' && event.data.source?.role === 'request').data
+    const previous = writer.session.snapshotEvents().find(event => event.type === 'user/message' && event.data.source?.role === 'request').data
     const id = 'earlier-steered-work'
-    const work = rt.openWork(id, { from: 'a', to: 'b', toSession: writer(), goal: 'Also include check 2' })
-    recipient.steer({ ...previous, id, source: { ...previous.source, exchangeId: id, workRef: work.ref } })
+    const work = rt.openWork(id, { from: 'a', to: 'b', toSession: writer.id, goal: 'Also include check 2' })
+    writer.steer({ ...previous, id, source: { ...previous.source, exchangeId: id, workRef: work.ref } })
+    assert.ok(writer.inbox.nextStep.some(message => message.source?.exchangeId === id))
+    followUpId = id
   } else {
-    await tool('message_bot', { to: 'Writer', message: 'Also include check 2' }, 'a')
+    const receipt = await tool('message_bot', { to: 'Writer', message: 'Also include check 2' }, 'a')
+    assert.match(receipt, /Writer/)
+    const queued = rt.coordination.loadInitialState().queued[writer.id]?.find(item => item.args.text === 'Also include check 2')
+    assert.ok(queued, 'the receipt must follow durable admission, while the first turn is still blocked')
+    followUpId = queued.args.exchangeId
+    assert.equal(rt.live.get(writer.id)?.tool, 'wait_step')
+    assert.deepEqual((rt.botOf('b').tasks ?? []).map(task => task.id), [])
+    assert.equal(writer.inbox.nextStep.some(message => message.source?.exchangeId === followUpId), false)
+    assert.ok(writer.inbox.nextTurn.some(message => message.source?.exchangeId === followUpId))
   }
-  await settle(() => agents.get(writer()).inbox.nextStep.length === 1)
 
-  // Let wait_step finish so Writer claims the steered follow-up and hits INVALID_REQUEST.
+  // Let the first turn fail and verify Writer also consumes the follow-up.
   stepGate.resolve()
-  await agents.get(writer()).whenIdle()
+  await writer.whenIdle()
+  await settle(() => writer.session.snapshotEvents().some(event => (
+    event.type === 'user/message' && event.data.source?.exchangeId === followUpId
+  )))
   await settle(() => deliveries.some(entry => entry.sessionId === 'a' && entry.source.role === 'reply'))
   await agents.get('a').whenIdle()
   await realDelay(30)
 
   const failureRepliesToChief = deliveries.filter(entry => entry.sessionId === 'a' && entry.source.role === 'reply' && entry.text.includes('req-dup-1319'))
   assert.equal(failureRepliesToChief.length, 1, 'Chief must receive the failure notice for req-dup-1319 only once')
+  const requestEvents = writer.session.snapshotEvents().filter(event => event.type === 'user/message' && event.data.source?.role === 'request')
+  assert.equal(requestEvents.filter(event => event.data.source.exchangeId === followUpId).length, 1)
+  if (!legacy) {
+    const firstEnd = writer.session.snapshotEvents().findIndex(event => event.type === 'turn/end')
+    const followUp = writer.session.snapshotEvents().indexOf(requestEvents.find(event => event.data.source.exchangeId === followUpId))
+    assert.ok(firstEnd !== -1 && firstEnd < followUp, 'Writer must not read a Main follow-up in the first turn')
+  }
   // The works are closed in memory; their save is queued without being awaited. Write
   // the state before reading the file, so a slow CI disk cannot show a stale work.
   await rt.save({ required: true })
@@ -257,7 +278,7 @@ for (const legacy of [false, true]) test(`a failed turn with ${legacy ? 'a pre-u
   modes.b = 'fail-once'
   modes.requestId = 'req-new-456'
   await tool('message_bot', { to: 'Writer', message: 'Retry with clean args' }, 'a')
-  await agents.get(writer()).whenIdle()
+  await writer.whenIdle()
   await settle(() => deliveries.some(entry => entry.sessionId === 'a' && entry.source.role === 'reply' && entry.text.includes('req-new-456')))
   await agents.get('a').whenIdle()
   const newReplies = deliveries.filter(entry => entry.sessionId === 'a' && entry.source.role === 'reply' && entry.text.includes('req-new-456'))
@@ -266,16 +287,7 @@ for (const legacy of [false, true]) test(`a failed turn with ${legacy ? 'a pre-u
 
 test('answerSender is idempotent per exchangeId and per failure requestId while preserving late replies after abandonWork', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-dedup-answer-'))
-  const seed = baseSeed()
-  seed.works = {
-    'ex-1': { from: 'a', to: 'b', open: [], results: [], at: 1 },
-    'ex-parent': { from: 'b', to: 'a', open: ['ex-child-1', 'ex-child-2'], results: [], at: 1 },
-    'ex-child-1': { from: 'a', to: 'b', parent: 'ex-parent', open: [], results: [], at: 2 },
-    'ex-child-2': { from: 'a', to: 'b', parent: 'ex-parent', open: [], results: [], at: 3 },
-    'ex-abandoned-parent': { from: 'a', to: 'a', open: ['ex-late'], results: [], at: 1 },
-    'ex-late': { from: 'a', to: 'b', parent: 'ex-abandoned-parent', open: [], results: [], at: 2 },
-  }
-  writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(baseSeed()))
   const host = await createRestartHost(t, home, new Map())
   t.after(async () => {
     await host.stop()
@@ -283,10 +295,18 @@ test('answerSender is idempotent per exchangeId and per failure requestId while 
   })
 
   const { rt } = host
-  const src1 = { kind: 'bot', role: 'reply', exchangeId: 'ex-1', senderSessionId: 'b' }
+  // These works start in this host. Startup recovery should only sweep old works
+  // left open by a previous host, even if a slow run reaches its three-second timer.
+  rt.openWork('ex-1', { from: 'a', to: 'b' })
+  rt.openWork('ex-parent', { from: 'b', to: 'a' })
+  rt.openWork('ex-child-1', { from: 'a', to: 'b', parent: 'ex-parent' })
+  rt.openWork('ex-child-2', { from: 'a', to: 'b', parent: 'ex-parent' })
+  rt.openWork('ex-abandoned-parent', { from: 'a', to: 'a' })
+  rt.openWork('ex-late', { from: 'a', to: 'b', parent: 'ex-abandoned-parent' })
+
   const req1 = { kind: 'bot', role: 'request', exchangeId: 'ex-1', senderSessionId: 'a' }
-  answerSender(rt, 'b', req1, 'Final report verbatim')
-  answerSender(rt, 'b', req1, 'Final report verbatim')
+  assert.equal(answerSender(rt, 'b', req1, 'Final report verbatim'), true)
+  assert.equal(answerSender(rt, 'b', req1, 'Final report verbatim'), false)
   await settle(() => host.agentOf('a').calls.length >= 1)
   await realDelay(30)
   assert.equal(host.agentOf('a').calls.length, 1, 'same exchangeId must only deliver once')
@@ -295,24 +315,26 @@ test('answerSender is idempotent per exchangeId and per failure requestId while 
   const child1 = { kind: 'bot', role: 'request', exchangeId: 'ex-child-1', senderSessionId: 'a' }
   const child2 = { kind: 'bot', role: 'request', exchangeId: 'ex-child-2', senderSessionId: 'a' }
   const failure = { code: 'INVALID_REQUEST', status: 400, requestId: 'req-same-99', message: 'bad arg' }
-  answerSender(rt, 'b', child1, 'Writer failed (req-same-99)', undefined, { failure })
-  answerSender(rt, 'b', child2, 'Writer failed (req-same-99)', undefined, { failure })
+  assert.equal(answerSender(rt, 'b', child1, 'Writer failed (req-same-99)', undefined, { failure }), true)
+  assert.equal(answerSender(rt, 'b', child2, 'Writer failed (req-same-99)', undefined, { failure }), false)
   await settle(() => host.agentOf('a').calls.length >= 2)
   await realDelay(30)
   assert.equal(host.agentOf('a').calls.length, 2, 'same requestId failure must only deliver once')
+  assert.deepEqual(answered(host.agentOf('a').calls[1]), ['ex-child-1'])
   assert.equal(rt.state.works['ex-child-2'], undefined, 'suppressed duplicate work must be removed')
   assert.deepEqual(rt.state.works['ex-parent'].open, ['ex-child-1'], 'suppressed duplicate must not stay stuck in parent.open')
 
   // abandonWork + late answer still delivers once, then a replay is blocked.
-  rt.abandonWork('ex-late', 'user')
+  assert.equal(rt.abandonWork('ex-late', 'user'), true)
   await settle(() => host.agentOf('a').calls.length >= 3)
   const lateSource = { kind: 'bot', role: 'request', exchangeId: 'ex-late', senderSessionId: 'a' }
-  answerSender(rt, 'b', lateSource, 'Actual late completion')
+  assert.equal(answerSender(rt, 'b', lateSource, 'Actual late completion'), true)
   await settle(() => host.agentOf('a').calls.length >= 4)
-  answerSender(rt, 'b', lateSource, 'Actual late completion')
+  assert.equal(answerSender(rt, 'b', lateSource, 'Actual late completion'), false)
   await realDelay(30)
   assert.equal(host.agentOf('a').calls.length, 4, 'late reply arrives once and replay is blocked')
-  assert.equal(src1.exchangeId, 'ex-1')
+  assert.deepEqual(answered(host.agentOf('a').calls[3]), ['ex-late'])
+  assert.match(textOf(host.agentOf('a').calls[3]), /\[Late answer:[^\n]+\]\n\nActual late completion$/)
 })
 
 test('reconcileEnded does not duplicate replies or request_id failures after the asker moves to a fresh part', async (t) => {

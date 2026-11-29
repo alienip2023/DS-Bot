@@ -37,6 +37,7 @@ async function start(t) {
     config: { memoryReview: false, memoryTidy: false },
     teamTools: [],
     botOf: id => state.bots[id],
+    chatOf: id => state.bots[id]?.sessionId,
     roomOf: id => state.rooms[id],
     isMain: () => false,
     isPrivate: id => state.bots[id]?.private === true,

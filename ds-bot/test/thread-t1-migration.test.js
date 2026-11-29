@@ -161,6 +161,27 @@ describe('P1-T1 thread model: migration and joined routing', () => {
     assert.equal(rt.threadsOfBot('beta').length, 2)
   })
 
+  it('repairs existing empty or stale Main bindings without changing extra threads', async () => {
+    const state = v1State()
+    state.version = 2
+    migrateThreads(state)
+    state.threads['alpha:main'].sessionId = null
+    state.threads['beta:main'].sessionId = 'stale-mirror'
+    state.threads['thread-beta-2'] = secondBetaThread()
+    const rt = await loaded(state)
+    assert.equal(rt.mainThreadOf('alpha').sessionId, 'session-alpha')
+    assert.equal(rt.mainThreadOf('beta').sessionId, 'session-beta')
+    assert.equal(rt.threadOf('thread-beta-2').sessionId, 'session-beta-2')
+    assert.equal(rt.chatOwners.get('session-alpha'), 'alpha')
+    assert.equal(rt.bySessionIdFull('stale-mirror'), undefined)
+    assert.equal(JSON.parse(readFileSync(rt.statePath, 'utf8')).threads['alpha:main'].sessionId, 'session-alpha')
+
+    rt.state.bots.alpha.sessionId = 'session-alpha-next'
+    await rt.save()
+    assert.equal(rt.mainThreadOf('alpha').sessionId, 'session-alpha-next')
+    assert.equal(rt.chatOwners.get('session-alpha-next'), 'alpha')
+  })
+
   it('T1-empty team and fresh install migrate to empty threads without throwing', async () => {
     // A team file that exists but has no Bots.
     const emptyTeam = await loaded({ version: 1 })

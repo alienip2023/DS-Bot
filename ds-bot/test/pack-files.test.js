@@ -4,14 +4,23 @@
 // `npm pack --dry-run --json` is the real packer's own answer; nothing is written, no network is used.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-const pack = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }))[0]
+const npmCli = [process.env.npm_execpath, join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')]
+  .find(file => typeof file === 'string' && /(?:^|[\\/])npm-cli\.js$/i.test(file) && existsSync(file))
+const packArgs = ['pack', '--dry-run', '--json', '--ignore-scripts']
+const packOptions = { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+const packedJson = npmCli
+  ? execFileSync(process.execPath, [npmCli, ...packArgs], packOptions)
+  : process.platform === 'win32'
+    ? execFileSync('npm.cmd', packArgs, { ...packOptions, shell: true })
+    : execFileSync('npm', packArgs, packOptions)
+const pack = JSON.parse(packedJson)[0]
 const packed = new Set(pack.files.map(file => file.path))
 
 test('M-pack-identity: the package is still this fork\'s — name ds-bot, repository/homepage/bugs under alienip2023, a -fork. version', () => {
@@ -21,7 +30,7 @@ test('M-pack-identity: the package is still this fork\'s — name ds-bot, reposi
   assert.equal(pkg.repository.directory, 'ds-bot')
   assert.match(pkg.homepage, /github\.com\/alienip2023\/DS-Bot/)
   assert.match(pkg.bugs.url, /github\.com\/alienip2023\/DS-Bot/)
-  assert.match(pkg.version, /^0\.3\.\d+-fork\.\d+$/)
+  assert.match(pkg.version, /^\d+\.\d+\.\d+-fork\.\d+$/)
   assert.equal(pack.version, pkg.version)
 })
 

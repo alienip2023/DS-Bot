@@ -24,8 +24,6 @@ import { chatRoom, dshCollapsed } from './frame-watch.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { InboxEntry, waitLineOf, waitsOf } from './inbox.js'
 import { botRowClick, remoteHomeOf } from './row-actions.js'
-import { threadsStore } from './threads.js'
-import { sortThreads, canCreateThread } from './thread-target.js'
 
 // Maximum retries to collapse DSH's own sidebar before stopping, so a shell that
 // stays uncollapsed never spins data-bt-collapsing and re-renders forever (#2050).
@@ -33,12 +31,6 @@ export const MAX_COLLAPSE_RETRIES = 3
 
 // -------------------------------------------------------------------------
 // Sidebar
-
-// Which Bots have their Thread list open. Module state on purpose: it must survive a
-// roster refresh without writing a preference to disk. A row that becomes active opens
-// on its own, so switching Threads keeps the list in view.
-const openThreadBots = new Set()
-const MAIN_THREAD_TITLE = 'Main'
 
 // Manual "Mark as Unread" lasts until the conversation is opened again.
 function useMarkedUnread(id, active, marked, actions) {
@@ -116,92 +108,6 @@ const waitingFor = (roster, waits) => {
   return names.length === 0 ? '' : t('Waiting for {names}', { names: names.join(t(' and ')) })
 }
 
-// One Thread of a local Bot. A joined Bot has only its Main row for now; it opens the
-// Bot's home page, not a plain Session (the node's Session is not opened here yet).
-export function ThreadRow({ thread, bot, actions, useSessionRetainInfo, index, botActive }) {
-  const joined = bot.origin === 'joined' && bot.worker?.home === 'remote'
-  // A local Bot's Main Thread has no Session of its own; its Bot chat is the one shown.
-  const sessionId = thread.isMain === true ? (bot.sessionId ?? bot.id) : thread.sessionId
-  const active = useSessionRetainInfo(sessionId, info => (info?.retainedBy?.mainView ?? 0) > 0) || (thread.isMain === true && botActive === true)
-  return h('button', {
-    type: 'button', className: 'bt-agent-sub-row', 'aria-current': active ? 'page' : undefined,
-    style: { '--i': index }, title: thread.title,
-    onClick: () => {
-      openThreadBots.add(bot.id)
-      if (joined) { actions.openJoinedHome(bot.id); return }
-      actions.openThread(bot.id, thread.id)
-    },
-  }, h('span', { className: 'bt-agent-sub-title' }, thread.title))
-}
-
-// A Bot's work thread for another Bot (work model W2): what that Bot handed it, and its answers. A node Bot's is
-// the hub's read-only copy. Opens in the task reader beside the Bot's chat.
-export function WorkThreadRow({ task, bot, part, actions, index }) {
-  const running = task.status === 'running' || task.status === 'waiting_work' || task.status === 'waiting_approval'
-  return h('button', {
-    type: 'button', className: 'bt-agent-sub-row bt-agent-work', style: { '--i': index }, title: task.title,
-    onClick: () => {
-      openThreadBots.add(bot.id)
-      const home = bot.origin === 'joined' && bot.worker?.home === 'remote' ? actions.openJoinedHome(bot.id) : actions.openSession(bot.id)
-      void Promise.resolve(home).then(() => actions.openTask?.(part, bot.id, task.id))
-    },
-  },
-  h('span', { className: 'bt-task-dot', 'data-status': task.status, 'aria-hidden': true }),
-  h('span', { className: 'bt-agent-sub-title' }, task.title),
-  running ? h('span', { className: 'bt-agent-sub-meta' }, t('Running')) : null)
-}
-export const workThreadsOf = bot => (Array.isArray(bot?.tasks) ? bot.tasks : [])
-  .filter(task => task?.origin === 'bot-work' && (task.remote !== true || task.viewable === true))
-  .sort((a, b) => (b.updatedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0))
-
-// The Thread list a Bot row expands to: new Thread first, then Main, then the rest in
-// creation order, then the Bot's work threads for other Bots. Archived Threads are not drawn; they still count
-// against the limit.
-export function ThreadList({ bot, threads, status, actions, useSessionRetainInfo, botActive, onRetry, part }) {
-  const joined = bot.origin === 'joined' && bot.worker?.home === 'remote'
-  const all = Array.isArray(threads) ? threads : []
-  const visible = sortThreads(all.filter(thread => thread?.archived !== true))
-  const list = visible.length > 0 ? visible : [{
-    id: `${bot.id}:main`, botId: bot.id, title: MAIN_THREAD_TITLE, createdAt: bot.createdAt ?? 0,
-    archived: false, sessionId: typeof bot.sessionId === 'string' && bot.sessionId !== '' ? bot.sessionId : null, isMain: true,
-  }]
-  const canCreate = !joined && canCreateThread(all)
-  const create = async () => {
-    if (!canCreate) return
-    try {
-      const result = await actions.createThread(bot.id)
-      if (result?.thread?.id !== undefined) {
-        openThreadBots.add(bot.id)
-        // Through the row, so a blank Thread Session is admitted to the client list first;
-        // opening it straight from the Host's id finds nothing to open.
-        await actions.openThread(bot.id, result.thread.id)
-      } else if (result?.sessionId !== undefined && result?.sessionId !== null) {
-        openThreadBots.add(bot.id)
-        actions.openAgentSession(result.sessionId)
-      }
-    } catch (error) {
-      actions.reportError(error, 'thread-create')
-    }
-  }
-  return h(Fragment, null,
-    !joined ? h('button', {
-      type: 'button', className: 'bt-agent-sub-row bt-agent-new', style: { '--i': 0 },
-      title: canCreate ? undefined : t('Thread limit reached'),
-      disabled: canCreate ? undefined : true,
-      onClick: () => { void create() },
-    }, h(PlusIcon), h('span', { className: 'bt-agent-sub-title' }, t('New thread'))) : null,
-    list.map((thread, index) => h(ThreadRow, {
-      key: thread.id, thread, bot, actions, useSessionRetainInfo, botActive, index: index + 1,
-    })),
-    workThreadsOf(bot).map((task, index) => h(WorkThreadRow, { key: `work:${task.id}`, task, bot, part: part ?? bot.sessionId ?? bot.id, actions, index: list.length + index + 1 })),
-    status === 'error'
-      ? h('button', {
-        type: 'button', className: 'bt-agent-sub-row bt-agent-new',
-        onClick: () => { void onRetry?.() },
-      }, h('span', { className: 'bt-agent-sub-title' }, t('Could not load threads. Retry')))
-      : null)
-}
-
 const sameBotRow = (a, b) => a.bot === b.bot
   && a.wide === b.wide
   && a.marked === b.marked
@@ -264,19 +170,6 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
   const waitsRaw = useReadWaits(work => JSON.stringify(work.waiting?.[id] ?? null))
   const waits = useMemo(() => JSON.parse(waitsRaw), [waitsRaw])
   const waitsFor = state === 'waiting' ? waitingFor(roster, waits) : ''
-  const threadSlot = useSyncExternalStore(threadsStore.subscribe, () => threadsStore.slot(id))
-  const [, bumpThreads] = useState(0)
-  const openThreads = openThreadBots.has(id) || active
-  useEffect(() => {
-    if (wide && openThreads) void actions.loadThreads?.(id)
-  }, [wide, openThreads, id])
-  const toggleThreads = (event) => {
-    event.preventDefault()
-    event.stopPropagation()
-    if (openThreadBots.has(id)) openThreadBots.delete(id)
-    else openThreadBots.add(id)
-    bumpThreads(value => value + 1)
-  }
   if (bot.hidden && !active && !main) return null
   const openMenuBtn = (event) => {
     event.preventDefault()
@@ -293,18 +186,22 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
   // Bot runs is only the line of a quiet row, and an offline node or one that needs an update rides
   // on whichever line is shown.
   const nodeFlags = joined ? [bot.worker.online === false ? '离线' : '', bot.nodeCompat?.length ? t('Node needs an AC update') : ''].filter(Boolean) : []
-  const flagged = text => (nodeFlags.length > 0 ? [text, ...nodeFlags].join(' · ') : text)
+  const flagSuffix = nodeFlags.length === 0 ? '' : ` · ${nodeFlags.join(' · ')}`
+  const flagged = text => text + flagSuffix
   const machine = joined
     ? [joinedMachineLabel(bot.worker, t), ...nodeFlags].join(' · ')
     : peer
       ? [bot.worker?.hostname || bot.worker?.nodeId || '', bot.worker?.online === false ? '离线' : '在线'].filter(Boolean).join(' · ')
       : ''
-  const openTasks = () => { actions.openSession(id); actions.openTaskDeck?.(id) }
+  const openChat = () => botRowClick(remoteHome, id, actions)
+  const openTasks = async () => {
+    if (await openChat() !== false) actions.openTaskDeck?.(id)
+  }
   const label = [bot.name, machine, main ? t('Main Bot') : '', pinned ? t('Pinned') : '', running || away ? t('Working') : '', taskCounts.active > 0 ? t('{count} background tasks running', { count: taskCounts.active }) : '', waitsFor, waitLine || deferredWaitLine || '', unread ? t('Unread activity') : ''].filter(Boolean).join(', ')
   if (tile && wide) {
     return h('div', { className: 'bt-tile-wrap', ref: bindPointerMenu(actions.openMenu, () => ({ kind: 'bot', id })) }, h('button', {
       type: 'button', className: 'bt-tile', 'aria-label': label, 'aria-current': active ? 'page' : undefined,
-      'data-bot-id': id, title: waitLine || deferredWaitLine || preview || bot.name, onClick: () => actions.openSession(id),
+      'data-bot-id': id, title: waitLine || deferredWaitLine || preview || bot.name, onClick: openChat,
     },
     h(BotAvatar, { bot, size: 60, state, main: true }),
     alert && !active && state !== 'alert' ? h('span', { className: 'bt-dot bt-dot-wait', 'aria-hidden': true }) : null,
@@ -318,14 +215,14 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
     }, '⋮'),
     h(SidebarTaskPill, { active: taskCounts.active, waitingApproval: taskCounts.waitingApproval, onClick: openTasks })))
   }
-  const row = h('button', {
+  return h('button', {
     type: 'button', className: 'bt-row', 'aria-label': label, 'aria-current': active ? 'page' : undefined,
     'data-bot-id': id, title: wide ? undefined : bot.name,
     ref: peer ? undefined : bindPointerMenu(actions.openMenu, () => ({ kind: 'bot', id })),
     draggable: wide && !tile && !peer && onDragStart ? true : undefined,
     onDragStart: wide && !tile && !peer && onDragStart ? event => onDragStart(event, id) : undefined,
     onMouseEnter: wide ? nameIfCut : undefined,
-    onClick: () => (peer ? actions.notice?.(t('This Bot runs on another machine and is read-only here')) : botRowClick(remoteHome, id, actions)),
+    onClick: () => (peer ? actions.notice?.(t('This Bot runs on another machine and is read-only here')) : openChat()),
   },
   h(BotAvatar, { bot, size: wide ? 36 : 44, state, main }),
   pinned && !wide ? h(PinMark) : null,
@@ -333,8 +230,8 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
     h('span', { className: 'bt-row-name' }, h('span', { className: 'bt-row-title' }, bot.name), bot.engine ? h(AgentBadge, { engine: bot.engine }) : null, pinned ? h(PinMark) : null, h(SidebarTaskPill, { active: taskCounts.active, waitingApproval: taskCounts.waitingApproval, onClick: openTasks })),
     peer && machine ? h('span', { className: 'bt-row-preview', 'data-machine': bot.worker.hostname || bot.worker.nodeId || '' }, machine)
       : waitLine ? h('span', { className: 'bt-row-preview bt-row-preview-wait' }, flagged(waitLine))
-        : runningLine ? h('span', { className: 'bt-row-preview' }, runningLine)
-          : awayLine ? h('span', { className: 'bt-row-preview' }, awayLine)
+        : runningLine ? h('span', { className: 'bt-row-preview' }, runningLine, flagSuffix)
+          : awayLine ? h('span', { className: 'bt-row-preview' }, awayLine, flagSuffix)
             : deferredWaitLine ? h('span', { className: 'bt-row-preview bt-row-preview-wait' }, flagged(deferredWaitLine))
               : waitsFor ? h('span', { className: 'bt-row-preview' }, flagged(waitsFor))
                 : preview ? h('span', { className: 'bt-row-preview' }, flagged(preview))
@@ -343,28 +240,11 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
     : wide && unread && !active ? h('span', { className: 'bt-unread', 'aria-hidden': true })
       : !wide && !active && (alert || unread) ? h('span', { className: `bt-dot${alert ? ' bt-dot-wait' : ''}`, 'aria-hidden': true }) : null,
   wide && !peer ? h('button', {
-    type: 'button', 'aria-label': t('Threads'), title: t('Threads'),
-    className: 'bt-ctx-btn bt-thread-toggle',
-    'aria-expanded': openThreads ? 'true' : 'false',
-    style: { background: 'none', border: 'none', cursor: 'pointer', padding: '2px 4px', lineHeight: 1, flexShrink: 0, display: 'inline-flex' },
-    onClick: toggleThreads,
-  }, h(ChevronRightIcon)) : null,
-  wide && !peer ? h('button', {
     type: 'button', 'aria-label': t('More actions'), title: t('More actions'),
     className: 'bt-ctx-btn',
     style: { background: 'none', border: 'none', cursor: 'pointer', fontSize: '1.1em', padding: '2px 6px', lineHeight: 1, flexShrink: 0 },
     onClick: openMenuBtn,
   }, '⋮') : null)
-  if (!wide) return row
-  // A shadow has no Threads on this machine: no expandable list, no create button.
-  if (peer) return row
-  return h('div', { className: 'bt-bot', onMouseEnter: row.props.onMouseEnter }, row,
-    h('div', { className: 'bt-agent-sub', 'data-open': openThreads || undefined },
-      h('div', { className: 'bt-agent-sub-in' },
-        h(ThreadList, {
-          bot, threads: threadSlot.threads, status: threadSlot.status, actions, useSessionRetainInfo,
-          botActive: active, onRetry: () => actions.loadThreads?.(id, true), part,
-        }))))
 }, sameBotRow, 'BotRow')
 
 const sameRoomRow = (a, b) => a.room === b.room
@@ -1941,10 +1821,6 @@ export const SIDEBAR_CSS = `
 .bt-agent-new svg{width:14px;height:14px;flex:none}
 .bt-agent-new:disabled{opacity:.45;cursor:default}
 .bt-agent-new:disabled:hover{background:none;color:var(--bt-ink-3)}
-/* A Bot row and the Thread list under it share one block, like the DSH Agent row. */
-.bt-bot{display:flex;flex-direction:column}
-.bt-thread-toggle svg{width:14px;height:14px;transition:transform .15s ease}
-.bt-thread-toggle[aria-expanded=true] svg{transform:rotate(90deg)}
 .bt-agent-edit{padding:3px 10px 3px 4px}
 .bt-agent-edit input{width:100%;box-sizing:border-box;border:0;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink);font:inherit;font-size:13px;line-height:20px;padding:2px 8px;outline:none;box-shadow:inset 0 0 0 .5px var(--bt-line-2)}
 .bt-agent-sub[data-open] .bt-agent-sub-row{animation:bt-agent-row-in .24s ease both;animation-delay:calc(var(--i, 0)*30ms)}

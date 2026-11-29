@@ -7,6 +7,25 @@ import { makeWorld, textRequest } from './joined-world.js'
 const BODY = '  original body\n正文保持原样  '
 const drain = () => new Promise(resolve => setImmediate(resolve))
 
+test('queued bot/turn uses the current Main part when admitted after a part switch', async () => {
+  let sessionId = 'model-session-1'
+  const rt = {
+    state: { bots: { local: { id: 'local' } } },
+    chatOf: () => sessionId,
+    sendThreadTurn: async ({ run }) => {
+      sessionId = 'model-session-2'
+      await run()
+    },
+    sendUser: async args => {
+      assert.equal(args.sessionId, 'model-session-2')
+      assert.equal(args.keepForeground, true)
+      rt.settleJoinedTurn(args.requestId, 'node reply')
+    },
+  }
+  const accept = createBotTurnReceiver(rt)
+  assert.equal((await accept({ remoteBotId: 'local', exchangeId: 'after-switch', text: BODY })).ok, true)
+})
+
 function occurrences(text, substring) {
   return text.split(substring).length - 1
 }

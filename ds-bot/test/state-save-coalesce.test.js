@@ -154,10 +154,15 @@ test('side chat file changes refresh revision even when the saved team is unchan
   const { chatId } = await rt.sideNew({ sessionId: botId })
   assert.equal(saved().revision, revision + 1)
   assert.equal(rt.sideView()[botId][0].id, chatId)
-  assert.equal(JSON.parse(fs.readFileSync(join(rt.home, 'side', `${botId}.json`)))[0].id, chatId)
-  await rt.sideClose({ chatId })
+  await rt.sideDispose()
+  installSide(rt)
+  const { chatId: nextId } = await rt.sideNew({ sessionId: botId })
+  assert.deepEqual(rt.sideView()[botId].map(chat => chat.id), [chatId, nextId])
   assert.equal(saved().revision, revision + 2)
-  assert.equal(writes(), 2)
+  await rt.sideClose({ chatId })
+  assert.deepEqual(rt.sideView()[botId].map(chat => chat.id), [nextId])
+  assert.equal(saved().revision, revision + 3)
+  assert.equal(writes(), 3)
 })
 
 test('separately stored secrets and encryption changes explicitly refresh revision', async t => {
@@ -245,7 +250,9 @@ test('a heartbeat arriving during a write is flushed afterwards with no overlapp
   let peak = 0
   let paused = false
   fsp.writeFile = async (path, ...args) => {
-    if (path !== `${rt.statePath}.${process.pid}.tmp`) return writeFile(path, ...args)
+    if (typeof path !== 'string' || !path.startsWith(`${rt.statePath}.${process.pid}.`) || !path.endsWith('.tmp')) {
+      return writeFile(path, ...args)
+    }
     peak = Math.max(peak, ++active)
     try {
       if (!paused) { paused = true; entered(); await gate }
@@ -256,7 +263,10 @@ test('a heartbeat arriving during a write is flushed afterwards with no overlapp
   try {
     rt.state.prefs.marker = 'critical'
     const critical = rt.save({ immediate: true })
-    await started
+    await Promise.race([
+      started,
+      critical.then(() => assert.fail('the critical save did not enter the staged state write')),
+    ])
     t.mock.timers.tick(5_000)
     registry.emit('roster', reports[0])
     const flushed = rt.flush()

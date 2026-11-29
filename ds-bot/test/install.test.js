@@ -239,6 +239,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on session/event',
     'effect ds-bot: telemetry',
     'on session/event',
+    'effect ds-bot: thread queue',
     'on session/event',
     'effect ds-bot: mobile room signals',
     'on user-questions/request (prepend)',

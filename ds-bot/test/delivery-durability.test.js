@@ -6,10 +6,6 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as realDelay } from 'node:timers/promises'
 import { format } from 'node:util'
-import { Context } from '@deepseek-ai/cordis'
-import { LlmAdapter } from '@deepseek-ai/dsh-llm'
-import { SessionId } from '@deepseek-ai/dsh-session'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createRuntime } from '../index.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
 import { install as installLedger, bookFile, parseBook } from '../src/host/ledger.js'
@@ -186,114 +182,6 @@ async function startHost(t, { home: existingHome, team, logs = new Map(), flushI
   }))).json()
   await rt.load()
   return { home, workDir, ctx, rt, agents, makeAgent, emit, tool, call, routes, stop }
-}
-
-// Real DSH ReactLoopAgent rig for testing agent/pre-step deterministic ordering.
-async function createRealAgentRig(t, { streamHandler, team = makeTeam(), hasDshClock = false } = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'ds-bot-durability-real-'))
-  const workDir = join(home, 'workspace')
-  mkdirSync(workDir, { recursive: true })
-  writeFileSync(join(home, 'state.json'), JSON.stringify(team))
-
-  const root = new Context()
-  await mountAgentLoopTestDependencies(root)
-
-  class TestAdapter extends LlmAdapter {
-    async resolveModel(provider, id) {
-      return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } }
-    }
-    async *stream(options) {
-      yield* streamHandler(options)
-    }
-  }
-
-  root.llm.registerAdapter(['test'], new TestAdapter())
-  await mountAgentLoopTestHarness(root)
-
-  const agents = new Map()
-  let nextCreated = 0
-  const registerSession = async (sid) => {
-    const agent = await root.agentLoop.create(SessionId(sid), {
-      provider: 'test',
-      model: 'mock',
-      cwd: workDir,
-    })
-    agents.set(sid, agent)
-    return agent
-  }
-  for (const bot of Object.values(team.bots)) await registerSession(bot.sessionId ?? bot.id)
-
-  const ctx = fakeContext({
-    services: {
-      agents: root.agents,
-      llm: root.llm,
-      sessions: root.sessions,
-      tools: root.tools,
-      workspaceRegistry: {
-        get: () => ({ id: 'w1', path: workDir }),
-        list: () => [{ id: 'w1', path: workDir }],
-        resolveByPath: async () => ({ id: 'w1', path: workDir }),
-        create: async path => ({ id: 'w1', path }),
-        archiveSession: async () => {},
-      },
-      sessionController: {
-        create: async () => {
-          const sid = `created-${++nextCreated}`
-          await registerSession(sid)
-          return { sessionId: sid }
-        },
-        fork: async () => {
-          const sid = `fork-${++nextCreated}`
-          await registerSession(sid)
-          return { sessionId: sid }
-        },
-        resolveAgent: async sid => ({ agent: agents.get(sid) ?? root.agents.get(sid) ?? await registerSession(sid) }),
-        selectModel: async () => {},
-        page: async () => ({ records: [], hasMore: false }),
-        inspect: async sid => ({ events: (agents.get(sid) ?? root.agents.get(sid))?.session?.snapshotEvents?.() ?? [] }),
-      },
-      sessionTitle: { rename: async () => {} },
-      ...(hasDshClock ? { sessionProjections: { stateOf: (_session, key) => (key === 'timeContext' ? {} : undefined) } } : {}),
-    },
-  })
-  Object.assign(ctx, {
-    agents: root.agents,
-    llm: root.llm,
-    sessions: root.sessions,
-    tools: root.tools,
-    workspaceRegistry: ctx.get('workspaceRegistry'),
-    sessionController: ctx.get('sessionController'),
-    sessionTitle: ctx.get('sessionTitle'),
-  })
-
-  root.on('session/event', (session, event) => {
-    for (const listener of ctx.listeners.get('session/event') ?? []) {
-      if (listener.length >= 2) listener(session, event)
-    }
-  })
-  for (const evName of ['agent/inbox/inserted', 'agent/inbox/claimed', 'agent/inbox/discarded']) {
-    root.on(evName, (payload) => {
-      for (const listener of ctx.listeners.get(evName) ?? []) listener(payload)
-    })
-  }
-  root.on('agent/pre-step', async (payload, next) => {
-    const chain = ctx.listeners.get('agent/pre-step') ?? []
-    const run = index => (index < chain.length ? chain[index](payload, () => run(index + 1)) : next())
-    return run(0)
-  })
-
-  const rt = createRuntime(ctx, { home })
-  for (const def of rt.teamTools) root.tools.register(def)
-
-  t.after(async () => {
-    await ctx.dispose()
-    await root.fiber.dispose()
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
-  })
-  await rt.load()
-
-  const tool = (name, args, sessionId) => rt.teamTools.find(d => d.name === name).execute(args, { agent: agents.get(sessionId) })
-  return { home, root, ctx, rt, agents, registerSession, tool }
 }
 
 test('F4 (turns.js): deferred later/joined preserve attachments and defer takenWork until owning turn consumes reply', async (t) => {

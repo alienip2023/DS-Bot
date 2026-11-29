@@ -142,15 +142,12 @@ describe('executor + tracker', () => {
     const registry = makeRegistry({ online: false })
     const rt = makeRt(bot, registry)
     const tracker = createTurnTracker()
-    let caughtTurnId
     try {
       await send({ botId: bot.id, text: 'Hi', rt, tracker })
     } catch (err) {
       // turnId not returned on error — check that tracker has exactly one failed entry
       assert.equal(err.code, 'E_OFFLINE')
     }
-    // There should be one entry with status failed
-    const failed = [...Array.from({ length: tracker.size() }, (_, i) => i)]
     // We can verify by checking tracker internals via a fresh sweep (no pending should remain)
     const timedOut = tracker.sweep(Date.now() + 200_000, 120_000)
     assert.equal(timedOut.length, 0, 'no entries should remain in pending state after E_OFFLINE')
@@ -229,7 +226,7 @@ describe('executor.send: edge cases', () => {
 
 describe('S21: E_INVALID input validation', () => {
   it('S21-E_INVALID: missing botId → E_INVALID (not E_NOT_FOUND)', async () => {
-    const rt = { botOf: (id) => undefined, ctx: { get: () => undefined } }
+    const rt = { botOf: () => undefined, ctx: { get: () => undefined } }
     await assert.rejects(
       () => send({ botId: '', text: 'Hi', rt }),
       (err) => err instanceof ExecutorError && err.code === 'E_INVALID',

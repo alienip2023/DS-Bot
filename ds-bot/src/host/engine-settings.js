@@ -246,7 +246,8 @@ export function install(rt) {
     const raw = typeof presets.remoteExportList === 'function'
       ? await presets.remoteExportList()
       : (typeof presets.list === 'function' ? await presets.list() : { presets: [] })
-    const list = Array.isArray(raw?.presets) ? raw.presets.map(cleanPresetRow) : []
+    const rows = Array.isArray(raw) ? raw : raw?.presets
+    const list = Array.isArray(rows) ? rows.map(cleanPresetRow) : []
     const settings = settingsService()
     let revision = null
     let writable = false

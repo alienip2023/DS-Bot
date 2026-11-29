@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { bodySize, fitSnapshot, SNAPSHOT_TRUNCATED } from '../src/host/memory-entries.js'
 import { install as installFederation } from '../src/host/memory-federation.js'
 import { install as installMemory, scopeDir } from '../src/host/memory.js'
+import { read as readPending } from '../src/host/memory-pending.js'
 import { shadowId } from '../src/host/roster-join.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -44,7 +45,7 @@ export async function memoryWorld(t, { privateIds = [] } = {}) {
     ctx, home, state: { bots, rooms, prefs: {} }, teamTools: [],
     config: { memoryReview: false, memoryTidy: false, timeZone: 'UTC' },
     load: async () => {}, readOnly: () => undefined,
-    botOf: id => bots[id], roomOf: id => rooms[id], isMain: () => false,
+    botOf: id => bots[id], chatOf: id => bots[id]?.sessionId, roomOf: id => rooms[id], isMain: () => false,
     isPrivate: id => privateIds.includes(bots[id]?.worker.remoteBotId),
     warn: (...args) => warnings.push(args),
     ...externalFakes(t),
@@ -57,8 +58,11 @@ export async function memoryWorld(t, { privateIds = [] } = {}) {
     frame: async (name, extra) => {
       const start = sent.length
       await listeners.get(name)({ nodeId: 'node-a', remoteBotId: 'public-bot', ...extra })
-      assert.equal(sent.length, start + 1, 'one reply per incoming frame')
-      return sent.at(-1).payload
+      const replies = sent.slice(start).filter(frame => frame.type === 'mem/read-result' || frame.type === 'mem/write-result')
+      assert.equal(replies.length, 1, 'one reply per memory request, independent of snapshot pushes')
+      assert.equal(replies[0].type, name === 'memoryRead' ? 'mem/read-result' : 'mem/write-result')
+      assert.equal(replies[0].payload.requestId, extra.requestId)
+      return replies[0].payload
     },
   }
 }
@@ -114,5 +118,27 @@ export function registerMemoryNodeTests() {
     for (const scope of [{ kind: 'node', nodeId: 'node-b' }, { kind: 'team' }, { kind: 'bot', nodeId: 'node-a', botId: 'public-bot' }]) {
       assert.equal(existsSync(join(scopeDir(root, scope), 'MEMORY.md')), false)
     }
+  })
+
+  test('node memory recovers a pending write and filters shared node journal rows by scope', async t => {
+    const { rt, home, frame } = await memoryWorld(t)
+    const root = join(home, 'memory')
+    const scope = { kind: 'node', nodeId: 'node-a' }
+    const log = join(scopeDir(root, scope), 'journal.jsonl')
+    const fact = 'The fixture closes each review before publishing.'
+    const write = (requestId, scope, op, input) => frame('memoryWrite', { requestId, scope, op, ...input })
+    mkdirSync(log, { recursive: true })
+    assert.equal((await write('interrupted', 'node', 'add', { text: fact })).ok, false)
+    const pending = readPending(root)
+    assert.equal(pending?.scope, 'node:node-a', 'the interrupted change is readable')
+    rmdirSync(log)
+    const files = await rt.memoryHost.readScope(scope)
+    assert.equal(files[0].entries.filter(entry => entry.text === fact).length, 1)
+    assert.equal(existsSync(join(root, 'pending.json')), false)
+    assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 1)
+
+    assert.equal((await write('forget', 'node', 'forget', { replace: fact })).ok, true)
+    assert.equal((await write('readd', 'node', 'add', { text: fact })).ok, false)
+    assert.equal((await write('same-text-other-scope', 'own', 'add', { text: fact })).ok, true)
   })
 }

@@ -1,6 +1,7 @@
 import { hostname as osHostname } from 'node:os'
 // The hub publishes destinations; nodes keep the directory in remote-agent memory.
 const DIRECTORY_DELAY_MS = 1_000
+const NETWORK_ATTACH_MS = 5_000
 const REFRESH_MS = 60_000
 export const HUB_NODE = 'hub'
 const HUB_ID = 'hub'
@@ -234,24 +235,41 @@ export function install(rt) {
     dirty()
   })
 
-  rt.botNetwork = serviceOf(rt, 'remote-agent:bot-network')
-  // remote-agent exposes no link state: allow the first directory a stale window,
-  // then use directory receipt (including empty frames) as the liveness lease.
-  if (typeof rt.botNetwork?.send === 'function') peerAt.set(rt, Date.now())
+  let offDirectory
+  function attachDirectory() {
+    const network = serviceOf(rt, 'remote-agent:bot-network')
+    if (network === rt.botNetwork) return
+    offDirectory?.()
+    offDirectory = undefined
+    if (rt.botNetwork !== undefined) reapStalePeers(rt, Infinity)
+    rt.botNetwork = network
+    // The first directory has a stale window; subsequent frames renew its lease.
+    if (typeof network?.send === 'function') peerAt.set(rt, Date.now())
+    if (typeof network?.on !== 'function') return
+    const onDirectory = payload => {
+      if (!stopped && rt.botNetwork === network) applyDirectory(rt, payload, HUB_FRAME)
+    }
+    network.on('directory', onDirectory)
+    offDirectory = () => network.off?.('directory', onDirectory)
+    // Cluster may have received the directory before DS Bot installed its listener.
+    const bots = network.directory?.() ?? []
+    const rooms = network.rooms?.() ?? []
+    const machines = network.machines?.() ?? []
+    if (bots.length || rooms.length || machines.length) onDirectory({ bots, rooms, machines })
+  }
+  attachDirectory()
   rt.hubOnline = () => !stopped && typeof rt.botNetwork?.send === 'function'
     && peerAt.has(rt) && Date.now() - peerAt.get(rt) < STALE_MS
-  const offDirectory = typeof rt.botNetwork?.on === 'function' ? (() => {
-    const onDirectory = payload => { if (!stopped) applyDirectory(rt, payload, HUB_FRAME) }
-    rt.botNetwork.on('directory', onDirectory)
-    return () => rt.botNetwork?.off?.('directory', onDirectory)
-  })() : undefined
   attach()
   publish()
+  const attachTimer = setInterval(attachDirectory, NETWORK_ATTACH_MS)
+  attachTimer.unref?.()
   const timer = setInterval(() => { attach(); reapStalePeers(rt); publish() }, REFRESH_MS)
   timer.unref?.()
   ctx?.effect?.(() => () => {
     stopped = true
     clearTimeout(dirtyTimer)
+    clearInterval(attachTimer)
     clearInterval(timer)
     detach()
     offSaved?.()

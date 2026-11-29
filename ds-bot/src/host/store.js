@@ -9,7 +9,7 @@ import { LEGACY_THEMES, MAX_EXCHANGES, ROOM_MODES, SECTION_COLORS, SECTION_NAME_
 import { replaceFile } from './files.js'
 import { homeLock } from './home-lock.js'
 import { currentColor, headOf, normalize, unquote } from './text.js'
-import { mainThreadId, mainThreadOf, newMainThread, saveThread, threadOf, threadsOfBot, updateBySessionId, updateBySessionIdFull } from './bot-store.js'
+import { mainThreadId, mainThreadOf, newMainThread, saveThread, syncMainThreadSession, threadOf, threadsOfBot, updateBySessionId, updateBySessionIdFull } from './bot-store.js'
 import { ensureFederationState, migrateFederation } from './federation.js'
 import { joinedShadow } from './roster-join.js'
 import { isActiveTask } from './threads.js'
@@ -1189,6 +1189,8 @@ export function install(rt) {
     for (const [id, bot] of Object.entries(state.bots)) {
       const botId = sessionIdOf(bot?.id) ?? sessionIdOf(id)
       if (botId === undefined || bot.origin === 'peer') continue
+      // Parts move the Bot's Session. Do not let the Main row point the queue at its old Session.
+      syncMainThreadSession(state, bot)
       for (const sessionId of bot.remoteGroupSessions ?? []) {
         const sid = sessionIdOf(sessionId)
         if (sid === undefined) continue
@@ -1456,7 +1458,7 @@ export function migrateThreads(state, now = Date.now()) {
     if (threadOf(state, id) === undefined) {
       saveThread(state, newMainThread(bot, now))
       changed = true
-    }
+    } else if (syncMainThreadSession(state, bot, now)) changed = true
     // Main first, then any thread the Bot already had. A hand-edited or half-migrated team
     // therefore keeps its other threads listed instead of losing them to `[main]`.
     const extras = (savedThreadIds.get(bot.id) ?? []).filter(threadId => threadId !== id)

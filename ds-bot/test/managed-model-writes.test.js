@@ -35,7 +35,7 @@ function start(team = TEAM) {
     llm: {
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }, { id: 'm3probe', name: 'M3 probe' }],
       listModels: async (id) => (id === 'm3probe' ? [{ id: 'ling-mini' }] : [{ id: 'v4' }]),
-      resolveModelInfo: async (provider, model) => (provider === 'deepseek'
+      resolveModelInfo: async provider => (provider === 'deepseek'
         ? { reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'low' } }
         : undefined),
     },
@@ -51,9 +51,6 @@ function start(team = TEAM) {
   const register = ctx.connection.fetch.register
   ctx.connection.fetch.register = (options) => { route = options; return register(options) }
   createRuntime(ctx, { home })
-  const tool = (name, args, sessionId) => ctx.registeredTools.get(name)?.execute
-    ? ctx.registeredTools.get(name).execute(args, { agent: { id: sessionId } })
-    : undefined
   const call = async (endpoint, payload) => (await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))).json()
   const state = () => JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
   const stop = async () => {

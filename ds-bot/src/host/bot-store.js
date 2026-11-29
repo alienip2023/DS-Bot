@@ -179,6 +179,15 @@ export function newMainThread(bot, now = Date.now()) {
   }
 }
 
+export function syncMainThreadSession(state, bot, now = Date.now()) {
+  const main = mainThreadOf(state, bot.id)
+  const sessionId = typeof bot.sessionId === 'string' && bot.sessionId !== '' ? bot.sessionId : null
+  if (main === undefined || main.sessionId === sessionId) return false
+  main.sessionId = sessionId
+  main.updatedAt = now
+  return true
+}
+
 // Missing or unrecognized values inherit the room or Bot permission.
 export function threadApprovalMode(thread) {
   const mode = thread != null && Object.hasOwn(thread, 'approvalMode') ? thread.approvalMode : undefined
@@ -199,16 +208,11 @@ export function ensureMainThread(state, bot, now = Date.now()) {
   if (bot === null || typeof bot !== 'object' || typeof bot.id !== 'string' || bot.id === '') return undefined
   if (state.threads === null || typeof state.threads !== 'object') state.threads = {}
   const id = mainThreadId(bot.id)
-  const sessionId = typeof bot.sessionId === 'string' && bot.sessionId !== '' ? bot.sessionId : null
   let thread = threadOf(state, id)
   if (thread === undefined) {
     thread = newMainThread(bot, now)
     saveThread(state, thread)
-  } else if (thread.sessionId !== sessionId) {
-    // A mirror Session re-keyed or a fresh part made: the Main row follows the Bot.
-    thread.sessionId = sessionId
-    thread.updatedAt = now
-  }
+  } else syncMainThreadSession(state, bot, now)
   if (!Array.isArray(bot.threadIds)) bot.threadIds = [id]
   else if (!bot.threadIds.includes(id)) bot.threadIds = [id, ...bot.threadIds]
   return thread

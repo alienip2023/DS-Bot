@@ -2145,6 +2145,7 @@ export function install(rt) {
     && (WAKING_KINDS.has(source.kind) || source.kind === SOURCE_KIND)
   const isSilentRelay = message => isSilentSource(message?.source)
   const isAgentIdle = agent => agent.status === 'idle' && rt.live?.get(agent.id)?.turn === undefined
+  const isReferenceHandoff = source => source?.kind === SOURCE_KIND && source.handoff === true && source.resume !== true
 
   // Collects per-message transfer identities already pending in the target inbox,
   // claimed into an in-flight turn, or admitted into the target session log so
@@ -2449,7 +2450,7 @@ export function install(rt) {
     const oldPartNumber = segment.number ?? Math.max(1, number - 1)
     const lines = await contextLines(fresh.session).catch(() => undefined)
     const budget = Math.min(RECENT_TOKENS, Math.floor((lines?.check ?? 4 * RECENT_TOKENS) / 4))
-    const activeTurn = meta.resume === true || meta.overflow === true || meta.runtimeLost === true
+    const activeTurn = meta.resume ?? (meta.runtimeLost === true || (meta.overflow === true && !meta.bare))
     let carried = meta.bare
       ? { recent: [], earlier: [], tools: [], unlisted: 0, complete: true }
       : await handoffLines(oldSessionId, { budget, group: effectiveRoom !== undefined, number: oldPartNumber, activeTurn })
@@ -2465,7 +2466,7 @@ export function install(rt) {
     const folder = meta.folder ? fresh.session?.header?.cwd : undefined
     const engine = meta.engine && bot !== undefined ? rt.engineNameOf?.(bot.model ?? bot.appliedModel) : undefined
     const hasRuntimeLostUnread = meta.runtimeLost === true && meta.runtimeLostHasUnread === true
-    const resume = !hasRuntimeLostUnread && (meta.resume === true || meta.overflow === true || meta.runtimeLost === true)
+    const resume = activeTurn && !hasRuntimeLostUnread
     const recoveredHeld = []
     const recoveredUnread = []
     let sourceSession
@@ -2581,9 +2582,10 @@ export function install(rt) {
       const seenJoined = new Set()
       for (const entry of entries) {
         const meta = entry.owner.handoffMeta ?? {}
-        const hasResume = meta.resume === true || meta.overflow === true || meta.runtimeLost === true || meta.info !== undefined || (Array.isArray(meta.joined) && meta.joined.length > 0)
+        const resumes = meta.resume ?? (meta.runtimeLost === true || (meta.overflow === true && !meta.bare))
+        const hasResume = resumes || meta.info !== undefined || (Array.isArray(meta.joined) && meta.joined.length > 0)
         if (hasResume) resumedEntry = entry
-        if (meta.resume === true) resume = true
+        if (resumes) resume = true
         if (meta.overflow === true) overflow = true
         if (meta.cutoff === true) cutoff = true
         if (meta.runtimeLost === true) runtimeLost = true
@@ -2875,7 +2877,7 @@ export function install(rt) {
     if (place === undefined || switches.has(agent.id) || readOnly()) return false
     if (idle && !isAgentIdle(agent)) return false
     const resumeOrigin = resume || place.botId === undefined ? rt.holdImOrigin?.(agent.id) : undefined
-    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, runtimeLost, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
+    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, idle, resume, resumeOrigin, overflow, runtimeLost, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
     switches.set(agent.id, job)
     const done = runSwitch(agent, job)
       .catch(error => {
@@ -3289,7 +3291,8 @@ export function install(rt) {
     // A clear arriving during creation still belongs to the part made with the old pick.
     finishPresetClear(bot, agent.id, presetAtCreation !== undefined ? freshId : undefined)
     const hasRuntimeLostUnread = job.runtimeLost === true && !job.bare && unreadRequestsForRuntimeLost(session, agent.id, job).length > 0
-    const resume = job.resume || (job.overflow && !job.bare) || job.runtimeLost
+    // An idle compaction can overflow after the user already received an answer.
+    const resume = job.resume || (job.overflow && !job.idle && !job.bare) || job.runtimeLost
     const handoffResume = resume && !hasRuntimeLostUnread
     // Mark handoffPending before flipping the current-part pointer so a crash between
     // rt.save() and flush #1 lets handOnHeld() reconstruct and deliver the same routable
@@ -4052,7 +4055,12 @@ export function install(rt) {
           .catch(error => rt.warn('ds-bot: waking queued input in %s after a failed turn failed: %s', agent.id, error))
       } else {
         void followPreset(agent).then(() => {
-          if (agent.status === 'idle') return checkContext(agent)
+          if (agent.status !== 'idle') return
+          const messages = agent.session?.deriveMessages?.()
+          const reply = messages?.at(-1)
+          if (reply?.role === 'assistant' && textOf(reply.content) === HANDOFF_ACK
+            && isReferenceHandoff(messages.findLast(message => message.role === 'user' && isWakingSource(message.source))?.source)) return
+          return checkContext(agent)
         }).catch(error => rt.warn('ds-bot: context check for %s failed: %s', agent.id, error))
       }
     }
@@ -4066,7 +4074,7 @@ export function install(rt) {
     const messages = options.messages ?? []
     const since = messages.findLastIndex(message => message.role === 'assistant' || message.role === 'tool') + 1
     const opened = messages.slice(since).filter(message => message.role === 'user' && isWakingSource(message.source))
-    const bare = opened.length > 0 && opened.every(message => message.source.kind === SOURCE_KIND && message.source.handoff === true && message.source.resume !== true)
+    const bare = opened.length > 0 && opened.every(message => isReferenceHandoff(message.source))
     if (!bare) return next()
     return (async function* acknowledge() {
       yield { type: 'block-start', index: 0, blockType: 'text' }
@@ -4268,7 +4276,8 @@ export function install(rt) {
         const body = stripRelayHeader(textOf(event.data.content))
         if (body !== '') stamp(event, { kind: 'task-brief', name: source.senderName ?? null, text: body, time: event.time })
       } else if (source?.kind === SOURCE_KIND && source.handoff !== true && source.deferred !== true && source.silent !== true && ['request', 'reply', 'report', 'stopped'].includes(source.role)) {
-        stamp(event, { kind: 'event', role: source.role, botId: source.senderSessionId ?? null, name: source.senderName ?? null, roomId: source.roomId ?? null, time: event.time })
+        const body = source.foregroundWork === true && source.role === 'request' ? textOf(event.data.content) : undefined
+        stamp(event, { kind: 'event', role: source.role, botId: source.senderSessionId ?? null, name: source.senderName ?? null, roomId: source.roomId ?? null, time: event.time, ...(body === undefined ? {} : { text: body.slice(body.indexOf('\n') + 1) }) })
       } else if (source?.kind === 'schedule') {
         const prompts = reminderPrompts(textOf(event.data.content))
         stamp(event, { kind: 'event', role: 'schedule', text: prompts.join(' · ').slice(0, 120), time: event.time })
@@ -4590,6 +4599,7 @@ export function install(rt) {
 
   // The Sessions a Bot speaks from right now: every live own-chat thread and each group it is in.
   const presetSessionsOf = bot => [...new Set([...ownChatSessions(bot), ...(rt.groupSessionsOf?.(bot.id) ?? [])].filter(Boolean))]
+  const waitingPresetIdle = new Set()
 
   // A part keeps the preset it was made with. A part that does not run the Bot's pick
   // moves on to a fresh part at its next idle moment; its history stays readable and
@@ -4601,7 +4611,17 @@ export function install(rt) {
       // A part already moving reads the pick when it makes its fresh part.
       if (switches.has(sessionId)) continue
       const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
-      if (agent !== undefined && await followPreset(agent)) started = true
+      if (agent === undefined) continue
+      if (agent.status === 'idle') {
+        if (await followPreset(agent)) started = true
+      } else if (typeof agent.whenIdle === 'function' && !waitingPresetIdle.has(sessionId)) {
+        // The worker can finish without this plugin receiving an idle event.
+        waitingPresetIdle.add(sessionId)
+        void Promise.resolve().then(() => agent.whenIdle()).then(() => {
+          if (ctx.fiber?.uid !== null) return followPreset(agent)
+        }).catch(error => rt.warn('ds-bot: preset check for %s failed: %s', sessionId, error))
+          .finally(() => waitingPresetIdle.delete(sessionId))
+      }
     }
     return started
   }

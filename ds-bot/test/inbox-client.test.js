@@ -208,7 +208,7 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
   const { harness, InboxPane } = await load()
   t.after(() => { harness.unmount(); restore() })
   const events = []
-  let answerCalls = 0
+  const answerCalls = []
   let resolveAnswer
   const roster = {
     bots: [{ id: 'writer', name: 'Writer', sessionId: 'writer', createdAt: 1 }],
@@ -229,12 +229,13 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
     openSession: id => events.push(`openSession:${id}`),
     openBrowser: id => events.push(`openBrowser:${id}`),
     browserTakeover: async id => { events.push(`takeover:${id}`) },
-    answerApproval: () => { answerCalls += 1; return new Promise(resolve => { resolveAnswer = resolve }) },
+    answerApproval: (...args) => { answerCalls.push(args); return new Promise(resolve => { resolveAnswer = resolve }) },
     reportError: (err) => { throw err },
   }
   const draw = () => harness.render(harness.React.createElement(InboxPane, {
     paneLeft: 280, roster, actions,
-    useWork: pick => pick({ approvals: [{ id: 'ap-1', botId: 'writer', tool: 'bash', detail: { code: 'ls' }, answerable: true }], paused: [] }),
+    useWork: pick => pick({ approvals: [{ id: 'ap-1', botId: 'writer', sessionId: 'writer', fingerprint: 'fixture-fingerprint',
+      tool: 'bash', detail: { code: 'ls' }, answerable: true }], paused: [] }),
     useComputer: pick => pick({ asks: {}, holds: {} }),
     useBrowserHolds: pick => pick({ writer: { by: 'bot', reason: 'login', note: 'Sign in', callId: 'bh-1' } }),
     useSessionStatus: pick => pick(new Map()),
@@ -249,7 +250,7 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
   assert.equal(button(rowOf(tree, 'approval:ap-1'), 'Allow once').props.disabled, true)
   button(apRow, 'Allow once').props.onClick()
   await sleep(0)
-  assert.equal(answerCalls, 1)
+  assert.deepEqual(answerCalls, [['ap-1', 'allow', { sessionId: 'writer', fingerprint: 'fixture-fingerprint' }]])
   tree = draw()
   assert.equal(button(rowOf(tree, 'approval:ap-1'), 'Allow once').props.disabled, true, 'duplicate click does not clear busy before request resolves')
   resolveAnswer()

@@ -3,7 +3,7 @@
 // through a single state machine:
 //   queued -> running -> waiting_human -> running -> completed | stopped | failed
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { validateViewAnswer } from 'deep-view/core'
@@ -17,10 +17,12 @@ const RUNS_FILE = 'api-runs.json'
 const MAX_RUNS = 1_000
 const RUN_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000
 const EVENT_BUFFER_MAX = 400
+const MAX_FILE_REFS = 4_000
 const API_VIA_SESSIONS = 128
 const API_VIA_ROWS = 256
 const IDEMPOTENCY_MAX_LEN = 200
 const ROOM_SETTLE_DEBOUNCE_MS = 180
+const TERMINAL_SAVE_RETRY_MS = 1_000
 const TERMINAL_STATUSES = new Set(['completed', 'stopped', 'failed'])
 
 const isTerminal = status => TERMINAL_STATUSES.has(status)
@@ -34,9 +36,14 @@ function readJson(path, fallback) {
 function writeJsonAtomic(path, data) {
   mkdirSync(join(path, '..'), { recursive: true })
   const temp = `${path}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
-  writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
-  try { chmodSync(temp, 0o600) } catch { /* windows */ }
-  renameSync(temp, path)
+  try {
+    writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flush: true })
+    try { chmodSync(temp, 0o600) } catch { /* windows */ }
+    renameSync(temp, path)
+  } catch (error) {
+    try { unlinkSync(temp) } catch { /* the temporary file may not have been created */ }
+    throw error
+  }
 }
 
 function toIso(ms) {
@@ -58,10 +65,14 @@ export function createRunCoordinator(rt, auth) {
   // Live in-memory tracking for active runs.
   const active = new Map() // runId -> LiveTracker
   const byRequestId = new Map() // requestId -> runId
+  const byRootWork = new Map() // workId -> Set<runId>
   const byTaskId = new Map() // taskId -> runId
   const bySession = new Map() // sessionId -> Set<runId>
+  const openTurns = new Map() // sessionId -> turn, while tracked by bySession
   const byRoom = new Map() // roomId -> Set<runId>
   const files = new Map() // fileRef -> { kind, sessionId, botId, roomId, seq, index, attachmentId, name, mime, size }
+  const runFiles = new Map() // fileRef -> presented file locator and its owning Run ID
+  const pendingTerminals = new Map() // runId -> { tracker, completion }, until checkpointed
 
   // Recent API-originated user messages, keyed by session then sequence.
   const apiVia = new Map()
@@ -94,7 +105,10 @@ export function createRunCoordinator(rt, auth) {
     const set = bySession.get(sessionId)
     if (set === undefined) return
     set.delete(runId)
-    if (set.size === 0) bySession.delete(sessionId)
+    if (set.size === 0) {
+      bySession.delete(sessionId)
+      openTurns.delete(sessionId)
+    }
   }
 
   let offFeed = null
@@ -138,13 +152,15 @@ export function createRunCoordinator(rt, auth) {
 
   function registerFile(descriptor) {
     const ref = newFileRef()
-    files.set(ref, descriptor)
-    while (files.size > 4_000) files.delete(files.keys().next().value)
+    const index = descriptor.runId === undefined ? files : runFiles
+    index.set(ref, descriptor)
+    while (index.size > MAX_FILE_REFS) index.delete(index.keys().next().value)
     return ref
   }
 
   function getFileDescriptor(fileRef) {
-    return files.get(String(fileRef ?? ''))
+    const ref = String(fileRef ?? '')
+    return runFiles.get(ref) ?? files.get(ref)
   }
 
   function pruneHistory() {
@@ -158,39 +174,59 @@ export function createRunCoordinator(rt, auth) {
     for (const [key, entry] of idempotency) {
       if (!runs.has(entry.runId) && entry.createdAt < cutoff) idempotency.delete(key)
     }
+    for (const [ref, file] of runFiles) {
+      if (!runs.has(file.runId)) runFiles.delete(ref)
+    }
   }
 
-  function flushSave() {
+  function flushSave({ required = false } = {}) {
     if (saveTimer !== null) {
       clearTimeout(saveTimer)
       saveTimer = null
     }
-    if (!writes()) return
+    if (!writes()) {
+      if (pendingTerminals.size > 0) scheduleSave(TERMINAL_SAVE_RETRY_MS)
+      if (required) throw new Error('Run store is read-only')
+      return
+    }
     pruneHistory()
     try {
       const payload = {
         version: 1,
-        runs: [...runs.values()].map(serializeRun),
+        runs: [...runs.values()].map(run => {
+          const pending = pendingTerminals.get(run.runId)
+          return serializeRun(pending ? { ...run, ...pending.completion } : run)
+        }),
         idempotency: [...idempotency.entries()].map(([key, val]) => [key, val]),
+        runFiles: [...runFiles.entries()],
       }
       writeJsonAtomic(runsPath, payload)
-    } catch { /* best-effort */ }
+    } catch (error) {
+      if (pendingTerminals.size > 0) scheduleSave(TERMINAL_SAVE_RETRY_MS)
+      if (required) throw error
+      return
+    }
+    const ready = [...pendingTerminals.values()]
+    pendingTerminals.clear()
+    for (const { tracker, completion } of ready) Object.assign(tracker.run, completion)
+    for (const { tracker } of ready) publishTerminal(tracker)
   }
 
-  function scheduleSave() {
-    if (disposed || !writes()) return
+  function scheduleSave(delay = 150) {
+    if (disposed || (!writes() && pendingTerminals.size === 0)) return
     if (saveTimer !== null) return
     saveTimer = setTimeout(() => {
       saveTimer = null
       flushSave()
-    }, 150)
+    }, delay)
     saveTimer.unref?.()
   }
+
+  const restoreQueue = new Set()
 
   function loadPersisted() {
     const saved = readJson(runsPath, null)
     if (!saved || typeof saved !== 'object') return
-    let dirty = false
     if (Array.isArray(saved.runs)) {
       for (const item of saved.runs) {
         if (!item || typeof item.runId !== 'string') continue
@@ -212,14 +248,7 @@ export function createRunCoordinator(rt, auth) {
           usage: item.usage ?? { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, calls: 0 },
           error: item.error ?? null,
         }
-        // Any non-terminal run from a previous host process is marked interrupted/stopped.
-        if (!isTerminal(record.status)) {
-          record.status = 'stopped'
-          record.finishedAtMs = Date.now()
-          record.pendingAction = null
-          record.error = { code: 'api/host-restarted', message: 'Host restarted before the run completed' }
-          dirty = true
-        }
+        if (!isTerminal(record.status)) restoreQueue.add(record.runId)
         runs.set(record.runId, record)
       }
     }
@@ -230,7 +259,107 @@ export function createRunCoordinator(rt, auth) {
         }
       }
     }
-    if (dirty) scheduleSave()
+    if (Array.isArray(saved.runFiles)) {
+      for (const pair of saved.runFiles.slice(-MAX_FILE_REFS)) {
+        if (!Array.isArray(pair)) continue
+        const [ref, locator] = pair
+        if (typeof ref !== 'string' || !/^file_[a-f0-9]{16}$/.test(ref) || locator?.kind !== 'presented') continue
+        const run = runs.get(locator.runId)
+        if (run === undefined || typeof locator.sessionId !== 'string' ||
+          !Number.isSafeInteger(locator.seq) || locator.seq < 0 ||
+          !Number.isSafeInteger(locator.index) || locator.index < 0) continue
+        const deliverables = run.output?.deliverables
+        const file = Array.isArray(deliverables) ? deliverables.find(item => item?.fileRef === ref) : undefined
+        if (file === undefined) continue
+        runFiles.set(ref, {
+          runId: run.runId, kind: 'presented', sessionId: locator.sessionId, seq: locator.seq, index: locator.index,
+          botId: run.target.kind === 'bot' ? run.target.id : undefined,
+          roomId: run.target.kind === 'group' ? run.target.id : undefined,
+        })
+      }
+    }
+  }
+
+  function bindRootWork(tracker, workId) {
+    tracker.rootWorkId = workId
+    const runIds = byRootWork.get(workId) ?? new Set()
+    runIds.add(tracker.run.runId)
+    byRootWork.set(workId, runIds)
+  }
+
+  rt.bindApiRootWork = (workId, userRpcIds, sessionId) => {
+    const runIds = []
+    for (const requestId of userRpcIds ?? []) {
+      const tracker = active.get(byRequestId.get(requestId))
+      if (tracker?.run.mode !== 'chat' || tracker.run.target.kind !== 'bot' || !tracker.sessions.has(sessionId)) continue
+      bindRootWork(tracker, workId)
+      runIds.push(tracker.run.runId)
+    }
+    return runIds
+  }
+
+  rt.onApiRootSettled = (workId) => {
+    for (const runId of byRootWork.get(workId) ?? []) {
+      const tracker = active.get(runId)
+      const settled = state.apiWorkSettlements?.[runId]
+      if (tracker !== undefined && settled?.workId === workId) finishWorkRun(tracker, settled)
+    }
+  }
+
+  function finishWorkRun(tracker, settled) {
+    if (settled.text) tracker.run.output.text = settled.text
+    finishRun(tracker, settled.status, { error: settled.error ?? null })
+  }
+
+  function restoreRuns() {
+    if (!writes() || restoreQueue.size === 0) return
+    const terminals = new Map()
+    for (const marker of rt.coordination?.listTerminalMarkers?.() ?? []) {
+      const snapshot = marker.snapshot
+      if (marker.kind !== 'api_work' || !Array.isArray(snapshot?.runIds) || !Number.isFinite(snapshot.at)) continue
+      for (const runId of snapshot.runIds) terminals.set(runId, snapshot)
+    }
+    const roots = new Map()
+    for (const [id, work] of Object.entries(state.works ?? {})) {
+      if (work.origin !== 'person' || !Array.isArray(work.apiRunIds)) continue
+      for (const runId of work.apiRunIds) roots.set(runId, { id, work })
+    }
+    for (const runId of restoreQueue) {
+      const run = runs.get(runId)
+      const root = roots.get(runId)
+      const terminal = state.apiWorkSettlements?.[runId] ?? terminals.get(runId)
+      if (run.target.kind === 'bot' && run.mode === 'chat' && terminal?.botId === run.target.id && isTerminal(terminal.status)) {
+        run.status = terminal.status
+        run.finishedAtMs = terminal.at
+        run.pendingAction = null
+        run.error = terminal.error ?? null
+        if (terminal.text) run.output.text = terminal.text
+      } else if (run.target.kind === 'bot' && run.mode === 'chat' && root?.work.to === run.target.id) {
+        run.sessionId = root.work.part
+        run.partId = root.work.part
+        run.status = 'running'
+        const slot = auth.acquireRunSlot({ keyId: run.tokenId })
+        const tracker = newTracker(run, `api:${run.tokenId}:${runId}`, slot.release)
+        active.set(runId, tracker)
+        tracker.sessions.add(run.sessionId)
+        indexSession(run.sessionId, runId)
+        bindRootWork(tracker, root.id)
+      } else {
+        run.status = 'stopped'
+        run.finishedAtMs = Date.now()
+        run.pendingAction = null
+        run.error = { code: 'api/host-restarted', message: 'Host restarted before the run completed' }
+      }
+    }
+    restoreQueue.clear()
+    scheduleSave()
+  }
+
+  function newTracker(run, requestId, releaseSlot) {
+    return {
+      run, requestId, releaseSlot, sessions: new Set(), events: [], eventSeq: 0,
+      listeners: new Set(), waiters: [], roomTimer: null, lastRoomSeq: 0, roomHeardActivity: false,
+    }
   }
 
   function serializeRun(record) {
@@ -302,31 +431,49 @@ export function createRunCoordinator(rt, auth) {
 
   function finishRun(tracker, status, { error = null, text } = {}) {
     const { run } = tracker
-    if (isTerminal(run.status)) return
+    if (isTerminal(run.status) || pendingTerminals.has(run.runId)) return
     if (tracker.roomTimer !== null) {
       clearTimeout(tracker.roomTimer)
       tracker.roomTimer = null
     }
-    if (typeof text === 'string' && text.trim() !== '' && run.output.text.trim() === '') {
-      run.output.text = text.trim()
+    let finalText = run.output.text
+    if (finalText.trim() === '' && typeof text === 'string' && text.trim() !== '') finalText = text.trim()
+    if (finalText.trim() === '' && run.output.messages.length > 0) {
+      finalText = run.output.messages.map(msg => msg.text).filter(Boolean).join('\n\n')
     }
-    if (run.output.text.trim() === '' && run.output.messages.length > 0) {
-      run.output.text = run.output.messages.map(msg => msg.text).filter(Boolean).join('\n\n')
+    const completion = {
+      status, finishedAtMs: Date.now(), pendingAction: null, error,
+      output: { ...run.output, text: finalText },
     }
-    run.status = status
-    run.finishedAtMs = Date.now()
-    run.pendingAction = null
-    run.error = error
+    pendingTerminals.set(run.runId, { tracker, completion })
+    if (run.status === 'waiting_human') {
+      run.status = 'running'
+      run.pendingAction = null
+    }
     tracker.releaseSlot?.()
     tracker.releaseSlot = null
+    const rootRuns = byRootWork.get(tracker.rootWorkId)
+    rootRuns?.delete(run.runId)
+    if (rootRuns?.size === 0) byRootWork.delete(tracker.rootWorkId)
 
     byRequestId.delete(tracker.requestId)
     if (run.taskId) byTaskId.delete(run.taskId)
     for (const sid of tracker.sessions) unindexSession(sid, run.runId)
     if (run.target.kind === 'group') unindexRoom(run.target.id, run.runId)
 
-    emitRunEvent(tracker, `run.${status}`, {
-      status,
+    // A client may act on the terminal response immediately. Checkpoint it
+    // together with its file locators before releasing waiters or publishing SSE.
+    try {
+      flushSave({ required: true })
+    } catch (cause) {
+      rt.warn?.('ds-bot: failed to checkpoint terminal Run %s: %s', run.runId, cause?.code ?? 'write failed')
+    }
+  }
+
+  function publishTerminal(tracker) {
+    const { run } = tracker
+    emitRunEvent(tracker, `run.${run.status}`, {
+      status: run.status,
       output: run.output,
       usage: run.usage,
       error: run.error,
@@ -334,12 +481,11 @@ export function createRunCoordinator(rt, auth) {
     wakeWaiters(tracker)
     // Keep tracker briefly for tail SSE readers, then drop active handle.
     setTimeout(() => { active.delete(run.runId) }, 30_000).unref?.()
-    scheduleSave()
   }
 
   function setWaitingHuman(tracker, action) {
     const { run } = tracker
-    if (isTerminal(run.status)) return
+    if (isTerminal(run.status) || pendingTerminals.has(run.runId)) return
     run.status = 'waiting_human'
     run.pendingAction = action
     emitRunEvent(tracker, 'human.required', { pendingAction: action })
@@ -520,13 +666,36 @@ export function createRunCoordinator(rt, auth) {
   let offSessionEvent = null
   let offStreamEvent = null
 
+  function startBotTurn(tracker, sid, turn) {
+    tracker.run.status = 'running'
+    tracker.run.startedAtMs = Date.now()
+    tracker.activeTurn = turn
+    tracker.activeSession = sid
+    emitRunEvent(tracker, 'run.started', { sessionId: sid, partId: sid, turn })
+    scheduleSave()
+  }
+
   function handleSessionEvent(session, event) {
     const sid = session?.id
     if (!sid || !event) return
+    if (event.type === 'turn/start' && bySession.has(sid)) openTurns.set(sid, event.data?.turn)
+    if (event.type === 'turn/end') openTurns.delete(sid)
 
     // 1. Match freshly queued user/message by rpcId so we bind exact session/part even after fg-handoff.
     if (event.type === 'user/message') {
-      const rpcId = event.data?.source?.rpcId
+      const source = event.data?.source
+      const workId = source === undefined ? undefined : rt.workOf?.(source)
+      for (const runId of byRootWork.get(workId) ?? []) {
+        const tracker = active.get(runId)
+        if (tracker === undefined || (!tracker.sessions.has(sid) && rt.selfOf?.(sid) !== tracker.run.target.id)) continue
+        tracker.sessions.add(sid)
+        indexSession(sid, runId)
+        tracker.run.sessionId = sid
+        tracker.run.partId = sid
+        tracker.activeSession = sid
+        tracker.activeTurn = openTurns.get(sid)
+      }
+      const rpcId = source?.rpcId
       if (typeof rpcId === 'string' && rpcId.startsWith('api:')) {
         const runId = byRequestId.get(rpcId)
         const tracker = runId ? active.get(runId) : undefined
@@ -547,6 +716,11 @@ export function createRunCoordinator(rt, auth) {
             tracker.run.startedAtMs ??= Date.now()
             emitRunEvent(tracker, 'run.started', { sessionId: sid, partId: sid })
             scheduleRoomSettleCheck(tracker)
+          } else if (tracker.run.mode === 'chat' && tracker.run.status === 'queued') {
+            // Harness opens a turn before logging its inputs. Only our request
+            // lets that turn start collecting output for this run.
+            tracker.inputSession = sid
+            if (openTurns.has(sid)) startBotTurn(tracker, sid, openTurns.get(sid))
           }
         }
       }
@@ -593,21 +767,20 @@ export function createRunCoordinator(rt, auth) {
       const tracker = active.get(runId)
       if (!tracker || isTerminal(tracker.run.status)) continue
       if (tracker.run.target.kind === 'group') continue
+      if (tracker.rootWorkId !== undefined && tracker.activeSession !== sid) continue
 
       if (event.type === 'turn/start') {
         const turnNum = event.data?.turn
         if (tracker.run.status === 'queued') {
-          tracker.run.status = 'running'
-          tracker.run.startedAtMs = Date.now()
-          tracker.activeTurn = turnNum
-          emitRunEvent(tracker, 'run.started', { sessionId: sid, partId: sid, turn: turnNum })
-          scheduleSave()
+          if (tracker.run.mode === 'task' || tracker.inputSession === sid) startBotTurn(tracker, sid, turnNum)
         } else if (tracker.run.status === 'waiting_human') {
           tracker.activeTurn = turnNum
           clearWaitingHuman(tracker)
         } else if (tracker.activeTurn === undefined) {
           tracker.activeTurn = turnNum
         }
+      } else if (tracker.run.mode === 'chat' && tracker.run.status === 'queued') {
+        continue
       } else if (event.type === 'tool/call') {
         emitRunEvent(tracker, 'tool.call', {
           sessionId: sid,
@@ -625,6 +798,7 @@ export function createRunCoordinator(rt, auth) {
           if (typeof file?.path !== 'string') return
           const ref = registerFile({
             kind: 'presented',
+            runId: tracker.run.runId,
             sessionId: sid,
             botId: tracker.run.target.kind === 'bot' ? tracker.run.target.id : undefined,
             roomId: tracker.run.target.kind === 'group' ? tracker.run.target.id : undefined,
@@ -662,11 +836,20 @@ export function createRunCoordinator(rt, auth) {
         if (tracker.run.status === 'queued') continue
         // If the Bot switched to a new part mid-run, follow the new part instead of settling.
         const currentChat = rt.chatOf(tracker.run.target.id)
-        if (currentChat && currentChat !== sid && rt.live.get(sid)?.switched === true) {
+        const live = rt.live?.get(sid)
+        if (currentChat && currentChat !== sid && (live?.switched === true || live?.lastSwitched === true)) {
           tracker.sessions.add(currentChat)
           indexSession(currentChat, tracker.run.runId)
           tracker.run.sessionId = currentChat
           tracker.run.partId = currentChat
+          tracker.activeSession = currentChat
+          continue
+        }
+        if (tracker.rootWorkId !== undefined) {
+          tracker.activeSession = undefined
+          tracker.activeTurn = undefined
+          const pending = detectPendingAction(tracker)
+          if (pending !== null) setWaitingHuman(tracker, pending)
           continue
         }
         const reason = event.data?.reason
@@ -700,6 +883,8 @@ export function createRunCoordinator(rt, auth) {
     for (const runId of bySession.get(sid)) {
       const tracker = active.get(runId)
       if (!tracker || isTerminal(tracker.run.status)) continue
+      if (tracker.rootWorkId !== undefined && tracker.activeSession !== sid) continue
+      if (tracker.run.target.kind === 'bot' && tracker.run.mode === 'chat' && tracker.run.status === 'queued') continue
       if (tracker.run.status === 'queued') {
         tracker.run.status = 'running'
         tracker.run.startedAtMs ??= Date.now()
@@ -719,6 +904,7 @@ export function createRunCoordinator(rt, auth) {
     offSessionEvent = null
     offStreamEvent?.()
     offStreamEvent = null
+    openTurns.clear()
   }
 
   // Track approval open/settled transitions for active runs.
@@ -729,6 +915,8 @@ export function createRunCoordinator(rt, auth) {
         ? data?.roomId === tracker.run.target.id
         : (tracker.sessions.has(data?.sessionId) || (tracker.run.taskId && data?.taskId === tracker.run.taskId))
       if (!match) continue
+      if (kind === 'open' && tracker.rootWorkId !== undefined && tracker.activeSession !== data?.sessionId) continue
+      if (tracker.run.target.kind === 'bot' && tracker.run.mode === 'chat' && tracker.run.status === 'queued') continue
       if (kind === 'open') {
         setWaitingHuman(tracker, approvalActionOf(data))
       } else if (kind === 'settled') {
@@ -773,6 +961,28 @@ export function createRunCoordinator(rt, auth) {
     }
   })
 
+  function persistAdmission(tracker, { key, fingerprint }) {
+    const { run, requestId } = tracker
+    const { runId, createdAtMs } = run
+    runs.set(runId, run)
+    active.set(runId, tracker)
+    byRequestId.set(requestId, runId)
+    if (key !== undefined) idempotency.set(key, { fingerprint, runId, createdAt: createdAtMs })
+    // A submission can execute even if its reply is lost. Keep this key after
+    // any submission outcome so a retry cannot start a second run.
+    try {
+      flushSave({ required: true })
+    } catch (cause) {
+      runs.delete(runId)
+      active.delete(runId)
+      byRequestId.delete(requestId)
+      if (key !== undefined) idempotency.delete(key)
+      tracker.releaseSlot()
+      scheduleSave()
+      throw Object.assign(new Error('Run storage is unavailable', { cause }), { status: 503, code: 'api/run-storage-unavailable' })
+    }
+  }
+
   async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey }) {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
     const cleanMode = mode === 'task' ? 'task' : 'chat'
@@ -815,27 +1025,8 @@ export function createRunCoordinator(rt, auth) {
       usage: { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, calls: 0 },
       error: null,
     }
-    const tracker = {
-      run: record,
-      requestId,
-      sessions: new Set(),
-      events: [],
-      eventSeq: 0,
-      listeners: new Set(),
-      waiters: [],
-      roomTimer: null,
-      lastRoomSeq: 0,
-      roomHeardActivity: false,
-      activeTurn: undefined,
-      userSeq: undefined,
-      releaseSlot: slot.release,
-    }
-    runs.set(runId, record)
-    active.set(runId, tracker)
-    byRequestId.set(requestId, runId)
-    if (idemRecord.key !== undefined) {
-      idempotency.set(idemRecord.key, { fingerprint: idemRecord.fingerprint, runId, createdAt: now })
-    }
+    const tracker = newTracker(record, requestId, slot.release)
+    persistAdmission(tracker, idemRecord)
 
     try {
       if (cleanMode === 'task') {
@@ -873,7 +1064,6 @@ export function createRunCoordinator(rt, auth) {
       scheduleSave()
       return { run: toPublicView(record), replayed: false }
     } catch (error) {
-      if (idemRecord.key !== undefined) idempotency.delete(idemRecord.key)
       finishRun(tracker, 'failed', { error: { code: error?.code ?? 'api/send-failed', message: error?.message ?? String(error) } })
       throw error
     }
@@ -947,12 +1137,7 @@ export function createRunCoordinator(rt, auth) {
       userSeq: undefined,
       releaseSlot: slot.release,
     }
-    runs.set(runId, record)
-    active.set(runId, tracker)
-    byRequestId.set(requestId, runId)
-    if (idemRecord.key !== undefined) {
-      idempotency.set(idemRecord.key, { fingerprint: idemRecord.fingerprint, runId, createdAt: now })
-    }
+    persistAdmission(tracker, idemRecord)
 
     const launch = async () => {
       if (disposed || isTerminal(record.status)) return
@@ -974,7 +1159,6 @@ export function createRunCoordinator(rt, auth) {
         await rt.sendUser({ sessionId: room.id, content, requestId })
         scheduleSave()
       } catch (error) {
-        if (idemRecord.key !== undefined) idempotency.delete(idemRecord.key)
         finishRun(tracker, 'failed', { error: { code: error?.code ?? 'api/send-failed', message: error?.message ?? String(error) } })
       }
     }
@@ -1032,25 +1216,28 @@ export function createRunCoordinator(rt, auth) {
     return list.slice(0, cap).map(toPublicView)
   }
 
-  async function waitForRun(runId, waitSeconds) {
+  async function waitForRun(runId, waitSeconds, signal) {
     const record = runs.get(runId)
     if (record === undefined) return null
     if (isTerminal(record.status) || record.status === 'waiting_human') return toPublicView(record)
     const tracker = active.get(runId)
     if (tracker === undefined) return toPublicView(record)
     const ms = Math.max(0, Math.min(300_000, Math.round(Number(waitSeconds) * 1_000)))
-    if (ms === 0) return toPublicView(record)
+    if (!Number.isFinite(ms) || ms === 0 || signal?.aborted) return toPublicView(record)
     return await new Promise((resolve) => {
       let timer
       const done = (snapshot) => {
         if (timer !== undefined) clearTimeout(timer)
+        signal?.removeEventListener('abort', abort)
         const idx = tracker.waiters.indexOf(done)
         if (idx >= 0) tracker.waiters.splice(idx, 1)
         resolve(snapshot)
       }
-      timer = setTimeout(() => done(toPublicView(record)), ms)
+      const abort = () => done(toPublicView(record))
+      timer = setTimeout(abort, ms)
       timer.unref?.()
       tracker.waiters.push(done)
+      signal?.addEventListener('abort', abort, { once: true })
     })
   }
 
@@ -1080,7 +1267,9 @@ export function createRunCoordinator(rt, auth) {
     const found = getRunForPrincipal(runId, principal)
     if (!found.ok) return found
     const { record } = found
-    if (isTerminal(record.status)) return { ok: true, run: toPublicView(record) }
+    if (isTerminal(record.status) || pendingTerminals.has(record.runId)) {
+      return { ok: true, run: toPublicView(record) }
+    }
     const tracker = active.get(record.runId)
     if (tracker?.dispatched === false) {
       finishRun(tracker, 'stopped', { error: { code: 'api/cancelled', message: 'Cancelled before dispatch' } })
@@ -1090,6 +1279,8 @@ export function createRunCoordinator(rt, auth) {
       await rt.stopRoomWork?.(record.target.id)
     } else if (record.mode === 'task' && record.taskId) {
       await rt.stopTask?.(record.target.id, record.taskId, 'cancelled via API')
+    } else if (tracker?.rootWorkId !== undefined) {
+      await rt.cancelApiRootWork(tracker.rootWorkId)
     } else {
       await rt.stopChat?.(record.target.id)
     }
@@ -1225,16 +1416,18 @@ export function createRunCoordinator(rt, auth) {
     offTaskEvent?.()
     offFeed?.()
     offSaved?.()
+    flushSave()
     for (const tracker of active.values()) {
       if (tracker.roomTimer !== null) clearTimeout(tracker.roomTimer)
       for (const resolve of tracker.waiters.splice(0, tracker.waiters.length)) resolve(toPublicView(tracker.run))
     }
-    flushSave()
   }
 
   loadPersisted()
+  if (rt.hasLoaded?.() !== false) restoreRuns()
 
   return {
+    restoreRuns,
     attachListeners,
     detachListeners,
     startBotRun,

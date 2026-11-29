@@ -3,8 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { createConnection } from 'node:net'
-import { install, listGatewayProviders } from '../../src/host/config-source.js'
-import { createTokenStore } from '../../src/gateway/token-store.js'
+import { install } from '../../src/host/config-source.js'
 
 async function startBlocker() {
   const s = createServer()
@@ -49,7 +48,7 @@ function makeRt({ gatewayPort = 0, gatewayHost = '127.0.0.1', hasSyncService = t
   const ctx = {
     get: name => name === 'settings' ? settings : store[name],
     provide: (key, val) => { if (key === 'ds-bot:gateway-port') providedPort = val },
-    effect: (fn, _label) => {
+    effect: fn => {
       const r = fn()
       if (typeof r === 'function') disposers.push(r)
     },
@@ -658,14 +657,14 @@ test('1A6-dsh-home-default: rt.dshHome empty and no DSH_HOME env, uses HOME/.dsh
     { ns: 'llm-pi-ai', value: { providers: { alpha: { api: 'openai-completions', baseURL: 'https://up.example.com/v1', apiKeyEnv: 'ALPHA_KEY', models: [{ id: 'a1' }], gateway: true } } } },
   ]
 
-  // Temporarily replace HOME so homedir() returns tmpHome
-  const origHome = process.env.HOME
-  process.env.HOME = tmpHome
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const origHome = process.env[homeKey]
+  process.env[homeKey] = tmpHome
   // Ensure no DSH_HOME and no rt.dshHome
   const savedDSH_HOME = process.env.DSH_HOME
   delete process.env.DSH_HOME
 
-  const { rt, warns, getSetSource, getProvidedPort, dispose } = makeRt({ gatewayPort: 0 })
+  const { rt, warns, getProvidedPort, dispose } = makeRt({ gatewayPort: 0 })
   // describe() returns no ds-bot ns to force yaml fallback from HOME/.dsh
   rt.ctx.get('settings').describe = () => settingsSections
   rt.ctx.llm.listConfigurableProviders = () => cfgProviders
@@ -682,7 +681,8 @@ test('1A6-dsh-home-default: rt.dshHome empty and no DSH_HOME env, uses HOME/.dsh
     assert.ok(String(settingsWarn[1] || '').includes(fakeDotDsh), `the home should be HOME/.dsh, got: ${settingsWarn[1]}`)
   } finally {
     await dispose()
-    process.env.HOME = origHome
+    if (origHome === undefined) delete process.env[homeKey]
+    else process.env[homeKey] = origHome
     if (savedDSH_HOME !== undefined) process.env.DSH_HOME = savedDSH_HOME
     else delete process.env.DSH_HOME
   }

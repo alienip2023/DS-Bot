@@ -131,7 +131,7 @@ export function createAuditWriter({ dir, writable, warn = () => {}, maxBytes = A
     let line
     try {
       line = `${JSON.stringify(auditRecord(fields))}\n`
-    } catch (error) {
+    } catch {
       warn('ds-bot: approval audit unavailable (%s)', 'EINVAL')
       return Promise.resolve('unaudited')
     }

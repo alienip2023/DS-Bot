@@ -3,7 +3,7 @@
 // Bot team tools; every call is handed to the adapter, which emits it as a
 // DSH tool call and answers here once the result arrives.
 import { createServer } from 'node:http'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 
 const PROTOCOL_VERSION = '2025-03-26'
 const KEEPALIVE_MS = 20_000
@@ -44,10 +44,29 @@ export class LoopbackMcp {
   }
 
   async listen() {
-    await new Promise((resolve, reject) => this.server.listen(0, '127.0.0.1', () => resolve()).once('error', reject))
-    const { port } = this.server.address()
-    this.url = `http://127.0.0.1:${port}/mcp`
-    return this.url
+    const maxAttempts = 8
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      // Some systems assign ephemeral ports that Fetch clients refuse to use.
+      const port = randomInt(49152, 65536)
+      try {
+        await new Promise((resolve, reject) => {
+          const onListening = () => {
+            this.server.off('error', onError)
+            resolve()
+          }
+          const onError = (error) => {
+            this.server.off('listening', onListening)
+            reject(error)
+          }
+          this.server.once('error', onError)
+          this.server.listen(port, '127.0.0.1', onListening)
+        })
+        this.url = `http://127.0.0.1:${port}/mcp`
+        return this.url
+      } catch (error) {
+        if (attempt === maxAttempts || (error?.code !== 'EADDRINUSE' && error?.code !== 'EACCES')) throw error
+      }
+    }
   }
 
   // A queued or in-flight tool call that the CLI cancelled, or that an abort

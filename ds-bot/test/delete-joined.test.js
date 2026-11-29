@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { setTimeout as delay } from 'node:timers/promises'
 import { applyRosterReport } from '../src/host/roster-join.js'
 import { joinedDeleteBot, createBotDeleteReceiver } from '../src/host/joined-page.js'
 
@@ -61,8 +62,8 @@ describe('S23c: delete joined bot + roster recreate protection', () => {
     const sends = []
     const registry = {
       send: (nodeId, type, data) => { sends.push({ nodeId, type, data }); return true },
-      on: (event, fn) => {},
-      off: (event, fn) => {},
+      on: () => {},
+      off: () => {},
       onlineNodes: () => [{ nodeId: 'n1' }],
     }
     const rt = {
@@ -71,16 +72,14 @@ describe('S23c: delete joined bot + roster recreate protection', () => {
         id, origin: 'joined', worker: { nodeId: 'n1', remoteBotId: 'rb1', home: 'remote' },
       }),
       ctx: { get: (key) => key === 'remote-agent:registry' ? registry : undefined },
+      botDeleteTimeoutMs: 50,
     }
-    // Don't await (no result listener in this test) — just verify send was dispatched
     const p = joinedDeleteBot(rt, 'joined:n1:rb1')
     assert.equal(sends.length, 1, 'must have dispatched one bot/delete send')
     assert.equal(sends[0].type, 'bot/delete', 'send type must be bot/delete')
     assert.equal(sends[0].data.remoteBotId, 'rb1', 'payload must contain remoteBotId')
     assert.equal(sends[0].data.nodeId, 'n1', 'payload must contain nodeId')
-    // Cancel to avoid hanging test (no result listener wired)
-    registry.on = () => {}  // already captured, nothing to cancel
-    p.catch(() => {})
+    assert.equal((await withTimeoutRef(p)).error, 'bot-delete-timeout')
   })
 
   it('S57-B-node-receiver: createBotDeleteReceiver calls rt.deleteBot with the correct remoteBotId', async () => {
@@ -118,7 +117,7 @@ import { join } from 'node:path'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 
-function deleteWorld({ online = true, answer = () => ({ ok: true }), worker = {} } = {}) {
+function deleteWorld(t, { online = true, answer = () => ({ ok: true }), worker = {} } = {}) {
   const emitter = new EventEmitter()
   const frames = []
   const registry = {
@@ -140,6 +139,7 @@ function deleteWorld({ online = true, answer = () => ({ ok: true }), worker = {}
   ctx.connection.fetch.register = () => () => {}
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-d1-'))
   const rt = createRuntime(ctx, { home })
+  t.after(() => ctx.dispose())
   const bot = {
     id: 'joined:n1:rb1', name: 'Joined', origin: 'joined', type: 'remote-worker',
     worker: { nodeId: 'n1', remoteBotId: 'rb1', home: 'remote', online: true, ...worker },
@@ -149,9 +149,9 @@ function deleteWorld({ online = true, answer = () => ({ ok: true }), worker = {}
 }
 
 describe('S58-D1: deleteBot sends bot/delete through real roster layer', () => {
-  it('S58-D1-send: deleting a joined Bot dispatches bot/delete to the node and then forgets it', async () => {
+  it('S58-D1-send: deleting a joined Bot dispatches bot/delete to the node and then forgets it', async (t) => {
     // Knife: revert joinedDeleteBot to take id (not bot) → rt.botOf returns undefined after delete → bot-not-joined → no send → RED
-    const { rt, bot, frames } = deleteWorld({ online: true })
+    const { rt, bot, frames } = deleteWorld(t, { online: true })
     await rt.deleteBot(bot.id)
 
     const delFrame = frames.find(f => f.type === 'bot/delete')
@@ -164,8 +164,8 @@ describe('S58-D1: deleteBot sends bot/delete through real roster layer', () => {
     assert.equal(rt.state.bots[bot.id], undefined, 'bot must be removed from state.bots')
   })
 
-  it('S58-D1-offline: node offline refuses the delete; the Bot is not forgotten while it keeps running there', async () => {
-    const { rt, bot, frames } = deleteWorld({ online: false })
+  it('S58-D1-offline: node offline refuses the delete; the Bot is not forgotten while it keeps running there', async (t) => {
+    const { rt, bot, frames } = deleteWorld(t, { online: false })
     await assert.rejects(() => rt.deleteBot(bot.id), (error) => {
       assert.equal(error.code, 'bot/refused')
       assert.match(error.message, /was not deleted.*node-offline/)
@@ -176,31 +176,44 @@ describe('S58-D1: deleteBot sends bot/delete through real roster layer', () => {
     assert.equal(rt.state.deletedJoinedIds?.includes(bot.id) ?? false, false, 'no tombstone')
   })
 
-  it('S58-D1-node-failed: a node that refuses bot/delete keeps the Bot and says why', async () => {
-    const { rt, bot } = deleteWorld({ answer: () => ({ ok: false, error: 'bot-delete-failed: busy' }) })
+  it('S58-D1-node-failed: a node that refuses bot/delete keeps the Bot and says why', async (t) => {
+    const { rt, bot } = deleteWorld(t, { answer: () => ({ ok: false, error: 'bot-delete-failed: busy' }) })
     await assert.rejects(() => rt.deleteBot(bot.id), /bot-delete-failed: busy/)
     assert.equal(rt.state.bots[bot.id], bot)
     assert.equal(rt.state.deletedJoinedIds?.includes(bot.id) ?? false, false)
   })
 
-  it('S58-D1-timeout: no answer from the node keeps the Bot', async () => {
-    const { rt, bot } = deleteWorld({ answer: () => ({ ok: false, error: 'bot-delete-timeout' }) })
+  it('S58-D1-timeout: no answer from the node keeps the Bot', async (t) => {
+    const { rt, bot } = deleteWorld(t, { answer: () => ({ ok: false, error: 'bot-delete-timeout' }) })
     await assert.rejects(() => rt.deleteBot(bot.id), /bot-delete-timeout/)
     assert.equal(rt.state.bots[bot.id], bot)
   })
 
-  it('S58-D1-gone: a Bot the node no longer lists, or no longer has, can still be removed from the hub', async () => {
-    const missing = deleteWorld({ online: false, worker: { missingFromReport: true } })
-    await missing.rt.deleteBot(missing.bot.id)
-    assert.equal(missing.rt.state.bots[missing.bot.id], undefined)
-    assert.ok(missing.rt.state.deletedJoinedIds.includes(missing.bot.id))
-    const unknown = deleteWorld({ answer: () => ({ ok: false, error: 'bot-delete-failed: Unknown Bot' }) })
+  it('S58-D1-gone: a missing report entry is not proof of node deletion', async (t) => {
+    const missing = deleteWorld(t, { online: false, worker: { missingFromReport: true } })
+    await assert.rejects(() => missing.rt.deleteBot(missing.bot.id), /node-offline/)
+    assert.equal(missing.rt.state.bots[missing.bot.id], missing.bot)
+    assert.equal(missing.rt.state.deletedJoinedIds?.includes(missing.bot.id) ?? false, false)
+    const unknown = deleteWorld(t, { answer: () => ({ ok: false, error: 'bot-delete-failed: Unknown Bot' }) })
     await unknown.rt.deleteBot(unknown.bot.id)
     assert.equal(unknown.rt.state.bots[unknown.bot.id], undefined)
   })
 })
 
 // ── S59: blind-spot tests + naming cleanup ─────────────────────────────────
+
+// The production timeout is unref'ed because a delete waiter must not keep the host alive.
+async function withTimeoutRef(promise) {
+  const timer = new AbortController()
+  const deadline = delay(1000, undefined, { signal: timer.signal }).then(() => {
+    throw new Error('bot/delete fixture did not settle')
+  })
+  try {
+    return await Promise.race([promise, deadline])
+  } finally {
+    timer.abort()
+  }
+}
 
 describe('S59: joinedDeleteBot blind spots', () => {
   it('S59-timeout: node does not ack → result returns bot-delete-timeout, no throw', async () => {
@@ -216,7 +229,7 @@ describe('S59: joinedDeleteBot blind spots', () => {
       ctx: { get: (key) => key === 'remote-agent:registry' ? registry : undefined },
       botDeleteTimeoutMs: 50,
     }
-    const result = await joinedDeleteBot(rt, 'joined:n1:rb1')
+    const result = await withTimeoutRef(joinedDeleteBot(rt, 'joined:n1:rb1'))
     assert.equal(result.ok, false)
     assert.equal(result.error, 'bot-delete-timeout')
   })
@@ -244,7 +257,7 @@ describe('S59: joinedDeleteBot blind spots', () => {
     const sends = []
     const registry = {
       send: (nodeId, type, payload) => { sends.push({ nodeId, type, payload }); return true },
-      on: (ev, fn) => {},
+      on: () => {},
       off: () => {},
       onlineNodes: () => [{ nodeId: 'n1' }],
     }
@@ -260,10 +273,11 @@ describe('S59: joinedDeleteBot blind spots', () => {
       botDeleteTimeoutMs: 50,
     }
     // Fire both concurrently
-    const [r1, r2] = await Promise.allSettled([
+    const results = await withTimeoutRef(Promise.all([
       joinedDeleteBot(rt, 'joined:n1:rb1'),
       joinedDeleteBot(rt, 'joined:n1:rb2'),
-    ])
+    ]))
+    assert.deepEqual(results.map(result => result.error), ['bot-delete-timeout', 'bot-delete-timeout'])
     // Both will timeout (no result listener), but we check sends happened
     const delSends = sends.filter(s => s.type === 'bot/delete')
     assert.equal(delSends.length, 2, 'must have sent two bot/delete frames')

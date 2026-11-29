@@ -188,7 +188,7 @@ test('stop_bot refuses a peer row instead of sending a frame', async (t) => {
 
 // The stop has to reach the exchange through the tool, not through a direct call to
 // settleStoppedTurns. Deleting the call in tools.js must turn this red.
-test('stop_bot settles the exchange still in flight, and a late nodeOffline writes nothing', async (t) => {
+test('stop_bot settles the exchange still in flight, and a late nodeOffline writes nothing', { timeout: 5000 }, async (t) => {
   const w = await start(team())
   t.after(w.stop)
   // The shadow has no mirror session yet, and this fixture's createSession only resolves
@@ -213,8 +213,7 @@ test('stop_bot settles the exchange still in flight, and a late nodeOffline writ
   // marks the node, so a nodeOffline would end this exchange as stopped either way: checking
   // after the drop would let a deleted settleStoppedTurns call slip through. The reply back to
   // the sender flushes on a later turn, so give it that turn before reading.
-  await settle(40)
-  const settledByStop = await Promise.race([inflight, Promise.resolve('still-pending')])
+  const settledByStop = await inflight
   assert.deepEqual(settledByStop, { ok: false, error: 'stopped' }, 'the stop itself settles the exchange still in flight')
   // The receipt that tells the Bot why is a new exchange, opened after the settle. A node drop
   // before it is answered is the stop taking effect, not a bridge that went down, so it must not

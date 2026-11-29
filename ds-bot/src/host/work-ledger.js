@@ -17,7 +17,7 @@
 //   - 已产生对外动作 → 不重跑，标 failed(interrupted)
 //   - 已派出子任务 → 转 waiting
 
-import { mkdirSync, readFileSync, writeFileSync, appendFileSync, existsSync } from 'node:fs'
+import { readFileSync, writeFileSync, appendFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
@@ -64,7 +64,7 @@ export function createWorkLedger({ home, now = Date.now }) {
   function appendRecord(record) {
     try {
       appendFileSync(ledgerFile, JSON.stringify(record) + '\n', 'utf8')
-    } catch (err) {
+    } catch {
       // Non-fatal: in-memory state is authoritative; log loss means replay gap only.
       // A future hardening pass adds write retries and torn-tail recovery.
     }

@@ -1403,13 +1403,13 @@ export function install(rt) {
     await rt.save()
   }
 
-  // The node must take bot/delete before the hub forgets a joined Bot. A Bot the node no longer
-  // lists (missingFromReport) or no longer has is already gone there; any other failure
-  // (offline, bridge down, timeout, refusal) refuses the delete so the row stays visible.
+  // Absence from any roster snapshot is not a durable deletion receipt.
   async function nodeDeleteFirst(bot) {
-    if (typeof rt.joinedDeleteBot !== 'function' || bot.worker?.missingFromReport === true) return
-    const result = await rt.joinedDeleteBot(bot).catch(error => ({ ok: false, error: error?.message ?? String(error) }))
-    if (result?.ok === true || /unknown bot|not.?found/i.test(String(result?.error ?? ''))) return
+    const result = typeof rt.joinedDeleteBot !== 'function'
+      ? { ok: false, error: 'bridge-down' }
+      : await rt.joinedDeleteBot(bot).catch(error => ({ ok: false, error: error?.message ?? String(error) }))
+    // Exact legacy response for a retry against a node that already removed the Bot.
+    if (result?.ok === true || result?.error === 'bot-delete-failed: Unknown Bot') return
     rt.warn?.('ds-bot: node delete for joined Bot %s failed: %s', bot.id, result?.error ?? 'unknown')
     throw codedError('bot/refused', `${bot.name} was not deleted: the node did not confirm it (${result?.error ?? 'no answer'}). Delete it again when the node is online`)
   }
@@ -1421,9 +1421,9 @@ export function install(rt) {
     if (bot.origin === 'peer') throw codedError('E_SHADOW_READONLY', 'This Bot belongs to another machine and is read-only')
     // A node Bot lives on its node: deleting only the hub's row would leave it running there
     // while the hub forgets it. The node deletes first; no answer means the Bot stays.
-    if (bot.origin === 'joined') await nodeDeleteFirst(bot)
     deleting.add(id)
     try {
+      if (bot.origin === 'joined') await nodeDeleteFirst(bot)
       sentKickoffs.delete(id)
       clearPresetWarnings(id)
       for (const hook of botDeleteHooks) await hook(id)
@@ -1531,7 +1531,7 @@ export function install(rt) {
   // to another dsh keeps them, since the other host's copy still has them.
   async function saveForDelete() {
     try {
-      await rt.save({ immediate: true })
+      await rt.save({ required: true })
       return undefined
     } catch (error) {
       if (error?.code === 'ELOCKLOST' || rt.readOnly() !== undefined) throw error

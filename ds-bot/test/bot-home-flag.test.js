@@ -95,7 +95,7 @@ describe('S23b: openJoinedHome (real teamActions)', () => {
 
   it('S23b-home-ensure-fail: a host failure is shown as a toast, the page is not opened', async () => {
     const { actions, calls, ui } = harness({ ensure: 'fail' })
-    await actions.openJoinedHome('bot-j1')
+    assert.equal(await actions.openJoinedHome('bot-j1'), false)
     assert.deepEqual(calls, [['joined-ensure', { botId: 'bot-j1' }]])
     assert.match(ui.state.toast?.text ?? '', /disk full/)
   })
@@ -139,7 +139,7 @@ describe('S23b: openJoinedHome (real teamActions)', () => {
       const dicts = new Map()
       const restore = installLocale({
         register: (ns, locale, dict) => { dicts.set(`${ns}:${locale}`, dict); return () => dicts.delete(`${ns}:${locale}`) },
-        bind: ns => (key, params) => (dicts.get(`${ns}:zh`)?.[key] ?? key),
+        bind: ns => key => (dicts.get(`${ns}:zh`)?.[key] ?? key),
         getLocale: () => ({ active: 'zh' }),
       })
       try {
@@ -166,7 +166,7 @@ describe('S23b: openJoinedHome (real teamActions)', () => {
       const dicts = new Map()
       const restore = installLocale({
         register: (ns, locale, dict) => { dicts.set(`${ns}:${locale}`, dict); return () => dicts.delete(`${ns}:${locale}`) },
-        bind: ns => (key, params) => (dicts.get(`${ns}:zh`)?.[key] ?? key),
+        bind: ns => key => (dicts.get(`${ns}:zh`)?.[key] ?? key),
         getLocale: () => ({ active: 'zh' }),
       })
       try {

@@ -845,9 +845,7 @@ export function installCredentialBroker(rt) {
 function parseTeamYaml(text) {
   const lines = String(text).split(/\r?\n/)
   const root = {}
-  const stack = [{ obj: root, indent: -1 }]
   let currentList = null
-  let currentListKey = null
   let currentListItem = null
   let listIndent = -1
 
@@ -889,7 +887,6 @@ function parseTeamYaml(text) {
         // Start of a list or multi-line block
         if (i + 1 < lines.length && lines[i + 1].trim().startsWith('-')) {
           currentList = []
-          currentListKey = k
           listIndent = indent + 2
           root[k] = currentList
           currentListItem = null

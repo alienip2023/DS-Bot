@@ -46,7 +46,6 @@ test('a form travels through AC, is drawn on the hub, answered there and applied
 
   const answers = []
   const node = nodeRt(answers)
-  const nodeBot = node.state.bots.k1
 
   // node → AC frame → AC hub ingest → ds-bot hub row
   const listeners = {}

@@ -370,7 +370,7 @@ test('two concurrent profiles of the same CLI spawn isolated processes with dist
           const suffix = (process.env.CODEX_HOME ?? 'global').split(/[\\\\/]/).at(-1)
           send({ jsonrpc: '2.0', id, result: { data: [{ id: 'model-' + suffix, displayName: 'Model ' + suffix }] } })
         } else if (method === 'thread/start') {
-          send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-' + process.pid } } })
+          send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-' + process.pid, sandbox: { type: 'workspaceWrite' } } } })
         } else if (method === 'turn/start') {
           const text = JSON.stringify({ pid: process.pid, codexHome: process.env.CODEX_HOME ?? null })
           send({ jsonrpc: '2.0', id, result: { turn: { id: 't1' } } })
@@ -830,7 +830,7 @@ test('updating or removing a profile during an active reply fails the stream exp
         if (method === 'initialize') {
           send({ jsonrpc: '2.0', id, result: {} })
         } else if (method === 'thread/start') {
-          send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-' + process.pid } } })
+          send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-' + process.pid, sandbox: { type: 'workspaceWrite' } } } })
         } else if (method === 'turn/start') {
           send({ jsonrpc: '2.0', id, result: { turn: { id: 't1' } } })
           send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: params.threadId, turnId: 't1', item: { type: 'agentMessage', text: 'Half answer before profile change' } } })

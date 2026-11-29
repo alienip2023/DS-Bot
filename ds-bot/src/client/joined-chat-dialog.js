@@ -1,4 +1,4 @@
-import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
+import { createElement as h, useEffect, useRef, useState } from 'react'
 import { useEscape } from './overlay-hooks.js'
 import { CloseIcon } from './icons.js'
 import { t } from './i18n.js'

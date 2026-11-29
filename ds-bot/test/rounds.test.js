@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { afterRound } from './relay-rows.js'
+import { withDeadline } from './approval-deadline.js'
 import { createRuntime } from '../index.js'
 import { ROOM_IDLE_RELAY_LIMIT } from '../src/host/constants.js'
 import { isIdleRelayText, lineText } from '../src/host/groups.js'
@@ -64,7 +65,7 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
         inbox[request.mode === 'steer' ? 'nextStep' : 'nextTurn'].push({ id: randomUUID(), role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content })
         return { accepted: true }
       },
-      page: async () => ({ events: [] }),
+      page: async () => ({ records: [], hasMore: false }),
     },
     sessionTitle: { rename: async () => {} },
     sessions: { flush: async () => {} },
@@ -256,7 +257,8 @@ test('a message sent during the last speaker\'s turn is still answered in the ro
   const second = await turnFor(sent, first)
 
   // The last member is already answering when the message lands.
-  assert.equal((await call('send', { sessionId: room.id, text: 'one more thing' })).ok, true)
+  const sentMidRound = await call('send', { sessionId: room.id, text: 'one more thing' })
+  assert.equal(sentMidRound.ok, true, JSON.stringify(sentMidRound))
   await answer(second.sessionId, second.message.source.exchangeId, 'Writer done', 2)
 
   const third = await turnFor(sent, first, second)
@@ -1864,47 +1866,49 @@ test('files a member presents in its group turn ride the ledger cleanly and surv
   assert.deepEqual(later.replies.map(reply => reply.presented), [undefined, undefined])
 })
 
-test('pending presented files are cleared on failed, aborted, stopped, removed-member, and deleted-group paths', async (t) => {
+test('pending presented files do not leak after failed or aborted member turns or after dropping room lines', async (t) => {
   const { call, emit, userMessage, relay, answer, stop, sent, rt } = start()
   t.after(stop)
   const room = await team(call, sent)
+  const controller = new AbortController()
+  t.after(() => controller.abort())
 
   // Round 1: first member presents a file, then its turn fails.
   await emit(room.id, userMessage('Try first'))
-  const r1 = relay(room.id, 'relay-fail')
+  const r1 = relay(room.id, 'relay-fail', controller.signal)
   const first = await turnFor(sent)
   await emit(first.sessionId, { type: 'turn/start', data: { turn: 1 } })
-  await emit(first.sessionId, { type: 'user/message', data: { source: { kind: 'bot', role: 'room', exchangeId: first.message.source.exchangeId }, content: [{ type: 'text', text: 'your turn' }] } })
+  await emit(first.sessionId, { type: 'user/message', data: first.message })
   await emit(first.sessionId, { seq: 5, type: 'deliverables/presented', data: { turn: 1, callId: 'p1', files: [{ path: '/work/stale-fail.pdf' }] } })
-  await emit(first.sessionId, { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'NETWORK', message: 'boom' } } } })
+  await emit(first.sessionId, { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message: 'boom' } } } })
   const second = await turnFor(sent, first)
   await answer(second.sessionId, second.message.source.exchangeId, 'Got it.', 1)
-  await r1
+  await withDeadline(r1, 5_000, 'round after a failed turn')
 
   // Round 2: first member replies normally — must NOT leak stale-fail.pdf.
   sent.length = 0
   await emit(room.id, userMessage('Next message'))
-  const r2 = relay(room.id, 'relay-clean')
+  const r2 = relay(room.id, 'relay-clean', controller.signal)
   const first2 = await turnFor(sent)
   await answer(first2.sessionId, first2.message.source.exchangeId, 'Clean reply.', 2)
   const second2 = await turnFor(sent, first2)
   // Second member presents a file then is aborted.
   await emit(second2.sessionId, { type: 'turn/start', data: { turn: 2 } })
-  await emit(second2.sessionId, { type: 'user/message', data: { source: { kind: 'bot', role: 'room', exchangeId: second2.message.source.exchangeId }, content: [{ type: 'text', text: 'your turn' }] } })
+  await emit(second2.sessionId, { type: 'user/message', data: second2.message })
   await emit(second2.sessionId, { seq: 6, type: 'deliverables/presented', data: { turn: 2, callId: 'p2', files: [{ path: '/work/stale-abort.pdf' }] } })
   await emit(second2.sessionId, { type: 'turn/end', data: { reason: { kind: 'aborted' } } })
-  const res2 = JSON.parse(await r2)
+  const res2 = JSON.parse(await withDeadline(r2, 5_000, 'round after an aborted turn'))
   assert.deepEqual(res2.replies.map(reply => [reply.text, reply.presented]), [['Clean reply.', undefined]])
 
   // Round 3: second member replies normally — must NOT leak stale-abort.pdf.
   sent.length = 0
   await emit(room.id, userMessage('After abort'))
-  const r3 = relay(room.id, 'relay-clean-2')
+  const r3 = relay(room.id, 'relay-clean-2', controller.signal)
   const first3 = await turnFor(sent)
   await answer(first3.sessionId, first3.message.source.exchangeId, 'Ok 1', 3)
   const second3 = await turnFor(sent, first3)
   await answer(second3.sessionId, second3.message.source.exchangeId, 'Ok 2', 3)
-  const res3 = JSON.parse(await r3)
+  const res3 = JSON.parse(await withDeadline(r3, 5_000, 'round following an aborted turn'))
   assert.deepEqual(res3.replies.map(reply => reply.presented), [undefined, undefined])
 
   // dropGroupLines clears pending presented files for the whole room.

@@ -762,6 +762,15 @@ export function install(rt) {
     }) === true
   }
 
+  function writeTerminalMarker(kind, ownerId, snapshot) {
+    if (!canWrite()) return false
+    return withTx((s) => {
+      s.upsertTerminalMarker.run(kind, ownerId, JSON.stringify(snapshot), Date.now())
+      bumpGen(s)
+      return true
+    }) === true
+  }
+
   function listTerminalMarkers() {
     return withRead(s => s.listTerminalMarkers.all().map(row => ({
       kind: row.kind,
@@ -989,6 +998,7 @@ export function install(rt) {
     markObligation,
     hasPendingObligation,
     listPendingObligations,
+    writeTerminalMarker,
     listTerminalMarkers,
     clearTerminalMarker,
     addWorkNote,

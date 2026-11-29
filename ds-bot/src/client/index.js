@@ -771,7 +771,7 @@ export function apply(ctx) {
     // Read-only: the landing check yields while a Thread page waits to be restored.
     hasThreadPage: () => readThreadPage() !== undefined,
     threadPage: () => readThreadPage(),
-    openSession: (id) => actions.openSession(id),
+    openSession: (id) => actions.openSession(id, { startup: true }),
   })
   // The core's restore only reopens a Session its list already shows, so the Thread
   // page the user left can still be replaced by a fresh workspace Session. Once the
@@ -868,7 +868,7 @@ export function apply(ctx) {
     threadBotOfSession: id => threadSessionBot(id),
     // Asked only when neither the roster nor the cache recognizes a blank Session.
     threadOwnerOf: sessionId => threadOwnerOf(sessionId),
-    openSession: (id) => {
+    openSession: (id, options) => {
       // A DSH Agent Session id, and a Thread Session id, land on the plain surface.
       if (isAgentSessionId(id) || threadSessionBot(id) !== undefined) return actions.openAgentSession(id)
       // Not a Thread page: the next restore must not put one back.
@@ -880,7 +880,7 @@ export function apply(ctx) {
         ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? target : null }
         : state))
       setPlain(false)
-      show(target)
+      show(target, options)
     },
     retryOpening: (target) => {
       if (!target) return
@@ -1022,7 +1022,7 @@ export function apply(ctx) {
       const target = moved !== undefined && moved !== last?.sessionId ? moved : partFor(id)
       // Never try to reopen an archived part that already vanished from the list.
       if (last && target === last.sessionId && ctx.sessions.list.getSnapshot().byId?.[target] === undefined) return
-      show(target)
+      show(target, { startup: expectedSeq !== undefined && !last })
     },
     selectPanel: (id) => { ctx.layout.selectPanel(id) },
     toggleSidebar: () => { ctx.layout.toggleSidebar() },

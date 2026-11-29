@@ -2,11 +2,11 @@
 // from, and each machine's Bots. It only talks to the hub endpoints (memory-hub-*),
 // so a remote scope has no summary and no model call behind it. The Bot's own memory
 // dialog (`memory-panel.js`) stays exactly as it was.
-import { createElement as h, Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { useEscape } from './overlay-hooks.js'
 import { ArrowUpIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, MemoryIcon, TrashIcon } from './icons.js'
 import { dateLocale, hostText, t } from './i18n.js'
-import { hubBotCount, hubBots, hubEntryTotal, hubFindBot, hubMachines, hubNodeEntries, hubPlaceKey, hubPlaceScope, hubTeamEntries } from './memory-hub-model.js'
+import { hubBots, hubFindBot, hubMachines, hubNodeEntries, hubPlaceKey, hubPlaceScope, hubTeamEntries } from './memory-hub-model.js'
 
 const countText = count => (count === 0 ? t('Nothing saved yet') : count === 1 ? t('1 entry') : t('{count} entries', { count }))
 

@@ -110,7 +110,6 @@ test('1O-mixed no-gateway: gateway param port null -> warn, direct fallback', ()
   const payload = buildConfigPayload(rt, { readRefs, gateway: { host: '127.0.0.1', port: null, token } })
 
   const pa = payload.providers.find(p => p.id === 'alpha')
-  const pb = payload.providers.find(p => p.id === 'beta')
   // Falls back to direct: original baseURL, original apiKeyEnv
   assert.equal(pa.baseURL, 'https://a.example/v1', 'alpha should fall back to original baseURL')
   assert.equal(pa.apiKeyEnv, 'ALPHA_KEY', 'alpha should fall back to original apiKeyEnv')

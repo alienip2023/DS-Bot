@@ -9,6 +9,7 @@
  * @property {(session: Object) => boolean} [compact] Request context compaction.
  * @property {(session: Object) => Object[] | undefined} [discoveredModels] Models the CLI reported while opening a session.
  * @property {(sessionId: string) => void} [forget] Drop the engine's mapping for a DSH session.
+ * @property {(fromId: string, toId: string, options: Object) => Promise<Object | undefined>} [fork] Fork a native CLI session when supported.
  * @property {(session: Object, text: string) => Promise<void>} [instruct] Update a live session's instructions.
  * @property {() => void} [invalidateListed] Forget the model list cached by the engine.
  * @property {(options: Object) => Promise<Object[]>} listModels List CLI models.
@@ -29,6 +30,7 @@ const supportedMethods = [
   'compact',
   'discoveredModels',
   'forget',
+  'fork',
   'instruct',
   'invalidateListed',
   'listModels',

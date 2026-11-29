@@ -141,7 +141,6 @@ test('a hint that cannot be read falls back to a full build', async (t) => {
 test('a throw is not cached: the next tick reads the default model again', async (t) => {
   const w = world()
   await settled(t, w)
-  const asked = w.modelReads()
   // A changed hint forces a read. The read throws, and that failure must not count as a
   // check: the following tick, with the hint now still, has to read again.
   // One function throughout, so its identity never moves: the only thing that can make

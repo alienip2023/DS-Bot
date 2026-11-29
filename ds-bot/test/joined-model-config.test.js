@@ -1,8 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { joinedChatPage, joinedUpdateBot, createBotUpdateReceiver } from '../src/host/joined-page.js'
-import { NodeRegistry } from '/Users/kjclaw/Library/Application Support/dsh-desktop/harness/bot/workspace/roster-join-3/dsh-remote-agent/lib/hub/node-registry.js'
-import { HUB_TO_NODE, NODE_TO_HUB } from '/Users/kjclaw/Library/Application Support/dsh-desktop/harness/bot/workspace/roster-join-3/dsh-remote-agent/lib/protocol.js'
+import { joinedUpdateBot, createBotUpdateReceiver } from '../src/host/joined-page.js'
+import { NodeRegistry, skipRegistry } from './fixtures/cluster-registry.fixture.js'
 
 // helpers
 function makeRt(overrides = {}) {
@@ -21,7 +20,7 @@ function makeJoinedBot(nodeId = 'n1', remoteBotId = 'session-a') {
 
 // ── 1. bot-create-targets includes models from node catalog ────────────────────
 // (channel.js test — knife: strip models from registry node → models array empty)
-test('1. joinedUpdateBot: routes through registry.send with correct payload', async () => {
+test('1. joinedUpdateBot: routes through registry.send with correct payload', { skip: skipRegistry }, async () => {
   const relay = { ready: true, send: () => true }
   const registry = new NodeRegistry({ log() {}, relay })
   registry.nodes.set('n1', { nodeId: 'n1', online: true, lastSeen: 0, e2e: null })
@@ -51,7 +50,7 @@ test('1. joinedUpdateBot: routes through registry.send with correct payload', as
 })
 
 // ── 2. node catalog validation: unknown model → bot-create-model-unknown ───────
-test('2. createBotOnNode: unknown model ref → returns bot-create-model-unknown without dispatching', async () => {
+test('2. createBotOnNode: unknown model ref → returns bot-create-model-unknown without dispatching', { skip: skipRegistry }, async () => {
   // Test the validation logic directly: if nodeRec.models is set and does not include the ref → reject
   const relay = { ready: true, send: () => true }
   const registry = new NodeRegistry({ log() {}, relay })
@@ -76,7 +75,7 @@ test('2. createBotOnNode: unknown model ref → returns bot-create-model-unknown
 
 // A model only the node serves is not in the hub catalog. Resolving it here rejects the
 // create before it is sent; the node's own catalog already named the ref exactly.
-test('2b. createBotOnNode: a model only the node serves is sent as-is and written on the shadow row', async () => {
+test('2b. createBotOnNode: a model only the node serves is sent as-is and written on the shadow row', { skip: skipRegistry }, async () => {
   const relay = { ready: true, send: () => true }
   const registry = new NodeRegistry({ log() {}, relay })
   const nodeRec = { nodeId: 'n1', online: true, lastSeen: 0, e2e: null, models: [{ ref: 'node/only', provider: 'node', id: 'only', name: 'Only' }] }
@@ -134,7 +133,7 @@ test('4. createBotUpdateReceiver: bot-not-found → ok:false', async () => {
 })
 
 // ── 5. joinedUpdateBot: offline node → returns error without dispatching ───────
-test('5. joinedUpdateBot: offline node → node-offline error, no send', async () => {
+test('5. joinedUpdateBot: offline node → node-offline error, no send', { skip: skipRegistry }, async () => {
   const relay = { ready: true, send: () => true }
   const registry = new NodeRegistry({ log() {}, relay })
   registry.nodes.set('n1', { nodeId: 'n1', online: false, lastSeen: 0, e2e: null })

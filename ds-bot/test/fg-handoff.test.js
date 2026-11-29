@@ -266,17 +266,20 @@ test('Mobile/IM sendUser triggers foreground handoff after wait threshold and re
 })
 
 test('quick model-only turn under wait threshold and local CLI agents do NOT auto-move foreground', async (t) => {
-  const env = await startEnv()
+  const env = await startEnv({ team: makeTeam({ prefs: { steerHandoff: undefined } }) })
   t.after(env.stop)
   await env.emit('dm-a', 'turn/start', { turn: 1 })
   // 0 tool calls, just started (< 5s).
   assert.equal(env.rt.shouldMoveForeground(env.rt.botOf('a'), 'dm-a'), false)
 
-  // Local CLI agent stays exempt even with tools and elapsed time (Decision 5①).
-  env.rt.localAgentBadge = () => 'claude'
+  // With the default steer policy, a user message goes to the active local CLI chat.
+  env.rt.botOf('a').model = 'local-claude-code/sonnet'
+  assert.equal(env.rt.isLocalCliSession('dm-a'), true)
   await env.emit('dm-a', 'tool/call', { callId: 'tc1', name: 'bash', arguments: '{}' })
   env.rt.live.get('dm-a').since = Date.now() - 60_000
-  assert.equal(env.rt.shouldMoveForeground(env.rt.botOf('a'), 'dm-a'), false)
+  await env.rt.sendUser({ sessionId: 'dm-a', mode: 'steer', content: [{ type: 'text', text: 'Quick follow-up' }] })
+  assert.equal(env.prompts.at(-1).sessionId, 'dm-a')
+  assert.equal(env.rt.chatOf('a'), 'dm-a')
 })
 
 test('hidden peer-Bot turn moved to background gets bot-handoff origin, never leaks to user chat, and settles work if stopped', async (t) => {
@@ -308,45 +311,51 @@ test('hidden peer-Bot turn moved to background gets bot-handoff origin, never le
   assert.ok(replyToChief !== undefined, 'stopping idle bot-handoff task must reply to asking Bot so handoff tree does not deadlock')
 })
 
-test('peer Bot message_bot to a busy Bot goes to their work thread without switching user foreground (W2)', async (t) => {
+test('peer Bot assignments accepted while busy stay in Main when the user steers', async (t) => {
   const env = await startEnv()
   t.after(env.stop)
   const dmA = env.agentMap.get('dm-a')
   const dmB = env.agentMap.get('dm-b')
   dmB.status = 'running'
+  dmB.followup = msg => dmB.inbox.append('next-turn', msg)
+  dmB.steer = msg => dmB.inbox.append('next-step', msg)
 
-  // Helper (b) is busy with user's foreground tool work.
   await env.emit('dm-b', 'turn/start', { turn: 1 })
   await env.emit('dm-b', 'tool/call', { callId: 'tc-fg', name: 'bash', arguments: '{}' })
 
-  // Chief (a) calls message_bot to Helper (b).
   const res = await env.tool('message_bot').execute({ to: 'Helper', message: 'Check API contract' }, execOf(dmA))
   assert.match(res, /^Delivered to Helper\./)
-  assert.equal(env.rt.botOf('b').sessionId, 'dm-b', 'user foreground sessionId must NOT switch when another Bot messages')
-  assert.equal(env.rt.botOf('b').tasks.length, 1)
-  const task = env.rt.botOf('b').tasks[0]
-  assert.equal(task.origin, 'bot-work')
-  assert.equal(task.title, '@Chief · 工作')
-  assert.ok(task.exchangeId)
+  assert.equal(env.rt.botOf('b').sessionId, 'dm-b')
+  assert.equal(env.rt.botOf('b').tasks?.length ?? 0, 0)
+  assert.equal(dmB.inbox.nextStep.length, 0)
+  assert.equal(dmB.inbox.nextTurn.length, 1)
+  const [request] = dmB.inbox.nextTurn
+  assert.equal(request.source.foregroundWork, true)
+  assert.match(request.content[0].text, /Check API contract/)
 
-  // Task runs and answers Chief via turns.js without posting a task-report to Helper's user foreground.
-  const taskSid = task.sessionId
-  const deliveredReq = env.deliveries.find(d => d.sessionId === taskSid && d.role === 'request')
-  assert.ok(deliveredReq !== undefined)
-  await env.emit(taskSid, 'turn/start', { turn: 1 })
-  await env.emit(taskSid, 'user/message', {
-    content: [{ type: 'text', text: deliveredReq.text }],
-    source: { kind: SOURCE_KIND, role: 'request', exchangeId: task.exchangeId, senderSessionId: 'a', senderName: 'Chief' },
-  })
-  await env.emit(taskSid, 'assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'API contract verified.' }] } })
-  await env.emit(taskSid, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await waitFor(() => task.status === 'standing' && env.deliveries.some(d => d.toId === 'a' && d.role === 'reply'))
+  await env.emit('dm-b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  dmB.inbox.remove(request.id)
+  await env.emit('dm-b', 'turn/start', { turn: 2 })
+  await env.emit('dm-b', 'user/message', { ...request, message: request })
+  await env.emit('dm-b', 'tool/call', { callId: 'tc-work', name: 'bash', arguments: '{}' })
 
-  assert.equal(task.status, 'standing', 'the work thread stands by for the next work of the pair')
-  assert.equal(env.deliveries.filter(d => d.role === 'task-report').length, 0, 'a work thread must not spam user foreground')
-  const reply = env.deliveries.find(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === task.exchangeId)
-  assert.ok(reply !== undefined)
-  assert.match(reply.text, /API contract verified\./)
+  const steer = { id: 'user-followup', role: 'user', content: [{ type: 'text', text: 'What should I review next?' }], source: { kind: 'user' } }
+  dmB.inbox.nextStep.push(steer)
+  await env.emit('dm-b', 'agent/inbox/spliced', { target: 'next-step', inserted: [steer] })
+
+  assert.equal(env.rt.botOf('b').sessionId, 'dm-b', 'a user steer must not move a Main assignment into a background task')
+  assert.equal(env.rt.botOf('b').tasks?.length ?? 0, 0)
+  assert.equal(dmB.inbox.nextStep.length, 0)
+  assert.deepEqual(dmB.inbox.nextTurn, [steer], 'the user input must remain queued on Main')
+
+  dmB.status = 'idle'
+  await env.emit('dm-b', 'assistant/message', { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'API contract verified.' }] } })
+  await env.emit('dm-b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  const replies = () => env.deliveries.filter(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === request.source.exchangeId)
+  await waitFor(() => replies().length > 0)
+  assert.equal(replies().length, 1)
+  assert.match(replies()[0].text, /API contract verified\./)
+  assert.equal(env.deliveries.filter(d => d.role === 'task-report').length, 0)
 })
 
 test('rapid double Desktop messages share one handoff and post-commit race settles finished task', async (t) => {
@@ -459,6 +468,8 @@ test('P0 #4: sendUser initiating handoff drains concurrent Desktop spliced messa
 
   // Mobile/IM sendUser starts the handoff first.
   const sendPromise = env.rt.sendUser({ sessionId: 'dm-a', content: [{ type: 'text', text: 'From mobile' }], requestId: 'mob-1' })
+  await waitFor(() => typeof releaseFork === 'function')
+  assert.equal(typeof releaseFork, 'function')
 
   // Before fork resolves, Desktop user also sends a message to dm-a.
   const desktopMsg = { id: 'desk-1', role: 'user', content: [{ type: 'text', text: 'From desktop concurrently' }], source: { kind: 'user' } }
@@ -466,7 +477,6 @@ test('P0 #4: sendUser initiating handoff drains concurrent Desktop spliced messa
   await env.emit('dm-a', 'agent/inbox/spliced', { target: 'next-step', inserted: [desktopMsg] })
   assert.equal(dmA.inbox.nextStep.length, 0, 'Desktop message must be pulled from busy inbox')
 
-  await waitFor(() => typeof releaseFork === 'function')
   releaseFork()
   await sendPromise
   await waitFor(() => env.agentMap.get('fork-1')?.followups.some(m => m.content?.[0]?.text === 'From desktop concurrently'))
@@ -574,40 +584,41 @@ test('P0 #7: stopping a running bot-handoff task sends exactly ONE reply to the 
   assert.equal(replies.length, 1, 'stopping a running bot-handoff task must send exactly one reply, never two')
 })
 
-test('P0 #8: a work thread that cannot open or deliver leaks no work and sends no duplicate reply', async (t) => {
+test('Main dispatch rolls back a rejected request and retains an uncertain one', async (t) => {
   const env = await startEnv()
   t.after(env.stop)
   const dmA = env.agentMap.get('dm-a')
   const dmB = env.agentMap.get('dm-b')
   dmB.status = 'running'
-
+  dmB.followup = msg => dmB.inbox.append('next-turn', msg)
   await env.emit('dm-b', 'turn/start', { turn: 1 })
-  await env.emit('dm-b', 'tool/call', { callId: 'tc1', name: 'bash', arguments: '{}' })
 
-  // Case 1: openTaskPart fails -> zero leaked entries in state.works.
-  const origOpenTaskPart = env.rt.openTaskPart
-  env.rt.openTaskPart = async () => { throw new Error('disk full during openTaskPart') }
+  const resolveAgent = env.ctx.sessionController.resolveAgent
+  let lookups = 0
+  env.ctx.sessionController.resolveAgent = async (id) => {
+    if (id === 'dm-b' && ++lookups === 2) throw new Error('recipient unavailable before admission')
+    return resolveAgent(id)
+  }
   await assert.rejects(
-    () => env.tool('message_bot').execute({ to: 'Helper', message: 'Work 1' }, execOf(dmA)),
-    /disk full during openTaskPart/,
+    () => env.tool('message_bot').execute({ to: 'Helper', message: 'Rejected request' }, execOf(dmA)),
+    /recipient unavailable before admission/,
   )
-  assert.equal(Object.keys(env.rt.state.works).length, 0, 'failed openTaskPart must not leak state.works')
+  assert.equal(dmB.inbox.nextTurn.length, 0)
+  assert.deepEqual(env.rt.unreadOf('dm-b'), [])
+  assert.deepEqual(env.rt.state.works, {})
 
-  // Case 2: deliver fails -> forgetDelivery + dropWork + zero duplicate async reply.
-  env.rt.openTaskPart = origOpenTaskPart
-  const forgotten = []
-  const origForget = env.rt.forgetDelivery
-  env.rt.forgetDelivery = (id) => { forgotten.push(id); return origForget?.(id) }
-  env.rt.deliver = async () => { throw new Error('delivery exploded') }
+  env.ctx.sessionController.resolveAgent = resolveAgent
+  env.ctx.sessions.flush = async () => { throw new Error('flush outcome unknown') }
   await assert.rejects(
-    () => env.tool('message_bot').execute({ to: 'Helper', message: 'Work 2' }, execOf(dmA)),
-    /delivery exploded/,
+    () => env.tool('message_bot').execute({ to: 'Helper', message: 'Uncertain request' }, execOf(dmA)),
+    /flush outcome unknown/,
   )
-  // A request to a work thread is like any request to a Bot of this machine: the delivery journal keeps it for the
-  // next start, so the work it opened stays; nothing is forgotten and no failure reply goes out meanwhile.
-  assert.equal(Object.keys(env.rt.state.works).length, 1, 'the undelivered request keeps its work for the next start')
-  assert.equal(forgotten.length, 0)
-  assert.equal(env.deliveries.filter(d => d.toId === 'a' && d.role === 'reply').length, 0, 'failed deliver must not also send an async failure reply')
+  assert.equal(dmB.inbox.nextTurn.length, 1)
+  const [pending] = dmB.inbox.nextTurn
+  assert.deepEqual(Object.keys(env.rt.state.works), [pending.source.exchangeId])
+  assert.deepEqual(env.rt.unreadOf('dm-b').map(item => item.exchangeId), [pending.source.exchangeId])
+  assert.equal(env.rt.botOf('b').tasks?.length ?? 0, 0)
+  assert.equal(env.deliveries.filter(d => d.toId === 'a' && d.role === 'reply').length, 0)
 })
 
 test('post-fork race inspects turn/end error reason and skips still-running notice', async (t) => {
@@ -681,12 +692,13 @@ test('double successive foreground handoff reports task 1 to the latest foregrou
   assert.equal(report.sessionId, 'fork-2', 'first fg-handoff task must report to latest foreground fork-2, not second task fork-1')
 })
 
-test('long (>20k) completed bot-handoff reply holding attachLong does NOT trigger false stopped fallback', async (t) => {
+test('long (>20k) Main assignment reply holding attachLong does not send a false stopped receipt', async (t) => {
   const env = await startEnv()
   t.after(env.stop)
   const dmA = env.agentMap.get('dm-a')
   const dmB = env.agentMap.get('dm-b')
   dmB.status = 'running'
+  dmB.followup = msg => dmB.inbox.append('next-turn', msg)
 
   // Hold attachLong unresolved only for the >20k reply (not the short incoming request).
   let releaseAttach
@@ -702,28 +714,30 @@ test('long (>20k) completed bot-handoff reply holding attachLong does NOT trigge
   await env.emit('dm-b', 'tool/call', { callId: 'tc1', name: 'bash', arguments: '{}' })
   const res = await env.tool('message_bot').execute({ to: 'Helper', message: 'Long audit' }, execOf(dmA))
   assert.match(res, /^Delivered to Helper\./)
-  const task = env.rt.botOf('b').tasks[0]
-  const taskSid = task.sessionId
-
-  await env.emit(taskSid, 'turn/start', { turn: 1 })
-  await env.emit(taskSid, 'user/message', {
-    content: [{ type: 'text', text: 'Long audit' }],
-    source: { kind: SOURCE_KIND, role: 'request', exchangeId: task.exchangeId, senderSessionId: 'a', senderName: 'Chief' },
-  })
+  const [request] = dmB.inbox.nextTurn
+  const { exchangeId } = request.source
+  assert.equal(env.rt.botOf('b').tasks?.length ?? 0, 0)
+  await env.emit('dm-b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  assert.equal(dmB.inbox.remove(request.id), true)
+  await env.emit('dm-b', 'turn/start', { turn: 2 })
+  await env.emit('dm-b', 'user/message', { ...request, message: request })
   const longText = 'X'.repeat(25_000)
-  await env.emit(taskSid, 'assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: longText }] } })
-  await env.emit(taskSid, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await waitFor(() => task.status === 'standing')
+  await env.emit('dm-b', 'assistant/message', { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: longText }] } })
+  dmB.status = 'idle'
+  await env.emit('dm-b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await waitFor(() => releaseAttach !== undefined)
+  assert.equal(typeof releaseAttach, 'function')
 
   // While attachLong is still pending, zero false "stopped" replies must have been sent!
   assert.equal(env.deliveries.filter(d => d.toId === 'a' && d.role === 'reply').length, 0)
 
   // Release attachLong -> single real reply lands cleanly.
   releaseAttach()
-  await waitFor(() => env.deliveries.some(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === task.exchangeId))
-  const replies = env.deliveries.filter(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === task.exchangeId)
+  await waitFor(() => env.deliveries.some(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === exchangeId))
+  const replies = env.deliveries.filter(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === exchangeId)
   assert.equal(replies.length, 1)
-  assert.ok(!replies[0].text.includes('was stopped'))
+  assert.match(replies[0].text, /X{100}/)
+  assert.equal(env.rt.state.works[exchangeId], undefined)
 })
 
 test('forwardPulledMessages retries transient resolveAgent failure without dropping or duplicating messages', async (t) => {
@@ -754,39 +768,45 @@ test('forwardPulledMessages retries transient resolveAgent failure without dropp
   assert.equal(delivered.length, 1, 'retried message must arrive exactly once')
 })
 
-test('plugin reload (adoptLiveWork) on running bot-handoff task restores routing and delivers single real reply', async (t) => {
+test('plugin reload adopts a running Main assignment and delivers its accumulated reply once', async (t) => {
   const env = await startEnv()
   t.after(env.stop)
   const dmA = env.agentMap.get('dm-a')
   const dmB = env.agentMap.get('dm-b')
   dmB.status = 'running'
+  dmB.followup = msg => dmB.inbox.append('next-turn', msg)
 
   await env.emit('dm-b', 'turn/start', { turn: 1 })
   await env.emit('dm-b', 'tool/call', { callId: 'tc1', name: 'bash', arguments: '{}' })
   const res = await env.tool('message_bot').execute({ to: 'Helper', message: 'Audit after reload' }, execOf(dmA))
   assert.match(res, /^Delivered to Helper\./)
-  const task = env.rt.botOf('b').tasks[0]
-  const taskSid = task.sessionId
-  const taskAgent = env.agentMap.get(taskSid)
-  taskAgent.status = 'running'
-  // Simulate turn/start + request consumed BEFORE plugin reload, then clear in-memory `rt.live` as reload does!
-  await env.emit(taskSid, 'turn/start', { turn: 1 })
-  env.rt.live.clear()
+  const [request] = dmB.inbox.nextTurn
+  const { exchangeId } = request.source
+  assert.equal(request.source.foregroundWork, true)
+  assert.equal(env.rt.botOf('b').tasks?.length ?? 0, 0)
   env.agentMap.list = () => [...env.agentMap.values()]
+  env.rt.live.clear()
+  await env.rt.adoptLiveWork()
+  assert.equal(env.rt.live.get('dm-b')?.info, undefined, 'the queued assignment must not claim the active turn')
+  await env.emit('dm-b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  assert.equal(dmB.inbox.remove(request.id), true)
+  await env.emit('dm-b', 'turn/start', { turn: 2 })
+  await env.emit('dm-b', 'user/message', { ...request, message: request })
+  await env.emit('dm-b', 'assistant/message', { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Checked the API.' }] } })
+  env.rt.live.clear()
 
   await env.rt.adoptLiveWork()
-  assert.equal(env.rt.live.get(taskSid)?.info?.exchangeId, task.exchangeId, 'adoptLiveWork must restore routing info of the work thread')
+  assert.equal(env.rt.live.get('dm-b')?.info?.exchangeId, exchangeId)
 
-  // Task finishes after reload -> turns.js delivers the real reply and closes work!
-  taskAgent.status = 'idle'
-  await env.emit(taskSid, 'assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Audit complete.' }] } })
-  await env.emit(taskSid, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await waitFor(() => env.deliveries.some(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === task.exchangeId))
+  dmB.status = 'idle'
+  await env.emit('dm-b', 'assistant/message', { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Audit complete.' }] } })
+  await env.emit('dm-b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await waitFor(() => env.deliveries.some(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === exchangeId))
 
-  const replies = env.deliveries.filter(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === task.exchangeId)
+  const replies = env.deliveries.filter(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === exchangeId)
   assert.equal(replies.length, 1)
-  assert.match(replies[0].text, /Audit complete\./)
-  assert.equal(env.rt.state.works[task.exchangeId], undefined, 'work must be closed after adopted reply delivery')
+  assert.match(replies[0].text, /Checked the API\.[\s\S]*Audit complete\./)
+  assert.equal(env.rt.state.works[exchangeId], undefined, 'work must be closed after adopted reply delivery')
 })
 
 test('fg-handoff snapshots inheritedSegments so foreground rollover never shifts task anchors', async (t) => {
@@ -950,7 +970,7 @@ test('Desktop/Web user message on busy foreground stays on same session; explici
 })
 
 test('Mobile/IM sendUser does NOT auto-move ordinary busy foreground, supports steer mode + requestId idempotency, and redirects stale sessionId after explicit move', async (t) => {
-  const env = await startEnv({ team: makeTeam({ prefs: { backgroundAfterSec: 2 } }) })
+  const env = await startEnv({ team: makeTeam({ prefs: { backgroundAfterSec: 2, steerHandoff: undefined } }) })
   t.after(env.stop)
   env.rt.captureImOrigin = sid => (sid === 'dm-a' ? { connId: 'c1', chatKey: 'k1', senderId: 'u1', binding: 'bot:a' } : undefined)
   const dmA = env.agentMap.get('dm-a')
@@ -1196,7 +1216,7 @@ test('fg-handoff carries bounded moved prompt + task_send hint, and injects fall
   const notice = env.agentMap.get(freshSid).injected[0]?.content?.[0]?.text ?? ''
   // The notice carries the running turn's digest and both task guides.
   assert.match(notice, /What it was asked: Please audit all authentication middleware files/)
-  assert.match(notice, /read it with task_read \(/)
+  assert.match(notice, /read it with task_read\(task: "/)
   assert.match(notice, /task_send\(task: "/)
 
   // 2) When fork is unavailable (!forked) AND the moved turn finishes during forkForegroundPart,

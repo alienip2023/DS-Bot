@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { createRuntime } from '../index.js'
+import { createRunCoordinator } from '../src/host/api/runs.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 
 // approvals.js takes an answer only with the owning session named: bind it to the open entry.
@@ -179,6 +184,64 @@ function createHarness(initialState, { onPrompt } = {}) {
 
   return { home, ctx, rt, prompted, emitSessionEvent, emitStream, triggerApproval, agents, ensureSession, stop }
 }
+
+test('REST and MCP wait for an existing Run without dispatching it again', async t => {
+  let finish
+  const h = createHarness({
+    version: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', createdAt: 1 },
+      b2: { id: 'b2', name: 'Analyst', createdAt: 2 },
+    },
+    rooms: {},
+  }, {
+    onPrompt({ sessionId, emitSessionEvent, nextSeq }) {
+      const emit = (type, data) => emitSessionEvent(sessionId, { type, data, seq: nextSeq(), time: Date.now() })
+      emit('turn/start', { turn: 1 })
+      finish = () => {
+        emit('assistant/message', { message: { content: [{ type: 'text', text: 'Finished once' }] } })
+        emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      }
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const tokenFor = async botId => (await h.rt.apiEndpoint('api-token-create', {
+    name: botId, scopes: ['read', 'message'], targetScope: 'selected', botIds: [botId],
+  })).token
+  const headers = token => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' })
+  const owner = await tokenFor('b1')
+  const other = await tokenFor('b2')
+  const send = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST', headers: headers(owner), body: JSON.stringify({ text: 'finish once' }),
+  })
+  assert.equal(send.status, 202)
+  const { runId } = await send.json()
+  const runUrl = `${view.baseUrl}/v1/runs/${runId}`
+  const mcp = (token, waitSeconds) => fetch(view.mcpUrl, {
+    method: 'POST', headers: headers(token),
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'dsbot_get_run', arguments: { runId, waitSeconds } } }),
+  }).then(res => res.json())
+  assert.equal((await fetch(`${runUrl}?wait=5`, { headers: headers(other) })).status, 403)
+  assert.equal((await mcp(other, 5)).result.isError, true)
+  assert.equal((await fetch(`${runUrl}?wait=Infinity`, { headers: headers(owner) })).status, 400)
+  assert.equal((await mcp(owner, -1)).result.isError, true)
+  assert.equal((await fetch(`${runUrl}?wait=0.01`, { headers: headers(owner) }).then(res => res.json())).status, 'running')
+  assert.equal(typeof finish, 'function')
+
+  const restWait = fetch(`${runUrl}?wait=1`, { headers: headers(owner) }).then(res => res.json())
+  const mcpWait = mcp(owner, 1)
+  const timer = setTimeout(finish, 75)
+  t.after(() => clearTimeout(timer))
+  const [restResult, mcpResult] = await Promise.all([restWait, mcpWait])
+  assert.equal(restResult.status, 'completed')
+  assert.equal(restResult.output.text, 'Finished once')
+  assert.deepEqual(mcpResult.result.structuredContent, restResult)
+  assert.equal(h.prompted.length, 1)
+})
 
 test('REST avatar mutations return validation errors as 400 and retain internal failures as 500', async t => {
   const h = createHarness()
@@ -713,8 +776,9 @@ test('group chat multi-member batch settlement collects ordered replies', async 
   assert.ok(run.output.text.includes('Here is the analysis'))
 })
 
-test('run cancel, deliverables file download authorization, and global SSE stream filtering', async (t) => {
-  const deliverablePath = join(tmpdir(), `dsb-deliv-${Date.now()}.txt`)
+test('run cancel, verified export, deliverable recovery, and global SSE stream filtering', async (t) => {
+  const deliverableName = `DSB 季报-${Date.now()}.txt`
+  const deliverablePath = join(tmpdir(), deliverableName)
   writeFileSync(deliverablePath, 'Quarterly report content')
   t.after(() => rmSync(deliverablePath, { force: true }))
 
@@ -741,7 +805,7 @@ test('run cancel, deliverables file download authorization, and global SSE strea
           type: 'deliverables/presented',
           seq: nextSeq(),
           time: Date.now(),
-          data: { files: [{ path: deliverablePath, name: 'report.txt', mime: 'text/plain', size: 24 }] },
+          data: { files: [{ path: deliverablePath, name: deliverableName, mime: 'text/plain', size: 24 }] },
         })
         emitSessionEvent(sessionId, {
           type: 'assistant/message',
@@ -795,13 +859,36 @@ test('run cancel, deliverables file download authorization, and global SSE strea
   const delivRun = await delivRes.json()
   assert.equal(delivRun.output.deliverables.length, 1)
   const fileRef = delivRun.output.deliverables[0].fileRef
+  // A crash can cut off the pending save immediately after the HTTP response.
+  const checkpoint = JSON.parse(readFileSync(join(h.home, 'api-runs.json'), 'utf8'))
+  assert.equal(checkpoint.runs.find(run => run.runId === delivRun.runId)?.status, 'completed')
+  const restarted = createRunCoordinator({ home: h.home, state: {}, ctx: {}, hasLoaded: () => false }, {})
+  assert.equal(restarted.getFileDescriptor(fileRef)?.botId, 'b1')
+  assert.equal(restarted.getFileDescriptor(fileRef)?.kind, 'presented')
 
   const okFile = await fetch(`${view.baseUrl}/v1/files/${fileRef}`, { headers: { Authorization: `Bearer ${b1Token}` } })
   assert.equal(okFile.status, 200)
-  assert.equal(await okFile.text(), 'Quarterly report content')
+  const expected = 'Quarterly report content'
+  const digest = createHash('sha256').update(expected).digest()
+  assert.equal(await okFile.text(), expected)
+  assert.equal(okFile.headers.get('content-digest'), `sha-256=:${digest.toString('base64')}:`)
+  assert.match(okFile.headers.get('content-disposition'), /filename\*=UTF-8''DSB%20%E5%AD%A3%E6%8A%A5-/)
 
   const forbiddenFile = await fetch(`${view.baseUrl}/v1/files/${fileRef}`, { headers: { Authorization: `Bearer ${b2Token}` } })
   assert.equal(forbiddenFile.status, 403)
+
+  const cli = fileURLToPath(new URL('../bin/ds-bot-cli.mjs', import.meta.url))
+  const exportPath = join(h.home, 'export')
+  const runExport = () => promisify(execFile)(process.execPath, [
+    cli, 'run', delivRun.runId, '--endpoint', view.baseUrl, '--export', exportPath, '--json',
+  ], { env: { ...process.env, DS_BOT_API_TOKEN: b1Token } })
+  await runExport()
+  const manifest = JSON.parse(readFileSync(join(exportPath, 'manifest.json'), 'utf8'))
+  assert.equal(manifest.runId, delivRun.runId)
+  assert.equal(manifest.files[0].sha256, digest.toString('hex'))
+  assert.equal(readFileSync(join(exportPath, manifest.files[0].path), 'utf8'), expected)
+  await assert.rejects(runExport, /EEXIST/)
+  assert.equal(readFileSync(join(exportPath, manifest.files[0].path), 'utf8'), expected)
 
   // 3. Global SSE stream: connects, receives hello and filtered events
   const controller = new AbortController()

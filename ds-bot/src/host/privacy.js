@@ -4,6 +4,7 @@
 // a shell can still reach any file the account can (see docs/plans).
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { sideChatFiles } from './files.js'
 import { manualDirectory } from './manual-skills.js'
 import { within } from './folders.js'
 import { unquote } from './text.js'
@@ -579,7 +580,7 @@ export function install(rt) {
     bot.clusterBotId ? join(rt.home, 'memory', 'bots', clusterBotDirName(bot.clusterBotId)) : undefined,
     join(rt.home, 'browser-profiles', bot.id),
     join(rt.home, 'browser-downloads', bot.id),
-    join(rt.home, 'side', `${bot.id}.json`),
+    ...sideChatFiles(join(rt.home, 'side'), bot.id),
     join(rt.home, 'btw', bot.id),
     bot.archivePath,
   ].filter(Boolean).map(dir => spellings(dir, memo))).then(list => list.flat())

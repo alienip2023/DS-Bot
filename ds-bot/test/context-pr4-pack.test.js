@@ -386,6 +386,7 @@ test('D8 regressions: Claude rejected --fork-session retries once on fresh sessi
           dead: true,
           cliSessionId: undefined,
           forkUnsupported: true,
+          resumeClass: 'before-accept',
           next() {
             if (!emitted) {
               emitted = true

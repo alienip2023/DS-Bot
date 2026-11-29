@@ -62,7 +62,7 @@ function makeScriptAdapter(kind, script, { records = {}, engines = [], switchOnR
   })
 }
 
-function makeFixtureAdapter({ records = {}, acpArgs = [], codexArgs = [], claudeArgs = [], claude, switchOnResumeLost, toolsFor = () => [] } = {}) {
+function makeFixtureAdapter({ records = {}, acpArgs = [], codexArgs = [], claudeArgs = [], claude, awaitClaudeRefusal = false, switchOnResumeLost, toolsFor = () => [] } = {}) {
   const spawned = []
   return {
     spawned,
@@ -76,6 +76,16 @@ function makeFixtureAdapter({ records = {}, acpArgs = [], codexArgs = [], claude
           : kind === 'codex'
             ? new CodexEngine(route, { ...spec, command: process.execPath, args: [FIXTURE('fake-codex.mjs'), ...codexArgs] }, { findExecutable: p => p })
             : new ClaudeEngine(route, { ...spec, command: process.execPath, args: [claude ?? FIXTURE('fake-claude.mjs'), ...claudeArgs] }, { findExecutable: p => p })
+        if (kind === 'claude' && awaitClaudeRefusal) {
+          const open = engine.open.bind(engine)
+          engine.open = async (sessionId, args) => {
+            const session = await open(sessionId, args)
+            const refusal = await session.next()
+            assert.equal(session.resumeClass, 'before-accept')
+            session.emit(refusal)
+            return session
+          }
+        }
         spawned.push(engine)
         return engine
       },
@@ -452,6 +462,7 @@ test('D2: ACP, Codex, and Claude resume loss throw LOCAL_AGENT_SESSION_LOST (no 
     records: claudeRecords,
     claude: FIXTURE('fake-claude-flaky.mjs'),
     claudeArgs: [runs, '', 'claude-gone'],
+    awaitClaudeRefusal: true,
     switchOnResumeLost: () => true,
   })
   t.after(() => claudeHarness.adapter.dispose())
@@ -721,7 +732,7 @@ test('L1: Codex turn/start rejection rolls back handedId; ACP pre-event rejectio
         if (!line) continue
         const { id, method, params = {} } = JSON.parse(line)
         if (method === 'initialize') send({ jsonrpc: '2.0', id, result: {} })
-        else if (method === 'thread/start') send({ jsonrpc: '2.0', id, result: { thread: { id: 'th-1' } } })
+        else if (method === 'thread/start') send({ jsonrpc: '2.0', id, result: { thread: { id: 'th-1', sandbox: { type: 'workspaceWrite' } } } })
         else if (method === 'turn/start') {
           starts += 1
           if (starts === 2) {
@@ -827,7 +838,7 @@ test('Codex thread/inject_items failure leaves promptHash unchanged and retries 
         if (!line) continue
         const { id, method, params = {} } = JSON.parse(line)
         if (method === 'initialize') send({ jsonrpc: '2.0', id, result: {} })
-        else if (method === 'thread/start') send({ jsonrpc: '2.0', id, result: { thread: { id: 'th-1' } } })
+        else if (method === 'thread/start') send({ jsonrpc: '2.0', id, result: { thread: { id: 'th-1', sandbox: { type: 'workspaceWrite' } } } })
         else if (method === 'thread/inject_items') {
           injects += 1
           if (injects === 1) send({ jsonrpc: '2.0', id, error: { code: -32001, message: 'transient inject error' } })

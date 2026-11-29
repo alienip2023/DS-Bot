@@ -18,7 +18,7 @@ const load = async (file) => import(pathToFileURL(join(repo, 'lib', file)).href)
 const sha = buffer => createHash('sha256').update(buffer).digest('hex')
 
 test('an image and a 2 MB file cross the real AC frame path and arrive whole', { skip }, async () => {
-  const { validateBotAttach, validateBotTurn, NODE_TO_HUB, HUB_TO_NODE } = await load('protocol.js')
+  const { validateBotAttach, validateBotTurn, HUB_TO_NODE } = await load('protocol.js')
   const { handleBotAttachFrame } = await load('bot-attach.js')
   assert.equal(HUB_TO_NODE.BOT_ATTACH, 'bot/attach')
 

@@ -102,7 +102,7 @@ async function threadApprovalAdapter(t, permission, approvalMode, sessionId = 's
   bot.threadIds = [main.id, other.id]
   const room = { id: 'r1', name: 'Room', named: true, members: [bot.id], admin: bot.id, sessions: { b1: 's-room' }, permission: 'read-only' }
   writeFileSync(statePath, JSON.stringify({ version: STATE_VERSION, bots: { b1: bot }, threads: { [main.id]: main, [other.id]: other }, rooms: { r1: room } }))
-  const rt = { ctx, home, statePath, teamFolder: () => home, warn: () => {} }
+  const rt = { ctx, home, statePath, teamFolder: () => home, warn: () => {}, teamTools: [] }
   storeInstall(rt)
   await rt.load()
   if (approvalMode !== undefined) {
@@ -323,6 +323,23 @@ test('a permission prompt bridges to approve_agent_action and fails closed', asy
   const allowed = await collect(adapter.stream(options('s1', [user('m1', 'ask-permission'), toolResult('m2', ask.calls[0].id, JSON.stringify({ decision: 'allow' }))])))
   assert.match(allowed.text, /allowed via allow-once/)
 })
+test('the MCP listener retries a busy port in the client-safe port range', async (t) => {
+  const mcp = new LoopbackMcp([], async () => ({ text: 'ok' }))
+  t.after(() => mcp.close())
+  const listen = mcp.server.listen.bind(mcp.server)
+  const ports = []
+  t.mock.method(mcp.server, 'listen', (port, ...args) => {
+    ports.push(port)
+    if (ports.length > 1) return listen(port, ...args)
+    queueMicrotask(() => mcp.server.emit('error', Object.assign(new Error('test port already in use'), { code: 'EADDRINUSE' })))
+    return mcp.server
+  })
+  const url = await mcp.listen()
+  assert.ok(ports.length >= 2)
+  assert.ok(ports.every(port => port >= 49152 && port <= 65535))
+  assert.equal((await fetch(url)).status, 401)
+})
+
 test('a call to the dsbot server is allowed once without asking; other servers still ask', async (t) => {
   const adapter = makeAdapter()
   t.after(() => adapter.dispose())
@@ -690,6 +707,9 @@ test('agent env PATH includes the folders CLIs are found in', { skip: process.pl
 
 test('custom agent validation', () => {
   assert.deepEqual(validateCustom({ name: 'Mine', command: 'my-agent', args: ['acp', '--fast'] }), { name: 'Mine', command: 'my-agent', args: ['acp', '--fast'] })
+  const pathWithSpaces = 'C:\\Program Files\\nodejs\\node.exe'
+  assert.equal(validateCustom({ name: 'Mine', command: pathWithSpaces }).command, pathWithSpaces)
+  assert.throws(() => validateCustom({ name: 'Mine', command: `${pathWithSpaces}\nsecond` }))
   assert.throws(() => validateCustom({ name: 'X', command: 'a b' }))
   assert.throws(() => validateCustom({ name: 'X', command: 'agent; rm -rf /' }))
   assert.throws(() => validateCustom({ name: '', command: 'a' }))

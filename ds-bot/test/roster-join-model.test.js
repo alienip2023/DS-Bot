@@ -158,11 +158,11 @@ describe('joined roster model and missing-flag heal', () => {
     const { joinedMachineLabel } = await import('../src/client/joined-machine-label.js')
     const calls = []
     const tFn = (key, params) => { calls.push({ key, params }); return `${key}=${JSON.stringify(params)}` }
-    const withHostname = joinedMachineLabel({ hostname: 'mac-mini', nodeId: 'n5' }, tFn)
+    joinedMachineLabel({ hostname: 'mac-mini', nodeId: 'n5' }, tFn)
     assert.equal(calls[0]?.key, 'Running on {host}')
     assert.equal(calls[0]?.params?.host, 'mac-mini')
     calls.length = 0
-    const withoutHostname = joinedMachineLabel({ hostname: '', nodeId: 'n5' }, tFn)
+    joinedMachineLabel({ hostname: '', nodeId: 'n5' }, tFn)
     assert.equal(calls[0]?.key, 'Running on {host}')
     assert.equal(calls[0]?.params?.host, 'n5')
   })

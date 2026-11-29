@@ -130,10 +130,23 @@ function decide(body) {
   }).filter(message => message.role !== 'user' || message.content.length > 0)
   const last = messages.at(-1)
   const blocks = Array.isArray(last?.content) ? last.content : []
+  if (process.env.MOCK_DESKTOP_CHECK === '1') {
+    const line = textOf(last?.content)
+    const held = /^\s*(codex-joined-[a-f0-9]{12}) codex-hold-next-step\b/m.exec(line)
+    if (held && tools.has('list_bots') && !isResults(last)) {
+      return Object.assign([tool('list_bots', {})], { gate: process.env.MOCK_JOINED_GATE })
+    }
+    const heldInHistory = /^\s*(codex-joined-[a-f0-9]{12}) codex-hold-next-step\b/m.exec(
+      textOf(messages.findLast(message => message.role === 'user' && textOf(message.content).includes('codex-hold-next-step'))?.content))
+    if (heldInHistory && (/^\[Message from [^\]]+ · new assignment;/.test(line)
+      || (isResults(last) && messages.at(-2)?.role === 'assistant'))) {
+      return [text(`Desktop check: ${heldInHistory[1]}`)]
+    }
+  }
   if (process.env.MOCK_DESKTOP_CHECK === '1' && last?.role === 'user') {
-    const line = textOf(last.content)
+    const line = textOf(last.content).trimStart()
     // Harness can append workspace reminders to the original user command.
-    const command = /^codex-batch ([a-f0-9]{12}) (\S+) (\S+)$/.exec(line.trimStart().split(/\r?\n/, 1)[0].trimEnd())
+    const command = /^codex-batch ([a-f0-9]{12}) (\S+) (\S+)$/.exec(line.split(/\r?\n/, 1)[0].trimEnd())
     if (command) {
       const [, batch, first, second] = command
       return [first, second].map((to, i) => {
@@ -151,7 +164,10 @@ function decide(body) {
       ? /\bcodex-delegated-[a-f0-9]{12}\b/.exec(textOf(last.content))?.[0]
       : undefined) ?? /\bcodex-(?:joined|desktop-turn)-[a-f0-9]{12}\b/.exec(textOf(last.content))?.[0]
     : undefined
-  if (desktopCheck) return [text(`Desktop check: ${desktopCheck}`)]
+  if (desktopCheck) {
+    const reply = [text(`Desktop check: ${desktopCheck}`)]
+    return textOf(last.content).includes('codex-hold-first') ? Object.assign(reply, { gate: process.env.MOCK_JOINED_GATE }) : reply
+  }
   if (last?.role === 'user' && textOf(last.content).trim() === '代码模式烟测') {
     return tools.has('run_code')
       ? [tool('run_code', { code: 'console.log((await tools.bash({command: "printf CODE_MODE_OK", description: "Code-mode smoke"})).stdout.text)', description: 'Code-mode smoke' })]
@@ -485,7 +501,7 @@ function decide(body) {
   if ((order = /^转告\s*(\S+?)\s*[:：]\s*([\s\S]+)$/.exec(userText))) {
     const requestId = process.env.MOCK_DESKTOP_CHECK === '1' ? /\bcodex-delegated-[a-f0-9]{12}\b/.exec(order[2])?.[0] : undefined
     if (requestId !== undefined) {
-      const args = { to: order[1], message: order[2], request_id: requestId }
+      const args = { to: order[1], message: order[2].split('\n<system-reminder>')[0], request_id: requestId }
       return [tool('message_bot', args), tool('message_bot', args)]
     }
     return [tool('message_bot', { to: order[1], message: order[2] })]

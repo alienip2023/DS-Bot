@@ -78,7 +78,7 @@ test('exposeBotTurnReceiver: ctx.get returns the registered receiver', () => {
 // ── Test 3: install(rt) wires both createBotOnNode and exposes the receiver ──
 test('install joined-create: rt.createBotOnNode is set AND ctx has bot-create receiver', () => {
   const ctx = makeCtx()
-  const { rt, created } = makeRt(ctx)
+  const { rt } = makeRt(ctx)
   installCreate(rt)
   assert.equal(typeof rt.createBotOnNode, 'function', 'createBotOnNode not set on rt')
   const receiver = ctx.get('remote-agent:bot-create')

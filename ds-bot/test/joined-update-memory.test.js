@@ -131,7 +131,7 @@ test('the node receiver applies memoryConfig through the roster', async () => {
 })
 
 test('the node receiver refuses a malformed memoryConfig', async () => {
-  const { rt, calls, accept } = receiverRuntime()
+  const { calls, accept } = receiverRuntime()
   for (const memoryConfig of [['file'], { backend: 7 }, { backend: '  ' }, 'file']) {
     const result = await accept({ remoteBotId: 'rb1', memoryConfig })
     assert.equal(result.ok, false, String(memoryConfig))

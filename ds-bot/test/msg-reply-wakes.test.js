@@ -15,7 +15,7 @@ import { replyToSender } from '../src/host/joined-turn.js'
 import { fakeContext } from './fake-ctx.js'
 
 const textOf = content => content.filter(block => block.type === 'text').map(block => block.text).join('')
-const isReply = event => event.type === 'user/message' && textOf(event.data.content).startsWith('[Reply from ')
+const isReply = event => event.type === 'user/message' && event.data.source?.kind === 'bot' && event.data.source?.role === 'reply'
 
 async function until(predicate) {
   const deadline = Date.now() + 5000
@@ -96,7 +96,7 @@ test('a joined reply to a busy sender waits for the current turn and runs its ow
   // A reply between Bots is a relay event (kind 'bot'), not something the user typed: it is not
   // a row of the user's own messages, and it waits behind the turn that is running.
   const { items } = await rt.chatPage(sender.id)
-  assert.equal(items.some(i => typeof i.text === 'string' && i.text.startsWith('[Reply from ')), false)
+  assert.equal(items.some(item => item.kind === 'user' && item.text?.includes('The node finished.')), false)
   assert.equal(agent.session.log.filter(event => event.type === 'turn/start').length, 1, 'the current turn is still running')
   assert.equal(agent.inbox.nextTurn.some(message => message.source.replyTo === 'reply-busy' && message.source.kind === 'bot'), true)
 
@@ -111,9 +111,11 @@ test('a joined reply to a busy sender waits for the current turn and runs its ow
   assert.equal(ends[1].data.reason.kind, 'completed')
   const replies = agent.session.log.filter(isReply)
   assert.equal(replies.length, 1, 'the reply is recorded once')
+  assert.equal(replies[0].data.source.replyTo, 'reply-busy')
+  assert.match(textOf(replies[0].data.content), /The node finished\./)
   assert.equal(replies[0].data.source.kind, 'bot', 'and stays a Bot message, drawn as an event line')
   assert.equal(w.requests.length, 2, 'the reply makes a model request')
-  assert.equal(w.requests[1].messages.filter(message => textOf(message.content).startsWith('[Reply from ')).length, 1)
+  assert.equal(w.requests[1].messages.filter(message => textOf(message.content).includes('The node finished.')).length, 1)
   assert.equal(agent.inbox.nextTurn.length, 0)
 })
 

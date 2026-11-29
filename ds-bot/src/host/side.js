@@ -2,14 +2,14 @@
 // shown in the Bot's side panel. A follow-up carries the chat's finished pairs
 // on top of a new snapshot, so the route sees a short conversation. Nothing is
 // written into the Session, and no tool call is ever dispatched. A Bot's chats
-// live in one file (<home>/side/<botId>.json), not in state.json; only the host
+// live in files under <home>/side/, not in state.json; only the host
 // that owns the team writes them.
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { ASIDE_LIMIT } from './constants.js'
 import { EMPTY_ERROR, RESTART_ERROR, TOOL_ERROR, callAside, locatePrivate, snapshotOf } from './btw.js'
-import { replaceFile } from './files.js'
+import { replaceFile, sideChatFiles } from './files.js'
 
 // The mock model recognizes a side question by this first line.
 export const SIDE_MARKER = 'ds-bot/side'
@@ -67,11 +67,10 @@ export function install(rt) {
   }
 
   // All of a Bot's chats in one list. It is read from
-  // <home>/side/<botId>.json on first need and kept here; writes are
+  // disk on first need and kept here; writes are
   // whole-file replaces, queued so a finish and a cancel never interleave. A
   // runtime without a home (a bare channel install) keeps chats in memory only.
   const sideDir = typeof rt.home === 'string' ? join(rt.home, 'side') : undefined
-  const botFile = botId => join(sideDir, `${botId}.json`)
   const writes = () => rt.readOnly?.() === undefined
   /** @type {Map<string, object[]>} */
   const chats = new Map()
@@ -81,8 +80,8 @@ export function install(rt) {
   const writeBot = (botId) => {
     const run = writing.then(async () => {
       if (sideDir === undefined || !writes() || dropped.has(botId) || rt.botOf(botId) === undefined) return
-      const path = botFile(botId)
-      await mkdir(sideDir, { recursive: true })
+      const [path] = sideChatFiles(sideDir, botId)
+      await mkdir(dirname(path), { recursive: true })
       const temp = `${path}.${process.pid}.tmp`
       try {
         await writeFile(temp, JSON.stringify(chats.get(botId) ?? [], null, 2), 'utf8')
@@ -115,11 +114,16 @@ export function install(rt) {
     const job = (async () => {
       let list = []
       if (sideDir !== undefined) {
-        try {
-          const parsed = JSON.parse(await readFile(botFile(botId), 'utf8'))
-          if (Array.isArray(parsed)) list = parsed.filter(chat => chat !== null && typeof chat === 'object' && !Array.isArray(chat))
-        } catch (error) {
-          if (error?.code !== 'ENOENT') rt.warn('ds-bot: unreadable side chats %s: %s', botFile(botId), error?.code ?? error)
+        for (const path of sideChatFiles(sideDir, botId)) {
+          try {
+            const parsed = JSON.parse(await readFile(path, 'utf8'))
+            if (Array.isArray(parsed)) list = parsed.filter(chat => chat !== null && typeof chat === 'object' && !Array.isArray(chat))
+            break
+          } catch (error) {
+            if (error?.code === 'ENOENT') continue
+            rt.warn('ds-bot: unreadable side chats %s: %s', path, error?.code ?? error)
+            break
+          }
         }
       }
       for (const chat of list) if (!Array.isArray(chat.entries)) chat.entries = []
@@ -391,7 +395,11 @@ export function install(rt) {
     const ids = [...(byBot.get(botId) ?? [])]
     for (const id of ids) flights.get(id)?.controller.abort()
     await drain(ids)
-    if (sideDir !== undefined && writes()) await rm(botFile(botId), { force: true }).catch(error => rt.warn('ds-bot: side chats of %s not removed: %s', botId, error))
+    if (sideDir !== undefined && writes()) {
+      for (const path of sideChatFiles(sideDir, botId)) {
+        await rm(path, { force: true }).catch(error => rt.warn('ds-bot: side chats of %s not removed: %s', botId, error))
+      }
+    }
   }
 
   // Channel can be installed without the roster (the thinking route test).

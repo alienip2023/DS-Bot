@@ -4,7 +4,7 @@
 // Knife: delete the `bySessionId: sid => bySessionIdMap.get(sid)` line from
 // store.js → both assertions go red.
 
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { writeFileSync, rmSync } from 'node:fs'
 import { mkdtempSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'

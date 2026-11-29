@@ -1336,7 +1336,10 @@ export function install(rt) {
     || agent?.inbox?.nextStep?.some(msg => !isNonWakingNextStep(msg)),
   )
   const activeTurnInfo = entry => entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
-  const foregroundLinkedWork = entry => state.works?.[rt.workOf?.(activeTurnInfo(entry))]?.link?.foreground === true
+  const foregroundWork = entry => {
+    const info = activeTurnInfo(entry)
+    return info?.foregroundWork === true || state.works?.[rt.workOf?.(info)]?.link?.foreground === true
+  }
   // Pending non-opening deliveries (follow-ups, deferred peer requests, answers, replies)
   // still queued for a task session after a turn finishes. Excludes the opening `role: 'task'`
   // prompt itself, which already started the completed turn.
@@ -1622,7 +1625,7 @@ export function install(rt) {
     const activeHandoff = handoffing.get(bot.id)
     if (activeHandoff !== undefined && !activeHandoff.aborted && activeHandoff.oldSid === sessionId) return true
     const entry = rt.live.get(sessionId)
-    if (entry?.turn === undefined || entry.cut !== undefined || foregroundLinkedWork(entry)) return false
+    if (entry?.turn === undefined || entry.cut !== undefined || foregroundWork(entry)) return false
     return rt.isHiddenBotWorkTurn?.(bot.id, activeTurnInfo(entry)) === true
   }
 
@@ -1640,7 +1643,7 @@ export function install(rt) {
     const activeHandoff = handoffing.get(bot.id)
     if (activeHandoff !== undefined && !activeHandoff.aborted && activeHandoff.oldSid === sessionId) return true
     const entry = rt.live.get(sessionId)
-    if (entry?.turn === undefined || entry.cut !== undefined || foregroundLinkedWork(entry)) return false
+    if (entry?.turn === undefined || entry.cut !== undefined || foregroundWork(entry)) return false
     if ((entry.toolCount ?? 0) > 0 || (entry.calls?.size ?? 0) > 0) return true
     if ((rt.runningJobs?.(sessionId)?.length ?? 0) > 0) return true
     return typeof entry.since === 'number' && Date.now() - entry.since >= (waitMs ?? PEER_BUSY_WAIT_MS)
@@ -2970,7 +2973,10 @@ export function install(rt) {
       rt.chatOwners.set(newSid, bot.id)
       rt.taskOwners.set(oldSid, { botId: bot.id, taskId: task.id })
       rt.moveSilentNotes?.(oldSid, newSid)
-      if (isBotHandoff && activeWork !== undefined) rt.noteWorkPart?.(activeWork, oldSid)
+      if (isBotHandoff && activeWork !== undefined) {
+        rt.noteWorkPart?.(activeWork, oldSid)
+        rt.setWorkTargetSession?.(activeWork, oldSid, task.id)
+      }
       // A forked foreground Session clones completed turns from `oldSid` with the same
       // turn numbers and callIds; carry over hidden exchange turns and closed cards for
       // those inherited turns so previously hidden [PASS]/Bot-to-Bot turns never leak
@@ -3094,7 +3100,7 @@ export function install(rt) {
             const movedPromptBlock = digest === '' && movedPrompt !== '' && movedPrompt.length > task.title.length
               ? `\nMoved request: ${movedPrompt}`
               : ''
-            const guide = ` If the user's next message continues, corrects or asks about that work, it belongs to it: read it with task_read (${task.id}) and pass the change on with task_send(task: "${task.id}", ...) instead of starting the same work again. If it is about something else, handle it on its own.`
+            const guide = ` If the user's next message continues, corrects or asks about that work, it belongs to it: read it with task_read(task: "${task.id}") and pass the change on with task_send(task: "${task.id}", ...) instead of starting the same work again. If it is about something else, handle it on its own.`
             const notice = `[Background task notice] Your earlier turn ("${task.title}", ${task.id}) moved to the background and is still running there; its result will come back here when it finishes.${digest}${movedPromptBlock}${guide}${contextNote}`
             await rt.ensureCapabilities(newSid)
             const freshAgent = await rt.resolveAgent(newSid)

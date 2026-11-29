@@ -5,7 +5,7 @@
 // This test uses TAILNET plain TCP (100.64.x.x), NOT ssh2 reverse tunnel.
 //
 // Usage:
-//   node test/perf/tailnet-probe.mjs [--host 100.64.0.3] [--port 0] [--knife-abort] [--knife-delay]
+//   node test/perf/tailnet-probe.mjs [--host 100.64.0.3] [--knife-abort] [--knife-delay]
 //   node test/perf/tailnet-probe.mjs --remote-json docs/evidence/slice0-remote.txt
 //
 // --remote-json <file>: path to a file containing remote node stdout (JSON array of measurements).
@@ -19,7 +19,6 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 const args = process.argv.slice(2)
 const HOST = args.includes('--host') ? args[args.indexOf('--host') + 1] : '100.64.0.3'
-const PORT_OVERRIDE = args.includes('--port') ? parseInt(args[args.indexOf('--port') + 1]) : 0
 const KNIFE_ABORT = args.includes('--knife-abort')
 const KNIFE_DELAY = args.includes('--knife-delay')
 const REMOTE_JSON = args.includes('--remote-json') ? args[args.indexOf('--remote-json') + 1] : null
@@ -83,7 +82,7 @@ async function measureStream(host, port) {
   return { ttft, totalMs: Date.now() - tFetch, connTime, tokenCount }
 }
 
-async function measureAbortProp(host, port) {
+async function measureAbortProp(host) {
   let abortDetectedAt = null
   const { server, port: srvPort } = await createFakeSSE({ host, ignoreAbort: KNIFE_ABORT, onAbortDetected: (ts) => { abortDetectedAt = ts } })
   const url = `http://${host}:${srvPort}/sse`
@@ -148,7 +147,7 @@ async function main() {
 
   // --- Abort propagation ---
   console.log('\n[3] Abort propagation...')
-  const { abortMs } = await measureAbortProp(HOST, 0)
+  const { abortMs } = await measureAbortProp(HOST)
   console.log(`  abort: ${abortMs}ms`)
 
   // --- Token count gate ---
@@ -186,15 +185,6 @@ async function main() {
   if (!KNIFE_ABORT && !KNIFE_DELAY) {
     mkdirSync('docs', { recursive: true })
     mkdirSync('docs/evidence', { recursive: true })
-
-    let remoteTable = '未测远端'
-    if (remoteData) {
-      const rTTFT = median(remoteData.map(r => r.ttft))
-      const rTotal = median(remoteData.map(r => r.total))
-      const rConn = median(remoteData.map(r => r.conn))
-      const rTokens = remoteData.map(r => r.cnt)
-      remoteTable = `| Remote (dshtest-1) | ${rTTFT} | ${rTotal} | ${rConn} | ${Math.min(...rTokens)}-${Math.max(...rTokens)} |`
-    }
 
     writeFileSync('docs/gateway-slice0-probe.md', `# Gateway Slice 0 Probe — Tailnet
 

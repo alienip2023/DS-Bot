@@ -118,10 +118,10 @@ test('only the matching affirmative view reply publishes the redacted issue show
   rt.redactSecrets = value => value.replaceAll(savedSecret, '[hidden]')
   rt.publishDsBotIssue = async (botId, draft) => {
     writes.push({ botId, ...draft })
-    return 'https://github.com/Fei-Craft/DS-Bot/issues/42'
+    return 'https://github.com/alienip2023/DS-Bot/issues/42'
   }
   const draft = await prepareIssue({ what: `Error in ${homedir()}/a with ${savedSecret}` })
-  assert.match(draft.view.children[0].text, /Fei-Craft\/DS-Bot/)
+  assert.match(draft.view.children[0].text, /alienip2023\/DS-Bot/)
   const action = draft.view.children.at(-1).id
   const tampered = await show('writer-now', { ...draft, title: 'Not the approved title' })
   assert.match(tampered.text, /draft changed or expired/)
@@ -136,7 +136,7 @@ test('only the matching affirmative view reply publishes the redacted issue show
   assert.equal((await call('view-reply', { ...reply, values: { confirmed: 'yes' } })).ok, false)
   const answers = await Promise.all([call('view-reply', reply), call('view-reply', reply)])
   assert.equal(answers.filter(result => result.ok).length, 1)
-  assert.deepEqual(answers.find(result => result.ok).value, { issueReportResult: 'Issue published: https://github.com/Fei-Craft/DS-Bot/issues/42' })
+  assert.deepEqual(answers.find(result => result.ok).value, { issueReportResult: 'Issue published: https://github.com/alienip2023/DS-Bot/issues/42' })
   assert.equal(writes.length, 1)
   const [{ botId, title, body }] = writes
   assert.equal(botId, 'writer')
@@ -147,7 +147,7 @@ test('only the matching affirmative view reply publishes the redacted issue show
   assert.ok(!JSON.stringify(draft).includes(savedSecret))
   const followup = sent.at(-1).message.content[0].text
   assert.equal(JSON.parse(followup).answers[0].values.confirmed, true)
-  assert.match(replyText(followup), /Issue published: https:\/\/github\.com\/Fei-Craft\/DS-Bot\/issues\/42$/)
+  assert.match(replyText(followup), /Issue published: https:\/\/github\.com\/alienip2023\/DS-Bot\/issues\/42$/)
 })
 
 test('cancel, dismiss, a typed yes, and a plain confirmation card never publish an issue', async (t) => {

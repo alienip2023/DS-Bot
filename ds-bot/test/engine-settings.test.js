@@ -6,6 +6,18 @@ import { install as installEngineSettings } from '../src/host/engine-settings.js
 import { remoteAccessError } from '../src/host/phone.js'
 import { createRemoteService } from '../src/host/remote.js'
 
+test('the engine preset list accepts the array returned by the local registry', async () => {
+  const ctx = fakeContext({ services: { agentPresets: {
+    list: async () => [{ id: 'standard', isDefault: true }, { id: 'research', broken: 'missing plugin' }],
+  } } })
+  const rt = { ctx }
+  installEngineSettings(rt)
+  const roster = await rt.engineEndpoint('presets-list')
+  assert.deepEqual(roster.presets.map(row => [row.id, row.isDefault, row.broken]), [
+    ['standard', true, undefined], ['research', false, 'missing plugin'],
+  ])
+})
+
 function fakeContext(overrides = {}) {
   const services = new Map(Object.entries(overrides.services ?? {}))
   const routes = new Map()
@@ -510,7 +522,8 @@ test('Classic Agent approvals bridge into approvalsView without botId, and sessi
   assert.equal(rt.inboxView().count, 0, 'A Classic Agent approval is not a Bot\'s: the inbox (and the phone notices it drives) leaves it out')
   assert.equal('undefined' in rt.activityView(), false, 'activityView must not gain an undefined key')
 
-  rt.answerApproval(view[0].id, 'allow')
+  assert.throws(() => rt.answerApproval(view[0].id, 'allow', undefined, 'cs-2'), { code: 'bot/forbidden' })
+  await rt.answerApproval(view[0].id, 'allow', undefined, 'cs-1')
   assert.equal(await outcomePromise, 'allowed-once')
   assert.equal(rt.approvalsView().length, 0)
 

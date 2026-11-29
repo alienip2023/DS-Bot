@@ -10,11 +10,13 @@
 // Long enough for a Session the Host just made to reach the shell's list (a refresh or
 // two), short enough that a Session gone from the library does not read as still opening.
 export const OPENING_FAIL_MS = 10_000
+const STARTUP_REFRESH_MS = 10_000
+const STARTUP_FAIL_MS = 60_000
 
 export function listedOpener({ list, open, refresh, current, begin, done, fail, gone, waitMs = OPENING_FAIL_MS, schedule = setTimeout, clear = clearTimeout }) {
   let drop = () => {}
   let waitingTarget = null
-  return (target) => {
+  return (target, { startup = false } = {}) => {
     // Re-requesting the Session we are already waiting for keeps the wait and its
     // cover steady instead of tearing them down and flashing them back in. Once a wait
     // has failed, `waitingTarget` is cleared so clicking the same target retries.
@@ -29,9 +31,11 @@ export function listedOpener({ list, open, refresh, current, begin, done, fail, 
     begin?.(target)
     let state = 'waiting'
     let timer
+    let retryTimer
     let off = () => {}
     const clearTimer = () => {
       if (timer !== undefined) { clear(timer); timer = undefined }
+      if (retryTimer !== undefined) { clear(retryTimer); retryTimer = undefined }
     }
     const unsubscribe = () => {
       const fn = off
@@ -75,7 +79,19 @@ export function listedOpener({ list, open, refresh, current, begin, done, fail, 
     timer = schedule(() => {
       if (state !== 'waiting' || listed()) return
       failWait('timeout')
-    }, waitMs)
+    }, startup ? STARTUP_FAIL_MS : waitMs)
+    // On cold start the first list requests can miss a Session which the roster
+    // already points to. Refresh the same Session until it arrives or the boot
+    // deadline expires. Navigation and a known missing Session end the retries.
+    if (startup) {
+      const retry = () => {
+        if (state !== 'waiting') return
+        if (gone?.(target) === true) { failWait('missing'); return }
+        retryTimer = schedule(retry, STARTUP_REFRESH_MS)
+        refresh?.()
+      }
+      retryTimer = schedule(retry, STARTUP_REFRESH_MS)
+    }
     refresh?.()
   }
 }

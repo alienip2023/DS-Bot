@@ -187,8 +187,8 @@ test('M-mem-tools: the file-memory tools and the prompt section stay with the fi
   await assert.rejects(w.tool('bot_remember', { text: 'x' }, 'b4'), /keeps its memory in dsh-mneme/)
 })
 
-// What the pre-step puts in front of a Session's step: the group memory snapshot, the memory update and the
-// automatic recall are all ds-bot FILE memory. A Bot that moved to dsh-mneme / none gets none of them.
+// The pre-step's own and group snapshots, updates and automatic recall all use ds-bot FILE memory.
+// A Bot that moved to dsh-mneme / none gets none of them.
 const textOf = message => (message?.content ?? []).map(block => block.text).join('')
 async function frontOf(ctx, sessionId) {
   const step = ctx.listeners.get('agent/pre-step').find(listener => /isGroupMemory|memoryUpdate/.test(String(listener)))
@@ -202,8 +202,12 @@ for (const backend of ['none', 'mneme']) {
     const w = world({ b3: 'file' })
     t.after(() => w.stop())
     await w.call('state', {})
-    await w.tool('bot_remember', { text: 'Ship on Friday' }, 'g3')
-    assert.match(textOf((await frontOf(w.ctx, 'g3'))[0]), /Group memory/, 'on the file backend the snapshot is there')
+    await w.tool('bot_remember', { scope: 'own', text: 'Run unit tests before shipping' }, 'b3')
+    await w.tool('bot_remember', { scope: 'group', text: 'Ship on Friday' }, 'g3')
+    const fileMessages = await frontOf(w.ctx, 'g3')
+    const snapshot = kind => fileMessages.find(message => message.source?.kind === kind && message.source.form === 'snapshot')
+    assert.match(textOf(snapshot('ds-bot-own-memory')), /Run unit tests before shipping/)
+    assert.match(textOf(snapshot('ds-bot-group-memory')), /Ship on Friday/)
     assert.equal((await w.call('update-bot', { id: 'b3', memoryConfig: { backend } })).ok, true)
     assert.deepEqual(await frontOf(w.ctx, 'g3'), [], 'moved off the file backend: nothing is put in front of the step')
     assert.equal(w.section('b3'), '', 'and nothing in the prompt section either')

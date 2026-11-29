@@ -32,7 +32,7 @@ const joined = (nodeId, id, name) => ({ ...bot(`joined:${nodeId}:${id}`, name), 
 const SURFACE = new Set(['system/message', 'developer/message', 'user/message', 'assistant/message', 'tool/result'])
 const team = bots => ({ version: 1, mainBotIds: [], revision: 1, whaleStored: true, bots: Object.fromEntries(bots.map(b => [b.id, b])), rooms: {}, exchanges: [], exchangeTurns: {}, questions: {} })
 
-async function cluster(t) {
+async function cluster(t, { splitMain = false } = {}) {
   const linkLog = process.env.W3_TEST_TRACE === '1' ? (...args) => t.diagnostic(JSON.stringify(args)) : undefined
   const { NodeRegistry } = await load('hub/node-registry.js')
   const { createHubBotNetwork } = await load('hub/bot-network.js')
@@ -71,6 +71,7 @@ async function cluster(t) {
         if (type === 'tool/result') calls.delete(data.message.source.callId)
         const event = { type, seq: ++session.seq, time: Date.now(), data }
         session.log.push(event)
+        if (splitMain) hub.ctx.emit('session/event', session, event)
         return event
       }
     }
@@ -95,7 +96,12 @@ async function cluster(t) {
       nodeId, online: true, tasks: new Map(), hello: { hostname: `box-${nodeId}`, os: 'linux' },
       conn: { closed: false, send: text => { if (!transport.online) throw new Error('closed'); const frame = JSON.parse(text); linkLog?.('hub→node', nodeId, frame.t, frame.d?.type ?? null); queueMicrotask(() => dispatch(frame, frame.d)) } },
     })
-    const w = world(`w3-${nodeId}-`, team([local]), { 'remote-agent:bot-network': network })
+    const state = team([local])
+    if (splitMain && nodeId === 'node010') {
+      local.sessionId = 'e10-live'
+      state.threads = { 'e10:main': { id: 'e10:main', botId: 'e10', title: 'Main', sessionId: null, lastSeq: 0 } }
+    }
+    const w = world(`w3-${nodeId}-`, state, { 'remote-agent:bot-network': network })
     machines[nodeId] = { nodeId, transport, network, w, detach }
     return machines[nodeId]
   }
@@ -120,8 +126,8 @@ async function cluster(t) {
 }
 
 const peer = (rt, name) => Object.values(rt.state.bots).find(b => b.origin === 'peer' && b.name === name)
-const messageBot = (rt, from, to, message, requestId) => rt.teamTools.find(def => def.name === 'message_bot')
-  .execute({ to, message, ...(requestId ? { request_id: requestId } : {}) }, { agent: { id: from }, callId: 'c', signal: new AbortController().signal })
+const messageBot = (rt, from, to, message, requestId, when) => rt.teamTools.find(def => def.name === 'message_bot')
+  .execute({ to, message, ...(requestId ? { request_id: requestId } : {}), ...(when ? { when } : {}) }, { agent: { id: from }, callId: 'c', signal: new AbortController().signal })
 const textOf = message => (message?.content ?? []).map(block => block.text ?? '').join('\n')
 const delivered = w => [...w.followups, ...w.steers]
 const workThread = (rt, botId) => (rt.botOf(botId).tasks ?? []).find(task => task.origin === 'bot-work')
@@ -141,9 +147,170 @@ function runTurn(w, sessionId, message, reply) {
     emit('assistant/message', { message: { content: [{ type: 'text', text: reply }] } })
     emit('turn/end', { turn, reason: { kind: 'completed' } })
   }
-  return { end: (text) => { emit('assistant/message', { message: { content: [{ type: 'text', text }] } }); emit('turn/end', { turn, reason: { kind: 'completed' } }) } }
+  return {
+    take: message => emit('user/message', { content: message.content, source: message.source }),
+    end: (text) => { emit('assistant/message', { message: { content: [{ type: 'text', text }] } }); emit('turn/end', { turn, reason: { kind: 'completed' } }) },
+  }
 }
 const userTurn = (w, sessionId, text) => runTurn(w, sessionId, { content: [{ type: 'text', text }], source: { kind: 'user' } })
+
+test('a legacy result turn requires the same follow-up reference when delegating to a node Bot', { skip }, async t => {
+  const { hub, n10 } = await cluster(t)
+  const result = runTurn(hub, 'chief', {
+    content: [{ type: 'text', text: '[Work #W7 completed by Exec10]\nFirst check passed.' }],
+    source: { kind: 'bot', role: 'reply', workRef: 'W7', exchangeId: 'legacy-result' },
+  })
+  const delegate = hub.rt.teamTools.find(def => def.name === 'delegate_work')
+  const args = { to: 'Exec10', goal: 'Verify that the exported rows match the source.' }
+  const exec = { agent: { id: 'chief' }, callId: 'verify-export', signal: new AbortController().signal }
+  await assert.rejects(delegate.execute(args, exec), /this is a result/)
+  await assert.rejects(delegate.execute({ ...args, follow_up_to: 'W8' }, exec), /completed work.*W7/)
+  assert.equal(delivered(n10.w).length, 0)
+  assert.match(await delegate.execute({ ...args, follow_up_to: '#w7' }, exec), /Handed to Exec10/)
+  result.end('The follow-up is in progress.')
+  await until(() => n10.w.followups.length === 1, 'the valid follow-up reaches the node')
+  assert.match(textOf(n10.w.followups[0].message), /Verify that the exported rows match the source/)
+})
+
+test('a remote assignment and its answer are readable in both Main pages when Bot id differs from Session id', { skip }, async t => {
+  const { hub, n10 } = await cluster(t, { splitMain: true })
+  const target = n10.w
+  target.ctx.sessionController.page = async ({ address }) => ({ records: (target.agents.get(address.sessionId)?.session.log ?? []).map(event => ({ event })), hasMore: false })
+  const records = target.agentOf('e10-live').session.log
+  target.ctx.on('session/event', (session, event) => { if (session.id === 'e10-live') records.push(event) })
+  target.rt.shouldMoveForeground = () => true
+  const busy = userTurn(target, 'e10-live', 'existing foreground turn')
+  const chief = userTurn(hub, 'chief', 'assign a foreground task')
+  const body = 'Verify the original assignment.\nKeep this line too.'
+  await messageBot(hub.rt, 'chief', 'Exec10', body)
+  chief.end('Assigned.')
+  await until(() => target.followups.length === 1, 'the busy Main accepts the assignment into the next turn immediately')
+  const [job] = target.followups
+  assert.equal(job.sessionId, 'e10-live')
+  assert.equal(target.steers.length, 0, 'the current model turn must not see the task body')
+  busy.end('Finished the existing turn.')
+  assert.equal(delivered(hub).filter(d => d.message.source.role === 'results').length, 0)
+  runTurn(target, job.sessionId, job.message, 'Visible assignment answer.')
+  await until(() => pageOf(hub, 'joined:node010:e10')?.log.some(e => e.data?.source?.exchangeId === job.message.source.exchangeId), 'copy of the request')
+  await until(() => delivered(hub).some(d => d.message.source.role === 'results'), 'result returned')
+  await settle()
+  for (const [w, botId] of [[target, 'e10'], [hub, 'joined:node010:e10']]) {
+    const page = await w.call('chat', { botId, threadId: `${botId}:main` })
+    assert.equal(page.ok, true)
+    assert.equal(page.value.items.filter(item => item.text === body && item.name === 'Chief').length, 1)
+    assert.equal(page.value.items.filter(item => item.kind === 'bot' && item.text === 'Visible assignment answer.').length, 1)
+  }
+  assert.equal(target.rt.chatOf('e10'), 'e10-live')
+  assert.equal((target.rt.botOf('e10').tasks ?? []).length, 0)
+  assert.equal(target.followups.filter(d => d.message.source.role === 'request').length, 1)
+  assert.equal(delivered(hub).filter(d => d.message.source.role === 'results').length, 1)
+})
+
+test('a remote explicit queue does not interrupt the target Main', { skip }, async t => {
+  const { hub, n10 } = await cluster(t)
+  assert.equal((await n10.w.call('send', { threadId: 'e10:main', text: 'finish this first' })).ok, true)
+  const busy = userTurn(n10.w, 'e10', 'finish this first')
+  const caller = userTurn(hub, 'chief', 'delegate')
+  await messageBot(hub.rt, 'chief', 'Exec10', 'queued remote assignment', 'queue-while-busy', 'queue')
+  caller.end('Assigned.')
+  await until(() => n10.w.rt.unreadOf('e10').some(item => /queued remote assignment/.test(item.text)), 'the node journalled the queued work')
+  const work = Object.values(n10.w.rt.state.works).find(work => work.link?.foreground)
+  assert.equal(work.link.pendingRequest?.text, 'queued remote assignment')
+  assert.equal(n10.w.steers.length, 0)
+  assert.equal(n10.w.followups.length, 0, 'no dispatch until the current turn ends')
+  busy.end('Finished the existing turn.')
+  await until(() => n10.w.followups.length === 1, 'the queued remote work reached Main')
+  await until(() => work.link.pendingRequest === undefined, 'the node acknowledged the admitted request')
+  assert.equal(n10.w.steers.length, 0)
+  const [job] = n10.w.followups
+  assert.equal(job.sessionId, 'e10')
+  assert.equal(job.message.source.foregroundWork, true)
+  runTurn(n10.w, 'e10', job.message, 'queued result')
+  await until(() => delivered(hub).some(d => d.message.source.role === 'results'), 'the queued result returned')
+  assert.equal((n10.w.rt.botOf('e10').tasks ?? []).length, 0)
+})
+
+async function withdrawRemoteMainAssignment(t, cancel) {
+  const { hub, n10 } = await cluster(t, { splitMain: true })
+  const sid = 'e10-live'
+  const agent = n10.w.agentOf(sid)
+  const pending = []
+  agent.inbox = {
+    nextTurn: pending,
+    nextStep: [],
+    remove(id) {
+      const at = pending.findIndex(message => message.id === id)
+      return at !== -1 && pending.splice(at, 1).length === 1
+    },
+  }
+  const followup = agent.followup
+  agent.followup = message => { followup.call(agent, message); pending.push(message) }
+  const cancelled = []
+  agent.cancel = cause => { cancelled.push(cause) }
+  userTurn(n10.w, sid, 'unrelated work')
+  const chief = userTurn(hub, 'chief', 'delegate and wait')
+  await messageBot(hub.rt, 'chief', 'Exec10', 'assignment to withdraw')
+  chief.end('Assigned.')
+  await until(() => pending.length === 1, 'assignment in remote Main inbox')
+  const id = pending[0].source.exchangeId
+  assert.equal((await cancel(hub, id)).value, true)
+  await until(() => pending.length === 0 && n10.w.rt.state.works[id] === undefined, 'assignment withdrawn from remote Main')
+  assert.equal(n10.w.rt.state.works[id], undefined)
+  assert.deepEqual(cancelled, [], 'the unrelated Main turn should continue')
+}
+
+test('stopping the requester withdraws a remote Main assignment before it is read', { skip }, t =>
+  withdrawRemoteMainAssignment(t, hub => hub.call('stop-chat', { botId: 'chief' })))
+
+test('cancelling a specific work withdraws its remote Main assignment before it is read', { skip }, t =>
+  withdrawRemoteMainAssignment(t, (hub, id) => hub.call('cancel-work', { id })))
+
+test('a same-machine busy Main accepts the assignment for its next turn immediately', async t => {
+  const w = threadWorld()
+  t.after(() => w.ctx.dispose?.())
+  await w.rt.load()
+  const chief = await w.rt.createBot({ name: 'ChiefHere', pickModel: true })
+  const target = await w.rt.createBot({ name: 'ExecHere', pickModel: true })
+  const targetSid = w.rt.chatOf(target.id)
+  const busy = userTurn(w, targetSid, 'existing work')
+  const caller = userTurn(w, w.rt.chatOf(chief.id), 'delegate')
+  await messageBot(w.rt, w.rt.chatOf(chief.id), target.name, 'finish on Main')
+  caller.end('Assigned.')
+  assert.equal(w.steers.length, 0)
+  const job = w.followups.find(d => d.message.source.role === 'request')
+  assert.equal(job?.sessionId, targetSid)
+  busy.end('Finished the existing turn.')
+  assert.equal(delivered(w).filter(d => d.message.source.role === 'results').length, 0)
+  runTurn(w, targetSid, job.message, 'done on Main')
+  await until(() => delivered(w).some(d => d.message.source.role === 'results'), 'the result returned once')
+  assert.equal(delivered(w).filter(d => d.message.source.role === 'results').length, 1)
+  assert.equal(w.rt.chatOf(target.id), targetSid)
+  assert.equal((w.rt.botOf(target.id).tasks ?? []).length, 0)
+})
+
+test('an explicit queue assignment waits in the target Main without creating a background task', async t => {
+  const w = threadWorld()
+  t.after(() => w.ctx.dispose?.())
+  await w.rt.load()
+  const chief = await w.rt.createBot({ name: 'ChiefHere', pickModel: true })
+  const target = await w.rt.createBot({ name: 'ExecHere', pickModel: true })
+  const targetSid = w.rt.chatOf(target.id)
+  assert.equal((await w.call('send', { threadId: `${target.id}:main`, text: 'already working' })).ok, true)
+  const busy = userTurn(w, targetSid, 'already working')
+  const caller = userTurn(w, w.rt.chatOf(chief.id), 'delegate')
+  await messageBot(w.rt, w.rt.chatOf(chief.id), target.name, 'finish on Main', undefined, 'queue')
+  caller.end('Assigned.')
+  assert.equal(delivered(w).filter(d => d.message.source.role === 'request').length, 0)
+  assert.equal((w.rt.botOf(target.id).tasks ?? []).length, 0)
+  busy.end('previous turn done')
+  await until(() => delivered(w).some(d => d.message.source.role === 'request'), 'assignment is delivered')
+  const job = delivered(w).find(d => d.message.source.role === 'request')
+  assert.equal(job.sessionId, targetSid)
+  assert.equal(job.message.source.foregroundWork, true)
+  runTurn(w, targetSid, job.message, 'done on Main')
+  await until(() => delivered(w).some(d => d.message.source.role === 'results'), 'result was returned')
+  assert.equal(w.rt.chatOf(target.id), targetSid)
+})
 
 test('W3 batch waits for both nodes and runs each assignment in the receiving Bot chat', { skip }, async t => {
   const { hub, n10, n11 } = await cluster(t)

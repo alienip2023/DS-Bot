@@ -134,10 +134,8 @@ test('the real AC advertises every capability ds-bot depends on, and AC_NEEDED i
   const { version } = JSON.parse((await import('node:fs')).readFileSync(join(repo, 'package.json'), 'utf8'))
   // AC_NEEDED is the oldest AC that carries every capability above, so the AC under test is that one or a later one (the
   // capability check above is what a later AC must still keep).
-  const parts = text => text.split('.').map(Number)
-  const differing = parts(version).findIndex((n, index) => n !== parts(AC_NEEDED)[index])
-  const atLeast = differing === -1 || parts(version)[differing] > parts(AC_NEEDED)[differing]
-  assert.ok(atLeast, `AC_NEEDED (${AC_NEEDED}) is newer than the AC repo under test (${version}): raise AC in the repo, or lower AC_NEEDED`)
+  const { default: semver } = await import('semver')
+  assert.ok(semver.gte(version, AC_NEEDED), `AC_NEEDED (${AC_NEEDED}) is newer than the AC repo under test (${version}): raise AC in the repo, or lower AC_NEEDED`)
 })
 
 test('the roster identityId survives AC\'s whitelist, and the real locateBot answers with every field locate_bot reads', { skip }, async () => {

@@ -22229,6 +22229,23 @@ Object.assign(KO, { "Other machines": "다른 머신" });
 Object.assign(ES, { "Other machines": "Otras máquinas" });
 Object.assign(FR, { "Other machines": "Autres machines" });
 Object.assign(DE, { "Other machines": "Andere Rechner" });
+for (const [key, zh, ja, ko, es, fr, de] of [
+  ["View returned work from {name}", "查看 {name} 已交回的工作", "{name} から戻った作業を見る", "{name}님이 반환한 작업 보기", "Ver el trabajo devuelto por {name}", "Voir le travail rendu par {name}", "Von {name} zurückgegebenen Auftrag ansehen"],
+  ["Paused question from {from} to {to}", "{from} 向 {to} 提出的澄清问题已暂停", "{from} から {to} への質問を一時停止しました", "{from}님이 {to}님에게 보낸 질문이 일시 중지됨", "Pregunta de {from} a {to} en pausa", "Question de {from} à {to} en pause", "Frage von {from} an {to} pausiert"],
+  ["Paused delegation from {from} to {to}", "{from} 派给 {to} 的任务已暂停", "{from} から {to} への委任を一時停止しました", "{from}님이 {to}님에게 위임한 작업이 일시 중지됨", "Delegación de {from} a {to} en pausa", "Délégation de {from} à {to} en pause", "Auftrag von {from} an {to} pausiert"],
+  ["Went back and forth without running work tools", "反复往返，未调用工作工具", "作業ツールを使わずにやり取りを繰り返しました", "작업 도구를 실행하지 않고 메시지를 주고받았습니다", "Intercambio repetido sin usar herramientas de trabajo", "Échanges répétés sans utiliser les outils de travail", "Wiederholter Austausch ohne Einsatz von Arbeitswerkzeugen"],
+  ["Asked back {count} times without resolving", "追问 {count} 次仍未解决", "{count} 回聞き返しましたが解決しませんでした", "{count}번 되물었지만 해결되지 않았습니다", "Se pidieron aclaraciones {count} veces sin resolver la cuestión", "{count} demandes de clarification sans résolution", "{count} Rückfragen ohne Klärung"],
+  ["Repeated {count} consecutive hand-offs since your last message", "自上一条消息以来已连续交接 {count} 次", "最後のメッセージから引き継ぎが {count} 回続きました", "마지막 메시지 이후 {count}회 연속으로 인계했습니다", "{count} traspasos seguidos desde tu último mensaje", "{count} transferts consécutifs depuis votre dernier message", "{count} aufeinanderfolgende Übergaben seit Ihrer letzten Nachricht"],
+  ["Paused for your decision", "已暂停，等待决定", "判断を待つため一時停止しました", "결정을 기다리는 중", "En pausa a la espera de tu decisión", "En pause dans l’attente de votre décision", "Pausiert bis zu Ihrer Entscheidung"],
+  ["View chat", "查看会话", "チャットを見る", "대화 보기", "Ver conversación", "Voir la conversation", "Chat ansehen"]
+]) {
+  ZH[key] = zh;
+  JA[key] = ja;
+  KO[key] = ko;
+  ES[key] = es;
+  FR[key] = fr;
+  DE[key] = de;
+}
 Object.assign(ZH, {
   "App registered.": "应用已注册。",
   "App removed.": "应用已移除。",
@@ -23503,7 +23520,7 @@ var stripToolCallTags = (text2) => {
   });
 };
 var contentText = (content) => (content ?? []).filter((block) => block?.type === "text").map((block) => typeof block.text === "string" ? stripToolCallTags(block.text) : "").join("\n");
-var HEADER = /^\[(Message from|Reply from|Stopped by|Waiting given up|Group chat|Group post from|Bot team setup|Handoff · part|Secret card)(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/;
+var HEADER = /^\[(Message from|Reply from|Stopped by|Waiting given up|Group chat|Group post from|Bot team setup|Handoff · part|Secret card|Note from|Work(?: #[^\s\]]+)? (?:completed by|closed ·|from |· )|Work handed back to you ·)(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/;
 var currentPart = (bot) => bot.sessionId ?? bot.id;
 function reminderPrompts(text2) {
   const one = /^reminder_prompt_json: (.*)$/m.exec(text2);
@@ -23571,11 +23588,11 @@ function toolArgs(root) {
     value: (key) => object()?.[key]
   };
 }
-var RELAY_ROLES = /* @__PURE__ */ new Set(["request", "reply", "stopped"]);
+var RELAY_ROLES = /* @__PURE__ */ new Set(["request", "reply", "stopped", "ask_back", "answer"]);
 var isRelayContext = (data) => {
   const source = data?.source;
   if (source === null || typeof source !== "object" || source.kind !== "bot" || source.handoff === true) return false;
-  if (source.deferred === true || source.resumed === true || source.retried === true) return false;
+  if (source.silent === true || source.deferred === true || source.resumed === true || source.retried === true) return false;
   if (source.role === "results") return true;
   return RELAY_ROLES.has(source.role) && typeof source.senderSessionId === "string";
 };
@@ -24166,7 +24183,9 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
       openSession(botId);
     } catch (error) {
       reportError2(error, "joined-home");
+      return false;
     }
+    return true;
   };
   const memoryOf = (id) => roster.getSnapshot().roomsById[id] ? { roomId: id } : { botId: id };
   const subjectOf = (snap, id) => snap.byId?.[id]?.id ?? snap.roomsById?.[id]?.id ?? id;
@@ -24492,7 +24511,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     refreshModels: () => after(call2("models")).catch(() => {
     }),
     // The Agent presets of the profile: the directory the Agent preset picker shows.
-    presets: () => call2("presets"),
+    presets: (botId) => call2("presets", botId === void 0 ? {} : { botId }),
     // One local agent's models: the first look starts its CLI, later ones read what it said.
     agentModels: (route) => after(call2("local-agent-models", { route })).catch(() => {
     }),
@@ -28185,9 +28204,6 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-think-text[data-fade=top]{mask-image:linear-gradient(to bottom,transparent,#000 18px)}
 .bt-think-text[data-fade=bottom]{mask-image:linear-gradient(to top,transparent,#000 18px)}
 .bt-think-text[data-fade=both]{mask-image:linear-gradient(to bottom,transparent,#000 18px,#000 calc(100% - 18px),transparent)}
-.bt-agent-work{gap:6px}
-.bt-agent-work .bt-task-dot{flex:none}
-.bt-agent-sub-meta{margin-left:auto;font-size:11px;color:var(--bt-accent);flex:none}
 .bt-event{display:flex;justify-content:center;align-items:center;gap:2px;min-height:24px;margin:2px 0;font-size:12px;line-height:16px;color:var(--bt-ink-2);flex-wrap:wrap}
 .bt-event>span{padding:0 2px}
 .bt-event button:not(.bt-soft){border:0;background:none;color:inherit;font:inherit;display:inline-flex;align-items:center;gap:4px;cursor:pointer;height:24px;padding:4px 6px 4px 4px;border-radius:999px;box-sizing:border-box;transition:background-color .12s ease}
@@ -40295,7 +40311,8 @@ function createReader(ask) {
     const current2 = ++ticket;
     let answer;
     try {
-      answer = { presets: normalizePresets(await ask()), error: "" };
+      const value = await ask();
+      answer = { presets: normalizePresets(value), error: "", ...value?.agentPreset === void 0 ? {} : { agentPreset: value.agentPreset } };
     } catch (failure) {
       answer = { presets: null, error: failure?.message ?? String(failure) };
     }
@@ -40306,11 +40323,11 @@ function createReader(ask) {
 // src/client/agent-preset-menu.js
 var import_react24 = require("react");
 var import_react_dom3 = require("react-dom");
-function useAgentPresets(actions) {
+function useAgentPresets(actions, botId) {
   const [state, setState] = (0, import_react24.useState)({ presets: null, error: "" });
   const ask = actions?.presets;
   const live = (0, import_react24.useRef)(true);
-  const reader = (0, import_react24.useMemo)(() => typeof ask === "function" ? createReader(ask) : void 0, [ask]);
+  const reader = (0, import_react24.useMemo)(() => typeof ask === "function" ? createReader(() => ask(botId)) : void 0, [ask, botId]);
   (0, import_react24.useEffect)(() => {
     live.current = true;
     return () => {
@@ -43995,8 +44012,9 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
   const [editorShown, editorLeaving] = useLinger(editing, 120);
   const [confirming, setConfirming] = (0, import_react33.useState)(false);
   const joined = isJoinedRemote(bot);
-  const presetAvailable = !joined && !bot.engine && bot.type !== "remote-worker";
-  const { presets, error: presetError, refresh: refreshPresets } = useAgentPresets(presetAvailable ? actions : void 0);
+  const presetAvailable = !bot.engine && (joined || bot.type !== "remote-worker");
+  const { presets, agentPreset, error: presetError, refresh: refreshPresets } = useAgentPresets(presetAvailable ? actions : void 0, joined ? bot.id : void 0);
+  const selectedPreset = joined && agentPreset !== void 0 ? agentPreset : bot.agentPreset;
   const [savingPreset, setSavingPreset] = (0, import_react33.useState)(false);
   const closeEditor = (0, import_react33.useCallback)(() => setEditing(false), []);
   (0, import_react33.useEffect)(() => {
@@ -44028,10 +44046,16 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
   const nodeTooOld = isJoinedRemote(bot) && nodeEntry !== void 0 && nodeEntry.federates !== true;
   const nodeOnlyCard = (title) => (0, import_react33.createElement)(Card2, { title }, (0, import_react33.createElement)("div", { className: "bt-set-row" }, (0, import_react33.createElement)("span", { className: "bt-set-hint" }, nodeOnlyReason())));
   const savePreset = (id) => {
-    const next = presetUpdate(id, bot.agentPreset);
+    const next = presetUpdate(id, selectedPreset);
     if (next === void 0 || savingPreset) return;
     setSavingPreset(true);
-    void Promise.resolve(run2(actions.updateBot(bot.id, { agentPreset: next }))).finally(() => setSavingPreset(false));
+    void Promise.resolve(run2(actions.updateBot(bot.id, { agentPreset: next }))).finally(async () => {
+      try {
+        if (joined) await refreshPresets();
+      } finally {
+        setSavingPreset(false);
+      }
+    });
   };
   const duplicate = () => run2(actions.duplicateBot(bot.id).then((copy2) => actions.openSession(copy2.id)));
   const remove = () => {
@@ -44098,9 +44122,9 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
       (0, import_react33.createElement)(
         "div",
         { className: "bt-set-row bt-bs-row" },
-        (0, import_react33.createElement)("span", { className: "bt-set-copy" }, (0, import_react33.createElement)("span", { className: "bt-bs-label" }, t("Agent preset")), (0, import_react33.createElement)("span", { className: "bt-set-hint" }, presetHint(bot, presets, presetError))),
+        (0, import_react33.createElement)("span", { className: "bt-set-copy" }, (0, import_react33.createElement)("span", { className: "bt-bs-label" }, t("Agent preset")), (0, import_react33.createElement)("span", { className: "bt-set-hint" }, presetHint({ ...bot, agentPreset: selectedPreset }, presets, presetError))),
         (0, import_react33.createElement)(AgentPresetMenu, {
-          value: bot.agentPreset,
+          value: selectedPreset,
           presets,
           error: presetError,
           onRefresh: refreshPresets,
@@ -45333,11 +45357,7 @@ function remoteHomeOf(bot) {
   return bot.origin === "joined" && bot.worker?.home === "remote";
 }
 function botRowClick(joined, id, actions) {
-  if (joined) {
-    actions.openJoinedHome(id);
-    return;
-  }
-  actions.openSession(id);
+  return joined ? actions.openJoinedHome(id) : actions.openSession(id);
 }
 
 // src/client/turn-reasoning.js
@@ -46979,6 +46999,9 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
       const source = relay.source;
       if (source.role === "results") return (0, import_react40.createElement)(ResultsLine, { key: relay.seq, source, roster, selfId, actions });
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t("a Bot"), color: "gray" };
+      if (source.role === "request" && source.foregroundWork === true) {
+        return (0, import_react40.createElement)(GroupMessage, { key: relay.seq, bot: sender, text: stripHeader(contentText(relay.content)), sessionId, roster, actions, time: relay.time });
+      }
       return (0, import_react40.createElement)(EventLine, {
         key: relay.seq,
         prefix: source.role === "stopped" ? t("Stopped by") : source.role === "reply" ? t("Reply from") : t("Message from"),
@@ -47498,6 +47521,9 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
     case "event": {
       if (row.role === "report") return (0, import_react40.createElement)(GroupEvent, { key, prefix: t("Replies from"), room: roster.roomsById[row.roomId], name: t("a group chat"), roster, actions });
       const other = roster.byId[row.botId] ?? { id: row.botId, name: row.name ?? t("a Bot"), color: "gray" };
+      if (row.role === "request" && typeof row.text === "string") {
+        return (0, import_react40.createElement)(GroupMessage, { key, bot: other, text: row.text, sessionId, roster, actions, time: row.time });
+      }
       if (row.role === "reply" && row.joinedTurn === true) {
         return (0, import_react40.createElement)(EventLine, { key, prefix: t("ReplyFrom"), bots: [other], onOpen: () => {
           if (selfId && other.id) actions.openExchange(selfId, other.id);
@@ -47536,7 +47562,7 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
   const hiddenTurns = roster.exchangeTurns[sessionId];
   const unreadOpening = useTurnClock((state) => {
     const first = openingTurn(state[sessionId], order, hiddenTurns);
-    return first?.turn === turn && unseenSince(visit, first.start) ? clockLabel(first.start) : "";
+    return first && first.turn === turn && unseenSince(visit, first.start) ? clockLabel(first.start) : "";
   });
   const body = triggerBody();
   return unreadOpening ? (0, import_react40.createElement)(import_react40.Fragment, null, (0, import_react40.createElement)("div", { className: "bt-open-new" }, (0, import_react40.createElement)(NewDivider), (0, import_react40.createElement)("div", { className: "bt-time-sep", role: "separator" }, unreadOpening)), body) : body ?? (0, import_react40.createElement)(CellEmpty);
@@ -47544,7 +47570,7 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
     if (source.kind === "bot") {
       if (source.handoff === true) return (0, import_react40.createElement)(EarlierParts, { sessionId, roster, actions, openFile });
       if (source.role === "kickoff" || source.role === "room" || source.role === "goal" || source.role === "task-handoff" || source.role === "handback") return null;
-      if (source.role === "secret" || deferred) return null;
+      if (source.role === "secret" || source.silent === true || deferred) return null;
       if (source.role === "update") return (0, import_react40.createElement)("div", { className: "bt-event" }, t("Profile updated"));
       if (source.role === "post") {
         if (source.logged !== void 0) return null;
@@ -47577,6 +47603,10 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
       if (source.role === "resume" || source.resumed === true) return (0, import_react40.createElement)("div", { className: "bt-event" }, t("Picked up its work after a restart"));
       if (source.role === "retry" || source.retried === true) return (0, import_react40.createElement)("div", { className: "bt-event" }, t("Asked to make the tool call it wrote as text"));
       if (source.role === "continue") return (0, import_react40.createElement)("div", { className: "bt-event" }, t("Went on after the failed turn"));
+      if (source.role === "request" && source.foregroundWork === true) {
+        const sender2 = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t("a Bot"), color: "gray" };
+        return (0, import_react40.createElement)(GroupMessage, { bot: sender2, text: stripHeader(contentText(data.content)), sessionId, roster, actions, time: data.time });
+      }
       const run2 = relayed ? commRunOf(
         order.split(",").filter(Boolean).map(Number),
         Object.fromEntries(peers.split(",").filter(Boolean).map((pair) => [Number(pair.slice(0, pair.indexOf(":"))), pair.slice(pair.indexOf(":") + 1)])),
@@ -51110,123 +51140,10 @@ var INBOX_CSS = `
 @media (prefers-reduced-motion:reduce){.bt-ib-pill,.bt-ib-row,.bt-ib-reply-row,.bt-ib-link,.bt-ib-go{transition:none}}
 `;
 
-// src/client/threads.js
-var IDLE = Object.freeze({ status: "idle", threads: [], error: void 0, loadedAt: 0 });
-function createThreadsStore({ request = call } = {}) {
-  const byBot = /* @__PURE__ */ new Map();
-  const bySession = /* @__PURE__ */ new Map();
-  const inflight = /* @__PURE__ */ new Map();
-  const listeners3 = /* @__PURE__ */ new Set();
-  let version = 0;
-  const index = (botId, threads) => {
-    for (const thread of threads) {
-      if (typeof thread?.sessionId === "string" && thread.sessionId !== "") bySession.set(thread.sessionId, botId);
-    }
-  };
-  const slotOf = (botId) => {
-    let slot2 = byBot.get(botId);
-    if (slot2 === void 0) {
-      slot2 = { ...IDLE };
-      byBot.set(botId, slot2);
-    }
-    return slot2;
-  };
-  const publish2 = (botId, next) => {
-    byBot.set(botId, next);
-    index(botId, next.threads);
-    version += 1;
-    for (const fn of listeners3) fn();
-  };
-  const subscribe = (fn) => {
-    listeners3.add(fn);
-    return () => listeners3.delete(fn);
-  };
-  const slot = (botId) => slotOf(botId);
-  const getSnapshot = () => version;
-  const load = (botId, { force = false } = {}) => {
-    const current2 = slotOf(botId);
-    if (force !== true && (current2.status === "ready" || current2.status === "loading")) return Promise.resolve(current2);
-    const pending = inflight.get(botId);
-    if (pending !== void 0) return pending;
-    publish2(botId, { ...current2, status: "loading", error: void 0 });
-    const loading = (async () => {
-      try {
-        const result = await request("threads", { botId });
-        const threads = Array.isArray(result?.threads) ? result.threads : [];
-        const next = { status: "ready", threads, error: void 0, loadedAt: Date.now() };
-        publish2(botId, next);
-        return next;
-      } catch (error) {
-        const next = { ...slotOf(botId), status: "error", error };
-        publish2(botId, next);
-        return next;
-      } finally {
-        inflight.delete(botId);
-      }
-    })();
-    inflight.set(botId, loading);
-    return loading;
-  };
-  const create = async (botId) => {
-    const result = await request("thread-create", { botId });
-    const thread = result?.thread;
-    if (thread !== void 0 && thread !== null) {
-      const current2 = slotOf(botId);
-      const threads = current2.threads.some((row) => row?.id === thread.id) ? current2.threads : [...current2.threads, thread];
-      publish2(botId, { ...current2, status: current2.status === "idle" ? "ready" : current2.status, threads });
-    }
-    return result;
-  };
-  const get = (threadId) => {
-    for (const slot2 of byBot.values()) {
-      const thread = slot2.threads.find((row) => row?.id === threadId);
-      if (thread !== void 0) return thread;
-    }
-    return void 0;
-  };
-  const botOfSession = (sessionId) => typeof sessionId === "string" ? bySession.get(sessionId) : void 0;
-  const remember = (sessionId, botId) => {
-    if (typeof sessionId !== "string" || sessionId === "" || typeof botId !== "string" || botId === "") return;
-    if (bySession.get(sessionId) === botId) return;
-    bySession.set(sessionId, botId);
-    version += 1;
-    for (const fn of listeners3) fn();
-  };
-  const reset = () => {
-    byBot.clear();
-    bySession.clear();
-    inflight.clear();
-    version += 1;
-    for (const fn of listeners3) fn();
-  };
-  return { subscribe, getSnapshot, slot, load, create, get, botOfSession, remember, reset };
-}
-var threadsStore = createThreadsStore();
-
-// src/client/thread-target.js
-function sortThreads(threads) {
-  return [...threads].sort((a, b2) => {
-    const main = (b2?.isMain === true ? 1 : 0) - (a?.isMain === true ? 1 : 0);
-    if (main !== 0) return main;
-    return (a?.createdAt ?? 0) - (b2?.createdAt ?? 0);
-  });
-}
-function canCreateThread(threads, max = 10) {
-  return threads.length < max;
-}
-function threadTargetOf(thread, botId) {
-  if (thread === void 0 || thread === null) return { kind: "bot", id: botId };
-  if (thread.isMain === true) return { kind: "bot", id: botId };
-  if (typeof thread.sessionId !== "string" || thread.sessionId === "") return { kind: "bot", id: botId };
-  return { kind: "session", id: thread.sessionId };
-}
-
 // src/client/sidebar.js
 var import_react48 = require("react");
 var import_react_dom9 = require("react-dom");
 var MAX_COLLAPSE_RETRIES = 3;
-var openThreadBots = /* @__PURE__ */ new Set();
-var MAIN_THREAD_TITLE = "Main";
 function useMarkedUnread(id, active, marked2, actions) {
   (0, import_react48.useEffect)(() => {
     if (active && marked2) actions.clearUnread(id);
@@ -51279,108 +51196,6 @@ var waitingFor = (roster, waits) => {
   const names = [...(waits?.bots ?? []).map((id) => roster.byId[id]?.name), ...(waits?.rooms ?? []).map((id) => roster.roomsById[id]?.name)].filter(Boolean);
   return names.length === 0 ? "" : t("Waiting for {names}", { names: names.join(t(" and ")) });
 };
-function ThreadRow({ thread, bot, actions, useSessionRetainInfo, index, botActive }) {
-  const joined = bot.origin === "joined" && bot.worker?.home === "remote";
-  const sessionId = thread.isMain === true ? bot.sessionId ?? bot.id : thread.sessionId;
-  const active = useSessionRetainInfo(sessionId, (info) => (info?.retainedBy?.mainView ?? 0) > 0) || thread.isMain === true && botActive === true;
-  return (0, import_react48.createElement)("button", {
-    type: "button",
-    className: "bt-agent-sub-row",
-    "aria-current": active ? "page" : void 0,
-    style: { "--i": index },
-    title: thread.title,
-    onClick: () => {
-      openThreadBots.add(bot.id);
-      if (joined) {
-        actions.openJoinedHome(bot.id);
-        return;
-      }
-      actions.openThread(bot.id, thread.id);
-    }
-  }, (0, import_react48.createElement)("span", { className: "bt-agent-sub-title" }, thread.title));
-}
-function WorkThreadRow({ task, bot, part, actions, index }) {
-  const running = task.status === "running" || task.status === "waiting_work" || task.status === "waiting_approval";
-  return (0, import_react48.createElement)(
-    "button",
-    {
-      type: "button",
-      className: "bt-agent-sub-row bt-agent-work",
-      style: { "--i": index },
-      title: task.title,
-      onClick: () => {
-        openThreadBots.add(bot.id);
-        const home = bot.origin === "joined" && bot.worker?.home === "remote" ? actions.openJoinedHome(bot.id) : actions.openSession(bot.id);
-        void Promise.resolve(home).then(() => actions.openTask?.(part, bot.id, task.id));
-      }
-    },
-    (0, import_react48.createElement)("span", { className: "bt-task-dot", "data-status": task.status, "aria-hidden": true }),
-    (0, import_react48.createElement)("span", { className: "bt-agent-sub-title" }, task.title),
-    running ? (0, import_react48.createElement)("span", { className: "bt-agent-sub-meta" }, t("Running")) : null
-  );
-}
-var workThreadsOf = (bot) => (Array.isArray(bot?.tasks) ? bot.tasks : []).filter((task) => task?.origin === "bot-work" && (task.remote !== true || task.viewable === true)).sort((a, b2) => (b2.updatedAt ?? b2.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0));
-function ThreadList({ bot, threads, status, actions, useSessionRetainInfo, botActive, onRetry, part }) {
-  const joined = bot.origin === "joined" && bot.worker?.home === "remote";
-  const all = Array.isArray(threads) ? threads : [];
-  const visible = sortThreads(all.filter((thread) => thread?.archived !== true));
-  const list = visible.length > 0 ? visible : [{
-    id: `${bot.id}:main`,
-    botId: bot.id,
-    title: MAIN_THREAD_TITLE,
-    createdAt: bot.createdAt ?? 0,
-    archived: false,
-    sessionId: typeof bot.sessionId === "string" && bot.sessionId !== "" ? bot.sessionId : null,
-    isMain: true
-  }];
-  const canCreate = !joined && canCreateThread(all);
-  const create = async () => {
-    if (!canCreate) return;
-    try {
-      const result = await actions.createThread(bot.id);
-      if (result?.thread?.id !== void 0) {
-        openThreadBots.add(bot.id);
-        await actions.openThread(bot.id, result.thread.id);
-      } else if (result?.sessionId !== void 0 && result?.sessionId !== null) {
-        openThreadBots.add(bot.id);
-        actions.openAgentSession(result.sessionId);
-      }
-    } catch (error) {
-      actions.reportError(error, "thread-create");
-    }
-  };
-  return (0, import_react48.createElement)(
-    import_react48.Fragment,
-    null,
-    !joined ? (0, import_react48.createElement)("button", {
-      type: "button",
-      className: "bt-agent-sub-row bt-agent-new",
-      style: { "--i": 0 },
-      title: canCreate ? void 0 : t("Thread limit reached"),
-      disabled: canCreate ? void 0 : true,
-      onClick: () => {
-        void create();
-      }
-    }, (0, import_react48.createElement)(PlusIcon), (0, import_react48.createElement)("span", { className: "bt-agent-sub-title" }, t("New thread"))) : null,
-    list.map((thread, index) => (0, import_react48.createElement)(ThreadRow, {
-      key: thread.id,
-      thread,
-      bot,
-      actions,
-      useSessionRetainInfo,
-      botActive,
-      index: index + 1
-    })),
-    workThreadsOf(bot).map((task, index) => (0, import_react48.createElement)(WorkThreadRow, { key: `work:${task.id}`, task, bot, part: part ?? bot.sessionId ?? bot.id, actions, index: list.length + index + 1 })),
-    status === "error" ? (0, import_react48.createElement)("button", {
-      type: "button",
-      className: "bt-agent-sub-row bt-agent-new",
-      onClick: () => {
-        void onRetry?.();
-      }
-    }, (0, import_react48.createElement)("span", { className: "bt-agent-sub-title" }, t("Could not load threads. Retry"))) : null
-  );
-}
 var sameBotRow = (a, b2) => a.bot === b2.bot && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.onDragStart === b2.onDragStart && a.useSessions === b2.useSessions && a.useBotCompletions === b2.useBotCompletions && a.useSessionStatus === b2.useSessionStatus && a.useSessionRetainInfo === b2.useSessionRetainInfo && a.useActivity === b2.useActivity && a.useWork === b2.useWork && a.roster.mainBotId === b2.roster.mainBotId && a.roster.mainBotIds === b2.roster.mainBotIds && a.roster.byId === b2.roster.byId && a.roster.roomsById === b2.roster.roomsById && a.roster.exchangeTurns === b2.roster.exchangeTurns && a.roster.inbox === b2.roster.inbox;
 var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked: marked2, onDragStart }) {
   const id = bot.id;
@@ -51417,19 +51232,6 @@ var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCo
   const waitsRaw = useReadWaits((work) => JSON.stringify(work.waiting?.[id] ?? null));
   const waits = (0, import_react48.useMemo)(() => JSON.parse(waitsRaw), [waitsRaw]);
   const waitsFor = state === "waiting" ? waitingFor(roster, waits) : "";
-  const threadSlot = (0, import_react48.useSyncExternalStore)(threadsStore.subscribe, () => threadsStore.slot(id));
-  const [, bumpThreads] = (0, import_react48.useState)(0);
-  const openThreads = openThreadBots.has(id) || active;
-  (0, import_react48.useEffect)(() => {
-    if (wide && openThreads) void actions.loadThreads?.(id);
-  }, [wide, openThreads, id]);
-  const toggleThreads = (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    if (openThreadBots.has(id)) openThreadBots.delete(id);
-    else openThreadBots.add(id);
-    bumpThreads((value) => value + 1);
-  };
   if (bot.hidden && !active && !main) return null;
   const openMenuBtn = (event) => {
     event.preventDefault();
@@ -51442,11 +51244,12 @@ var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCo
   const remoteHome = remoteHomeOf(bot);
   const peer = bot.origin === "peer" && bot.worker?.home === "hub";
   const nodeFlags = joined ? [bot.worker.online === false ? "离线" : "", bot.nodeCompat?.length ? t("Node needs an AC update") : ""].filter(Boolean) : [];
-  const flagged = (text2) => nodeFlags.length > 0 ? [text2, ...nodeFlags].join(" · ") : text2;
+  const flagSuffix = nodeFlags.length === 0 ? "" : ` · ${nodeFlags.join(" · ")}`;
+  const flagged = (text2) => text2 + flagSuffix;
   const machine = joined ? [joinedMachineLabel(bot.worker, t), ...nodeFlags].join(" · ") : peer ? [bot.worker?.hostname || bot.worker?.nodeId || "", bot.worker?.online === false ? "离线" : "在线"].filter(Boolean).join(" · ") : "";
-  const openTasks = () => {
-    actions.openSession(id);
-    actions.openTaskDeck?.(id);
+  const openChat = () => botRowClick(remoteHome, id, actions);
+  const openTasks = async () => {
+    if (await openChat() !== false) actions.openTaskDeck?.(id);
   };
   const label = [bot.name, machine, main ? t("Main Bot") : "", pinned ? t("Pinned") : "", running || away ? t("Working") : "", taskCounts.active > 0 ? t("{count} background tasks running", { count: taskCounts.active }) : "", waitsFor, waitLine || deferredWaitLine || "", unread ? t("Unread activity") : ""].filter(Boolean).join(", ");
   if (tile && wide) {
@@ -51459,7 +51262,7 @@ var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCo
         "aria-current": active ? "page" : void 0,
         "data-bot-id": id,
         title: waitLine || deferredWaitLine || preview || bot.name,
-        onClick: () => actions.openSession(id)
+        onClick: openChat
       },
       (0, import_react48.createElement)(BotAvatar, { bot, size: 60, state, main: true }),
       alert && !active && state !== "alert" ? (0, import_react48.createElement)("span", { className: "bt-dot bt-dot-wait", "aria-hidden": true }) : null,
@@ -51476,7 +51279,7 @@ var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCo
       (0, import_react48.createElement)(SidebarTaskPill, { active: taskCounts.active, waitingApproval: taskCounts.waitingApproval, onClick: openTasks })
     ));
   }
-  const row = (0, import_react48.createElement)(
+  return (0, import_react48.createElement)(
     "button",
     {
       type: "button",
@@ -51489,7 +51292,7 @@ var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCo
       draggable: wide && !tile && !peer && onDragStart ? true : void 0,
       onDragStart: wide && !tile && !peer && onDragStart ? (event) => onDragStart(event, id) : void 0,
       onMouseEnter: wide ? nameIfCut : void 0,
-      onClick: () => peer ? actions.notice?.(t("This Bot runs on another machine and is read-only here")) : botRowClick(remoteHome, id, actions)
+      onClick: () => peer ? actions.notice?.(t("This Bot runs on another machine and is read-only here")) : openChat()
     },
     (0, import_react48.createElement)(BotAvatar, { bot, size: wide ? 36 : 44, state, main }),
     pinned && !wide ? (0, import_react48.createElement)(PinMark) : null,
@@ -51497,18 +51300,9 @@ var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCo
       "span",
       { className: "bt-row-body" },
       (0, import_react48.createElement)("span", { className: "bt-row-name" }, (0, import_react48.createElement)("span", { className: "bt-row-title" }, bot.name), bot.engine ? (0, import_react48.createElement)(AgentBadge, { engine: bot.engine }) : null, pinned ? (0, import_react48.createElement)(PinMark) : null, (0, import_react48.createElement)(SidebarTaskPill, { active: taskCounts.active, waitingApproval: taskCounts.waitingApproval, onClick: openTasks })),
-      peer && machine ? (0, import_react48.createElement)("span", { className: "bt-row-preview", "data-machine": bot.worker.hostname || bot.worker.nodeId || "" }, machine) : waitLine ? (0, import_react48.createElement)("span", { className: "bt-row-preview bt-row-preview-wait" }, flagged(waitLine)) : runningLine ? (0, import_react48.createElement)("span", { className: "bt-row-preview" }, runningLine) : awayLine ? (0, import_react48.createElement)("span", { className: "bt-row-preview" }, awayLine) : deferredWaitLine ? (0, import_react48.createElement)("span", { className: "bt-row-preview bt-row-preview-wait" }, flagged(deferredWaitLine)) : waitsFor ? (0, import_react48.createElement)("span", { className: "bt-row-preview" }, flagged(waitsFor)) : preview ? (0, import_react48.createElement)("span", { className: "bt-row-preview" }, flagged(preview)) : machine ? (0, import_react48.createElement)("span", { className: "bt-row-preview", "data-machine": bot.worker.hostname || bot.worker.nodeId || "" }, machine) : null
+      peer && machine ? (0, import_react48.createElement)("span", { className: "bt-row-preview", "data-machine": bot.worker.hostname || bot.worker.nodeId || "" }, machine) : waitLine ? (0, import_react48.createElement)("span", { className: "bt-row-preview bt-row-preview-wait" }, flagged(waitLine)) : runningLine ? (0, import_react48.createElement)("span", { className: "bt-row-preview" }, runningLine, flagSuffix) : awayLine ? (0, import_react48.createElement)("span", { className: "bt-row-preview" }, awayLine, flagSuffix) : deferredWaitLine ? (0, import_react48.createElement)("span", { className: "bt-row-preview bt-row-preview-wait" }, flagged(deferredWaitLine)) : waitsFor ? (0, import_react48.createElement)("span", { className: "bt-row-preview" }, flagged(waitsFor)) : preview ? (0, import_react48.createElement)("span", { className: "bt-row-preview" }, flagged(preview)) : machine ? (0, import_react48.createElement)("span", { className: "bt-row-preview", "data-machine": bot.worker.hostname || bot.worker.nodeId || "" }, machine) : null
     ) : null,
     wide && alert && !active ? (0, import_react48.createElement)("span", { className: "bt-unread bt-unread-wait", "aria-hidden": true }) : wide && unread && !active ? (0, import_react48.createElement)("span", { className: "bt-unread", "aria-hidden": true }) : !wide && !active && (alert || unread) ? (0, import_react48.createElement)("span", { className: `bt-dot${alert ? " bt-dot-wait" : ""}`, "aria-hidden": true }) : null,
-    wide && !peer ? (0, import_react48.createElement)("button", {
-      type: "button",
-      "aria-label": t("Threads"),
-      title: t("Threads"),
-      className: "bt-ctx-btn bt-thread-toggle",
-      "aria-expanded": openThreads ? "true" : "false",
-      style: { background: "none", border: "none", cursor: "pointer", padding: "2px 4px", lineHeight: 1, flexShrink: 0, display: "inline-flex" },
-      onClick: toggleThreads
-    }, (0, import_react48.createElement)(ChevronRightIcon)) : null,
     wide && !peer ? (0, import_react48.createElement)("button", {
       type: "button",
       "aria-label": t("More actions"),
@@ -51517,31 +51311,6 @@ var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCo
       style: { background: "none", border: "none", cursor: "pointer", fontSize: "1.1em", padding: "2px 6px", lineHeight: 1, flexShrink: 0 },
       onClick: openMenuBtn
     }, "⋮") : null
-  );
-  if (!wide) return row;
-  if (peer) return row;
-  return (0, import_react48.createElement)(
-    "div",
-    { className: "bt-bot", onMouseEnter: row.props.onMouseEnter },
-    row,
-    (0, import_react48.createElement)(
-      "div",
-      { className: "bt-agent-sub", "data-open": openThreads || void 0 },
-      (0, import_react48.createElement)(
-        "div",
-        { className: "bt-agent-sub-in" },
-        (0, import_react48.createElement)(ThreadList, {
-          bot,
-          threads: threadSlot.threads,
-          status: threadSlot.status,
-          actions,
-          useSessionRetainInfo,
-          botActive: active,
-          onRetry: () => actions.loadThreads?.(id, true),
-          part
-        })
-      )
-    )
   );
 }, sameBotRow, "BotRow");
 var sameRoomRow = (a, b2) => a.room === b2.room && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.onDragStart === b2.onDragStart && a.useSessions === b2.useSessions && a.useSessionStatus === b2.useSessionStatus && a.useSessionRetainInfo === b2.useSessionRetainInfo && a.useWork === b2.useWork && a.roster.byId === b2.roster.byId && a.roster.inbox === b2.roster.inbox;
@@ -53160,10 +52929,6 @@ var SIDEBAR_CSS = `
 .bt-agent-new svg{width:14px;height:14px;flex:none}
 .bt-agent-new:disabled{opacity:.45;cursor:default}
 .bt-agent-new:disabled:hover{background:none;color:var(--bt-ink-3)}
-/* A Bot row and the Thread list under it share one block, like the DSH Agent row. */
-.bt-bot{display:flex;flex-direction:column}
-.bt-thread-toggle svg{width:14px;height:14px;transition:transform .15s ease}
-.bt-thread-toggle[aria-expanded=true] svg{transform:rotate(90deg)}
 .bt-agent-edit{padding:3px 10px 3px 4px}
 .bt-agent-edit input{width:100%;box-sizing:border-box;border:0;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink);font:inherit;font-size:13px;line-height:20px;padding:2px 8px;outline:none;box-shadow:inset 0 0 0 .5px var(--bt-line-2)}
 .bt-agent-sub[data-open] .bt-agent-sub-row{animation:bt-agent-row-in .24s ease both;animation-delay:calc(var(--i, 0)*30ms)}
@@ -53237,6 +53002,117 @@ var SIDEBAR_CSS = `
 .bt-sec-add-list{display:flex;flex-direction:column;gap:2px;max-height:240px;overflow-y:auto}
 @media (prefers-reduced-motion:reduce){.bt-sec-body,.bt-sec-chev,.bt-sec-act,.bt-rail-folder{transition:none}.bt-sec-pile,.bt-agent-ava.bt-run{animation:none}}
 `;
+
+// src/client/threads.js
+var IDLE = Object.freeze({ status: "idle", threads: [], error: void 0, loadedAt: 0 });
+function createThreadsStore({ request = call } = {}) {
+  const byBot = /* @__PURE__ */ new Map();
+  const bySession = /* @__PURE__ */ new Map();
+  const inflight = /* @__PURE__ */ new Map();
+  const listeners3 = /* @__PURE__ */ new Set();
+  let version = 0;
+  const index = (botId, threads) => {
+    for (const thread of threads) {
+      if (typeof thread?.sessionId === "string" && thread.sessionId !== "") bySession.set(thread.sessionId, botId);
+    }
+  };
+  const slotOf = (botId) => {
+    let slot2 = byBot.get(botId);
+    if (slot2 === void 0) {
+      slot2 = { ...IDLE };
+      byBot.set(botId, slot2);
+    }
+    return slot2;
+  };
+  const publish2 = (botId, next) => {
+    byBot.set(botId, next);
+    index(botId, next.threads);
+    version += 1;
+    for (const fn of listeners3) fn();
+  };
+  const subscribe = (fn) => {
+    listeners3.add(fn);
+    return () => listeners3.delete(fn);
+  };
+  const slot = (botId) => slotOf(botId);
+  const getSnapshot = () => version;
+  const load = (botId, { force = false } = {}) => {
+    const current2 = slotOf(botId);
+    if (force !== true && (current2.status === "ready" || current2.status === "loading")) return Promise.resolve(current2);
+    const pending = inflight.get(botId);
+    if (pending !== void 0) return pending;
+    publish2(botId, { ...current2, status: "loading", error: void 0 });
+    const loading = (async () => {
+      try {
+        const result = await request("threads", { botId });
+        const threads = Array.isArray(result?.threads) ? result.threads : [];
+        const next = { status: "ready", threads, error: void 0, loadedAt: Date.now() };
+        publish2(botId, next);
+        return next;
+      } catch (error) {
+        const next = { ...slotOf(botId), status: "error", error };
+        publish2(botId, next);
+        return next;
+      } finally {
+        inflight.delete(botId);
+      }
+    })();
+    inflight.set(botId, loading);
+    return loading;
+  };
+  const create = async (botId) => {
+    const result = await request("thread-create", { botId });
+    const thread = result?.thread;
+    if (thread !== void 0 && thread !== null) {
+      const current2 = slotOf(botId);
+      const threads = current2.threads.some((row) => row?.id === thread.id) ? current2.threads : [...current2.threads, thread];
+      publish2(botId, { ...current2, status: current2.status === "idle" ? "ready" : current2.status, threads });
+    }
+    return result;
+  };
+  const get = (threadId) => {
+    for (const slot2 of byBot.values()) {
+      const thread = slot2.threads.find((row) => row?.id === threadId);
+      if (thread !== void 0) return thread;
+    }
+    return void 0;
+  };
+  const botOfSession = (sessionId) => typeof sessionId === "string" ? bySession.get(sessionId) : void 0;
+  const remember = (sessionId, botId) => {
+    if (typeof sessionId !== "string" || sessionId === "" || typeof botId !== "string" || botId === "") return;
+    if (bySession.get(sessionId) === botId) return;
+    bySession.set(sessionId, botId);
+    version += 1;
+    for (const fn of listeners3) fn();
+  };
+  const reset = () => {
+    byBot.clear();
+    bySession.clear();
+    inflight.clear();
+    version += 1;
+    for (const fn of listeners3) fn();
+  };
+  return { subscribe, getSnapshot, slot, load, create, get, botOfSession, remember, reset };
+}
+var threadsStore = createThreadsStore();
+
+// src/client/thread-target.js
+function sortThreads(threads) {
+  return [...threads].sort((a, b2) => {
+    const main = (b2?.isMain === true ? 1 : 0) - (a?.isMain === true ? 1 : 0);
+    if (main !== 0) return main;
+    return (a?.createdAt ?? 0) - (b2?.createdAt ?? 0);
+  });
+}
+function canCreateThread(threads, max = 10) {
+  return threads.length < max;
+}
+function threadTargetOf(thread, botId) {
+  if (thread === void 0 || thread === null) return { kind: "bot", id: botId };
+  if (thread.isMain === true) return { kind: "bot", id: botId };
+  if (typeof thread.sessionId !== "string" || thread.sessionId === "") return { kind: "bot", id: botId };
+  return { kind: "session", id: thread.sessionId };
+}
 
 // src/client/thread-home.js
 function threadHomeGuard({ roster, mainView, threadBotOfSession, threadOwnerOf, threadPage, openSession }) {
@@ -73424,6 +73300,20 @@ function sectionMoveItems(entry, roster, actions) {
   ].filter(Boolean);
 }
 var useNullWork = () => "null";
+var NO_THREADS = Object.freeze({ status: "idle", threads: [] });
+function historyItems(bot, slot, actions) {
+  if (!bot || bot.origin === "peer") return [];
+  const joined = isJoinedRemote(bot);
+  const threads = joined ? [] : sortThreads(slot.threads.filter((thread) => !thread.isMain && !thread.archived && thread.sessionId));
+  const tasks = (Array.isArray(bot.tasks) ? bot.tasks : []).filter((task) => task?.origin === "bot-work" && (task.remote !== true || task.viewable === true)).sort((a, b2) => (b2.updatedAt ?? b2.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0));
+  return [
+    ...threads.map((thread) => [thread.title, CopyIcon, () => actions.openThread(bot.id, thread.id), false, false, false, `thread:${thread.id}`]),
+    ...tasks.map((task) => [task.title, CheckIcon, async () => {
+      if (await botRowClick(joined, bot.id, actions) !== false) actions.openTask?.(currentPart(bot), bot.id, task.id);
+    }, false, false, false, `task:${task.id}`]),
+    !joined && slot.status === "error" ? [t("Could not load threads. Retry"), CopyIcon, () => actions.loadThreads(bot.id, true), false, false, false, "thread:retry", true] : null
+  ].filter(Boolean);
+}
 function ContextMenu({ menu, roster, actions, useWork, leaving = false }) {
   useEscape(() => actions.closeMenu(), !leaving, { priority: ESCAPE_PRIORITY.MENU });
   const ref = (0, import_react97.useRef)(null);
@@ -73445,14 +73335,19 @@ function ContextMenu({ menu, roster, actions, useWork, leaving = false }) {
   }, []);
   const [place, setPlace] = (0, import_react97.useState)({ left: menu.x, top: menu.y });
   const tick = useViewport();
+  const isSpecial = menu.kind === "agent" || menu.kind === "agent-session" || menu.kind === "section" || menu.kind === "section-add";
+  const bot = isSpecial ? void 0 : roster.byId[menu.id];
+  const room2 = isSpecial ? void 0 : roster.roomsById[menu.id];
+  const threadBotId = bot && bot.origin !== "peer" && !isJoinedRemote(bot) ? bot.id : void 0;
+  const threadSlot = (0, import_react97.useSyncExternalStore)(threadsStore.subscribe, () => threadBotId === void 0 ? NO_THREADS : threadsStore.slot(threadBotId), () => NO_THREADS);
   (0, import_react97.useLayoutEffect)(() => {
     const box = ref.current?.getBoundingClientRect();
     if (!box) return;
     setPlace({ left: Math.max(8, Math.min(menu.x, window.innerWidth - box.width - 8)), top: Math.max(8, Math.min(menu.y, viewBottom() - box.height - 8)) });
-  }, [menu.x, menu.y, tick]);
-  const isSpecial = menu.kind === "agent" || menu.kind === "agent-session" || menu.kind === "section" || menu.kind === "section-add";
-  const bot = isSpecial ? void 0 : roster.byId[menu.id];
-  const room2 = isSpecial ? void 0 : roster.roomsById[menu.id];
+  }, [menu.x, menu.y, tick, threadSlot]);
+  (0, import_react97.useEffect)(() => {
+    if (threadBotId !== void 0 && !leaving) void actions.loadThreads?.(threadBotId);
+  }, [actions, threadBotId, leaving]);
   const useReadWork = useWork ?? useNullWork;
   const waitsRaw = useReadWork((work) => JSON.stringify(bot ? work.waiting?.[bot.id] ?? null : null));
   const waits = (0, import_react97.useMemo)(() => JSON.parse(waitsRaw), [waitsRaw]);
@@ -73484,6 +73379,7 @@ function ContextMenu({ menu, roster, actions, useWork, leaving = false }) {
       bot && isMainBot && mainCount > 1 ? [t("Remove Main Bot role"), StarLineIcon, () => actions.setMain(bot.id, false)] : null
     ],
     [[t("Copy conversation ID"), CopyIcon, () => navigator.clipboard?.writeText(bot ? currentPart(bot) : menu.id)]],
+    historyItems(bot, threadSlot, actions),
     bot ? [...new Map((waits?.batches ?? []).flatMap((batch) => batch.returned ?? []).filter((item) => item.from && roster.byId[item.from]).map((item) => [item.from, item])).values()].map((item) => [t("View returned work from {name}", { name: roster.byId[item.from].name }), CheckIcon, () => actions.openExchange(bot.id, item.from)]) : [],
     bot ? (waits?.waits ?? []).map((item) => [t("Give up waiting for {name}", { name: item.name ?? t("a Bot") }), SignOutIcon, () => actions.abandonWork(item.id)]) : [],
     [
@@ -73498,8 +73394,8 @@ function ContextMenu({ menu, roster, actions, useWork, leaving = false }) {
       import_react97.Fragment,
       { key: index },
       index > 0 ? (0, import_react97.createElement)("div", { className: "bt-menu-sep", role: "separator" }) : null,
-      group.map(([label, Icon, run2, danger, checked, confirm]) => (0, import_react97.createElement)("button", {
-        key: confirm ? "delete" : label,
+      group.map(([label, Icon, run2, danger, checked, confirm, key, keepOpen]) => (0, import_react97.createElement)("button", {
+        key: key ?? (confirm ? "delete" : label),
         type: "button",
         role: "menuitem",
         className: danger ? "bt-danger" : void 0,
@@ -73509,7 +73405,7 @@ function ContextMenu({ menu, roster, actions, useWork, leaving = false }) {
             setArmedDelete(true);
             return;
           }
-          actions.closeMenu();
+          if (!keepOpen) actions.closeMenu();
           void Promise.resolve(run2()).catch((error) => actions.reportError(error, "menu"));
         }
       }, (0, import_react97.createElement)(Icon), (0, import_react97.createElement)("span", { className: "bt-menu-label" }, label), checked ? (0, import_react97.createElement)("span", { className: "bt-menu-check" }, (0, import_react97.createElement)(CheckIcon)) : null))
@@ -78235,11 +78131,13 @@ function noticeApprovals({ work, roster, shownSession, openSession, since = Date
 
 // src/client/open-listed.js
 var OPENING_FAIL_MS = 1e4;
+var STARTUP_REFRESH_MS = 1e4;
+var STARTUP_FAIL_MS = 6e4;
 function listedOpener({ list, open, refresh, current: current2, begin, done, fail: fail2, gone, waitMs = OPENING_FAIL_MS, schedule = setTimeout, clear = clearTimeout }) {
   let drop = () => {
   };
   let waitingTarget = null;
-  return (target) => {
+  return (target, { startup = false } = {}) => {
     if (waitingTarget === target) return;
     drop();
     drop = () => {
@@ -78255,12 +78153,17 @@ function listedOpener({ list, open, refresh, current: current2, begin, done, fai
     begin?.(target);
     let state = "waiting";
     let timer2;
+    let retryTimer;
     let off = () => {
     };
     const clearTimer = () => {
       if (timer2 !== void 0) {
         clear(timer2);
         timer2 = void 0;
+      }
+      if (retryTimer !== void 0) {
+        clear(retryTimer);
+        retryTimer = void 0;
       }
     };
     const unsubscribe = () => {
@@ -78311,7 +78214,19 @@ function listedOpener({ list, open, refresh, current: current2, begin, done, fai
     timer2 = schedule(() => {
       if (state !== "waiting" || listed()) return;
       failWait("timeout");
-    }, waitMs);
+    }, startup ? STARTUP_FAIL_MS : waitMs);
+    if (startup) {
+      const retry = () => {
+        if (state !== "waiting") return;
+        if (gone?.(target) === true) {
+          failWait("missing");
+          return;
+        }
+        retryTimer = schedule(retry, STARTUP_REFRESH_MS);
+        refresh?.();
+      };
+      retryTimer = schedule(retry, STARTUP_REFRESH_MS);
+    }
     refresh?.();
   };
 }
@@ -79660,7 +79575,7 @@ function apply(ctx) {
     // Read-only: the landing check yields while a Thread page waits to be restored.
     hasThreadPage: () => readThreadPage() !== void 0,
     threadPage: () => readThreadPage(),
-    openSession: (id) => actions.openSession(id)
+    openSession: (id) => actions.openSession(id, { startup: true })
   });
   ctx.effect(() => {
     const page = readThreadPage();
@@ -79755,7 +79670,7 @@ function apply(ctx) {
     threadBotOfSession: (id) => threadSessionBot(id),
     // Asked only when neither the roster nor the cache recognizes a blank Session.
     threadOwnerOf: (sessionId) => threadOwnerOf(sessionId),
-    openSession: (id) => {
+    openSession: (id, options) => {
       if (isAgentSessionId(id) || threadSessionBot(id) !== void 0) return actions.openAgentSession(id);
       forgetThreadPage();
       navSeq += 1;
@@ -79763,7 +79678,7 @@ function apply(ctx) {
       const fromInbox = ui.getSnapshot().inbox === true;
       ui.set((state) => state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.inbox || state.inboxTarget ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? target : null } : state);
       setPlain(false);
-      show2(target);
+      show2(target, options);
     },
     retryOpening: (target) => {
       if (!target) return;
@@ -79904,7 +79819,7 @@ function apply(ctx) {
       setPlain(false);
       const target = moved !== void 0 && moved !== last?.sessionId ? moved : partFor(id);
       if (last && target === last.sessionId && ctx.sessions.list.getSnapshot().byId?.[target] === void 0) return;
-      show2(target);
+      show2(target, { startup: expectedSeq !== void 0 && !last });
     },
     selectPanel: (id) => {
       ctx.layout.selectPanel(id);

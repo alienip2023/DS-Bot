@@ -1,9 +1,12 @@
-import { createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { isMuted, toggleMuted } from './notifications.js'
 import { inkFill } from './inks.js'
 import { isMainOf } from './sources.js'
 import { currentPart } from './text.js'
 import { isJoinedRemote } from './joined-errors.js'
+import { botRowClick } from './row-actions.js'
+import { sortThreads } from './thread-target.js'
+import { threadsStore } from './threads.js'
 import { GearIcon, PinIcon, UnreadIcon, PencilIcon, StarLineIcon, CopyIcon, HideIcon, TrashIcon, DuplicateIcon, FolderIcon, PlusIcon, CheckIcon, PeopleIcon, SignOutIcon } from './icons.js'
 import { BotMark, RoomAvatar } from './mark.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
@@ -31,6 +34,22 @@ function sectionMoveItems(entry, roster, actions) {
 }
 
 const useNullWork = () => 'null'
+const NO_THREADS = Object.freeze({ status: 'idle', threads: [] })
+
+export function historyItems(bot, slot, actions) {
+  if (!bot || bot.origin === 'peer') return []
+  const joined = isJoinedRemote(bot)
+  const threads = joined ? [] : sortThreads(slot.threads.filter(thread => !thread.isMain && !thread.archived && thread.sessionId))
+  const tasks = (Array.isArray(bot.tasks) ? bot.tasks : []).filter(task => task?.origin === 'bot-work' && (task.remote !== true || task.viewable === true))
+    .sort((a, b) => (b.updatedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0))
+  return [
+    ...threads.map(thread => [thread.title, CopyIcon, () => actions.openThread(bot.id, thread.id), false, false, false, `thread:${thread.id}`]),
+    ...tasks.map(task => [task.title, CheckIcon, async () => {
+      if (await botRowClick(joined, bot.id, actions) !== false) actions.openTask?.(currentPart(bot), bot.id, task.id)
+    }, false, false, false, `task:${task.id}`]),
+    !joined && slot.status === 'error' ? [t('Could not load threads. Retry'), CopyIcon, () => actions.loadThreads(bot.id, true), false, false, false, 'thread:retry', true] : null,
+  ].filter(Boolean)
+}
 
 export function ContextMenu({ menu, roster, actions, useWork, leaving = false }) {
   useEscape(() => actions.closeMenu(), !leaving, { priority: ESCAPE_PRIORITY.MENU })
@@ -46,14 +65,19 @@ export function ContextMenu({ menu, roster, actions, useWork, leaving = false })
   }, [])
   const [place, setPlace] = useState({ left: menu.x, top: menu.y })
   const tick = useViewport()
+  const isSpecial = menu.kind === 'agent' || menu.kind === 'agent-session' || menu.kind === 'section' || menu.kind === 'section-add'
+  const bot = isSpecial ? undefined : roster.byId[menu.id]
+  const room = isSpecial ? undefined : roster.roomsById[menu.id]
+  const threadBotId = bot && bot.origin !== 'peer' && !isJoinedRemote(bot) ? bot.id : undefined
+  const threadSlot = useSyncExternalStore(threadsStore.subscribe, () => threadBotId === undefined ? NO_THREADS : threadsStore.slot(threadBotId), () => NO_THREADS)
   useLayoutEffect(() => {
     const box = ref.current?.getBoundingClientRect()
     if (!box) return
     setPlace({ left: Math.max(8, Math.min(menu.x, window.innerWidth - box.width - 8)), top: Math.max(8, Math.min(menu.y, viewBottom() - box.height - 8)) })
-  }, [menu.x, menu.y, tick])
-  const isSpecial = menu.kind === 'agent' || menu.kind === 'agent-session' || menu.kind === 'section' || menu.kind === 'section-add'
-  const bot = isSpecial ? undefined : roster.byId[menu.id]
-  const room = isSpecial ? undefined : roster.roomsById[menu.id]
+  }, [menu.x, menu.y, tick, threadSlot])
+  useEffect(() => {
+    if (threadBotId !== undefined && !leaving) void actions.loadThreads?.(threadBotId)
+  }, [actions, threadBotId, leaving])
   // Only a Bot that is waiting on a hand-off offers to give one up. Keep hook order unconditional.
   const useReadWork = useWork ?? useNullWork
   const waitsRaw = useReadWork(work => JSON.stringify(bot ? (work.waiting?.[bot.id] ?? null) : null))
@@ -85,6 +109,7 @@ export function ContextMenu({ menu, roster, actions, useWork, leaving = false })
       bot && isMainBot && mainCount > 1 ? [t('Remove Main Bot role'), StarLineIcon, () => actions.setMain(bot.id, false)] : null,
     ],
     [[t('Copy conversation ID'), CopyIcon, () => navigator.clipboard?.writeText(bot ? currentPart(bot) : menu.id)]],
+    historyItems(bot, threadSlot, actions),
     bot ? [...new Map((waits?.batches ?? []).flatMap(batch => batch.returned ?? [])
       .filter(item => item.from && roster.byId[item.from]).map(item => [item.from, item])).values()]
       .map(item => [t('View returned work from {name}', { name: roster.byId[item.from].name }), CheckIcon, () => actions.openExchange(bot.id, item.from)]) : [],
@@ -97,12 +122,12 @@ export function ContextMenu({ menu, roster, actions, useWork, leaving = false })
   return h('div', { ref, className: 'bt-menu', role: 'menu', 'aria-label': t('{name} actions', { name: bot?.name ?? room.name }), style: place, 'data-leaving': leaving || undefined },
     groups.map((group, index) => h(Fragment, { key: index },
       index > 0 ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
-      group.map(([label, Icon, run, danger, checked, confirm]) => h('button', {
-        key: confirm ? 'delete' : label, type: 'button', role: 'menuitem', className: danger ? 'bt-danger' : undefined,
+      group.map(([label, Icon, run, danger, checked, confirm, key, keepOpen]) => h('button', {
+        key: key ?? (confirm ? 'delete' : label), type: 'button', role: 'menuitem', className: danger ? 'bt-danger' : undefined,
         'data-confirm': confirm && armedDelete ? '' : undefined,
         onClick: () => {
           if (confirm && !armedDelete) { setArmedDelete(true); return }
-          actions.closeMenu()
+          if (!keepOpen) actions.closeMenu()
           void Promise.resolve(run()).catch(error => actions.reportError(error, 'menu'))
         },
       }, h(Icon), h('span', { className: 'bt-menu-label' }, label), checked ? h('span', { className: 'bt-menu-check' }, h(CheckIcon)) : null)))))

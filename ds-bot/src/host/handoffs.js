@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { isAckLikeText, LATE_ANSWER, MESSAGE_INLINE_MAX, PAIR_LOOP_TTL_MS, TEXT_KEPT, WORK_ASK_BACK_LIMIT } from './constants.js'
 import { normalizeImOrigin, sameImOrigin } from './im/origin.js'
 import { headOf } from './text.js'
-import { isActiveTask, ownChatSessions, threadCurrentOfPart, threadOfPart } from './threads.js'
+import { addressedSession, isActiveTask, ownChatSessions, returnAddress, sessionRoomId, threadCurrentOfPart, threadOfPart } from './threads.js'
 
 const own = (obj, key) => (obj != null && typeof key === 'string' && Object.hasOwn(obj, key) ? obj[key] : undefined)
 const safeKey = key => typeof key === 'string' && key !== '' && key !== '__proto__' && key !== 'constructor' && key !== 'prototype'
@@ -227,7 +227,7 @@ export function install(rt) {
   // sender for this work, kept out of public views and Session logs.
   // No clock runs on a work (docs/plans/2026-11-24-work-model.md): a Bot that waits for the user's approval, or
   // a machine that is away, keeps the work open, and the status line says whom it waits for.
-  function openWork(id, { from, to, parent, fromRoom, room, name, child, fromPart, imOrigin, toSession, toTaskId, goal, state: initialState = 'open', paused }) {
+  function openWork(id, { from, to, parent, fromRoom, room, name, child, fromPart, imOrigin, toSession, toTaskId, goal, state: initialState = 'open', paused, remote, link, chain }) {
     if (!safeKey(id)) return undefined
     const above = parent === undefined ? undefined : own(works(), parent)
     const cleanOrigin = normalizeImOrigin(imOrigin)
@@ -250,6 +250,9 @@ export function install(rt) {
       ...(cleanOrigin ? { imOrigin: cleanOrigin } : {}),
       ...(typeof goal === 'string' && goal.trim() !== '' ? { goal: headOf(goal.trim().replace(/\s+/g, ' '), 80), goalKey: contentKey(goal) } : {}),
       ...(paused !== undefined ? { paused } : {}),
+      ...(remote !== undefined ? { remote } : {}),
+      ...(link !== undefined ? { link } : {}),
+      ...(chain?.length > 0 ? { chain } : {}),
       rounds: 0,
       worked: false,
       open: [],
@@ -411,6 +414,7 @@ export function install(rt) {
     if (work === undefined) return undefined
     const snapshot = { id, ...work }
     const { parent } = work
+    if (work.remote !== undefined) rt.link?.cancel?.(id)
     delete works()[id]
     rememberClosed(id, {
       id,
@@ -437,17 +441,6 @@ export function install(rt) {
   // Owner Bot of a work node: the delegated worker `to`, or for a task sub-work (`child`),
   // the Bot running that background task (`from`).
   const ownerBotOfWork = work => work?.to ?? (work?.child !== undefined ? work.from : undefined)
-  // Upstream Bot that originally requested a work node, walking past internal task wrappers.
-  const rootAsker = (work) => {
-    const seen = new Set()
-    let cur = work
-    while (cur !== undefined && cur.to === undefined && cur.child !== undefined && cur.parent !== undefined && !seen.has(cur.parent)) {
-      seen.add(cur.parent)
-      cur = own(works(), cur.parent)
-    }
-    return cur?.from
-  }
-
   // Resolves an active background task thread that initiated a top-level work (`parent === undefined`).
   const activeTaskThreadOf = (work) => {
     const callerBot = work?.from === undefined ? undefined : rt.botOf(work.from)
@@ -630,9 +623,10 @@ export function install(rt) {
   // The work a turn the user (or a routine) started does, once that turn hands something on: the root of what it
   // hands on. Nobody asked for it, so its answer is the turn's own text in that conversation; what comes back for it
   // resumes the Bot there (`part`).
-  function openRootWork({ to, part }) {
+  function openRootWork({ to, part, userRpcIds }) {
     const id = randomUUID()
-    works()[id] = { to, origin: 'person', part, open: [], results: [], at: Date.now() }
+    const apiRunIds = rt.bindApiRootWork?.(id, userRpcIds, part) ?? []
+    works()[id] = { to, origin: 'person', part, open: [], results: [], at: Date.now(), ...(apiRunIds.length > 0 ? { apiRunIds } : {}) }
     rt.noteWorkOpened?.(id)
     log('open', id, { to, origin: 'person' })
     save()
@@ -649,6 +643,8 @@ export function install(rt) {
     return unread.every(result => result.resume === true) ? unread : []
   }
   const sameResultIds = (a, b) => Array.isArray(a) && a.length === b.length && a.every((other, i) => other === b[i])
+  const resumeAddress = (bot, part) => returnAddress(bot, part, sessionRoomId(state, bot.id, part))
+  const resumeId = (id, ids) => `work-resume:${createHash('sha256').update(JSON.stringify([id, ids])).digest('hex')}`
 
   // All a work handed on is back: the Bot goes on with it in ONE message, in the conversation the work is done in,
   // with every result that came back (OpenMausBot's resume). Never queued as the user's input. When the turn doing
@@ -660,16 +656,20 @@ export function install(rt) {
   // not taken in: their message wakes the Bot, and the turn that reads it comes back here when it ends.
   function resumeWork(id) {
     const work = works()[id]
-    if (work === undefined || work.to === undefined || work.resume !== undefined) return false
+    const owner = ownerBotOfWork(work)
+    if (owner === undefined || work.resume !== undefined) return false
     const unread = readyResultsOf(work)
     if (unread.length === 0) return false
-    const bot = rt.botOf(work.to)
+    const bot = rt.botOf(owner)
     // Only a Bot that runs on this machine is resumed here; one on another machine (a peer row, a joined shadow, a
     // remote worker) has its work on its own machine (W3: work frames), and nothing is sent to it from here.
     if (bot === undefined || bot.origin === 'peer' || bot.origin === 'joined' || bot.type === 'remote-worker') return false
-    const running = rt.busyWithWork?.(id) === true ? rt.workTurnSessionOf?.(id) : undefined
-    if (rt.busyWithWork?.(id) === true && running === undefined) return false
-    const sessionId = running ?? (work.part === undefined ? undefined : rt.resumeTargetOf?.(work.part)) ?? rt.chatOf(work.to)
+    const busy = rt.busyWithWork?.(id) === true
+    const running = busy ? rt.workTurnSessionOf?.(id) : undefined
+    if (busy && running === undefined) return false
+    const address = work.to === undefined ? { taskId: work.child } : resumeAddress(bot, running ?? work.part)
+    const sessionId = running ?? addressedSession(rt, owner, address)
+    if (sessionId === undefined) return false
     const parts = unread.map((result) => {
       const { text, whole } = resultText(result)
       const cut = whole ? '' : `\n[cut; ${result.length} characters in all, the rest was not kept]`
@@ -679,20 +679,20 @@ export function install(rt) {
     const ids = unread.map(result => result.id)
     const from = [...new Set(unread.map(result => result.from).filter(other => typeof other === 'string' && rt.botOf(other) !== undefined))]
     const names = [...new Set(unread.map(result => result.name))]
-    const exchangeId = randomUUID()
+    const exchangeId = resumeId(id, ids)
     work.resume = ids
     log('resume', id, { results: ids })
     save()
     const body = parts.join('\n\n')
-    // Sent through the delivery journal (resume.js): one that does not get through stays noted and goes again at the
-    // next start. It is tried once more in this run too; `work.resume` stays set, so nothing resumes the work twice.
+    // Only a definite rejection can retry in this process. Ambiguous admission stays in the journal for recovery.
     const send = (args, attempt) => rt.deliver(args).catch((error) => {
       rt.warn('ds-bot: work handed back to %s did not reach it: %s', bot.name, error)
-      // A steer that found the turn over goes the ordinary way: once the conversation is idle.
+      if (error?.delivered !== false) return
+      // A refused steer goes through the serial gate without rechecking the
+      // same busy turn. An uncertain write stays in the recovery journal.
       if (args.steer === true) {
         if (works()[id]?.resume === ids) {
-          delete works()[id].resume
-          resumeWork(id)
+          return send({ ...args, steer: false }, attempt)
         }
         return
       }
@@ -704,7 +704,7 @@ export function install(rt) {
     })
     void (body.length <= MESSAGE_INLINE_MAX ? Promise.resolve({ text: body, files: [] }) : rt.attachLong(body, 'Work handed back.txt'))
       .then(long => send({
-        fromName: names.join(', '), toId: work.to, sessionId, role: 'results', exchangeId, work: id, results: ids, untilSent: true, ...(running !== undefined ? { steer: true } : {}),
+        fromName: names.join(', '), toId: owner, sessionId, address, role: 'results', exchangeId, work: id, results: ids, untilSent: true, ...(running !== undefined ? { steer: true } : {}),
         ...(from.length > 0 ? { resultFrom: from } : {}), note: names.join(', '),
         text: long?.text ?? body, ...(long?.length !== undefined ? { files: long.files, length: long.length } : {}),
       }, 1))
@@ -731,11 +731,12 @@ export function install(rt) {
   function closeWork(id, name, text, extra = {}) {
     const work = own(works(), id)
     if (work === undefined) return undefined
+    const worked = work.worked === true || extra.worked === true
     if (work.ref !== undefined) {
       rememberClosed(id, {
         ref: work.ref, at: Date.now(), from: work.from, to: work.to,
         status: extra.abandoned === true ? 'abandoned' : 'completed',
-        worked: work.worked === true || extra.worked === true,
+        worked,
       })
     }
     delete works()[id]
@@ -743,6 +744,7 @@ export function install(rt) {
     for (const child of Object.values(works())) if (child.parent === id) delete child.parent
     const above = works()[work.parent]
     if (above !== undefined) {
+      if (worked) above.worked = true
       // The whole result goes into a file of its own before the team file names it.
       const file = keepResult(id, text)
       above.results.push({ id, name, ...(work.to ? { from: work.to } : {}), text: headOf(text, TEXT_KEPT), ...(work.child ? { child: work.child } : {}), ...(text.length > TEXT_KEPT ? { length: text.length } : {}), ...(file ? { file } : {}), at: Date.now(), ...extra })
@@ -813,21 +815,73 @@ export function install(rt) {
     save()
   }
 
-  const dropWork = (id) => {
-    const work = works()[id]
-    if (work === undefined) return
-    const { parent } = work
-    delete works()[id]
-    for (const child of Object.values(works())) if (child.parent === id) delete child.parent
-    const above = works()[parent]
-    if (above !== undefined) above.open = above.open.filter(other => other !== id)
-    for (const result of work.results ?? []) whole.delete(result.id)
-    log('dropped', id)
-    rt.clearWorkNotes?.(id)
+  function apiWorkSettlement(work, settlement) {
+    if (!Array.isArray(work?.apiRunIds)) return undefined
+    const runIds = work.apiRunIds.filter(runId => typeof runId === 'string' && /^run_[a-f0-9]{12}$/.test(runId))
+    if (runIds.length === 0) return undefined
+    const at = Date.now()
+    const status = settlement?.status ?? 'stopped'
+    const text = settlement?.text?.slice(0, TEXT_KEPT)
+    const error = settlement?.error ?? (status === 'stopped' ? { code: 'api/stopped', message: 'Delegated work was stopped' } : undefined)
+    return { runIds, botId: work.to, at, status, text, error }
+  }
+
+  function recordApiWorkSettlement(id, { runIds, ...receipt }) {
+    const receipts = (state.apiWorkSettlements ??= {})
+    for (const runId of runIds) receipts[runId] = { ...receipt, workId: id }
+    const entries = Object.entries(receipts)
+    if (entries.length > 1_000) {
+      for (const [runId] of entries.sort((a, b) => a[1].at - b[1].at).slice(0, entries.length - 1_000)) delete receipts[runId]
+    }
+  }
+
+  const dropWork = (id, settlement, recovered) => {
+    const work = own(works(), id)
+    if (work === undefined && recovered === undefined) return
+    const snapshot = recovered ?? apiWorkSettlement(work, settlement)
+    const marked = recovered !== undefined || (snapshot !== undefined
+      && rt.coordination?.writeTerminalMarker?.('api_work', id, snapshot) === true)
+    if (snapshot !== undefined) recordApiWorkSettlement(id, snapshot)
+    if (work !== undefined) {
+      delete works()[id]
+      for (const child of Object.values(works())) if (child.parent === id) delete child.parent
+      const above = works()[work.parent]
+      if (above !== undefined) above.open = above.open.filter(other => other !== id)
+      for (const result of work.results ?? []) whole.delete(result.id)
+      log('dropped', id)
+      rt.clearWorkNotes?.(id)
+    }
     const savedBefore = savedWrites
-    void rt.save().then(() => {
-      dropResults(work.results, savedBefore)
-    }).catch(() => {})
+    const saveSettlement = () => rt.save(snapshot === undefined ? undefined : { required: true })
+    const saved = saveSettlement()
+      .catch(error => {
+        if (!marked || error?.code === 'ELOCKLOST' || !writes()
+          || state.apiWorkSettlements?.[snapshot.runIds[0]]?.at !== snapshot.at) throw error
+        return saveSettlement()
+      })
+      .then(() => {
+        dropResults(work?.results, savedBefore)
+        if (marked) rt.coordination?.clearTerminalMarker?.('api_work', id)
+        if (snapshot !== undefined) rt.onApiRootSettled?.(id)
+      })
+    void saved.catch(() => {})
+    return saved
+  }
+
+  function restoreApiWorkSettlement(id, snapshot) {
+    const { botId, runIds, status } = snapshot
+    if (!safeKey(id) || typeof botId !== 'string' || !Number.isFinite(snapshot.at)
+      || !['completed', 'failed', 'stopped'].includes(status)
+      || !Array.isArray(runIds) || runIds.length === 0
+      || !runIds.every(runId => typeof runId === 'string' && /^run_[a-f0-9]{12}$/.test(runId))) {
+      throw new Error('Invalid API work terminal marker')
+    }
+    const work = own(works(), id)
+    if (work !== undefined && (work.to !== botId || work.origin !== 'person'
+      || !runIds.every(runId => work.apiRunIds?.includes(runId) === true))) {
+      throw new Error('API work terminal marker does not match the saved work')
+    }
+    return dropWork(id, undefined, snapshot)
   }
 
   // Work stopped because the user stopped the work it was handed on for (fork.125, OpenMausBot's stopRequester):
@@ -847,7 +901,7 @@ export function install(rt) {
       count += 1 + stopHandedOn(childId, seen)
       stoppedWorks()[childId] = Date.now()
       if (child.remote !== undefined) rt.link?.cancel?.(childId)
-      else void rt.stopWorkTurns?.(childId)
+      else void rt.stopWorkTurns?.(childId, child)?.catch(error => rt.warn?.('ds-bot: could not withdraw stopped work %s: %s', childId, error))
       dropWork(childId)
       log('stopped', childId, { parent: id })
     }
@@ -866,6 +920,15 @@ export function install(rt) {
       dropWork(id)
     }
     return count
+  }
+
+  async function cancelApiRootWork(id) {
+    const work = own(works(), id)
+    if (!Array.isArray(work?.apiRunIds) || work.apiRunIds.length === 0) return
+    stopHandedOn(id)
+    stoppedWorks()[id] = Date.now()
+    await dropWork(id, { status: 'stopped', error: { code: 'api/cancelled', message: 'Cancelled via API' } })
+    await rt.stopWorkTurns?.(id, work)
   }
 
   // The Bots waiting, above work `id`, root first: each asker on this machine, and the chain a work from another
@@ -991,19 +1054,26 @@ export function install(rt) {
   function waitingView() {
     const view = {}
     const add = (list, id) => { if (id !== undefined && !list.includes(id)) list.push(id) }
+    const entryFor = botId => (view[botId] ??= { bots: [], rooms: [], for: [], waits: [], batches: [] })
+    const addWait = (entry, id, child) => {
+      add(child.room ? entry.rooms : entry.bots, child.room ?? child.to)
+      entry.waits.push({ id, ...(child.room ? { room: child.room, name: rt.roomOf(child.room)?.name } : { to: child.to, name: nameOf(child.to) ?? child.name }) })
+    }
     for (const { id, work, out } of held(busyWith([...rt.live.keys()]))) {
       if (out.length === 0) continue
-      const entry = view[work.to] ??= { bots: [], rooms: [], for: [], waits: [], batches: [] }
+      const entry = entryFor(work.to)
       const returned = unreadOf(work).map(result => ({
         id: result.id, from: result.from, name: result.name,
         outcome: result.abandoned === true ? 'abandoned' : result.outcome ?? (result.failed === true ? 'failed' : 'done'),
       }))
       entry.batches.push({ id, part: work.part, total: work.open.length, pending: outstandingOf(work), returned })
-      for (const { id, work: child } of out) {
-        add(child.room ? entry.rooms : entry.bots, child.room ?? child.to)
-        entry.waits.push({ id, ...(child.room ? { room: child.room, name: rt.roomOf(child.room)?.name } : { to: child.to, name: nameOf(child.to) ?? child.name }) })
-      }
+      for (const { id, work: child } of out) addWait(entry, id, child)
       add(entry.for, work.from)
+    }
+    for (const [id, work] of Object.entries(works())) {
+      if (work.parent !== undefined || (work.to === undefined && work.room === undefined)) continue
+      const waiting = activeTaskThreadOf(work)
+      if (waiting?.task.status === 'waiting_work') addWait(entryFor(waiting.callerBot.id), id, work)
     }
     return view
   }
@@ -1043,8 +1113,18 @@ export function install(rt) {
   // `restart` is startup reconciliation of an orphaned work with no active turn left (resume.js).
   function abandonWork(id, reason = 'user') {
     const work = own(works(), id)
-    const parent = work?.parent === undefined ? undefined : own(works(), work.parent)
-    if (work === undefined || parent === undefined || !parent.open.includes(id)) return false
+    if (work === undefined) return false
+    let parent = work.parent === undefined ? undefined : own(works(), work.parent)
+    if (parent === undefined && work.parent === undefined) {
+      const waiting = activeTaskThreadOf(work)
+      if (waiting === undefined) return false
+      // A standalone task can already be waiting on a dispatch with no parent.
+      // Record the abandonment as a normal durable result for its own conversation.
+      work.parent = openRootWork({ to: waiting.callerBot.id, part: waiting.targetSession })
+      parent = works()[work.parent]
+      parent.open.push(id)
+    }
+    if (parent === undefined || !parent.open.includes(id)) return false
     const target = labelOfWork(work)
     const name = rt.botOf(work.to)?.name ?? work.name ?? (work.room !== undefined ? rt.roomOf(work.room)?.name : undefined) ?? 'the other Bot'
     const text = reason === 'gone'
@@ -1076,8 +1156,6 @@ export function install(rt) {
   function reconcileLostWorks() {
     if (rt.readOnly?.() !== undefined) return
     for (const [id, work] of Object.entries(works())) {
-      if (work.parent === undefined || works()[work.parent] === undefined) continue
-      if (!works()[work.parent].open.includes(id)) continue
       const gone = work.room !== undefined ? rt.roomOf(work.room) === undefined
         : work.to !== undefined ? rt.botOf(work.to) === undefined
           : false
@@ -1089,11 +1167,19 @@ export function install(rt) {
   async function reconcileLostResumes() {
     if (rt.readOnly?.() !== undefined) return
     for (const [id, work] of Object.entries(works())) {
-      if (work.to === undefined) continue
+      const owner = ownerBotOfWork(work)
+      if (owner === undefined) continue
       const marker = work.resume
       const ids = Array.isArray(marker) ? marker : readyResultsOf(work).map(result => result.id)
       if (ids.length === 0) continue
-      const sessionId = (work.part === undefined ? undefined : rt.resumeTargetOf?.(work.part)) ?? rt.chatOf(work.to)
+      const bot = rt.botOf(owner)
+      if (bot === undefined || bot.origin === 'peer' || bot.origin === 'joined' || bot.type === 'remote-worker') continue
+      const address = work.to === undefined ? { taskId: work.child } : resumeAddress(bot, work.part)
+      const sessionId = addressedSession(rt, owner, address)
+      if (sessionId === undefined) continue
+      const known = await rt.hasRecoverableDelivery?.(work.part ?? sessionId, {
+        toId: owner, address, role: 'results', exchangeId: resumeId(id, ids),
+      }).catch(() => true)
       const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
       const session = agent?.session
       if (session === undefined) continue
@@ -1105,7 +1191,7 @@ export function install(rt) {
         const source = event?.data?.source
         return event?.type === 'user/message' && source?.role === 'results' && source.work === id && sameResultIds(source.results, ids)
       })
-      if (there) {
+      if (known || there) {
         // The session can commit first if the state write for the marker was still in flight.
         if (marker === undefined) {
           work.resume = ids
@@ -1144,9 +1230,21 @@ export function install(rt) {
   }, 'ds-bot: lost hand-offs')
 
   // A deleted Bot answers no more work and waits for none.
-  function forgetBot(botId) {
+  async function forgetBot(botId) {
     const waiting = Object.entries(works()).filter(([, work]) => work.to === botId).map(([id]) => askedBy(id))
-    for (const [id, work] of Object.entries(works())) if (work.from === botId && work.to !== botId) dropWork(id)
+    const withdrawals = []
+    for (const [id, work] of Object.entries(works())) {
+      if (work.from !== botId || work.to === botId || works()[id] !== work) continue
+      stopHandedOn(id)
+      stoppedWorks()[id] = Date.now()
+      if (work.remote !== undefined) rt.link?.cancel?.(id)
+      else if (work.to !== undefined && work.state !== 'paused') withdrawals.push([id, work])
+      dropWork(id)
+    }
+    if (withdrawals.length > 0) {
+      await rt.save({ required: true })
+      for (const [id, work] of withdrawals) await rt.stopWorkTurns?.(id, work)
+    }
     return waiting
   }
 
@@ -1217,7 +1315,6 @@ export function install(rt) {
   function notifyBlockedDelegators(botId, code) {
     for (const [id, work] of Object.entries(works())) {
       if (work.to !== botId) continue
-      const fromName = rt.botOf(work.from)?.name ?? 'A Bot'
       const toName = rt.botOf(botId)?.name ?? 'a Bot'
       const text = `[Message from ${toName}]\n${toName} cannot continue: it is blocked (${code}). The work you asked it to do is on hold until the user fixes it.`
       void rt.deliver({ fromId: botId, toId: work.from, sessionId: rt.chatOf(work.from), role: 'reply', replyTo: id, exchangeId: id, text }).catch(() => {})
@@ -1225,7 +1322,7 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    workOf, openWork, openRootWork, isRootWork, resumeWork, workTurnEnded, noteWorkPart: notePart, closeWork, dropWork,
+    workOf, openWork, openRootWork, isRootWork, resumeWork, workTurnEnded, noteWorkPart: notePart, closeWork, dropWork, cancelApiRootWork, restoreApiWorkSettlement,
     stopHandedOn, stopWaitingIn, isStoppedWork, chainOf, depthAfter, takenWork: taken, lateWork, answerMissed,
     ownsWork: owns, waitsWork: waits, holdWork: hold, workAsker: askedBy,
     workImOrigin, mergeWorkImOrigin, rememberImReplyOrigin, imReplyOrigin,

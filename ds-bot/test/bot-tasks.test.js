@@ -816,7 +816,7 @@ test('bot-task-read excludes inherited foreground chat history, renders task-bri
   const notice = fresh?.followups.find(message => message.source?.role === 'task-handoff')
   const noticeText = String(notice?.content?.[0]?.text ?? '')
   assert.match(noticeText, /What it was asked: Run full release check/, 'the notice carries the running turn\'s request')
-  assert.ok(noticeText.includes(`task_read (${movedTask.id})`) && noticeText.includes('task_send'), 'and says how to reach that work')
+  assert.ok(noticeText.includes(`task_read(task: "${movedTask.id}")`) && noticeText.includes(`task_send(task: "${movedTask.id}"`), 'and says how to reach that work')
   const movedRes = await env.callApi('bot-task-read', { botId: 'a', taskId: movedTask.id })
   assert.equal(movedRes.ok, true)
   const movedItems = movedRes.value.items

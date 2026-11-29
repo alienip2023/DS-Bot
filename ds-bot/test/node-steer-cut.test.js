@@ -3,22 +3,11 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { test } from 'node:test'
-import { Context } from '@deepseek-ai/cordis'
-import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
-import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as toolBash from '@deepseek-ai/dsh-tool-bash'
-import * as toolExecutorNative from '@deepseek-ai/dsh-tool-executor-native'
-import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
-import * as toolPwsh from '@deepseek-ai/dsh-tool-pwsh'
-import ToolRuntime, { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
 import { createRuntime } from '../index.js'
-import { install as installSteer } from '../src/host/steer.js'
-import { turnOf } from '../src/host/resume.js'
 import { fakeContext } from './fake-ctx.js'
-import { SOURCE_KIND, STEER_CUT } from '../src/host/constants.js'
+import { STEER_CUT } from '../src/host/constants.js'
 
 // A user steer in a private Bot chat detaches a running shell call into a
 // promoted job and cuts a running model call, so the steer is claimed at once.
@@ -56,7 +45,6 @@ const shellDef = (name = 'pwsh') => {
   }
 }
 
-const jobsService = (read) => ({ read })
 
 const start = async ({ services = {}, def = shellDef() } = {}) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-steer-'))

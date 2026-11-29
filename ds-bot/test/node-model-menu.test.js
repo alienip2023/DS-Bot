@@ -447,7 +447,7 @@ function modelNode() {
   const policy = { models: NODE_MODELS }
   const providers = Object.fromEntries(NODE_MODELS.map(m => [m.provider, [{ id: m.id, name: m.name }]]))
   const selections = []
-  const bot = { id: 'rb1', name: 'Remote', managedBy: 'hub', model: 'piion/m1', appliedModel: 'piion/m1' }
+  const bot = { id: 'rb1', sessionId: 'node-session', name: 'Remote', managedBy: 'hub', model: 'piion/m1', appliedModel: 'piion/m1' }
   const rt = {
     state: { bots: { rb1: bot }, rooms: {}, threads: {}, prefs: {} }, defaults: {},
     ctx: {
@@ -456,7 +456,7 @@ function modelNode() {
       sessionController: { selectModel: async choice => { selections.push(choice); return { selected: choice } } },
     },
     botOf: id => id === bot.id ? bot : undefined,
-    chatOf: () => 'node-session', groupSessionsOf: () => [],
+    chatOf: id => id === bot.id ? bot.sessionId : id, groupSessionsOf: () => [],
     checkPrivacyChange: async () => {}, save: async () => {},
   }
   installModels(rt)

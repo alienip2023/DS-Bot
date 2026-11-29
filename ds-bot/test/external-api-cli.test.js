@@ -109,6 +109,14 @@ test('ds-bot CLI subcommands (health, bots, send, event, mcp stdio bridge) work 
   const run = JSON.parse(sent.stdout)
   assert.equal(run.status, 'completed')
   assert.equal(run.output.text, 'CLI Reply: ping cli')
+  const waited = await runCli(['run', run.runId, '--wait', '5', '--json'])
+  assert.equal(waited.code, 0, waited.stderr)
+  assert.deepEqual(JSON.parse(waited.stdout), run)
+  const invalidWait = await runCli(['run', run.runId, '--wait', '301', '--json'])
+  assert.notEqual(invalidWait.code, 0)
+  assert.match(invalidWait.stderr, /between 0 and 300 seconds/)
+  const invalidCombination = await runCli(['run', run.runId, '--wait', '5', '--cancel'])
+  assert.equal(invalidCombination.code, 2)
 
   // 4. event
   const ev = await runCli(['event', '--source', 'ci', '--type', 'deploy', '--summary', 'v1 deployed', '--dry-run', '--json'])

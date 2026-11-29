@@ -23,10 +23,10 @@ import { validateViewAnswer } from 'deep-view/core'
 import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, HISTORY_TIMEOUT_MS, ROUTE, THREAD_TITLE_MAX } from './constants.js'
 import { mainThreadId, ownerOfSession, threadOf, threadsOfBot } from './bot-store.js'
 import { joinedRouteRefusal, joinedShadow } from './roster-join.js'
-import { compatOf } from './node-compat.js'
+import { compatOf, nodeCan } from './node-compat.js'
 import { ensureMirrorSession, hasPromptRequest } from './mirror.js'
 import { mirrorTurnOpen } from './joined-mirror-writer.js'
-import { startPageTurn } from './executor.js'
+import { startPageTurn, startSideTurn } from './executor.js'
 import { JOINED_TURN_TIMEOUT_MS } from './joined-turn.js'
 import { createTurnTracker } from './turn-tracker.js'
 import { pickRemoteTasks } from './remote-tasks.js'
@@ -163,11 +163,10 @@ function pumpJoinedQueue(rt, bot) {
  * Create the sendUser function for a given rt.
  * Exported for testing; install() consumes it via Object.assign(rt, { sendUser }).
  * @param {object} rt
- * @param {{ textOfContent: Function, ctx: object }} deps
+ * @param {{ ctx: object, ownThreadTarget: Function }} deps
  */
-export function createSendUser(rt, { textOfContent, ctx, ownThreadTarget } = {}) {
-  const _textOfContent = textOfContent ?? ((c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map(b => typeof b?.text === 'string' ? b.text : '').join('') : ''))
-  return async function sendUser({ sessionId: ref, content, requestId: providedRequestId, wait = false, mode = 'queue', queueReceipt = false }) {
+export function createSendUser(rt, { ctx, ownThreadTarget } = {}) {
+  return async function sendUser({ sessionId: ref, content, requestId: providedRequestId, wait = false, mode = 'queue', queueReceipt = false, keepForeground = false }) {
     const callerSupplied = providedRequestId !== undefined
     const requestId = providedRequestId ?? randomUUID()
     // Joined shadow: ensureMirrorSession + startPageTurn (user message on the page first, node answer after)
@@ -184,6 +183,16 @@ export function createSendUser(rt, { textOfContent, ctx, ownThreadTarget } = {})
       const prompt = await collectPrompt(rt, joinedBot, content, { sessionId: joinedBot.sessionId, requestId })
       const text = prompt.text
       stashAttachments(requestId, prompt.collected)
+      if (mode === 'steer' && joinedBusy(rt, joinedBot.id) && rt.joinedConcurrent !== false && nodeCan(rt, joinedBot, 'steer')) {
+        try {
+          const started = startSideTurn({ rt, bot: joinedBot, text, requestId, tracker: rt.turnTracker, timeoutMs: rt.joinedTurnTimeoutMs ?? JOINED_TURN_TIMEOUT_MS })
+          await started.sent
+          if (wait === true) return started.done
+          return { accepted: true }
+        } catch (error) {
+          if (error?.code !== 'E_BUSY') throw error
+        }
+      }
       // A turn is running: accept now, show the message now, start it when that turn ends.
       const queuedBehind = joinedBusy(rt, joinedBot.id) || (rt._joinedNextQueues?.get(joinedBot.id)?.items.length ?? 0) > 0
       if (queuedBehind) {
@@ -219,12 +228,12 @@ export function createSendUser(rt, { textOfContent, ctx, ownThreadTarget } = {})
           ? threadCurrentOfPart(rt.botOf(past.botId), ref) ?? rt.chatOf(past.botId) : undefined
     let sessionId = ownSession ?? (room !== undefined ? rt.sessionOfRoom(room)
       : past !== undefined ? rt.sessionOfRoom(rt.roomOf(past.roomId)) : ref)
-    // A message that reaches a busy chat of a Bot moves its foreground first (DS Bot 0.3.9; this fork keeps it for
-    // programmatic senders). The user can also move a running turn explicitly (moveForegroundToBackground). Whether
-    // to move is read now, before anything awaits, so a message arriving meanwhile joins the same move.
+    // Match the composer policy. Only legacy hidden work or an explicit immediate-handoff
+    // preference moves the chat before prompt admission.
     const ownerBotId = rt.chatOwners.get(sessionId)
     const owner = ownerBotId !== undefined && !rt.groupOwners.has(sessionId) && !rt.taskOwners?.has(sessionId) ? rt.botOf(ownerBotId) : undefined
-    const shouldMove = owner !== undefined && rt.shouldMoveForeground?.(owner, sessionId) === true
+    const shouldMove = !keepForeground && owner !== undefined
+      && (rt.mustIsolateHiddenWork?.(owner, sessionId) === true || rt.steerHandsOff?.(owner, sessionId) === true)
     const findAdmission = async () => {
       const found = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
       if (found !== undefined) {
@@ -814,8 +823,19 @@ export function install(rt) {
         // The Agent presets this profile serves, for the Bot settings picker. A broken
         // one stays listed with its reason, and so does one whose composition would
         // replace the Bot's own prompt, so the picker shows it as unusable.
-        case 'presets':
+        case 'presets': {
+          if (typeof body.botId === 'string' && body.botId !== '') {
+            await rt.load()
+            const bot = rt.botOf(body.botId)
+            if (bot === undefined || bot.origin === 'peer') return fail('Unknown Bot', 'bot/not-found')
+            if (joinedShadow(bot)) {
+              const remote = await rt.joinedUpdateBot(bot.id, { listAgentPresets: true })
+              if (!remote.ok) return fail(remote.error, 'bot/refused')
+              return ok({ presets: remote.agentPresets, agentPreset: remote.agentPreset })
+            }
+          }
           return ok({ presets: await rt.agentPresetRows({ fit: true }) })
+        }
         case 'efforts':
           return ok(await rt.reasoningOf(String(body.ref ?? '')) ?? { efforts: [] })
         // A Turn's exact thinking time, from the timed stream in its events; `ms`
@@ -1525,27 +1545,6 @@ export function install(rt) {
           await rt.load()
           return ok({ available: typeof rt.resolveTaskToken === 'function' })
         }
-        case 'register-connected-app': {
-          await rt.load()
-          rt.state.connectedApps ??= {}
-          const name = String(body.name ?? '').trim()
-          if (!name) return fail('Provide a name', 'bot/invalid')
-          const type = String(body.type ?? 'custom').trim()
-          const id = `ca_${name.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 32)}_${Date.now().toString(36)}`
-          const now = Date.now()
-          rt.state.connectedApps[id] = { id, botId: null, name, type, label: body.label || undefined, notes: body.notes || undefined, createdAt: now, updatedAt: now }
-          await rt.save()
-          return ok({ app: rt.state.connectedApps[id] })
-        }
-        case 'unregister-connected-app': {
-          await rt.load()
-          const id = String(body.id ?? '').trim()
-          const app = rt.state.connectedApps?.[id]
-          if (!app) return fail('Not found', 'bot/not-found')
-          delete rt.state.connectedApps[id]
-          await rt.save()
-          return ok({ removed: id })
-        }
         case 'market-browse': {
           await rt.load()
           const { loadBotTemplates, filterBotTemplates, marketEntry } = await import('./bot-templates.js')
@@ -1688,7 +1687,9 @@ export function install(rt) {
               ...files.map(({ name, bytes }) => ({ type: 'file', name, data: bytes })),
             ]
             const run = (_, queueReceipt) => rt.sendUser({ sessionId, requestId, mode, content, queueReceipt })
-            if (typeof rt.sendThreadTurn === 'function') {
+            const recipient = rt.botOf(owner?.botId)
+            const steerJoined = mode === 'steer' && joinedShadow(recipient)
+            if (typeof rt.sendThreadTurn === 'function' && !steerJoined) {
               await rt.sendThreadTurn({
                 botId: owner?.botId, threadId: owner?.threadId, sessionId, requestId,
                 kind: 'send', preview: text, text: ids.length === 0 && fileIds.length === 0 ? text : '', run,
@@ -2081,12 +2082,6 @@ export function install(rt) {
   // How a user message reaches a Session: a Bot id, a group chat's id, or an earlier
   // part of either resolves to its current part. `content` is the prompt blocks DSH
   // takes (text, image, file receipts); `requestId` lands on the message's source.
-  function textOfContent(content) {
-    if (typeof content === 'string') return content
-    if (!Array.isArray(content)) return ''
-    return content.map((block) => typeof block?.text === 'string' ? block.text : '').join('')
-  }
-
   function ownThreadTarget(ref, past = rt.pastOwners.get(ref)) {
     if (rt.botOf(ref)) return rt.chatOf(ref)
     const taskOwner = rt.taskOwners?.get(ref)
@@ -2109,7 +2104,7 @@ export function install(rt) {
   // Channel only creates and owns the tracker instance + sweep interval.
 
   // Exported via createSendUser for testing — install() consumes it via rt.sendUser.
-  const sendUser = createSendUser(rt, { textOfContent, ctx, ownThreadTarget })
+  const sendUser = createSendUser(rt, { ctx, ownThreadTarget })
 
   // The user's answer to an ask_user card, from the web or an IM chat. A Bot id or an
   // earlier part of its own chat means the current one.

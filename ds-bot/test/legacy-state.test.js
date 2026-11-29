@@ -60,7 +60,7 @@ test('a team saved with the legacy celadon theme opens with the fei theme', asyn
   const { call, stop, home } = open(savedTeam({ theme: 'celadon' }))
   t.after(stop)
   const team = (await call('state', {})).value
-  assert.deepEqual(team.prefs, { theme: 'fei' })
+  assert.deepEqual(team.prefs, { theme: 'fei', federation: 'off' })
   assert.equal(JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).prefs.theme, 'fei')
 })
 

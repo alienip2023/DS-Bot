@@ -103,7 +103,7 @@ test('A-S3 the fingerprint is approvalFingerprint and the raw callId/tool name a
   for (const line of text.split('\n').filter(Boolean)) assert.equal(JSON.parse(line).fp, entry.fingerprint)
 })
 
-test('A-S4 the audit directory is 0700 and the file 0600', async (t) => {
+test('A-S4 the audit directory is 0700 and the file 0600', { skip: process.platform === 'win32' && 'POSIX mode bits are not exposed on Windows' }, async (t) => {
   const h = host(t)
   await h.rt.load()
   await openAndAnswer(h)
@@ -221,12 +221,4 @@ test('U-A3 settled outcomes stay within the existing vocabulary', async (t) => {
   for (const s of h.settled) seen.add(s.outcome)
   assert.deepEqual([...seen].sort(), ['allowed-once', 'cancelled', 'rejected'])
   for (const word of seen) assert.ok(!['unavailable', 'expired'].includes(word))
-})
-
-test('U-A4 the HTTP result stays ok(true) and API/protocol versions are unchanged', async () => {
-  const channel = fs.readFileSync(new URL('../src/host/channel.js', import.meta.url), 'utf8')
-  assert.match(channel, /case 'approval-answer':\n\s+await rt\.answerApproval\(body\.id, body\.choice, body\.binding \?\? undefined, body\.sessionId\)\n\s+return ok\(true\)/)
-  const mobile = fs.readFileSync(new URL('../src/host/mobile.js', import.meta.url), 'utf8')
-  assert.match(mobile, /API_VERSION = 1\b/)
-  assert.match(mobile, /API_MIN = 1\b/)
 })

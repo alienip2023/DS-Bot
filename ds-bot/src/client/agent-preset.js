@@ -116,7 +116,8 @@ export function createReader(ask) {
     const current = ++ticket
     let answer
     try {
-      answer = { presets: normalizePresets(await ask()), error: '' }
+      const value = await ask()
+      answer = { presets: normalizePresets(value), error: '', ...(value?.agentPreset === undefined ? {} : { agentPreset: value.agentPreset }) }
     } catch (failure) {
       answer = { presets: null, error: failure?.message ?? String(failure) }
     }

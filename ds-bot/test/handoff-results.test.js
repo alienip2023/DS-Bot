@@ -173,11 +173,12 @@ function turnTaker(agents, emit) {
   return { take, open, end, userTurn, sessionOf: id => at.get(id) ?? id }
 }
 
-// The works the team file holds, once the saves made so far are done.
-const worksIn = async ({ call, home }) => {
+// Read the team file after the saves made so far finish.
+const stateIn = async ({ call, home }) => {
   await call('set-prefs', {})
-  return JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).works ?? {}
+  return JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
 }
+const worksIn = async host => (await stateIn(host)).works ?? {}
 const keptIn = home => (existsSync(join(home, 'handoff-results')) ? readdirSync(join(home, 'handoff-results')) : [])
 
 // Chief asks Writer, which hands part of it on to Tester, which answers.
@@ -474,21 +475,29 @@ test('a subagent that ends after its wait was given up still hands over its clos
   await settled(() => callsOf(agents, 'b').length === before + 1)
   // Giving up is that run's result: everything Writer handed on is back, so it goes on with the work once.
   assert.match(textOf(callsOf(agents, 'b').at(-1)[1].content), /^\[Work handed back to you · from subagent deep review · everything you handed on for the work Chief asked you for is back; your answer goes to Chief\]\nsubagent deep review:\nNo reply came back from subagent deep review, and the user gave up waiting for it\./)
+  const abandonedState = await stateIn(first)
+  assert.equal(abandonedState.abandonedWorks?.r1?.reason, 'user')
 
   // The run finishes after that: its closing text arrives, marked late.
-  emitScoped(turns.sessionOf('b'), 'subagent/end', { runId: 'r1', provider: 'spawn', id: 'sub1', local: true, stopReason: 'completed', lastAssistantMessage: textBlock('reviewed: three findings') })
+  const completed = { runId: 'r1', provider: 'spawn', id: 'sub1', local: true, stopReason: 'completed', lastAssistantMessage: textBlock('reviewed: three findings') }
+  emitScoped(turns.sessionOf('b'), 'subagent/end', completed)
   await settled(() => callsOf(agents, 'b').length === before + 2)
   const late = callsOf(agents, 'b').at(-1)[1]
   const body = textOf(late.content)
-  assert.match(body, /^\[Reply from subagent deep review\]\n\[Late answer: the user had already given up waiting for this work/)
+  assert.match(body, /^\[Work completed by subagent deep review · closed;[^\n]*\]\n\[Late answer: the user had already given up waiting for this work/)
   assert.match(body, /reviewed: three findings/)
   assert.equal(late.source.work, undefined)
+  assert.equal(late.source.replyTo, 'r1')
+  emitScoped(turns.sessionOf('b'), 'subagent/end', completed)
   // It settles nothing twice: the one given-up result stays, and no wait is back.
-  const after = await worksIn(first)
+  const finalState = await stateIn(first)
+  const after = finalState.works ?? {}
   assert.equal(after.r1, undefined)
   assert.equal(after[parentId].results.length, 1)
   assert.equal(after[parentId].results[0].abandoned, true)
-  assert.deepEqual(after.abandonedWorks ?? {}, {})
+  assert.deepEqual(finalState.abandonedWorks ?? {}, {})
+  await delay(50)
+  assert.equal(callsOf(agents, 'b').length, before + 2)
   assert.equal((await call('state', {})).value.work.waiting.b, undefined)
 })
 

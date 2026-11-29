@@ -37,6 +37,7 @@ function makeFakeReact() {
     useId() { return 'bt-test-id' },
     createContext(v) { return { Provider: ({ children }) => children, _v: v } },
     useContext(c) { return c?._v },
+    useSyncExternalStore(_subscribe, getSnapshot) { return getSnapshot() },
     useEffect(fn) { effects.push(fn) },
     useLayoutEffect(fn) { effects.push(fn) },
   }

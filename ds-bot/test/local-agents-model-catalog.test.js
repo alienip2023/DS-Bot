@@ -3,6 +3,7 @@
 // catalog, the set_config_option(model) reply, the config_option_update notices
 // it emits (config only, no models key), and the matching `agy models` stdout.
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -329,7 +330,10 @@ test('cwdPerProcess workers share the probe evidence: a live notice in any folde
   // Dispose workers before removing their cwd directories — on Windows a running
   // child process holds a handle on its cwd and rmSync fails with EPERM.
   t.after(async () => {
+    const workers = [...adapter.engines.values()].flatMap(engine => [...engine.workers.values(), ...engine.probeWorkers])
+    const exits = workers.map(worker => worker.child).filter(child => child && child.exitCode === null && child.signalCode === null).map(child => once(child, 'exit'))
     await adapter.dispose()
+    await Promise.all(exits)
     rmSync(dirA, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     rmSync(dirB, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   })

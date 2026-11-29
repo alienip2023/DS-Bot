@@ -1,9 +1,7 @@
 // threads.js — the sidebar's Thread cache, one slot per Bot.
 //
-// The Thread list is read from the host (`threads {botId}`) the first time a Bot is
-// expanded; creating a Thread goes through the same store so the row appears without a
-// second round trip. Loading keeps the previous list on failure, so a transient error
-// does not blank the sidebar.
+// The Bot's menu reads its Thread history lazily from the host (`threads {botId}`).
+// Creation updates the same cache, and loading preserves the history on failure.
 import { call } from './api.js'
 
 const IDLE = Object.freeze({ status: 'idle', threads: [], error: undefined, loadedAt: 0 })

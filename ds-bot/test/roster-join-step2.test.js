@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { shadowId } from '../src/host/roster-join.js'
-import { handleJoinedTurn, createBotTurnReceiver, install, BRIDGE_DOWN_TEXT } from '../src/host/joined-turn.js'
+import { handleJoinedTurn, createBotTurnReceiver } from '../src/host/joined-turn.js'
 import { install as installDelivery } from '../src/host/delivery.js'
 import { install as installTurns } from '../src/host/turns.js'
 import { createSendUser } from '../src/host/channel.js'

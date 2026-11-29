@@ -159,18 +159,18 @@ test('note_bot leaves silent zero-wake context via agent.inject without waking t
   assert.equal(log[0].role, 'note')
 })
 
-test('an explicit follow-up keeps its reference in the standing work thread', async (t) => {
+test('an explicit follow-up keeps its reference in the recipient Main without creating a background task', async (t) => {
   const { rt, agents, tool, stop } = await start()
   t.after(stop)
 
   const receipt = await tool('delegate_work', { to: 'Writer', goal: 'Check the build again', follow_up_to: '#W9' }, 'a')
   assert.match(receipt, /#W1/)
-  const thread = rt.state.bots.b.tasks.find(task => task.origin === 'bot-work')
-  assert.ok(thread, 'the request belongs to the pair work thread')
-  const calls = agents.get(thread.sessionId).calls
+  const calls = agents.get(rt.chatOf('b')).calls
   assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], 'followup')
+  assert.equal(calls[0][1].source.foregroundWork, true)
   assert.equal(calls[0][1].source.follows, 'W9')
-  assert.equal(agents.get('b').calls.length, 0, 'the recipient main chat is left alone')
+  assert.equal((rt.state.bots.b.tasks ?? []).some(task => ['bot-work', 'bot-handoff'].includes(task.origin)), false)
 })
 
 test('a closed result cannot create another root delegation without its work reference', async (t) => {
@@ -192,10 +192,12 @@ test('a closed result cannot create another root delegation without its work ref
   const reply1 = agents.get('a').calls[0][1]
   assert.match(textOf(reply1.content), /^\[Work #W1 completed by Writer · closed/)
 
-  // Chief wakes on W1 completion, runs 0 work tools, and tries to bounce "好。" back to Writer.
+  // A distinct goal from a result still requires the work reference; a brief
+  // acknowledgement is rejected even before that check.
   emit('a', 'turn/start', { turn: 2 })
   emit('a', 'user/message', { content: reply1.content, source: reply1.source })
-  await assert.rejects(tool('delegate_work', { to: 'Writer', goal: '好。' }, 'a'), /Not sent: this is a result/)
+  await assert.rejects(tool('delegate_work', { to: 'Writer', goal: '好。' }, 'a'), /use note_bot for acknowledgements/)
+  await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'check again' }, 'a'), /Not sent: this is a result/)
   await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'check again', follow_up_to: 'W99' }, 'a'), /must identify the completed work/)
   assert.equal(agents.get('b').calls.length, 1)
   assert.deepEqual((await call('state', {})).value.work.paused, [])
@@ -286,10 +288,10 @@ test('ask_back suspends work without closing, answer_work resumes it, and closed
   assert.equal(rt.state.works[req.source.exchangeId], undefined)
 
   // Calling answer_work on closed #W1 is refused cleanly.
-  await assert.rejects(() => tool('answer_work', { work_id: 'W1', answer: '收到' }, 'a'), /already closed/)
+  await assert.rejects(() => tool('answer_work', { work_id: 'W1', answer: '收到' }, 'a'), /already completed; do not reply to a closed work/)
 })
 
-test('cancel_work and stop_bot cancel silently via agent.inject without waking the target or echoing back', async (t) => {
+test('cancel_work stays silent, while stop_bot opens one separate explanatory turn', async (t) => {
   const { agents, emit, tool, stop } = await start()
   t.after(stop)
 
@@ -302,27 +304,27 @@ test('cancel_work and stop_bot cancel silently via agent.inject without waking t
   assert.match(out, /Cancelled #W1 silently/)
   // While Writer's turn is still ending, cancel is issued and the silent notice is buffered
   // (never injected into a running agent, which would trigger an extra DSH step).
-  assert.deepEqual(agents.get('b').calls.map(([kind]) => kind), ['steer', 'cancel'])
+  assert.deepEqual(agents.get('b').calls.map(([kind]) => kind), ['followup', 'cancel'])
 
   // When Writer's cancelled turn emits aborted turn/end, the silent notice flushes via
   // agent.inject() without waking Writer, and Chief is NOT woken with an echo.
   emit('b', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
   await settled(() => agents.get('b').calls.length >= 3)
-  assert.deepEqual(agents.get('b').calls.map(([kind]) => kind), ['steer', 'cancel', 'inject'])
+  assert.deepEqual(agents.get('b').calls.map(([kind]) => kind), ['followup', 'cancel', 'inject'])
   assert.equal(agents.get('b').calls[2][1].source.role, 'cancelled')
   assert.equal(agents.get('b').calls[2][1].source.silent, true)
   assert.equal(agents.get('a')?.calls.length ?? 0, 0)
 
-  // stop_bot also stops without waking the stopped Bot to reply, flushing once idle.
+  // stop_bot cancels the original turn and delivers the reason in a fresh turn.
   emit('c', 'turn/start', { turn: 1 })
   const stopped = await tool('stop_bot', { bot: 'Reviewer', reason: '别动备份' }, 'a')
-  assert.match(stopped, /not woken to reply/)
-  assert.deepEqual(agents.get('c').calls.map(([kind]) => kind), ['cancel'])
+  assert.match(stopped, /told why in a new turn/)
   emit('c', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
   await settled(() => agents.get('c').calls.length >= 2)
-  assert.deepEqual(agents.get('c').calls.map(([kind]) => kind), ['cancel', 'inject'])
+  assert.deepEqual(agents.get('c').calls.map(([kind]) => kind), ['cancel', 'followup'])
   assert.equal(agents.get('c').calls[1][1].source.role, 'stopped')
-  assert.equal(agents.get('c').calls[1][1].source.silent, true)
+  assert.notEqual(agents.get('c').calls[1][1].source.silent, true)
+  assert.match(textOf(agents.get('c').calls[1][1].content), /别动备份/)
 })
 
 test('silent stubs like （静默。）/（收工。）/（完。） on Bot-triggered own-chat turns are hidden; user turns stay visible', async (t) => {
@@ -513,6 +515,71 @@ test('a group answer returns once; mentioning the worker while reporting a resul
   assert.equal(rt.state.rooms.r1.paused, undefined)
 })
 
+test('work cancellation does not cancel a new Main turn while resolving its agent', async (t) => {
+  const { rt, agentOf, emit, stop } = await start()
+  t.after(stop)
+  const writer = agentOf('b')
+  emit('b', 'turn/start', { turn: 1 })
+  const workId = rt.rootWorkOf('b')
+  const work = rt.state.works[workId]
+  assert.equal(work?.to, 'b')
+
+  const cancelLookup = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const resolveAgent = rt.resolveAgent
+  let lookups = 0
+  t.mock.method(rt, 'resolveAgent', async (sessionId) => {
+    if (sessionId === 'b' && ++lookups === 2) {
+      cancelLookup.resolve()
+      await release.promise
+    }
+    return resolveAgent(sessionId)
+  })
+  const cancellation = rt.stopWorkTurns(workId, work)
+  await cancelLookup.promise
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  emit('b', 'turn/start', { turn: 2 })
+  const newWorkId = rt.rootWorkOf('b')
+  release.resolve()
+  await cancellation
+
+  assert.notEqual(newWorkId, workId)
+  assert.deepEqual(writer.calls, [])
+  await rt.stopWorkTurns(newWorkId, rt.state.works[newWorkId])
+  assert.deepEqual(writer.calls.map(([kind]) => kind), ['cancel'])
+})
+
+test('an unread cancelled assignment remains recoverable until the inbox withdrawal is flushed', async (t) => {
+  const { rt, ctx, agentOf, emit, tool, stop } = await start()
+  t.after(stop)
+  const writer = agentOf('b')
+  writer.status = 'running'
+  emit('b', 'turn/start', { turn: 1 })
+  t.mock.method(writer, 'followup', message => { writer.inbox.nextTurn.push(message) })
+  await tool('delegate_work', { to: 'Writer', goal: 'Verify the report.' }, 'a')
+  assert.equal(writer.inbox.nextTurn.length, 1)
+  const [message] = writer.inbox.nextTurn
+  const workId = message.source.exchangeId
+  const remove = writer.inbox.remove.bind(writer.inbox)
+  t.mock.method(writer.inbox, 'remove', (id) => {
+    const removed = remove(id)
+    if (removed) ctx.emit('agent/inbox/discarded', { agent: writer, message })
+    return removed
+  })
+
+  let retainedAtFlush
+  t.mock.method(ctx.sessions, 'flush', async (session) => {
+    if (session.id !== 'b') return
+    retainedAtFlush = rt.unreadOf('b').some(item => item.exchangeId === workId)
+    throw new Error('inbox write failed')
+  })
+  assert.equal(await rt.cancelWorkByUser(workId), true)
+  assert.equal(writer.inbox.nextTurn.length, 0)
+  assert.equal(rt.closedWorkOf(workId)?.status, 'cancelled')
+  assert.equal(retainedAtFlush, true)
+  assert.ok(rt.unreadOf('b').some(item => item.exchangeId === workId))
+})
+
 test('part-switch forward preserves zero-wake agent.inject for silent notes and cancellations', async (t) => {
   const { agentOf, emit, fire, stop } = await start()
   t.after(stop)
@@ -565,45 +632,39 @@ test('P0 #1: note_bot on a running Bot buffers silently until idle (never inject
   assert.deepEqual(rt.unreadOf('b'), [])
 })
 
-test('P0 #2: bot-handoff background task stays waiting_work on ask_back and receives answer_work in its task session', async (t) => {
+test('a busy Main assignment stays open on ask_back and receives answer_work in Main', async (t) => {
   const { rt, agentOf, emit, tool, stop } = await start()
   t.after(stop)
 
-  // Writer's foreground chat is busy running a tool for the user, so Chief's delegation spawns a bot-handoff task ('s1').
+  // Writer is busy in Main. Chief's assignment is accepted for the next turn.
   emit('b', 'turn/start', { turn: 1 })
   emit('b', 'user/message', { content: textBlock('用户正在和 Writer 聊天'), source: { kind: 'user' } })
   emit('b', 'tool/call', { callId: 'fg-bash', name: 'bash', arguments: '{"command":"ls"}' })
 
   const delegated = await tool('delegate_work', { to: 'Writer', goal: '整理部署清单' }, 'a')
-  assert.match(delegated, /background task/)
-  const task = rt.state.bots.b.tasks.find(item => item.origin === 'bot-handoff')
-  assert.ok(task, 'bot-handoff task created')
-  const work = rt.resolveWork('W1')?.work
-  assert.equal(work?.toSession, task.sessionId)
-  assert.equal(work?.toTaskId, task.id)
-
-  // Task runs and calls ask_back, then its turn ends cleanly.
-  const req = agentOf(task.sessionId).calls[0][1]
-  emit(task.sessionId, 'turn/start', { turn: 1 })
-  emit(task.sessionId, 'user/message', { content: req.content, source: req.source })
-  await tool('ask_back', { question: '要包含灰度环境吗？' }, task.sessionId)
-  emit(task.sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await delay(30)
-
-  // Task must remain waiting_work (NOT completed), and restart reconciliation must keep it waiting_work (NOT interrupted).
-  assert.equal(task.status, 'waiting_work')
-  assert.equal(rt.workStateOf(task.exchangeId), 'need_input')
+  assert.match(delegated, /Delegated work #W1/)
+  assert.equal((rt.state.bots.b.tasks ?? []).length, 0)
+  const writer = agentOf('b')
+  assert.equal(writer.calls[0][0], 'followup')
+  const req = writer.calls[0][1]
+  const id = req.source.exchangeId
+  assert.equal(rt.resolveWork('W1')?.id, id)
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  emit('b', 'turn/start', { turn: 2 })
+  emit('b', 'user/message', { content: req.content, source: req.source })
+  await tool('ask_back', { question: '要包含灰度环境吗？' }, 'b')
+  emit('b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  assert.equal(rt.workStateOf(id), 'need_input')
   await rt.reconcileTasksAfterRestart(new Set())
-  assert.equal(task.status, 'waiting_work')
-  assert.equal(rt.workStateOf(task.exchangeId), 'need_input')
+  assert.equal(rt.workStateOf(id), 'need_input')
 
-  // Chief answers via answer_work -> delivered to the background task session, NOT Writer's foreground chat!
-  const fgCallsBefore = agentOf('b').calls.length
-  await tool('answer_work', { answer: '只包含生产环境。' }, 'a')
-  assert.equal(agentOf('b').calls.length, fgCallsBefore, 'foreground chat must NOT receive background task answer')
-  const taskAnswer = agentOf(task.sessionId).calls.find(([, m]) => m.source?.role === 'answer')
-  assert.ok(taskAnswer, 'background task session must receive answer_work')
-  assert.match(textOf(taskAnswer[1].content), /\[Work #W1 · Chief answered your question/)
+  await tool('answer_work', { work_id: 'W1', answer: '只包含生产环境。' }, 'a')
+  await settled(() => writer.calls.some(([, message]) => message.source?.role === 'answer'))
+  const answers = writer.calls.filter(([, message]) => message.source?.role === 'answer')
+  assert.equal(answers.length, 1)
+  assert.match(textOf(answers[0][1].content), /\[Work #W1 · Chief answered your question/)
+  assert.equal(rt.workStateOf(id), 'open')
+  assert.equal((rt.state.bots.b.tasks ?? []).length, 0)
 })
 
 test('P0 #4: concurrent resumePausedWork dispatches once, cancel_work/stop_bot wake waiting parent, and mid-turn ask_back defers cleanly', async (t) => {
@@ -637,7 +698,7 @@ test('P0 #4: concurrent resumePausedWork dispatches once, cancel_work/stop_bot w
   assert.match(textOf(parentWake.content), /cancelled by Chief/)
   assert.deepEqual(rt.unreadOf('c'), [], 'cancelled child work must be cleared from unreadOf')
 
-  // 3) Mid-turn top-level ask_back on a busy caller defers to a follow-up turn with askWork + workRef preserved.
+  // 3) A clarification for a busy caller goes directly to its next turn, with the work identity intact.
   await tool('delegate_work', { to: 'Reviewer', goal: 'check config' }, 'a')
   const topReq = agentOf('c').calls.at(-1)[1]
   const topWorkId = topReq.source.exchangeId
@@ -648,14 +709,15 @@ test('P0 #4: concurrent resumePausedWork dispatches once, cancel_work/stop_bot w
   emit('c', 'turn/start', { turn: 10 })
   emit('c', 'user/message', { content: topReq.content, source: topReq.source })
   await tool('ask_back', { question: '确认端口号？' }, 'c')
-  const askMsg = agentOf('a').calls.at(-1)[1]
-  emit('a', 'user/message', { content: askMsg.content, source: askMsg.source })
+  const [method, askMsg] = agentOf('a').calls.at(-1)
+  assert.equal(method, 'followup')
+  assert.equal(askMsg.source.role, 'ask_back')
+  assert.equal(askMsg.source.askWork, topWorkId)
+  assert.equal(askMsg.source.workRef, topWorkRef)
+  assert.match(textOf(askMsg.content), /Reviewer asks before continuing/)
   emit('a', 'turn/end', { turn: 10, reason: { kind: 'completed' } })
-  await settled(() => agentOf('a').calls.some(([, m]) => m.source?.role === 'ask_back' && m.source?.deferred === true))
-  const deferredAsk = agentOf('a').calls.find(([, m]) => m.source?.role === 'ask_back' && m.source?.deferred === true)[1]
-  assert.equal(deferredAsk.source.askWork, topWorkId)
-  assert.equal(deferredAsk.source.workRef, topWorkRef)
-  assert.match(textOf(deferredAsk.content), new RegExp(`\\[Work #${topWorkRef} · Reviewer asked during your last task`))
+  await delay(30)
+  assert.equal(agentOf('a').calls.filter(([, m]) => m.source?.askWork === topWorkId).length, 1)
 
   // 4) Cancelled joined request is NOT re-delivered as deferred at turn/end.
   emit('c', 'turn/end', { turn: 10, reason: { kind: 'completed' } })
@@ -845,10 +907,12 @@ test('P1 #2, P1 #3, P1 #5: deliver_to user loop guard, substantive pure-LLM 2-st
   assert.equal(stripHeader('[Work #W1 completed by Writer · closed]\n实际结果'), '实际结果')
   assert.equal(stripHeader('[Note from Chief · FYI only, no reply needed]\n备忘内容'), '备忘内容')
   assert.equal(stripHeader('[Stopped by Chief · no reply needed]\n停止原因'), '停止原因')
+  assert.equal(stripHeader('[Work in progress]\n正文'), '[Work in progress]\n正文')
   assert.equal(isRelayContext({ source: { kind: 'bot', role: 'ask_back', senderSessionId: 'b' } }), true)
   assert.equal(isRelayContext({ source: { kind: 'bot', role: 'answer', senderSessionId: 'a' } }), true)
-  assert.equal(BROWSER_ALLOWED.has('resume-work'), true)
-  assert.equal(BROWSER_ALLOWED.has('cancel-work'), true)
+  // The fork keeps the remote browser allowlist narrower than the local Desktop API.
+  assert.equal(BROWSER_ALLOWED.has('resume-work'), false)
+  assert.equal(BROWSER_ALLOWED.has('cancel-work'), false)
   assert.equal(BROWSER_ALLOWED.has('resume-room-pause'), true)
 
   const silentItems = rt.displayItems('b', [

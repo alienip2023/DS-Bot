@@ -140,7 +140,9 @@ export function install(rt) {
     const botId = rt.chatOwners.get(id)
     const activeInfo = entry.info ?? entry.claimed?.find(item => item?.silent !== true)
     if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return
-    if (rt.taskOwners?.has(id) || rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id) || rt.steerHandsOff?.(rt.botOf(botId), id)) return
+    // Immediate handoff already removed the steer synchronously on inbox insertion.
+    // A steer still in next-step must not be left there if the threshold elapsed since insertion.
+    if (rt.taskOwners?.has(id) || rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
     if (rt.waitsForApproval?.(id)) return
     if ([...(rt.switchJobs?.() ?? [])].some(job => job?.botId === botId && job.roomId === undefined)) return
     const track = stateOf(id)

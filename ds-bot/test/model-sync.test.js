@@ -45,7 +45,7 @@ test('applyModelSync scope=all: 只更新 managedBy=hub 的 bot', { timeout: 500
   // Stub applyModel to track calls without real DSH session
   const applied = []
   const origApply = rt.applyModel
-  rt.applyModel = async (bot, opts) => { applied.push({ id: bot.id, model: bot.model, effort: bot.effort }); return bot.model }
+  rt.applyModel = async bot => { applied.push({ id: bot.id, model: bot.model, effort: bot.effort }); return bot.model }
 
   const result = await rt.applyModelSync({ nodeId: 'n1', requestId: 'r1', scope: 'all', modelRef: 'deepseek/deepseek-chat' })
 
@@ -94,9 +94,7 @@ test('applyModelSync scope=all: effort 缺席时清除旧 effort', { timeout: 50
 
 test('applyModelSync scope=all: applyModel 失败时回滚并继续其他 bot', { timeout: 5000 }, async (t) => {
   const rt = await start(t)
-  let call = 0
   rt.applyModel = async (bot) => {
-    call++
     if (bot.id === 'a') throw new Error('DSH session error')
     return bot.model
   }

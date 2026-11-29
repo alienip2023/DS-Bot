@@ -74,7 +74,7 @@ async function avatarMutation(change) {
 }
 
 export function sendJson(res, status, data, extraHeaders = {}) {
-  if (res.writableEnded) return
+  if (res.writableEnded || res.destroyed) return
   const payload = JSON.stringify(data)
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -82,6 +82,18 @@ export function sendJson(res, status, data, extraHeaders = {}) {
     ...extraHeaders,
   })
   res.end(payload)
+}
+
+export async function withResponseAbort(res, action) {
+  const controller = new AbortController()
+  const closed = () => controller.abort()
+  res.once('close', closed)
+  if (res.destroyed) closed()
+  try {
+    return await action(controller.signal)
+  } finally {
+    res.off('close', closed)
+  }
 }
 
 export function sendError(res, error, extraHeaders = {}) {
@@ -477,6 +489,22 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       const found = runs.getRunForPrincipal(runId, principal)
       if (!found.ok) throw httpError(found.status, found.code, found.message)
       return found.run
+    },
+
+    async waitForRun(principal, runId, wait, signal) {
+      requireScope(principal, 'read')
+      const found = runs.getRunForPrincipal(runId, principal)
+      if (!found.ok) throw httpError(found.status, found.code, found.message)
+      const seconds = typeof wait === 'string' && wait.trim() !== '' ? Number(wait) : wait
+      if (!Number.isFinite(seconds) || seconds < 0 || seconds > 300) {
+        throw httpError(400, 'run/invalid-wait', 'Run wait must be between 0 and 300 seconds')
+      }
+      if (seconds === 0) return found.run
+      await runs.waitForRun(found.run.runId, seconds, signal)
+      if (principal.isCurrent?.() === false) throw httpError(401, 'api/unauthorized', 'API token is no longer active')
+      const current = runs.getRunForPrincipal(runId, principal)
+      if (!current.ok) throw httpError(current.status, current.code, current.message)
+      return current.run
     },
 
     async cancelRun(principal, runId) {
@@ -972,11 +1000,15 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       throw httpError(404, 'file/not-found', 'File not found')
     }
 
-    const safeName = name.replace(/["\r\n]/g, '_')
+    if (principal.isCurrent?.() === false) throw httpError(401, 'api/unauthorized', 'API token is no longer active')
+    const safeName = name.toWellFormed()
+    const fallbackName = Array.from(safeName, char => /^[\x20-\x7e]$/.test(char) && !'%"\\/'.includes(char) ? char : '_').join('')
+    const extendedName = encodeURIComponent(safeName).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)
     res.writeHead(200, {
       'content-type': mime,
       'content-length': bytes.length,
-      'content-disposition': `attachment; filename="${safeName}"`,
+      'content-digest': `sha-256=:${createHash('sha256').update(bytes).digest('base64')}:`,
+      'content-disposition': `attachment; filename="${fallbackName}"; filename*=UTF-8''${extendedName}`,
       'cache-control': 'no-store',
     })
     res.end(bytes)
@@ -1300,7 +1332,10 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         return true
       }
       if (method === 'GET' && segments.length === 3) {
-        const run = service.getRun(principal, id)
+        const wait = url.searchParams.get('wait')
+        const run = wait === null
+          ? service.getRun(principal, id)
+          : await withResponseAbort(res, signal => service.waitForRun(principal, id, wait, signal))
         audit.runId = run.runId
         sendJson(res, 200, run)
         return true

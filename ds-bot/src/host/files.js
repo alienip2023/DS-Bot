@@ -1,5 +1,19 @@
+import { createHash } from 'node:crypto'
 import { rename } from 'node:fs/promises'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+
+const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i
+
+// The first path is portable. A different, readable legacy path is only a fallback.
+export function sideChatFiles(dir, botId) {
+  if (/^[\w-]{1,160}$/.test(botId) && !WINDOWS_DEVICE.test(botId)) return [join(dir, botId + '.json')]
+  const key = createHash('sha256').update(botId).digest('hex')
+  const path = join(dir, '.ids', key + '.json')
+  if (botId === '' || /[/\\\0]/.test(botId)) return [path]
+  if (process.platform === 'win32' && (/[<>:"|?*\x00-\x1f]/.test(botId) || WINDOWS_DEVICE.test(botId))) return [path]
+  return [path, join(dir, botId + '.json')]
+}
 
 // On Windows a file cannot be replaced while another program has it open: another DSH
 // reading the team's state, the search indexer, a virus scanner, a sync client. Those

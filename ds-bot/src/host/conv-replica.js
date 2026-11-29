@@ -99,6 +99,8 @@ function publishFrom(rt) {
 const HELD = Symbol('ds-bot replica page')
 const WRITING = Symbol('ds-bot replica writing')
 
+export const isReplicaPage = session => session?.[HELD] !== undefined
+
 /** Hold a node Bot's page Session: from now on only the replica writes it. Returns the Session. */
 export function holdPage(rt, session) {
   if (!session || typeof session.append !== 'function' || session[HELD] !== undefined) return session

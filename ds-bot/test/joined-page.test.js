@@ -4,6 +4,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { joinedChatPage, createBotPageReceiver, exposeBotPageReceiver } from '../src/host/joined-page.js'
+import { NodeRegistry, skipRegistry } from './fixtures/cluster-registry.fixture.js'
 
 // ── stub helpers ──────────────────────────────────────────────────────────────
 
@@ -100,7 +101,7 @@ function makeNodeRt(chatPageResult) {
   }
   const rt = {
     ctx,
-    chatPage: async (botId, cursor) => {
+    chatPage: async () => {
       if (chatPageResult instanceof Error) throw chatPageResult
       return chatPageResult
     },
@@ -237,11 +238,8 @@ test('9. channel chat route: a joined shadow reads its mirror session, a local b
 
 // ── Test 10: real NodeRegistry event path ─────────────────────────────────────
 // Knife: change the event name in listenBotHistoryResult → test red.
-// Uses real NodeRegistry from the sibling dsh-remote-agent checkout.
-import { NodeRegistry } from '/Users/kjclaw/Library/Application Support/dsh-desktop/harness/bot/workspace/roster-join-3/dsh-remote-agent/lib/hub/node-registry.js'
-import { HUB_TO_NODE, NODE_TO_HUB } from '/Users/kjclaw/Library/Application Support/dsh-desktop/harness/bot/workspace/roster-join-3/dsh-remote-agent/lib/protocol.js'
-
-test('10. joinedChatPage: real NodeRegistry.emit botHistoryResult → items returned correctly', async () => {
+// Uses real NodeRegistry from the configured Cluster checkout.
+test('10. joinedChatPage: real NodeRegistry.emit botHistoryResult → items returned correctly', { skip: skipRegistry }, async () => {
   const relay = { ready: true, send: () => true }
   const registry = new NodeRegistry({ log() {}, relay })
   registry.nodes.set('n1', { nodeId: 'n1', online: true, lastSeen: 0, e2e: null })

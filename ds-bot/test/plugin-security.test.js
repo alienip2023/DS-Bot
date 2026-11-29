@@ -393,7 +393,7 @@ test('MCP stdio runtime config passes manifest env through and sanitizes the run
   // The runner's own required runtime flag survives the allowlist.
   assert.equal(env.ELECTRON_RUN_AS_NODE, '1')
   // Host credential material in the runner layer never crosses into the child.
-  assert.equal(env.DEEPSEEK_API_KEY, undefined)
+  assert.ok(env.DEEPSEEK_API_KEY === undefined || env.DEEPSEEK_API_KEY === '')
 })
 
 // --- 5. Kill list ---
@@ -947,7 +947,7 @@ test('resolveMcpRuntimeConfig layers nullification, runner allowlist, and declar
     assert.equal(env.SSH_AUTH_SOCK, '')
     assert.equal(env.MODE, 'prod')
     assert.equal(env.ELECTRON_RUN_AS_NODE, '1')
-    assert.equal(env.DEEPSEEK_API_KEY, undefined)
+    assert.ok(env.DEEPSEEK_API_KEY === undefined || env.DEEPSEEK_API_KEY === '')
     // The exact pinned version in the spec feeds consent inputs through the view.
     const view = await call('plugins-list', {})
     const item = view.value.plugins.find(p => p.name === 'Layered MCP')

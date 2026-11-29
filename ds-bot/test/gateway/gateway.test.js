@@ -4,7 +4,6 @@ import { createServer } from 'node:http'
 import { createTokenStore } from '../../src/gateway/token-store.js'
 import { createGatewayServer } from '../../src/gateway/index.js'
 import { readUpstreamProviders } from '../../src/gateway/upstream.js'
-import { authMiddleware } from '../../src/gateway/auth.js'
 
 async function startTestGateway({ providers = [], secrets = new Map(), store = createTokenStore() } = {}) {
   const rt = { warn: () => {} }

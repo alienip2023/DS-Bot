@@ -6,7 +6,7 @@
 // provider without a key is skipped, never pushed half-made. The key travels in the
 // payload (the node writes it to its own credentials file) and never goes into a log
 // line or an error message here: logs name provider ids and counts only.
-import { readFileSync, statSync, existsSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { env } from 'node:process'
 import { homedir } from 'node:os'
@@ -16,7 +16,6 @@ import { createTokenStore } from '../gateway/token-store.js'
 import { readUpstreamProviders } from '../gateway/upstream.js'
 import { DEEPSEEK_ENTRY, deepseekPlugin, modelV2, nodeSpeaksV2, providerExtrasV2 } from './config-v2.js'
 
-const PI_AI = 'llm-pi-ai'
 export const PROVIDER_ID = /^[A-Za-z0-9._-]+$/
 const CRED_REF = /^[A-Za-z_][A-Za-z0-9_]*$/
 const RETRY_MS = 5_000

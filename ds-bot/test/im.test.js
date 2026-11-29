@@ -810,7 +810,23 @@ test('own-chat approval races DSH: IM allow resolves and withdraws the card; lat
   assert.match(card.text, /bash/)
   assert.ok(card.buttons.some(button => button.data.endsWith(':allow')))
   const approvalId = card.buttons[0].data.split(':')[1]
-  await s.fake.handlers.onAction({ chat: { key: 'dm-u1', kind: 'direct', title: 'U1' }, sender: { id: 'u1', name: 'U1' }, data: `a:${approvalId}:allow`, messageId: 1 })
+  const started = Promise.withResolvers()
+  const persist = Promise.withResolvers()
+  const answerApproval = s.rt.answerApproval
+  s.rt.answerApproval = async (...args) => {
+    started.resolve()
+    await persist.promise
+    return answerApproval(...args)
+  }
+  const action = s.fake.handlers.onAction({ chat: { key: 'dm-u1', kind: 'direct', title: 'U1' }, sender: { id: 'u1', name: 'U1' }, data: `a:${approvalId}:allow`, messageId: 1 })
+  await started.promise
+  try {
+    const committed = await Promise.race([action.then(() => true), new Promise(resolve => setImmediate(() => resolve(false)))])
+    assert.equal(committed, false, 'the IM action waits for the approval to persist')
+  } finally {
+    persist.resolve()
+    await action
+  }
   assert.equal((await racing)[0], 'allowed-once')
   await s.flush()
   assert.equal(s.fake.edited.length, 1)
@@ -4872,13 +4888,13 @@ test('IM-bound group post_to_group fallback to Bot own chat after member removal
   assert.deepEqual(s.fake.sent, [], 'own-chat turn with room:r1 reply origin must never leak to IM group g1')
 })
 
-test('merged Web + IM delegate_work work stores mixed marker and drops IM origin when coalesced into an active IM turn (#1836)', async (t) => {
+test('separate Web and IM delegations preserve distinct result routing (#1836)', async (t) => {
   const s = await start()
   t.after(s.stop)
   await pairedConn(s)
   const tool = (name, args, sessionId) => s.rt.teamTools.find(d => d.name === name).execute(args, { agent: { id: sessionId } })
 
-  // Wire Writer's fake inbox so unread queued/steered messages can be merged like real DSH.
+  // Keep both unread requests visible in Writer's inbox before either starts.
   const writer = s.agentOf('b')
   let msgSeq = 0
   writer.inbox = {
@@ -4923,29 +4939,36 @@ test('merged Web + IM delegate_work work stores mixed marker and drops IM origin
   s.emitEvent('a', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
 
   // Reply to the Web assignment first. It must not inherit the other work's IM origin.
-  const mergedSent = s.agentOf('b').lastFollowup
-  const webId = mergedSent.source.exchangeId
+  const webSent = s.agentOf('b').lastFollowup
+  const webId = webSent.source.exchangeId
   assert.notEqual(webId, dispatchId)
   assert.equal(s.rt.workImOrigin(webId), undefined)
+  assert.equal(writer.inbox.nextTurn.filter(message => message.source?.role === 'request').length, 2)
+  assert.doesNotMatch(webSent.content[0].text, /IM 查状态/)
   s.emitEvent('b', 'turn/start', { turn: 1 })
-  s.emitEvent('b', 'user/message', { source: mergedSent.source, content: mergedSent.content })
-  s.emitEvent('b', 'assistant/message', { message: { content: [{ type: 'text', text: '包含 Web 私密内容的合并答复' }] } })
+  s.emitEvent('b', 'user/message', { source: webSent.source, content: webSent.content })
+  s.emitEvent('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'Web 私密答复' }] } })
   s.emitEvent('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await waitFor(() => s.agentOf('a').lastFollowup?.source?.replyTo === webId)
-  const mixedReply = s.agentOf('a').lastFollowup
+  await waitFor(() => s.agentOf('a').lastFollowup?.source?.results?.includes(webId))
   assert.equal(s.rt.imReplyOrigin(webId), undefined)
 
-  // 4) Even if the mixed reply coalesces into an active IM DM turn on Chief, dropOrigin prevents any leak to dm-u1.
+  // The result of the IM assignment opens its own turn and returns only to the original DM.
+  s.emitEvent('b', 'turn/start', { turn: 2 })
+  s.emitEvent('b', 'user/message', { source: firstSent.source, content: firstSent.content })
+  s.emitEvent('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'IM scope verified' }] } })
+  s.emitEvent('b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await waitFor(() => s.agentOf('a').lastFollowup?.source?.results?.includes(dispatchId))
+  const imReply = s.agentOf('a').lastFollowup
+  assert.deepEqual(imReply.source.results, [dispatchId])
   s.fake.sent.length = 0
-  await dm(s, 'u1', '顺便问一下别的')
-  const req2 = s.prompts.at(-1).requestId
   s.emitEvent('a', 'turn/start', { turn: 3 })
-  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: req2 }, content: [{ type: 'text', text: '顺便问一下别的' }] })
-  s.emitEvent('a', 'user/message', { source: mixedReply.source, content: mixedReply.content })
-  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: '合并后的含私密回复' }] } })
+  s.emitEvent('a', 'user/message', { source: imReply.source, content: imReply.content })
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'IM scope verified' }] } })
   s.emitEvent('a', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
   await s.flush()
-  assert.deepEqual(s.fake.sent, [], 'mixed-origin dispatch reply coalesced into an IM turn must drop origin and withhold IM send')
+  assert.equal(s.fake.sent.length, 1)
+  assert.match(JSON.stringify(s.fake.sent[0]), /IM scope verified/)
+  assert.match(JSON.stringify(s.fake.sent[0]), /dm-u1/)
 })
 
 test('Web-initiated dispatch return coalesced into an active IM DM turn drops origin so Web result never leaks to IM (#1836)', async (t) => {
@@ -4967,7 +4990,7 @@ test('Web-initiated dispatch return coalesced into an active IM DM turn drops or
   s.emitEvent('b', 'user/message', { source: webSent.source, content: webSent.content })
   s.emitEvent('b', 'assistant/message', { message: { content: [{ type: 'text', text: '私密营收 999 万' }] } })
   s.emitEvent('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await waitFor(() => s.agentOf('a').lastFollowup?.source?.replyTo === dispatchId)
+  await waitFor(() => s.agentOf('a').lastFollowup?.source?.results?.includes(dispatchId))
   const webReply = s.agentOf('a').lastFollowup
   assert.equal(s.rt.imReplyOrigin(dispatchId), undefined)
 

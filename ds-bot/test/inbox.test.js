@@ -77,7 +77,7 @@ test('a settled item leaves the inbox; a new one is announced once, and not the 
 })
 
 test('an approval waits in the inbox until it is answered; a DSH Agent one is not a Bot\'s', async (t) => {
-  const { ctx, rt } = openHost(t)
+  const { ctx, rt, call } = openHost(t)
   await rt.load()
   const added = []
   rt.onInboxAdded(item => added.push(item))
@@ -89,7 +89,13 @@ test('an approval waits in the inbox until it is answered; a DSH Agent one is no
   assert.ok(approval, 'the approval is listed')
   assert.deepEqual([approval.group, approval.botId, approval.tool], ['decide', 'writer', 'bash'])
   assert.deepEqual(added.map(item => item.kind), ['approval'])
-  rt.answerApproval(approval.ref, 'reject')
+  const { sessionId, fingerprint } = rt.approvalById(approval.ref)
+  const wrongSession = await call('approval-answer', { id: approval.ref, choice: 'reject', sessionId: 'chief' })
+  assert.equal(wrongSession.ok, false)
+  assert.equal(wrongSession.error.code, 'bot/forbidden')
+  assert.equal(rt.inboxView().items.some(item => item.kind === 'approval'), true)
+  const reply = await call('approval-answer', { id: approval.ref, choice: 'reject', binding: { sessionId, fingerprint } })
+  assert.equal(reply.ok, true)
   assert.equal(rt.inboxView().items.some(item => item.kind === 'approval'), false)
 })
 

@@ -15,5 +15,6 @@ test('unresolved approval fails by its own deadline', async () => {
     scope.cleanup()
     await new Promise(resolve => setImmediate(resolve))
     console.log(`pending=${w.rt.approvalsView().length}`)
+    await w.ctx.dispose()
   }
 })

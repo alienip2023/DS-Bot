@@ -8,11 +8,11 @@ import { createReader, presetRows, presetState } from './agent-preset.js'
 // The profile's Agent presets. The directory belongs to the view that asks for it:
 // the picker shows the same one the Bot's hint reads, and opening the picker asks
 // again because the profile's presets can change at any time.
-export function useAgentPresets(actions) {
+export function useAgentPresets(actions, botId) {
   const [state, setState] = useState({ presets: null, error: '' })
   const ask = actions?.presets
   const live = useRef(true)
-  const reader = useMemo(() => (typeof ask === 'function' ? createReader(ask) : undefined), [ask])
+  const reader = useMemo(() => (typeof ask === 'function' ? createReader(() => ask(botId)) : undefined), [ask, botId])
   // A result that arrives after the view is gone changes nothing.
   useEffect(() => { live.current = true; return () => { live.current = false } }, [])
   const refresh = useCallback(async () => {

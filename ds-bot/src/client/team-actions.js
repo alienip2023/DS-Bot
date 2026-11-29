@@ -85,7 +85,9 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
       openSession(botId)
     } catch (error) {
       reportError(error, 'joined-home')
+      return false
     }
+    return true
   }
   // A memory is a Bot's or a group chat's; both are opened by id.
   const memoryOf = id => (roster.getSnapshot().roomsById[id] ? { roomId: id } : { botId: id })
@@ -378,7 +380,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     resumeRoomPause: roomId => after(call('resume-room-pause', { roomId })),
     refreshModels: () => after(call('models')).catch(() => {}),
     // The Agent presets of the profile: the directory the Agent preset picker shows.
-    presets: () => call('presets'),
+    presets: botId => call('presets', botId === undefined ? {} : { botId }),
     // One local agent's models: the first look starts its CLI, later ones read what it said.
     agentModels: route => after(call('local-agent-models', { route })).catch(() => {}),
     efforts: ref => call('efforts', { ref }),

@@ -65,15 +65,12 @@ try {
 
 // ── P2: append does NOT touch inbox (static + mock runtime evidence) ────────
 // ReactLoopInbox lives on AgentLoop (separate object).
-// We test by creating a mock rt with sessionController.prompt counter.
+// The Session below is created without a controller.
 // The send endpoint calls rt.sendUser → wrapSendUser → if NOT joinedShadow → orig(args)
 // orig calls sessionController.prompt — we count calls.
 // After raw session.append, prompt call count stays 0.
 try {
-  let promptCalls = 0
-  const mockRt = {
-    sessionController: { prompt: async (...args) => { promptCalls++; return {} } }
-  }
+  const promptCalls = 0
   // session.append("user/message") with correct shape
   const s = freshSession()
   const um = createUserMessage({ content: [{ type: 'text', text: 'test' }], source: { kind: 'user' } })
@@ -197,7 +194,7 @@ try {
     ctx: { provide() {}, get() { return undefined } },
     state,
     botOf: (id) => bots.get(id),  // looks up by bot.id only
-    sendUser: async function origSendUser(args) {
+    sendUser: async function origSendUser() {
       // This is the "orig" that wrapSendUser falls through to when not joined
       // In production this calls sessionController.prompt
       promptCallsA++
@@ -208,7 +205,7 @@ try {
   }
   install(rtA)  // installs wrapSendUser on rtA.sendUser
   // Override handleJoinedTurn AFTER install (wrapSendUser reads rt.handleJoinedTurn dynamically)
-  rtA.handleJoinedTurn = async (msg) => { handleJoinedTurnCallsA++; return { ok: true, text: 'reply' } }
+  rtA.handleJoinedTurn = async () => { handleJoinedTurnCallsA++; return { ok: true, text: 'reply' } }
 
   // Now call sendUser with mirrorSessionId — botOf won't find it
   await rtA.sendUser({ sessionId: mirrorSessionId, content: [{ type: 'text', text: 'hi' }] })
@@ -220,8 +217,8 @@ try {
     ctx: { provide() {}, get() { return undefined } },
     state,
     botOf: (id) => bots.get(id),  // still only by bot.id
-    bySessionId: (sid) => bots.get('session-shadow-abc'),  // reverse index EXISTS on rt
-    sendUser: async function origSendUser(args) {
+    bySessionId: () => bots.get('session-shadow-abc'),  // reverse index EXISTS on rt
+    sendUser: async function origSendUser() {
       promptCallsB++
       return { ok: true }
     },
@@ -229,7 +226,7 @@ try {
     warn: () => {},
   }
   install(rtB)
-  rtB.handleJoinedTurn = async (msg) => { handleJoinedTurnCallsB++; return { ok: true, text: 'reply' } }
+  rtB.handleJoinedTurn = async () => { handleJoinedTurnCallsB++; return { ok: true, text: 'reply' } }
 
   await rtB.sendUser({ sessionId: mirrorSessionId, content: [{ type: 'text', text: 'hi' }] })
 

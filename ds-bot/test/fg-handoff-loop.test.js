@@ -20,7 +20,7 @@ const settle = async (check, ms = 4000, label = 'condition not reached') => {
 
 const textOf = message => (message?.content ?? []).map(block => block.text ?? '').join('\n')
 
-async function createRealLoopRig(t, { prefs = {}, failFork = false, failForkAndCreate = false, holdFirstModel = false, holdFork = false, delayResolveMs = 0, enableFlushPersistence = true, durable = false, slowSessionId = 'dm-a' } = {}) {
+async function createRealLoopRig(t, { prefs = {}, failFork = false, failForkAndCreate = false, holdFirstModel = false, holdFork = false, delayResolveMs = 0, enableFlushPersistence = true, durable = false, slowSessionId = 'dm-a', withPeer = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-fg-loop-'))
   const workDir = join(home, 'team')
   mkdirSync(workDir, { recursive: true })
@@ -30,6 +30,7 @@ async function createRealLoopRig(t, { prefs = {}, failFork = false, failForkAndC
     workspaceId: 'w1',
     bots: {
       a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'dm-a', createdAt: 1 },
+      ...(withPeer ? { b: { id: 'b', name: 'Peer', role: 'Dev', sessionId: 'dm-b', createdAt: 2 } } : {}),
     },
     rooms: {},
     agents: {},
@@ -145,6 +146,7 @@ async function createRealLoopRig(t, { prefs = {}, failFork = false, failForkAndC
     return agent
   }
   await makeRealAgent('dm-a')
+  if (withPeer) await makeRealAgent('dm-b')
 
   let forkSeq = 0
   const ctx = fakeContext({
@@ -245,6 +247,33 @@ async function createRealLoopRig(t, { prefs = {}, failFork = false, failForkAndC
   }
   return { home, root, rootWarnings, rt, agents, makeRealAgent, harness, toolStarted, toolGate, firstModelStarted, firstModelGate, forkStarted, forkGate, repliesBySession, modelCallsBySession, setFlushPersistence }
 }
+
+test('real SessionStore: hot reload recovers the Main assignment from Harness events', async (t) => {
+  const rig = await createRealLoopRig(t, { withPeer: true })
+  const dmA = rig.agents.get('dm-a')
+  const dmB = rig.agents.get('dm-b')
+  const tool = rig.rt.teamTools.find(item => item.name === 'message_bot')
+  const delivered = await tool.execute({ to: 'Chief', message: 'Please run slow work' }, {
+    agent: dmB, callId: 'real-adopt', name: 'message_bot', signal: AbortSignal.timeout(10_000),
+  })
+  assert.match(delivered, /^Delivered to Chief\./)
+  await rig.toolStarted.promise
+  const events = dmA.session.snapshotEvents()
+  const request = events.find(event => event.type === 'user/message' && event.data?.source?.role === 'request')?.data?.source
+  assert.equal(request?.foregroundWork, true)
+  assert.equal(rig.rt.live.get('dm-a')?.info?.exchangeId, request.exchangeId)
+
+  rig.rt.live.clear()
+  await rig.rt.adoptLiveWork()
+  assert.equal(rig.rt.live.get('dm-a')?.info?.exchangeId, request.exchangeId, JSON.stringify(events.map(event => event.type)))
+  rig.toolGate.resolve()
+  await settle(() => dmB.session.snapshotEvents().some(event => event.type === 'user/message' && event.data?.source?.replyTo === request.exchangeId))
+  const replies = dmB.session.snapshotEvents().filter(event => event.type === 'user/message' && event.data?.source?.replyTo === request.exchangeId)
+  assert.equal(replies.length, 1)
+  assert.match(textOf(replies[0].data), /Background slow work finished\./)
+  assert.equal(rig.rt.state.works[request.exchangeId], undefined)
+  assert.equal(rig.rt.botOf('a').tasks?.length ?? 0, 0)
+})
 
 test('real DSH SessionStore + ReactLoopAgent: Desktop steer and queue while busy stay on the same session without auto fg-handoff (#2077)', async (t) => {
   // Fork: a Desktop steer moves a busy turn only when prefs.steerHandoff opts in; without it, it stays (#2077).

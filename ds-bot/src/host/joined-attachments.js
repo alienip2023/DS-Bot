@@ -18,7 +18,7 @@
 //
 // Needs AC 0.4.25 on the node (`bot-attach/1`, node-compat.js); an older node is refused with that reason.
 import { createHash } from 'node:crypto'
-import { lstat, open, readFile, realpath, stat } from 'node:fs/promises'
+import { lstat, open } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { nodeCan, refusalFor } from './node-compat.js'

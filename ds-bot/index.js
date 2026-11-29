@@ -103,7 +103,6 @@ import * as convReplica from './src/host/conv-replica.js'
 import * as teamAct from './src/host/team-act.js'
 import * as capabilityShare from './src/host/capability-share.js'
 import * as waker from './src/host/waker.js'
-import { loadTalentCatalog, filterTalents, talentToCreateBot } from './src/host/talent-catalog.js'
 import { installBotCodeMode } from './src/host/bot-code-mode.js'
 import * as deepseekServices from './src/host/deepseek-services.js'
 

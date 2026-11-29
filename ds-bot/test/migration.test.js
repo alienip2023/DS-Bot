@@ -42,7 +42,7 @@ function makeRt(bots, { chatPageFn = null, chatPageItems = null, chatPageOffline
 
   const defaultChatPage = chatPageOffline
     ? async () => ({ items: [{ kind: 'bot', text: '节点离线', time: Date.now() }], cursor: null })
-    : async (botId, cursor) => {
+    : async () => {
         const items = chatPageItems ?? DEFAULT_ITEMS
         return { items, cursor: null }
       }
@@ -57,7 +57,7 @@ function makeRt(bots, { chatPageFn = null, chatPageItems = null, chatPageOffline
         if (oldSid) bySessionIdMap.delete(oldSid)
         if (newSid && botMap[botId]) bySessionIdMap.set(newSid, botMap[botId])
       },
-      createSession: async (title) => {
+      createSession: async () => {
         const sid = 'new-sid-' + randomUUID().slice(0,8)
         created.push(sid)
         const session = new Session('test-' + sid)
@@ -161,7 +161,7 @@ describe('migrateLegacyJoined', () => {
 
   it('S23-migrate-skip: watermark >= maxSeq → skip, no new session', async () => {
     const bot = makeJoinedBot({ sessionId: 'existing-sid', mirrorWatermark: 100 })
-    const { rt, created, sessions } = makeRt([bot])
+    const { rt, created } = makeRt([bot])
     const result = await migrateLegacyJoined(rt, {})
     assert.equal(result.skipped.length, 1)
     assert.equal(result.migrated.length, 0)
@@ -202,7 +202,7 @@ describe('migrateLegacyJoined', () => {
     const bot = makeJoinedBot({ sessionId: null, mirrorWatermark: 0 })
     let pageCall = 0
     // Simulate newest-first pagination: first page has newer items (turn 5-6), second has older (turn 1-4)
-    const chatPageFn = async (botId, cursor) => {
+    const chatPageFn = async () => {
       pageCall++
       if (pageCall === 1) return {
         items: [

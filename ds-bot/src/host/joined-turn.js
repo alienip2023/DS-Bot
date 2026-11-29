@@ -6,7 +6,7 @@ import { joinedShadow, shadowId } from './roster-join.js'
 import {
   ensureMirrorSession, hasPromptRequest, mirrorLateReply, mirrorStateOf,
 } from './mirror.js'
-import { beginJoinedMirror, closeJoinedMirror, deferMirrorWrite, markJoinedMirrorPending, mirrorTurnOpen } from './joined-mirror-writer.js'
+import { beginJoinedMirror, closeJoinedMirror, deferMirrorWrite, markJoinedMirrorPending } from './joined-mirror-writer.js'
 import { createTraceFeed } from './node-trace.js'
 import { noteTraceGap, openTraceSink } from './hub-trace.js'
 
@@ -615,10 +615,11 @@ export function createBotTurnReceiver(rt, { timeoutMs = JOINED_TURN_TIMEOUT_MS +
       // The bot's reply lands as a bot bubble. turns.js calls settleJoinedTurn
       // when the turn finishes, resolving `done`.
       if (typeof rt.sendUser !== 'function') throw new Error('sendUser unavailable')
-      const sessionIdForTurn = roomId ? await groupSessionFor(bot, roomId, trimmed(turn.roomName)) : rt.chatOf?.(bot.id)
-      // Before anything is sent: the exchange's own user/message is what opens the trace.
-      tracking.tracer = feed.start({ sessionId: sessionIdForTurn, exchangeId, control })
+      const groupSession = roomId ? await groupSessionFor(bot, roomId, trimmed(turn.roomName)) : undefined
       const send = async () => {
+        const sessionIdForTurn = groupSession ?? rt.chatOf?.(bot.id)
+        // A queued turn can start after Main has moved. Trace the Session that actually receives it.
+        tracking.tracer = feed.start({ sessionId: sessionIdForTurn, exchangeId, control })
         const senderName = typeof turn.senderName === 'string' ? turn.senderName.trim() : ''
         const senderBotId = typeof turn.senderBotId === 'string' ? turn.senderBotId.trim() : ''
         // Use clean text — no [Message from xxx] prefix. The sender identity is carried in
@@ -636,6 +637,7 @@ export function createBotTurnReceiver(rt, { timeoutMs = JOINED_TURN_TIMEOUT_MS +
             sessionId: sessionIdForTurn,
             content: [...(text === '' && attachedParts.length > 0 ? [] : [{ type: 'text', text }]), ...attachedParts],
             requestId: exchangeId,
+            keepForeground: true,
             ...(source ? { source } : {}),
             ...(steering ? { mode: 'steer' } : {}),
           })
@@ -647,7 +649,7 @@ export function createBotTurnReceiver(rt, { timeoutMs = JOINED_TURN_TIMEOUT_MS +
       }
       let gateReturned = false
       // A steer joins the turn already running on this Session; only what waits goes through the gate.
-      const joinsRunning = steering && rt.threadQueueLive?.(bot.id)?.running?.sessionId === sessionIdForTurn
+      const joinsRunning = steering && rt.threadQueueLive?.(bot.id)?.running?.sessionId === (groupSession ?? rt.chatOf?.(bot.id))
       if (typeof rt.sendThreadTurn === 'function' && !joinsRunning) {
         await rt.sendThreadTurn({
           botId: bot.id, kind: 'send', preview: turn.text, releaseOn: 'run', run: send,
@@ -691,38 +693,6 @@ export function deliverFailure(error, hadAttachments) {
   return 'bot-turn-deliver-failed'
 }
 
-function textOfContent(content) {
-  if (typeof content === 'string') return content
-  if (!Array.isArray(content)) return ''
-  return content.map((block) => typeof block?.text === 'string' ? block.text : '').join('')
-}
-
-/** @deprecated S2-2: joined shadow now routes through channel.js sendUser → ensureMirrorSession → executor.deliverTurn. This wrapper is retained for backward compatibility but should not be activated for joined bots. */
-function wrapSendUser(rt) {
-  const orig = rt.sendUser
-  if (typeof orig !== 'function' || orig.__joinedTurn === true) return
-  const wrapped = async function sendUserJoined(args) {
-    const bot = rt.bySessionId?.(args?.sessionId) ?? rt.botOf?.(args?.sessionId)
-    if (!joinedShadow(bot)) return orig(args)
-    const result = await rt.handleJoinedTurn({
-      fromId: undefined,
-      toId: bot.id,
-      text: textOfContent(args?.content),
-      role: 'request',
-      exchangeId: typeof args?.requestId === 'string' ? args.requestId : undefined,
-    })
-    if (result && result.ok === false) {
-      const message = result.error === 'bridge-down' || result.error === 'bot-turn-lost'
-        ? BRIDGE_DOWN_TEXT
-        : (result.error ?? 'joined shadow cannot dispatch')
-      throw Object.assign(new Error(message), { code: 'bot/joined' })
-    }
-    return result
-  }
-  wrapped.__joinedTurn = true
-  rt.sendUser = wrapped
-}
-
 export function exposeBotTurnReceiver(ctx, accept) {
   try { ctx?.provide?.('remote-agent:bot-turn', accept) } catch { /* registry plugin may be absent */ }
 }
@@ -732,7 +702,5 @@ export function install(rt) {
   const accept = createBotTurnReceiver(rt)
   exposeBotTurnReceiver(rt.ctx, accept)
   exposeBotStopReceiver(rt.ctx, createBotStopReceiver(rt))
-  // wrapSendUser(rt) — removed in S2-2: channel.install already routes joined bots
-  // through ensureMirrorSession + executor.deliverTurn. Calling wrapSendUser here
-  // would overwrite rt.sendUser and bypass the mirror session path entirely.
+  // channel.install routes joined Bots through the mirror session and executor.
 }

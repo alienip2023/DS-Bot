@@ -266,3 +266,48 @@ test('clearing the old main view while waiting for a fresh part keeps the wait a
   assert.deepEqual(opened, ['part-2'])
   assert.deepEqual(finished, ['part-2'])
 })
+
+test('automatic startup retries the session list before declaring the original Main unavailable', () => {
+  const list = store()
+  const opened = []
+  const failed = []
+  const pending = new Map()
+  let now = 0
+  let refreshes = 0
+  const advanceTo = (time) => {
+    for (;;) {
+      const next = [...pending].sort((a, b) => a[1].at - b[1].at)[0]
+      if (next === undefined || next[1].at > time) break
+      const [id, timer] = next
+      now = timer.at
+      pending.delete(id)
+      timer.fn()
+    }
+    now = time
+  }
+  const show = listedOpener({
+    list,
+    open: id => opened.push(id),
+    fail: (id, reason) => failed.push([id, reason]),
+    refresh: () => {
+      refreshes += 1
+      if (now >= 18_000) list.set('original-main')
+    },
+    schedule: (fn, ms) => {
+      const id = Symbol()
+      pending.set(id, { fn, at: now + ms })
+      return id
+    },
+    clear: id => pending.delete(id),
+  })
+  show('original-main', { startup: true })
+  advanceTo(11_000)
+  assert.deepEqual(failed, [])
+  assert.equal(refreshes, 2)
+  advanceTo(20_000)
+  assert.deepEqual(opened, ['original-main'])
+  assert.deepEqual(failed, [])
+  advanceTo(90_000)
+  assert.equal(refreshes, 3)
+  assert.deepEqual(opened, ['original-main'])
+})

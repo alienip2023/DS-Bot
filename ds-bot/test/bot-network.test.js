@@ -141,6 +141,31 @@ test('install tolerates a network service without onMessage', t => {
   assert.equal(w.rt.botNetwork, network)
 })
 
+test('a node subscribes to a late or replaced network and imports its current directory', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] })
+  const w = world(t)
+  const network = (id, name) => Object.assign(new EventEmitter(), {
+    nodeId: 'n1',
+    send: () => true,
+    directory: () => [{ id, name, nodeId: 'hub' }],
+  })
+  install(w.rt)
+  const before = network('chief', 'Chief')
+  w.services['remote-agent:bot-network'] = before
+  t.mock.timers.tick(5_000)
+  assert.equal(w.rt.botNetwork, before)
+  assert.equal(w.rt.findBot('Chief')?.origin, 'peer')
+  assert.equal(before.listenerCount('directory'), 1)
+  const after = network('leader', 'Leader')
+  w.services['remote-agent:bot-network'] = after
+  t.mock.timers.tick(5_000)
+  assert.equal(before.listenerCount('directory'), 0)
+  assert.equal(w.rt.findBot('Chief'), undefined)
+  assert.equal(w.rt.findBot('Leader')?.origin, 'peer')
+  await w.ctx.dispose()
+  assert.equal(after.listenerCount('directory'), 0)
+})
+
 test('hub-shaped network service does not break list_bots', async t => {
   const network = { sendDirectory: () => {}, sendMessage: () => {}, dispose: () => {} }
   const w = world(t, { network })

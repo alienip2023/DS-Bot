@@ -250,7 +250,7 @@ test('1O: no token -> 401 (auth before provider lookup)', async () => {
 
 // --- 1U: timeout -> 503 gateway-timeout ---
 test('1U-timeout: upstream stalls before response -> 503 gateway-timeout < 1s', async () => {
-  const fake = await startFakeUpstream((req, res) => {
+  const fake = await startFakeUpstream(() => {
     // stall: never send any response
   })
   const store = createTokenStore()
@@ -338,7 +338,7 @@ test('1D3: upstream socket destroy -> client stream ends within 1s', async () =>
         if (done) break
         received += new TextDecoder().decode(value)
       }
-    } catch (err) {
+    } catch {
       // stream error is acceptable — the key assertion is that it ended quickly
     }
     const elapsed = Date.now() - t0

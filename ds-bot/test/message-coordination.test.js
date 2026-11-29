@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -336,7 +336,7 @@ test('work-notes persist in SQLite, reject third-party Bots, and inject on next 
     let idx = 0
     const next = async () => {
       if (idx < preStepListeners.length) return preStepListeners[idx++](payload, next)
-      return { kind: 'proceed', messages: payload.messages }
+      return { kind: 'enter', messages: payload.messages }
     }
     return next()
   }
@@ -539,6 +539,38 @@ test('crash between SQLite commitTaskTerminal and state.json save reconciles tas
   assert.match(reports[0].data.content[0].text, /AUDIT DONE/)
   assert.equal(host2.rt.botOf('a').tasks[0].status, 'completed')
   assert.equal(host2.rt.coordination.listTerminalMarkers().length, 0)
+})
+
+test('an API completion marker removes the old work and persists its receipt before replay', async (t) => {
+  const base = tempBase('ds-bot-coord-api-marker-')
+  const dir = join(base, 'bot')
+  mkdirSync(dir, { recursive: true })
+  const statePath = join(dir, 'state.json')
+  const runId = 'run_0123456789ab'
+  const workId = 'fixture-api-root'
+  writeFileSync(statePath, JSON.stringify(seedTeam({
+    works: { [workId]: { to: 'a', origin: 'person', part: 'dm-a', open: [], results: [], apiRunIds: [runId], at: Date.now() } },
+  })))
+  const dsh1 = await mountRealDsh(t, base)
+  const host1 = attachRuntime(t, dsh1, dir, base)
+  await host1.rt.load()
+  const injected = t.mock.method(host1.rt, 'save', async () => { throw new Error('state file temporarily locked') })
+  await assert.rejects(host1.rt.dropWork(workId, { status: 'completed', text: 'Terminal answer' }), /temporarily locked/)
+  assert.ok(JSON.parse(readFileSync(statePath)).works[workId])
+  assert.equal(host1.rt.coordination.listTerminalMarkers().find(marker => marker.ownerId === workId)?.kind, 'api_work')
+  injected.mock.restore()
+  await host1.ctx.dispose()
+  await dsh1.root.fiber.dispose()
+
+  const dsh2 = await mountRealDsh(t, base)
+  const host2 = attachRuntime(t, dsh2, dir, base)
+  await host2.rt.load()
+  await sleepUntil(() => host2.rt.coordination.listTerminalMarkers().length === 0, REPLAY_WAIT_MS, 'terminal marker should be retired')
+  const saved = JSON.parse(readFileSync(statePath))
+  assert.equal(saved.works[workId], undefined)
+  assert.equal(saved.apiWorkSettlements[runId].status, 'completed')
+  assert.equal(saved.apiWorkSettlements[runId].text, 'Terminal answer')
+  assert.equal(dsh2.calls.length, 0)
 })
 
 test('crash between SQLite room_report commit and state.json save does not duplicate group report', async (t) => {
@@ -747,7 +779,7 @@ test('work-notes disambiguate dual group assignments and inject only into matchi
   const preStepListeners = ctx.listeners.get('agent/pre-step') ?? []
   const runPreStep = async (payload) => {
     let idx = 0
-    const next = async () => (idx < preStepListeners.length ? preStepListeners[idx++](payload, next) : { kind: 'proceed', messages: payload.messages })
+    const next = async () => (idx < preStepListeners.length ? preStepListeners[idx++](payload, next) : { kind: 'enter', messages: payload.messages })
     return next()
   }
   const releaseTurnMsg = { source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', askedBy: 'a', batchKey: 'b-release' } }
@@ -805,7 +837,7 @@ test('legacy group report without logical address replays to original private ch
   )
 })
 
-test('hot rollback journal left by crash is rolled back after lock acquisition and replays committed report', async (t) => {
+test('hot rollback journal replays the committed report without replaying an accepted turn', async (t) => {
   const base = tempBase('ds-bot-coord-hot-journal-')
   const home = join(base, 'bot')
   mkdirSync(home, { recursive: true })
@@ -832,7 +864,7 @@ test('hot rollback journal left by crash is rolled back after lock acquisition a
   const host1 = attachRuntime(t, dsh1, home, base)
   await host1.rt.load()
   const exchangeId = 'task-report:task-hj'
-  host1.rt.coordination.upsertTurn('dm-b', { botId: 'b', turn: 1, since: 100 })
+  host1.rt.coordination.upsertTurn('dm-b', { botId: 'b', turn: 1, since: 100, promptSubmitted: true })
   host1.rt.coordination.commitTaskTerminal({
     taskId: 'task-hj',
     obligation: {
@@ -886,8 +918,8 @@ test('hot rollback journal left by crash is rolled back after lock acquisition a
     try { ro.prepare('SELECT value FROM meta WHERE key = ?').get('coord_gen') } finally { ro.close() }
   })
 
-  // Fresh runtime must roll back the hot journal after acquiring state.lock, recover both the
-  // active turn on dm-b (without crashing on missing firstTurn) and replay the report on dm-a!
+  // Roll back the hot journal after acquiring state.lock. Retire the already
+  // submitted checkpoint on dm-b and deliver the committed report to dm-a.
   const dsh2 = await mountRealDsh(t, base)
   await dsh2.open('dm-a')
   await dsh2.open('dm-b')
@@ -896,9 +928,9 @@ test('hot rollback journal left by crash is rolled back after lock acquisition a
   await sleepUntil(
     () => host2.rt.coordination.listPendingObligations().length === 0
       && dsh2.root.agents.get('dm-a').session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.exchangeId === exchangeId)
-      && dsh2.root.agents.get('dm-b').session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.resumed === true),
+      && host2.rt.coordination.loadInitialState().turns['dm-b'] === undefined,
     REPLAY_WAIT_MS,
-    'both active turn and committed task_report behind a hot journal must recover after lock acquisition',
+    'task report must recover and the submitted turn must be retired',
   )
   const fg2 = dsh2.root.agents.get('dm-a')
   await fg2.whenIdle()
@@ -906,6 +938,7 @@ test('hot rollback journal left by crash is rolled back after lock acquisition a
   const reports = fg2.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data?.source?.exchangeId === exchangeId)
   assert.equal(reports.length, 1)
   assert.match(reports[0].data.content[0].text, /HOT JOURNAL REPORT RECOVERED/)
+  assert.equal(dsh2.root.agents.get('dm-b').session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.resumed === true), false)
 })
 
 test('live turn started on another Bot during delayed WAL startup recovery never gets a spurious restart prompt', async (t) => {
@@ -914,7 +947,7 @@ test('live turn started on another Bot during delayed WAL startup recovery never
   mkdirSync(home, { recursive: true })
   writeFileSync(join(home, 'state.json'), JSON.stringify(seedTeam()))
 
-  // Host 1 leaves an interrupted turn on dm-a in SQLite.
+  // Host 1 leaves proof of a rejected prompt on dm-a in SQLite, before agent acceptance.
   const dsh1 = await mountRealDsh(t, base)
   const dmA1 = await dsh1.create('dm-a')
   dmA1.session.append('turn/start', { turn: 1 })
@@ -923,7 +956,9 @@ test('live turn started on another Bot during delayed WAL startup recovery never
   await dsh1.root.sessions.flush(dmB1.session)
   const host1 = attachRuntime(t, dsh1, home, base)
   await host1.rt.load()
-  host1.rt.coordination.upsertTurn('dm-a', { botId: 'a', turn: 1, since: 100 })
+  host1.rt.coordination.upsertTurn('dm-a', {
+    botId: 'a', turn: 1, since: 100, attempted: true, rejected: true, promptSubmitted: false, producedOutput: false,
+  })
   await host1.ctx.dispose()
   await dsh1.root.fiber.dispose()
 
@@ -940,10 +975,12 @@ test('live turn started on another Bot during delayed WAL startup recovery never
   await sleepUntil(
     () => dsh2.root.agents.get('dm-a').session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.resumed === true),
     REPLAY_WAIT_MS,
-    'pre-restart interrupted turn on dm-a should resume',
+    'prompt rejected before acceptance on dm-a should resume',
   )
   await dsh2.root.agents.get('dm-a').whenIdle()
   await delay(200)
+  const resumedOnA = dsh2.root.agents.get('dm-a').session.snapshotEvents().filter(e => e.type === 'user/message' && e.data?.source?.resumed === true)
+  assert.equal(resumedOnA.length, 1, 'the recoverable prompt must be replayed exactly once')
   const resumedOnB = dmB2.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data?.source?.resumed === true)
   assert.equal(resumedOnB.length, 0, 'live turn started on Bot B during startup recovery must never receive a spurious restart prompt')
 })

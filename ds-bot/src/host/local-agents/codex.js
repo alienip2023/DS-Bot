@@ -259,7 +259,7 @@ export class CodexEngine {
     return Promise.reject({ code: -32601, message: `method not found: ${method}` })
   }
 
-  async open(dshSessionId, { cwd, mcp, resumeId, resumeOnly = false, mode, instructions, model, review, ephemeral }) {
+  async open(dshSessionId, { cwd, mcp, resumeId, resumeOnly = false, mode, instructions, model, ephemeral }) {
     // Refuse before anything is spawned or sent: a mode that is not one of the known
     // sandboxes, or one that does not resolve to the value sent, never starts a thread.
     // (cliMode() in engines.js only ever yields these three; this is the last gate.)

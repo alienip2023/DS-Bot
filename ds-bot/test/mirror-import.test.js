@@ -2,7 +2,7 @@
 // Tests for importHistory (mirror.js)
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { importHistory, allocateTurn } from '../src/host/mirror.js'
+import { importHistory } from '../src/host/mirror.js'
 
 // Real Session from dsh-session (validates event shapes)
 const { Session } = await import('@deepseek-ai/dsh-session')

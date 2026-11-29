@@ -394,6 +394,9 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
       const source = relay.source
       if (source.role === 'results') return h(ResultsLine, { key: relay.seq, source, roster, selfId, actions })
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
+      if (source.role === 'request' && source.foregroundWork === true) {
+        return h(GroupMessage, { key: relay.seq, bot: sender, text: stripHeader(contentText(relay.content)), sessionId, roster, actions, time: relay.time })
+      }
       return h(EventLine, {
         key: relay.seq,
         prefix: source.role === 'stopped' ? t('Stopped by') : source.role === 'reply' ? t('Reply from') : t('Message from'),
@@ -904,6 +907,9 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
     case 'event': {
       if (row.role === 'report') return h(GroupEvent, { key, prefix: t('Replies from'), room: roster.roomsById[row.roomId], name: t('a group chat'), roster, actions })
       const other = roster.byId[row.botId] ?? { id: row.botId, name: row.name ?? t('a Bot'), color: 'gray' }
+      if (row.role === 'request' && typeof row.text === 'string') {
+        return h(GroupMessage, { key, bot: other, text: row.text, sessionId, roster, actions, time: row.time })
+      }
       if (row.role === 'reply' && row.joinedTurn === true) {
         return h(EventLine, { key, prefix: t('ReplyFrom'), bots: [other], onOpen: () => { if (selfId && other.id) actions.openExchange(selfId, other.id) }, whole: true })
       }
@@ -945,7 +951,7 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
   const hiddenTurns = roster.exchangeTurns[sessionId]
   const unreadOpening = useTurnClock((state) => {
     const first = openingTurn(state[sessionId], order, hiddenTurns)
-    return first?.turn === turn && unseenSince(visit, first.start) ? clockLabel(first.start) : ''
+    return first && first.turn === turn && unseenSince(visit, first.start) ? clockLabel(first.start) : ''
   })
   const body = triggerBody()
   return unreadOpening
@@ -960,7 +966,7 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
       // Background task handoff notices and computer handback notices are model-only context.
       if (source.role === 'kickoff' || source.role === 'room' || source.role === 'goal' || source.role === 'task-handoff' || source.role === 'handback') return null
       // The secret card itself shows what the user did; the note to the Bot stays out.
-      if (source.role === 'secret' || deferred) return null
+      if (source.role === 'secret' || source.silent === true || deferred) return null
       // A profile notice is the user's edit landing in the Bot's chat, not a peer
       // message: show it as an event, with no exchange to open.
       if (source.role === 'update') return h('div', { className: 'bt-event' }, t('Profile updated'))
@@ -994,6 +1000,10 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
       if (source.role === 'retry' || source.retried === true) return h('div', { className: 'bt-event' }, t('Asked to make the tool call it wrote as text'))
       // The repair card's Retry: the user's message is not sent again, nor is the note to the Bot.
       if (source.role === 'continue') return h('div', { className: 'bt-event' }, t('Went on after the failed turn'))
+      if (source.role === 'request' && source.foregroundWork === true) {
+        const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
+        return h(GroupMessage, { bot: sender, text: stripHeader(contentText(data.content)), sessionId, roster, actions, time: data.time })
+      }
       const run = relayed ? commRunOf(
         order.split(',').filter(Boolean).map(Number),
         Object.fromEntries(peers.split(',').filter(Boolean).map(pair => [Number(pair.slice(0, pair.indexOf(':'))), pair.slice(pair.indexOf(':') + 1)])),

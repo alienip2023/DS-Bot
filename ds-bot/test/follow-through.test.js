@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { afterRound, loopTurn, waitForRound } from './relay-rows.js'
 import { setTimeout as realDelay } from 'node:timers/promises'
@@ -202,7 +203,7 @@ test('a request cut off by a restart goes on under the same exchange; own-chat w
   await settle(() => second.agentOf('b').calls.length === 1 && second.agentOf('a').calls.length === 1)
   const request = second.agentOf('b').calls[0]
   assert.deepEqual([request.source.role, request.source.exchangeId, request.source.senderSessionId, request.source.resumed], ['request', 'x1', 'a', true])
-  assert.match(text(request), /^\[Message from Chief · DeepSeek Harness restarted while you were working on it\]/)
+  assert.match(text(request), /^\[Work from Chief · DeepSeek Harness restarted while you were working on it\]/)
   const own = second.agentOf('a').calls[0]
   assert.deepEqual([own.source.role, own.source.resumed], ['resume', true])
   assert.match(text(own), /^\[DeepSeek Harness restarted while you were working\]/)
@@ -589,7 +590,7 @@ test('a message a shutdown cancelled is sent again once; one still waiting, take
   await settle(() => second.agentOf('b').calls.length === 1)
   const [again] = second.agentOf('b').calls
   assert.deepEqual([again.source.exchangeId, again.source.role], [plan.source.exchangeId, 'request'])
-  assert.match(text(again), /^\[Message from Chief · DeepSeek Harness restarted before it could reach you\]\nDraft the plan$/)
+  assert.match(text(again), /^\[Work #W1 from Chief · DeepSeek Harness restarted before it could reach you\]\nDraft the plan$/)
   // The resend is the same exchange, not a new one.
   const exchanges = (await second.call('exchange', { a: 'a', b: 'b' })).value
   assert.equal(exchanges.length, 4)
@@ -613,12 +614,16 @@ test('a queued request older than the TTL is dropped after a restart, and a rece
   const [plan, numbers] = first.agentOf('b').calls
   await first.stop()
 
-  const file = join(home, 'inflight.json')
-  const noted = notes(home)
   const now = Date.now()
-  noted.queued.b[0].at = now - 25 * 60 * 60 * 1000
-  noted.queued.b[1].at = now - 20 * 60 * 1000
-  writeFileSync(file, JSON.stringify(noted))
+  // SQLite is authoritative after migration; inflight.json is only its mirror.
+  const db = new DatabaseSync(join(home, 'coordination.sqlite'))
+  try {
+    const setCreatedAt = db.prepare('UPDATE deliveries SET created_at = ? WHERE exchange_id = ?')
+    assert.equal(setCreatedAt.run(now - 25 * 60 * 60 * 1000, plan.source.exchangeId).changes, 1)
+    assert.equal(setCreatedAt.run(now - 20 * 60 * 1000, numbers.source.exchangeId).changes, 1)
+  } finally {
+    db.close()
+  }
 
   const warnings = []
   const second = await start(home)
@@ -628,7 +633,7 @@ test('a queued request older than the TTL is dropped after a restart, and a rece
   await settleState(t, home, () => (notes(home).queued.b ?? []).length === 1)
   const [again] = second.agentOf('b').calls
   assert.deepEqual([again.source.exchangeId, again.source.role], [numbers.source.exchangeId, 'request'])
-  assert.match(text(again), /^\[Message from Chief · DeepSeek Harness restarted before it could reach you\]/)
+  assert.match(text(again), /^\[Work #W2 from Chief · DeepSeek Harness restarted before it could reach you\]\nCheck the numbers$/)
   assert.equal(second.agentOf('b').calls.some(message => message.source.exchangeId === plan.source.exchangeId), false)
   assert.deepEqual((notes(home).queued.b ?? []).map(item => item.args.exchangeId), [numbers.source.exchangeId])
   assert.equal(warnings.filter(line => /dropped .*stale queued notes/.test(line)).length, 1)
@@ -810,13 +815,15 @@ test('a request kept for retry keeps its work, and the result flows up after the
   // send fails before it reaches Reviewer, so it stays queued for the next start.
   run(first, 'b', 1, { content: [{ type: 'text', text: '[Message from Chief]\nDraft the plan' }], source: { kind: 'bot', form: 'relay', role: 'request', exchangeId: 'x1', senderName: 'Chief', senderSessionId: 'a', hop: 0 } })
   const flushing = first.ctx.sessions.flush
-  // Writer's request goes to Reviewer's work thread for it (W2): that Session cannot take it.
+  // Writer's request goes to Reviewer's Main; simulate its failed persistence.
+  const reviewer = rt.chatOf('c')
+  assert.equal(reviewer, 'c')
   first.ctx.sessions.flush = async (session) => {
-    if (rt.taskOwners?.get(session?.id)?.botId === 'c') throw Object.assign(new Error('Session sess-c is gone'), { code: 'session/not-found' })
+    if (session?.id === reviewer) throw Object.assign(new Error('Session sess-c is gone'), { code: 'session/not-found' })
     return flushing(session)
   }
   await assert.rejects(first.tool('message_bot', { to: 'Reviewer', message: 'Check the numbers' }, 'b'), /sess-c is gone/)
-  const reviewer = rt.botOf('c').tasks.find(task => task.origin === 'bot-work').sessionId
+  assert.equal((rt.botOf('c').tasks ?? []).some(task => task.origin === 'bot-work'), false)
   // Writer ends its turn waiting for what it handed on.
   first.emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'Reviewer is on the numbers.' }] } })
   first.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
@@ -829,7 +836,8 @@ test('a request kept for retry keeps its work, and the result flows up after the
   const second = await start(home)
   t.mock.timers.tick(3000)
   await settle(() => second.agentOf(reviewer).calls.length === 1)
-  // Reviewer answers in that thread; the result goes back up the work tree to Writer.
+  assert.equal(second.agentOf(reviewer).calls[0].source.exchangeId, handed[0])
+  // Reviewer answers in Main; the result goes back up the work tree to Writer.
   run(second, reviewer, 1, second.agentOf(reviewer).calls[0])
   second.emit(reviewer, 'assistant/message', { message: { content: [{ type: 'text', text: 'The numbers check out.' }] } })
   second.emit(reviewer, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
@@ -994,16 +1002,11 @@ test('a written tool call is told apart from text about one', () => {
   assert.equal(stripWrittenCalls('a < b or c > d'), 'a < b or c > d')
 })
 
-test('W2-R1 a work thread standing by survives a restart, and the next request of the pair goes to it', async (t) => {
+test('a standing legacy work thread survives a restart, while a new request goes to Main', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const home = freshHome(t)
   const first = await start(home)
-  await first.tool('message_bot', { to: 'Writer', message: 'Draft the plan' }, 'a')
-  const thread = rt.botOf('b').tasks.find(task => task.origin === 'bot-work')
-  const [request] = first.agentOf(thread.sessionId).calls
-  run(first, thread.sessionId, 1, request)
-  first.emit(thread.sessionId, 'assistant/message', { message: { content: [{ type: 'text', text: 'The plan is ready.' }] } })
-  first.emit(thread.sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const { task: thread } = await rt.workThreadFor(rt.botOf('b'), rt.botOf('a'), 'a')
   await settleState(t, home, () => stateOf(home).bots.b.tasks?.find(task => task.id === thread.id)?.status === 'standing')
   await first.stop()
 
@@ -1014,7 +1017,8 @@ test('W2-R1 a work thread standing by survives a restart, and the next request o
   assert.equal(kept.status, 'standing', 'not settled as interrupted by the restart')
   assert.equal(second.agentOf('a').calls.some(message => /interrupted/.test(text(message))), false, 'Chief is told nothing')
   await second.tool('message_bot', { to: 'Writer', message: 'Now the budget' }, 'a')
-  assert.equal(second.agentOf(thread.sessionId).calls.length, 1)
-  assert.match(text(second.agentOf(thread.sessionId).calls[0]), /Now the budget$/)
+  assert.equal(second.agentOf(thread.sessionId).calls.length, 0)
+  assert.equal(second.agentOf(rt.chatOf('b')).calls.length, 1)
+  assert.match(text(second.agentOf(rt.chatOf('b')).calls[0]), /Now the budget$/)
   assert.equal(rt.botOf('b').tasks.filter(task => task.origin === 'bot-work').length, 1)
 })

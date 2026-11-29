@@ -58,7 +58,8 @@ test('provider-adapter contract: typedef matches real call sites', () => {
   assert.deepEqual(methods, [...new Set(calls.map(([, name]) => name))].sort(), 'provider-adapter-contract-drift')
   assert.deepEqual(properties.map(([, , name]) => name).sort(), methods, 'provider-adapter-contract-drift')
 
-  const requiredCalls = new Set(calls.filter(([, , optional]) => !optional).map(([, name]) => name))
+  const explicitlyGuarded = new Set([...code.matchAll(/typeof engine\.([a-zA-Z]+) (?:!==|===) 'function'/g)].map(([, name]) => name))
+  const requiredCalls = new Set(calls.filter(([, name, optional]) => !optional && !explicitlyGuarded.has(name)).map(([, name]) => name))
   const requiredProperties = properties.filter(([, optional]) => !optional).map(([, , name]) => name)
   assert.deepEqual(requiredProperties.sort(), [...requiredCalls].sort(), 'provider-adapter-contract-drift')
 })

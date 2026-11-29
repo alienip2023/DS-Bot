@@ -11,6 +11,7 @@ import './harness-resolve.mjs'
 import { fakeContext } from './fake-ctx.js'
 
 const { install, RESUME_DELAY_MS } = await import('../src/host/resume.js')
+const { holdPage } = await import('../src/host/conv-replica.js')
 
 const legacy = { turns: { s1: { botId: 'a', since: 1 } }, queued: { 'chat-a': [{ at: 5, args: { toId: 'a', exchangeId: 'e1', text: 'hi' } }] } }
 const dirOf = t => {
@@ -208,6 +209,82 @@ test('a newer turn checkpoint cannot resurrect the previous turn after it ends',
   }
   await h.ctx.dispose()
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).turns, {})
+})
+
+test('a mirrored node turn never becomes a local recovery checkpoint', async t => {
+  const home = dirOf(t)
+  const h = start(home, {
+    isBotSession: () => true,
+    chatOwners: new Map([['mirror', 'node-bot'], ['local', 'local-bot']]),
+    groupOwners: new Map(),
+    live: new Map(),
+  })
+  const mirror = holdPage(h.rt, { id: 'mirror', append() {} })
+  for (const listener of h.ctx.listeners.get('session/event')) {
+    listener(mirror, { type: 'turn/start', data: { turn: 2 } })
+    listener({ id: 'local' }, { type: 'turn/start', data: { turn: 3 } })
+  }
+  await h.ctx.dispose()
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(home, 'inflight.json'), 'utf8')).turns), ['local'])
+})
+
+test('a stale mirror checkpoint cannot replay a node assignment through legacy delivery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const home = dirOf(t)
+  const file = join(home, 'inflight.json')
+  const exchangeId = 'linked-work'
+  const nodeBot = { id: 'node-bot', origin: 'joined', worker: { home: 'remote', nodeId: 'node-b' } }
+  const events = [
+    { type: 'turn/start', seq: 1, data: { turn: 2 } },
+    { type: 'user/message', seq: 2, data: {
+      source: { kind: 'bot', role: 'request', foregroundWork: true, senderSessionId: 'chief', exchangeId },
+      content: [{ type: 'text', text: 'Do the work' }],
+    } },
+    { type: 'turn/end', seq: 3, data: { reason: { kind: 'interrupted' } } },
+  ]
+  writeFileSync(file, JSON.stringify({ turns: { mirror: { botId: nodeBot.id, since: 1, turn: 2 } }, queued: {} }))
+  const finished = Promise.withResolvers()
+  const h = start(home, {
+    botOf: id => id === nodeBot.id ? nodeBot : id === 'chief' ? { id } : undefined,
+    chatOf: id => id === nodeBot.id ? 'mirror' : id,
+    roomOf: () => undefined,
+    groupOwners: new Map(),
+    state: { works: { [exchangeId]: { to: nodeBot.id, from: 'chief', remote: { nodeId: 'node-b' } } } },
+    ownsWork: (id, workId) => id === nodeBot.id && workId === exchangeId,
+    workAsker: () => ({ senderSessionId: 'chief' }),
+    reconcileTasksAfterRestart: async () => { finished.resolve() },
+  })
+  h.ctx.sessionController = { inspect: async sid => ({ events: sid === 'mirror' ? events : [] }) }
+  t.mock.timers.tick(RESUME_DELAY_MS)
+  await finished.promise
+  await h.ctx.dispose()
+  assert.deepEqual(h.delivered, [])
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).turns, {})
+})
+
+test('legacy inbox recovery discards only requests owned by the outgoing work link', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const home = dirOf(t)
+  const file = join(home, 'inflight.json')
+  const nodeBot = { id: 'node-bot', origin: 'joined', worker: { home: 'remote', nodeId: 'node-b' } }
+  const request = exchangeId => ({ exchangeId, toId: nodeBot.id, role: 'request', address: { foreground: true }, text: exchangeId })
+  writeFileSync(file, JSON.stringify({
+    turns: {},
+    queued: { mirror: ['linked-work', 'legacy-work'].map(exchangeId => ({ at: Date.now(), args: request(exchangeId) })) },
+  }))
+  const finished = Promise.withResolvers()
+  const h = start(home, {
+    botOf: id => id === nodeBot.id ? nodeBot : undefined,
+    chatOf: () => 'mirror',
+    state: { works: { 'linked-work': { to: nodeBot.id, remote: { nodeId: 'node-b' } } } },
+    readSessionEvidence: async () => ({ status: 'ok', events: [] }),
+    reconcileTasksAfterRestart: async () => { finished.resolve() },
+  })
+  t.mock.timers.tick(RESUME_DELAY_MS)
+  await finished.promise
+  await h.ctx.dispose()
+  assert.deepEqual(h.delivered.map(args => args.exchangeId), ['legacy-work'])
+  assert.deepEqual(h.rt.unreadOf('mirror').map(args => args.exchangeId), ['legacy-work'])
 })
 
 for (const [name, bytes] of [['truncated JSON', '{"turns":{"s1":{"botId":'], ['not an object', '[1,2]'], ['garbage', 'xx\u0000yy']]) {

@@ -130,7 +130,7 @@ export async function createBotOnNode(rt, { nodeId, name, role, modelRef = null,
   if (!confirmedOnNode && modelRef !== null && typeof rt.resolveModel === 'function') {
     try {
       resolvedModelRef = await rt.resolveModel(modelRef)
-    } catch (err) {
+    } catch {
       return { ok: false, error: 'bot-create-model-unknown' }
     }
   }

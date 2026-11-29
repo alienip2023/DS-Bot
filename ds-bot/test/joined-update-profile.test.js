@@ -32,15 +32,32 @@ function node() {
   const state = { bots: { rb1: bot, rb2: { id: 'rb2', name: 'Taken' } }, rooms: {}, mainBotIds: [] }
   const rt = {
     state, defaults: {},
-    ctx: { get: () => undefined, sessionTitle: { rename: async () => {} } },
+    ctx: { get: key => key === 'agentPresets' ? { list: async () => [{ id: 'node-only' }] } : undefined, sessionTitle: { rename: async () => {} } },
     botOf: id => state.bots[id],
     findBot: name => Object.values(state.bots).find(b => b.name.toLowerCase() === name.toLowerCase()),
     checkPrivacyChange: async () => {}, chatOf: id => id,
+    groupSessionsOf: () => [],
     resolveAgent: async id => ({ session: { id } }), save: async () => {},
   }
   installRoster(rt)
   return { rt, bot, accept: createBotUpdateReceiver(rt) }
 }
+
+test('a joined Bot lists, selects and resets the preset on its own node', async () => {
+  const n = node()
+  const h = hub({ caps: [cap, 'bot-agent-preset/1'], answer: n.accept })
+  let result = await joinedUpdateBot(h.rt, h.bot.id, { listAgentPresets: true })
+  assert.deepEqual(result.agentPresets, [{ id: 'node-only' }])
+  assert.equal(result.agentPreset, null)
+  result = await joinedUpdateBot(h.rt, h.bot.id, { agentPreset: 'node-only' })
+  assert.equal(result.agentPreset, 'node-only')
+  assert.equal(n.bot.agentPreset, 'node-only')
+  assert.equal(h.bot.agentPreset, 'node-only')
+  result = await joinedUpdateBot(h.rt, h.bot.id, { agentPreset: null })
+  assert.equal(result.agentPreset, null)
+  assert.equal(n.bot.agentPreset, undefined)
+  assert.equal(h.bot.agentPreset, undefined)
+})
 
 test('hub sends profile fields only with the capability, never section assignment', async () => {
   for (const hello of [true, false]) {

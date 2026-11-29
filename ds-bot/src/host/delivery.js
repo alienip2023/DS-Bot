@@ -12,6 +12,10 @@ import { workNotes } from './work-notes.js'
 // For remote dispatch, control is local, an answer is refused, everything else is work.
 // An answer is not new work: never dispatch it to another machine.
 const ANSWER_ROLES = new Set(['reply', 'report', 'results'])
+const withAdmission = (error, delivered) => Object.assign(new Error(error?.message ?? String(error), { cause: error }), {
+  ...(error?.code !== undefined ? { code: error.code } : {}),
+  delivered,
+})
 
 export function install(rt) {
   const { ctx, state } = rt
@@ -315,8 +319,9 @@ export function install(rt) {
   // waking turn so queued work (e.g. a request queued after a silent note) never runs
   // ahead of them, while never waking an empty or snapshot-only wake boundary.
   ctx.on?.('agent/pre-step', async ({ agent, step, messages, signal }, next) => {
-    const decision = await next()
-    if (decision?.kind === 'reject' || signal?.aborted || !Array.isArray(decision?.messages)) return decision
+    const raw = await next()
+    if (raw?.kind === 'reject' || signal?.aborted || !Array.isArray(raw?.messages)) return raw
+    const decision = addressedNotes.atStep(agent, step, raw)
     if (step !== 1 || !decision.messages.some(isWakingPreStepMessage) || (Array.isArray(messages) && !messages.some(isWakingPreStepMessage))) return decision
     if (!pendingSilent.has(agent.id)) return decision
     const entries = takeSilentEntries(agent.id)
@@ -611,6 +616,7 @@ export function install(rt) {
       form: 'relay',
       role,
       exchangeId,
+      ...(role === 'request' && (address?.foreground === true || state.works?.[exchangeId]?.link?.foreground === true) ? { foregroundWork: true } : {}),
       ...(transferId ? { transferId } : {}),
       senderName: fromName,
       ...(wake === false ? { silent: true } : {}),
@@ -646,8 +652,19 @@ export function install(rt) {
     if (targetSessionId === undefined && address) {
       throw Object.assign(new Error('The delivery recipient is no longer active'), { code: 'bot/unresolved-return', delivered: false })
     }
-    await rt.ensureCapabilities(targetSessionId)
-    const agent = await resolveAgent(targetSessionId)
+    let agent
+    try {
+      await rt.ensureCapabilities(targetSessionId)
+      agent = await resolveAgent(targetSessionId)
+    } catch (error) {
+      throw withAdmission(error, false)
+    }
+    const foregroundRequest = role === 'request' && !deferred && !roomId && address?.foreground === true
+    const mainRequest = foregroundRequest && audience !== 'user'
+    const wanted = () => stillWanted?.() !== false && (!mainRequest || (
+      rt.isStoppedWork?.(exchangeId) !== true && rt.closedWorkOf?.(exchangeId)?.status !== 'cancelled'
+    ))
+    const admitWhileBusy = mainRequest && steer && isBusyAgent(agent, targetSessionId)
     const message = createUserMessage({
       content: [
         { type: 'text', text: `${headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, abandonedReason, asker, workRef: resolvedWorkRef })}\n${text}` },
@@ -722,10 +739,10 @@ export function install(rt) {
         try {
           const pendingIds = pendingMessageIds(agent)
           for (const entry of takenSilent) injectIfNotPending(agent, entry.message, pendingIds)
-          // A request can only steer busy work in its own pair's standing thread.
+          // Bot relays do not trigger the user-only interruption path.
           const task = role === 'request' && steer ? rt.taskBySession?.(targetSessionId)?.task : undefined
           const samePair = task?.origin === 'bot-work' && task.workFor?.botId === fromId && task.workFor?.part === rt.partKeyOf?.(fromPart)
-          if (steer && (role !== 'request' || samePair || !isBusyAgent(agent, targetSessionId))) agent.steer(message)
+          if (steer && !mainRequest && (role !== 'request' || samePair || !isBusyAgent(agent, targetSessionId))) agent.steer(message)
           else agent.followup(message)
           woke = true
         } catch (error) {
@@ -735,18 +752,25 @@ export function install(rt) {
         }
         if (woke && takenSilent.length > 0) void markSilentDelivered(takenSilent, targetSessionId)
       }
-      await ctx.sessions.flush(agent.session)
-      if (book !== undefined) await markDelivered()
+      try {
+        await ctx.sessions.flush(agent.session)
+        if (book !== undefined) await markDelivered()
+      } catch (error) {
+        // Admission happened; whether it was flushed is for recovery to verify.
+        throw withAdmission(error, true)
+      }
     }
-    // Steering bypasses the serial gate; visible input still waits for its own turn.
-    if (steer) {
+    // Admit a busy Main's assignment directly into the next-turn inbox. If the body
+    // reaches the active model step it can execute before the dedicated work turn.
+    if (admitWhileBusy || (steer && !mainRequest)) {
+      if (!wanted()) return exchangeId
       await send()
       return exchangeId
     }
     // Visible input is already on the timeline; the serial gate orders its wake
     // behind the Bot's current turn (thread-model §4.5).
     const run = async () => {
-      if (stillWanted?.() === false) return
+      if (!wanted()) return
       await send()
     }
     if (typeof rt.sendThreadTurn === 'function') {
@@ -767,6 +791,7 @@ export function install(rt) {
       try {
         outcome = await rt.sendThreadTurn({
           botId: full?.botId ?? bot?.id, threadId, sessionId: targetSessionId, kind: 'dispatch', preview: text,
+          ...(foregroundRequest && !steer ? { waitForActiveTurn: () => isBusyAgent(agent, targetSessionId) } : {}),
           onCancel: () => { queuedDeliveries.delete(key); settle.reject(new Error('the delivery was withdrawn before it went out')) },
           run: async () => {
             try { await run(); settle.resolve() } catch (error) { settle.reject(error); throw error } finally { queuedDeliveries.delete(key) }

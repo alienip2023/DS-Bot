@@ -11,6 +11,7 @@ import { build } from 'esbuild'
 import { createSource } from '../src/client/sources.js'
 import { teamActions } from '../src/client/team-actions.js'
 import { createRuntime } from '../index.js'
+import { API_MIN, API_VERSION } from '../src/host/mobile.js'
 import { fakeContext } from './fake-ctx.js'
 import { adapters } from '../src/host/im/platforms/index.js'
 import { threadWorld, makeBot } from './thread-t2-world.js'
@@ -67,9 +68,18 @@ async function openApproval(w, bot) {
   return { request, row }
 }
 
-test('8b host resolution: missing and null binding require the owner session', async () => {
+function approvalWorld(t) {
+  const w = threadWorld()
+  t.after(async () => {
+    await w.ctx.dispose()
+    rmSync(w.home, { recursive: true, force: true, maxRetries: 5 })
+  })
+  return w
+}
+
+test('8b host resolution: missing and null binding require the owner session', async (t) => {
   for (const extra of [{}, { binding: null }]) {
-    const w = threadWorld()
+    const w = approvalWorld(t)
     const bot = await makeBot(w)
     const { request, row } = await openApproval(w, bot)
     const res = await w.call('approval-answer', { id: row.id, choice: 'reject', ...extra })
@@ -82,8 +92,8 @@ test('8b host resolution: missing and null binding require the owner session', a
   }
 })
 
-test('8c host resolution: wrong binding is ok:false bot/stale and the row stays', async () => {
-  const w = threadWorld()
+test('8c host resolution: wrong binding is ok:false bot/stale and the row stays', async (t) => {
+  const w = approvalWorld(t)
   const bot = await makeBot(w)
   const { row } = await openApproval(w, bot)
   const res = await w.call('approval-answer', { id: row.id, choice: 'allow', binding: { sessionId: 'x', fingerprint: row.fingerprint } })
@@ -93,6 +103,17 @@ test('8c host resolution: wrong binding is ok:false bot/stale and the row stays'
   assert.equal(w.rt.approvalsView()[0].answerable, true)
   const good = await w.call('approval-answer', { id: row.id, choice: 'reject', binding: { sessionId: row.sessionId, fingerprint: row.fingerprint } })
   assert.equal(good.ok, true)
+})
+
+test('U-A4 approval resolution returns ok(true) without changing the mobile protocol', async (t) => {
+  const w = approvalWorld(t)
+  const bot = await makeBot(w)
+  const { request, row } = await openApproval(w, bot)
+  const response = await w.call('approval-answer', { id: row.id, choice: 'allow', sessionId: row.sessionId })
+  assert.deepEqual(response, { ok: true, value: true })
+  assert.equal(await request, 'allowed-once')
+  assert.equal(API_MIN, 1)
+  assert.equal(API_VERSION, 1)
 })
 
 test('9 approvalBinding(row) needs both non-empty string fields and reads only the row', async () => {

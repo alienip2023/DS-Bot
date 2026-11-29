@@ -24,8 +24,8 @@ function pageWorld(t) {
   w.rt.turnTracker = createTurnTracker()
   w.rt.joinedRefusalWaitMs = 1
   w.rt.sendUser = createSendUser(w.rt)
-  w.send = (requestId = 'page-request') => w.rt.sendUser({
-    sessionId: w.bot.sessionId, content: [{ type: 'text', text: 'long work' }], requestId,
+  w.send = (requestId = 'page-request', mode = 'queue') => w.rt.sendUser({
+    sessionId: w.bot.sessionId, content: [{ type: 'text', text: 'long work' }], requestId, mode,
   })
   t.after(async () => {
     w.emitter.emit('nodeOffline', { nodeId: 'n1' })
@@ -34,6 +34,19 @@ function pageWorld(t) {
   })
   return w
 }
+
+test('an explicit page steer reaches a busy joined Bot without waiting for its original reply', async t => {
+  const w = pageWorld(t)
+  await w.send()
+  await w.send('page-steer', 'steer')
+  assert.equal(w.frames.length, 2)
+  assert.equal(w.frames[1].payload.mode, 'steer')
+  assert.equal(w.frames[1].payload.remoteBotId, 'rb1')
+  await w.send('page-steer', 'steer')
+  assert.equal(w.frames.length, 2, 'the same request id does not add a second steer')
+  w.reply(1, { nodeId: 'n1' })
+  w.reply(0, { nodeId: 'n1' })
+})
 
 test('A: page sendUser accepts within 100ms with zero result frames and a pending assistant message', async t => {
   const w = pageWorld(t)

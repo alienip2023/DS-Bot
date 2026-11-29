@@ -154,6 +154,14 @@ export function install(rt) {
     return undefined
   }
 
+  // Desktop or an inbox admission can start a turn without reserving a slot here.
+  function holdRunningTurn(slot, threadId, sessionId) {
+    const entry = { queueId: randomUUID(), botId: slot.botId, threadId, sessionId, kind: 'send', startedAt: Date.now(), sawStart: true }
+    slot.entry = entry
+    slot.running = { queueId: entry.queueId, threadId, sessionId, kind: entry.kind, startedAt: entry.startedAt }
+    slot.state = 'running'
+  }
+
   // Let the running entry go and start the first queued one. Safe to call twice: an
   // entry that already left the running slot is ignored.
   function release(entry) {
@@ -316,6 +324,9 @@ export function install(rt) {
       onCancel: spec.onCancel,
     }
     const slot = slotOf(owner.botId)
+    if (slot.running === null && owner.sessionId === spec.sessionId && spec.waitForActiveTurn?.() === true) {
+      holdRunningTurn(slot, owner.threadId, owner.sessionId)
+    }
     if (slot.running === null) {
       await start(slot, entry)
       return { queued: false, queueId: entry.queueId }
@@ -399,11 +410,8 @@ export function install(rt) {
       if (running === undefined) continue
       const { sessionId } = running
       const threadId = rt.bySessionIdFull?.(sessionId)?.threadId ?? mainThreadId(botId)
-      const entry = { queueId: randomUUID(), botId, threadId, sessionId, kind: 'send', startedAt: Date.now(), sawStart: true }
       const slot = slotOf(botId)
-      slot.entry = entry
-      slot.running = { queueId: entry.queueId, threadId, sessionId, kind: entry.kind, startedAt: entry.startedAt }
-      slot.state = 'running'
+      holdRunningTurn(slot, threadId, sessionId)
     }
     for (const item of items) pending.set(item.queueId, item)
     if (valid.size !== file.items.length) persist()

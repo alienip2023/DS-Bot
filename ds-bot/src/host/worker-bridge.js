@@ -147,7 +147,7 @@ export function install(rt) {
   }
 
   // ── Main intercept ────────────────────────────────────────────────────────
-  async function handleRemoteTurn({ fromId, toId, text, role, exchangeId, replyTo, work }) {
+  async function handleRemoteTurn({ fromId, toId, text, exchangeId, work }) {
     const to = rt.botOf(toId)
     if (to?.type !== 'remote-worker') return exchangeId
 

@@ -139,7 +139,7 @@ test('6e. turns.js: user/message after turn/start still settles joined waiter vi
     roomOf: () => undefined,
     groupOwners: new Map(),
     chatOwners: new Map([[sessionId, botId]]),
-    selfOf: (id) => botId,
+    selfOf: () => botId,
     botOf: (id) => ({ id, name: 'TestBot' }),
     settleJoinedTurn: (id, reply) => { settled.push({ id, reply }); return true },
     warn: () => {},

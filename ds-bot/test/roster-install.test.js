@@ -36,7 +36,7 @@ describe('S23: auto-migration on first roster event', () => {
       updateBySessionId: () => {},
       // joinedChatPage spy: each migrateLegacyJoined call fetches at least 1 page
       joinedChatPage: async () => { joinedChatPageCalls++; return { items: [], cursor: null } },
-      createSession: async (title) => {
+      createSession: async () => {
         const sid = 'auto-sid-1'
         bot.sessionId = sid
         sessions.set(sid, { sessionId: sid, log: [], append: () => {} })
@@ -150,7 +150,7 @@ describe('S23: auto-migration on first roster event', () => {
       save: async () => {},
       botOf: (id) => rt.state.bots[id],
       updateBySessionId: () => {},
-      joinedChatPage: async (botId, cursor) => {
+      joinedChatPage: async botId => {
         receivedBotIds.push(botId)
         return { items: [], cursor: null }
       },

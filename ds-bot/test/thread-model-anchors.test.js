@@ -27,7 +27,14 @@ test('T2 the Anchors table is present and every anchor line contains its token',
 
 test('T1 MAX_THREADS_PER_BOT is documented as implemented at its verified anchors', () => {
   assert.doesNotMatch(doc, /enforcement \*\*not verified\*\*|where it is enforced is \*\*not verified\*\*/)
-  assert.match(doc, /\*\*IMPLEMENTED\*\*:\s+`createThread` refuses the eleventh Thread[^]*?`src\/host\/roster\.js:377-379`[^]*?`src\/host\/channel\.js:940-942`[^]*?`test\/thread-t2-api\.test\.js:55-65`/)
-  const roster = readFileSync(`${root}src/host/roster.js`, 'utf8').split('\n')
-  assert.match(roster.slice(376, 379).join('\n'), /rows\.length >= MAX_THREADS_PER_BOT[^]*bot\/refused/)
+  const summary = doc.match(/\*\*IMPLEMENTED\*\*:\s+`createThread` refuses the eleventh Thread[^]*?`test\/thread-t2-api\.test\.js:\d+-\d+`/)?.[0]
+  assert.ok(summary, 'the thread cap cites its implementation, endpoint and regression')
+  const cited = (file) => {
+    const range = [...summary.matchAll(/`([\w./-]+):(\d+)-(\d+)`/g)].find(([, path]) => path === file)
+    assert.ok(range, file)
+    return readFileSync(`${root}${file}`, 'utf8').split('\n').slice(Number(range[2]) - 1, Number(range[3])).join('\n')
+  }
+  assert.match(cited('src/host/roster.js'), /rows\.length >= MAX_THREADS_PER_BOT[^]*bot\/refused/)
+  assert.match(cited('src/host/channel.js'), /case 'thread-create'[^]*rt\.createThread/)
+  assert.match(cited('test/thread-t2-api.test.js'), /refuses the eleventh thread[^]*bot\/refused/)
 })

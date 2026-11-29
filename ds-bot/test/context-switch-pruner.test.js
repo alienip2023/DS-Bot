@@ -1522,6 +1522,10 @@ test('real DSH runtime: idle compactNow overflow wraps cause in ManualCompaction
   assert.ok(segment, 'part 1 must be archived in segments')
   assert.equal(segment.fallback, 'overflow', 'isSizeError must unwrap ManualCompactionError.cause and mark fallback as overflow')
   assert.equal(calls.filter(c => c.kind === 'note').length, 0, 'overflow switch must NOT invoke redundant writeNote LLM call')
+  assert.equal(calls.filter(c => c.kind === 'turn').length, 1, 'moving an idle conversation must not replay its completed user turn')
+  assert.ok(agent2, 'the fresh part must accept the next user message')
+  await runTurn('Continue with a new question.', agent2)
+  assert.deepEqual(calls.filter(c => c.kind === 'turn').map(c => c.sessionId), [part1, part2])
 })
 
 test('real DSH runtime: pruneToolResults returns busy quietly without steward call when ReactLoopAgent is in maintenance', async (t) => {

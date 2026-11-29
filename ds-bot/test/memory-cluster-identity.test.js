@@ -9,6 +9,14 @@ import { fakeContext } from './fake-ctx.js'
 
 const botRow = (extra = {}) => ({ id: 'b1', name: 'Writer', instructions: '', createdAt: 1, ...extra })
 const texts = files => files.flatMap(file => file.entries.map(entry => entry.text))
+const messageText = message => (message?.content ?? []).map(block => block.text).join('')
+
+async function ownSnapshotOf(ctx, sessionId) {
+  const step = ctx.listeners.get('agent/pre-step').find(listener => /isGroupMemory|memoryUpdate/.test(String(listener)))
+  const agent = { id: sessionId, session: { deriveMessages: () => [] } }
+  const decision = await step({ agent, signal: AbortSignal.timeout(10_000) }, async () => ({ kind: 'enter', messages: [] }))
+  return decision.messages.find(message => message.source?.kind === 'ds-bot-own-memory' && message.source.form === 'snapshot')
+}
 
 async function start(t, { bots, seed } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-identity-'))
@@ -94,6 +102,10 @@ test('createBot and both copy paths give each Bot its own stable cluster identit
 test('own memory writes go to the cluster directory without creating a legacy directory', async (t) => {
   const bot = botRow({ clusterBotId: 'identity-1' })
   const { rt, ctx, root, put, tool } = await start(t, { bots: { b1: bot } })
+  const section = ctx.sections.get('bot-memory')
+  const prompt = () => section.text({ agent: { id: bot.id } })
+  const before = prompt()
+  assert.match(before, /^# Your memory\n/)
   await tool('bot_remember', { text: 'Keeps the cluster fact', scope: 'own' })
   const clusterDir = join(root, 'bots', clusterBotDirName(bot.clusterBotId))
   const legacyDir = join(root, 'bots', bot.id)
@@ -102,8 +114,8 @@ test('own memory writes go to the cluster directory without creating a legacy di
   assert.equal(existsSync(legacyDir), false)
   assert.deepEqual(rt.memoryHost.ownScope(bot.id), { kind: 'clusterBot', clusterBotId: bot.clusterBotId })
   assert.match(await tool('bot_recall', { scope: 'own', query: 'cluster fact' }), /Keeps the cluster fact/)
-  const section = ctx.sections.get('bot-memory')
-  assert.match(section.text({ agent: { id: bot.id } }), /Keeps the cluster fact/)
+  assert.equal(prompt(), before, 'saving memory preserves the model prompt prefix')
+  assert.match(messageText(await ownSnapshotOf(ctx, bot.id)), /Keeps the cluster fact/)
 
   // A directory created after install must not turn a skipped mount into a phantom.
   put(join(legacyDir, 'MEMORY.md'), '# Memory\n\n- not mounted after install\n')
@@ -143,13 +155,17 @@ test('a Bot without clusterBotId still reads and writes its legacy directory', a
 
 test('private cluster memory keeps private reads, its own journal, and restorable history', async (t) => {
   const bot = botRow({ clusterBotId: 'private-identity', private: true })
-  const { rt, root, tool } = await start(t, { bots: { b1: bot, b2: botRow({ id: 'b2', name: 'Reader', clusterBotId: 'reader' }) } })
+  const { rt, ctx, root, tool } = await start(t, { bots: { b1: bot, b2: botRow({ id: 'b2', name: 'Reader', clusterBotId: 'reader' }) } })
   await tool('bot_remember', { text: 'private cluster fact' })
   const dir = join(root, 'bots', clusterBotDirName(bot.clusterBotId))
   assert.match(readFileSync(join(dir, 'journal.jsonl'), 'utf8'), /private cluster fact/)
   assert.equal(existsSync(join(root, 'journal.jsonl')), false)
   assert.match(await tool('bot_recall', { scope: bot.name }, 'b2'), /That Bot is private/)
   await assert.rejects(tool('bot_remember', { scope: bot.name, text: 'forbidden edit' }, 'b2'), /Only that Bot/)
+  assert.match(messageText(await ownSnapshotOf(ctx, bot.id)), /private cluster fact/)
+  const readerSnapshot = await ownSnapshotOf(ctx, 'b2')
+  assert.ok(readerSnapshot, 'the reader has its own model-visible snapshot')
+  assert.doesNotMatch(messageText(readerSnapshot), /private cluster fact/)
   const { rows } = await rt.memoryEndpoint('memory-history', { botId: bot.id })
   assert.equal(rows.length, 1)
   assert.equal(rows[0].scope, 'own')

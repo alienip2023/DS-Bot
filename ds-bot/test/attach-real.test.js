@@ -42,14 +42,14 @@ const userMessageOf = (agent, requestId) => {
   }
   return undefined
 }
-/** The node's own sendUser (channel.js) over the core's real prompt; `moveTo` makes a busy Bot's message move to a fresh chat first. */
+/** The node's own sendUser over the core's real prompt, with an optional immediate-handoff preference. */
 function nodeSendUser(real, { moveTo } = {}) {
   const bot = { id: 'rb1', name: 'Bot', type: 'local', sessionId: 'node-chat' }
   const rt = {
     botOf: id => (id === 'rb1' ? bot : undefined), bySessionId: sid => (sid === 'node-chat' ? bot : undefined),
     pastOwners: new Map(), roomOf: () => undefined, chatOf: () => 'node-chat', chatOwners: new Map([['node-chat', 'rb1']]), groupOwners: new Set(),
     ensureCapabilities: async () => {}, ctx: real.ctx, warn() {},
-    shouldMoveForeground: () => moveTo !== undefined, handoffForeground: async () => moveTo,
+    steerHandsOff: () => moveTo !== undefined, handoffForeground: async () => moveTo,
     markThreadPromptAdmitted() {},
   }
   return createSendUser(rt, { ctx: { sessionController: { prompt: request => real.prompt(request) } }, ownThreadTarget: () => 'node-chat' })
@@ -175,7 +175,7 @@ describe('attach-real: the node hands the Bot\'s Session what the core\'s prompt
   it('AR-5b: a busy node Bot moves the message to a fresh chat before the prompt: the file is staged for the chat it really goes to', async () => {
     const w = await realUploadWorld()
     await w.agent('mirror-1')
-    await w.agent('node-chat')
+    const original = await w.agent('node-chat')
     const moved = await w.agent('node-chat-2')
     const up = await pageUploads(w, 'mirror-1')
     const { node, turn } = await toNode(w, 'mirror-1', [receipt(up.stored.receiptId)], 'ex-b')
@@ -184,10 +184,16 @@ describe('attach-real: the node hands the Bot\'s Session what the core\'s prompt
     const early = await stageFileParts({ ctx: w.ctx, warn() {} }, 'node-chat', assembled)
     await assert.rejects(w.prompt({ requestId: 'ex-b0', sessionId: 'node-chat-2', mode: 'queue', content: early }), error => error.details?.reason === 'FILE_NOT_STAGED')
     // sendUser stages after the move
-    await nodeSendUser(w, { moveTo: 'node-chat-2' })({ requestId: 'ex-b', sessionId: 'node-chat', content: [{ type: 'text', text: 'and this?' }, ...assembled], mode: 'steer' })
+    const send = nodeSendUser(w, { moveTo: 'node-chat-2' })
+    const content = [{ type: 'text', text: 'and this?' }, ...assembled]
+    await send({ requestId: 'ex-b', sessionId: 'node-chat', content, mode: 'steer' })
     const message = userMessageOf(moved, 'ex-b')
     assert.deepEqual(message.content.map(block => block.type), ['text', 'file'])
-    assert.equal(userMessageOf(await w.agent('node-chat'), 'ex-b'), undefined, 'nothing went to the old chat')
+    assert.equal(userMessageOf(original, 'ex-b'), undefined, 'nothing went to the old chat')
+
+    await send({ requestId: 'ex-b-job', sessionId: 'node-chat', content, keepForeground: true })
+    assert.deepEqual(userMessageOf(original, 'ex-b-job').content.map(block => block.type), ['text', 'file'])
+    assert.equal(userMessageOf(moved, 'ex-b-job'), undefined, 'an assignment keeps its attachment on Main')
     await w.dispose()
   })
 
@@ -206,7 +212,7 @@ describe('attach-real: the node hands the Bot\'s Session what the core\'s prompt
 })
 
 describe('attach-real: the whole way — the page\'s prompt on the hub, the frames, the node\'s receiver, the core\'s prompt', () => {
-  async function wire({ mode = 'queue', nodeSendThread } = {}) {
+  async function wire({ nodeSendThread } = {}) {
     const real = await realUploadWorld()
     const mirrorAgent = await real.agent('mirror-1')
     const nodeAgent = await real.agent('node-chat')

@@ -96,7 +96,7 @@ test('A8b a managed Bot with no chosen thinking level applies its model without 
       return { selected: { provider, model } }
     },
   }
-  const bot = { id: 'b1', name: 'Node Bot', model: 'deepseek/deepseek-v4-pro', effort: null, managedBy: 'hub' }
+  const bot = { id: 'b1', sessionId: 'session-1', name: 'Node Bot', model: 'deepseek/deepseek-v4-pro', effort: null, managedBy: 'hub' }
   rt.state.bots = { b1: bot }
   assert.equal(await rt.desiredEffort(bot, bot.model), undefined, 'null means no level was chosen')
   assert.equal(await rt.applyModel(bot), 'deepseek/deepseek-v4-pro')

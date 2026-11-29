@@ -8,7 +8,6 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { GOAL_IDLE_NUDGES, GOAL_STAGE_REWORK_LIMIT, SOURCE_KIND } from './constants.js'
 import { headOf } from './text.js'
 import { output } from './tools.js'
-import { planWakes, executePlanWakes } from './waker.js'
 
 const TITLE_MAX = 80
 const BRIEF_MAX = 2000

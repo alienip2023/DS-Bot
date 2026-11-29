@@ -51,7 +51,7 @@ function world({ missing = [], providers = PROVIDERS } = {}) {
   return { rt, prompts, failures, emit }
 }
 
-async function failTurn({ rt, emit }, id, code, message = 'route failed') {
+async function failTurn({ emit }, id, code, message = 'route failed') {
   // A failed turn must not list the catalog to know which card to show.
   emit(id, 'turn/start', { turn: 1 })
   emit(id, 'turn/end', { turn: 1, reason: { kind: 'error', error: { code, message } } })

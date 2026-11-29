@@ -67,6 +67,7 @@ function start({ presets = ROSTER, team = TEAM, home: reuse } = {}) {
   // Session ids keep growing across a restart on the same home, so a reused id is never
   // mistaken for a part the earlier host made.
   let sessions = reuse === undefined ? 0 : 100
+  let stopped = false
   const fail = { create: 0 }
   const agentOf = (sessionId) => {
     if (!agents.has(sessionId)) {
@@ -86,7 +87,7 @@ function start({ presets = ROSTER, team = TEAM, home: reuse } = {}) {
         },
         cancel() {},
         async whenIdle() {
-          while (agent.status !== 'idle') await new Promise(resolve => setTimeout(resolve, 5))
+          while (!stopped && agent.status !== 'idle') await new Promise(resolve => setTimeout(resolve, 5))
         },
         async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
         inbox: {
@@ -167,6 +168,7 @@ function start({ presets = ROSTER, team = TEAM, home: reuse } = {}) {
     return result
   }
   const stop = async ({ keep = false } = {}) => {
+    stopped = true
     await ctx.dispose()
     if (!keep) rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   }
@@ -842,6 +844,21 @@ test('a preset edit lets every step finish before moving the conversation', asyn
   assert.equal(host.chatOf(writer.id), writer.id)
   assert.equal(host.state().switching?.[writer.id], undefined)
   host.idle(writer.id)
+  await until(() => host.chatOf(writer.id) !== writer.id)
+  assert.equal(host.headers.get(host.chatOf(writer.id)), 'research')
+})
+
+test('a busy Main applies its new preset when the host does not deliver an idle event', async (t) => {
+  const host = start()
+  t.after(host.stop)
+  await host.call('state')
+  const writer = (await host.call('create-bot', { name: 'Writer', agentPreset: 'standard' })).value
+  const agent = host.agentOf(writer.id)
+  agent.status = 'running'
+  assert.equal((await host.call('update-bot', { id: writer.id, agentPreset: 'research' })).ok, true)
+  await settle()
+  assert.equal(host.chatOf(writer.id), writer.id)
+  agent.status = 'idle'
   await until(() => host.chatOf(writer.id) !== writer.id)
   assert.equal(host.headers.get(host.chatOf(writer.id)), 'research')
 })

@@ -153,8 +153,9 @@ test('TaskIslandPod, SidebarTaskPill, DetailsTaskList, and TaskIslandPanel rende
     ],
   }
   const roster = { byId: { a: bot }, roomsById: {}, prefs: {} }
+  const binding = { sessionId: 'approval-session', fingerprint: 'approval-fingerprint' }
   const approvals = [
-    { kind: 'tool', id: 'apv-2', botId: 'a', bot, at: Date.now(), approval: { id: 'apv-2', botId: 'a', taskId: 'k_2', taskTitle: 'Run migration', tool: 'bash', reason: 'Apply SQL', detail: { code: 'npm run migrate' }, answerable: true, at: Date.now() } },
+    { kind: 'tool', id: 'apv-2', botId: 'a', bot, at: Date.now(), approval: { id: 'apv-2', botId: 'a', taskId: 'k_2', taskTitle: 'Run migration', tool: 'bash', reason: 'Apply SQL', detail: { code: 'npm run migrate' }, answerable: true, ...binding, at: Date.now() } },
   ]
 
   const toggled = []
@@ -177,13 +178,14 @@ test('TaskIslandPod, SidebarTaskPill, DetailsTaskList, and TaskIslandPanel rende
 
   // Approval item focused in inline Dynamic Island TaskIslandPanel with Left/Right arrows + compact stepper
   const answered = []
-  const panelTree = renderTree(TaskIslandPanel({
+  const panelFor = rows => renderTree(TaskIslandPanel({
     bot,
     roster,
-    approvals,
+    approvals: rows,
     targetId: 'a',
-    actions: { answerApproval: (id, c) => answered.push([id, c]), sendTask: () => {} },
+    actions: { answerApproval: (id, c, evidence) => answered.push([id, c, { ...evidence }]), sendTask: () => {} },
   }))
+  const panelTree = panelFor(approvals)
   const panelText = collectText(panelTree)
   assert.match(panelText, /1\/2/)
   assert.match(panelText, /Run migration/)
@@ -192,8 +194,15 @@ test('TaskIslandPod, SidebarTaskPill, DetailsTaskList, and TaskIslandPanel rende
   assert.equal(findAll(panelTree, n => n.props?.className === 'bt-task-arrow').length, 2)
   const allowBtn = findAll(panelTree, n => n.type === 'button' && collectText([n]).trim() === 'Allow once')[0]
   assert.ok(allowBtn)
+  assert.equal(allowBtn.props.disabled, false)
   allowBtn.props.onClick()
-  assert.deepEqual(answered, [['apv-2', 'allow']])
+  assert.deepEqual(answered, [['apv-2', 'allow', binding]])
+
+  const unboundTree = panelFor([{ ...approvals[0], approval: { ...approvals[0].approval, fingerprint: undefined } }])
+  const unboundAllow = findAll(unboundTree, n => n.type === 'button' && collectText([n]).trim() === 'Allow once')[0]
+  assert.equal(unboundAllow.props.disabled, true)
+  unboundAllow.props.onClick()
+  assert.equal(answered.length, 1)
 
   // Active non-approval task shows Stop + View details + inline follow-up bar
   const activePanelTree = renderTree(TaskIslandPanel({
