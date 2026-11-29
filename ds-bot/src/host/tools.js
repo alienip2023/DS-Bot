@@ -26,6 +26,7 @@ import { BUILTIN_PACKS, install as installBuiltinPacks } from './builtin-packs.j
 import { botsRoot } from './bots-root.js'
 import { AC_NEEDED } from './node-compat.js'
 import { skillShareStatus } from './skill-share.js'
+import { joinedShadow } from './roster-join.js'
 
 export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
 export const GROUP_REF = { type: 'string', required: true, description: 'Exact group chat name from list_bots' }
@@ -2263,6 +2264,12 @@ export function install(rt) {
     // a Bot whose route is a local agent; they are not in rt.teamTools. A Bot
     // can move onto or off a local route after its Agent exists.
     const self = owns ? rt.botOf(rt.selfOf(id)) : undefined
+    // The Hub renders joined history, but DS-Bot executes the turn on the node.
+    // Keep the masks in hideBotUnusedTools without registering a second tool catalog.
+    if (joinedShadow(self)) {
+      if (held?.tools || held?.retryTimer !== undefined) unscope(id)
+      return
+    }
     const localBot = rt.isLocalAgentRef?.(self?.model ?? self?.appliedModel) === true
     // A Session that left the team, a scope of the wrong kind, a fresh Agent
     // for one Session, or a Bot that changed between a local route and a model
@@ -2447,6 +2454,13 @@ export function install(rt) {
   // inherited global tools only) and deny inherited global connector tools.
   // Re-applied on tools/change with re-entrancy protection.
   const maskingConnectors = new WeakSet()
+  // Restrictions only need names. schemas() deep-copies each model schema and
+  // tools/change can fire once per tool when a scoped MCP server connects.
+  const servedToolNames = agent => {
+    const tools = ctx.tools
+    const list = typeof tools?.definitions === 'function' ? tools.definitions(agent) : tools?.schemas?.(agent)
+    return (list ?? []).map(tool => tool.name)
+  }
   const maskConnectorTools = (agent, held) => {
     if (maskingConnectors.has(agent)) return
     maskingConnectors.add(agent)
@@ -2485,13 +2499,11 @@ export function install(rt) {
       }
 
       // 2. Mask inherited global connector tools via `agent.ctx.tools.restrict()`.
-      if (typeof agent.ctx?.tools?.restrict !== 'function' || typeof ctx.tools?.schemas !== 'function') return
-      // Taking the served schemas is the expensive part: every schema is walked when the
-      // tool scope is taken, and most Bots have no connector off.
+      if (typeof agent.ctx?.tools?.restrict !== 'function') return
       if (prefixes.length === 0 && (held.connectorLifts?.length ?? 0) === 0 && (held.connectorDenied?.size ?? 0) === 0) return
-      // schemas(agent) omits tools our current mask already hid. Keep those names
+      // The visible definitions omit tools our current mask already hid. Keep those names
       // while computing the next mask, or the next tools/change would lift it.
-      const served = new Set([...ctx.tools.schemas(agent).map(schema => schema.name), ...(held.connectorDenied ?? [])])
+      const served = new Set([...servedToolNames(agent), ...(held.connectorDenied ?? [])])
       // One restrict() per connector: one per tool would take the scope once for each.
       // A tool two prefixes match is denied once, by the first prefix that names it.
       const deny = new Set()
@@ -2587,9 +2599,9 @@ export function install(rt) {
       }
 
       // 2. Mask inherited global tools via `agent.ctx.tools.restrict()`.
-      if (typeof agent.ctx?.tools?.restrict !== 'function' || typeof ctx.tools?.schemas !== 'function') return
+      if (typeof agent.ctx?.tools?.restrict !== 'function') return
       if (prefixes.length === 0 && exact.length === 0 && (held.pluginLifts?.length ?? 0) === 0 && (held.pluginDenied?.size ?? 0) === 0) return
-      const served = new Set([...ctx.tools.schemas(agent).map(schema => schema.name), ...(held.pluginDenied ?? [])])
+      const served = new Set([...servedToolNames(agent), ...(held.pluginDenied ?? [])])
       const deny = new Set()
       for (const name of exact) {
         if (served.has(name) && !held.added?.has(name)) deny.add(name)
@@ -2634,13 +2646,13 @@ export function install(rt) {
   const maskingTaskGlobals = new WeakSet()
   const maskTaskGlobalTools = (agent, held) => {
     if (maskingTaskGlobals.has(agent)) return
-    if (typeof agent.ctx?.tools?.restrict !== 'function' || typeof ctx.tools?.schemas !== 'function') return
+    if (typeof agent.ctx?.tools?.restrict !== 'function') return
     const id = agent.session?.id
     const isTask = rt.isBotSession(id) && scopeOf(id).isTask
     if (!isTask && (held.taskGlobalLifts?.length ?? 0) === 0 && (held.taskGlobalDenied?.size ?? 0) === 0) return
     maskingTaskGlobals.add(agent)
     try {
-      const served = new Set([...ctx.tools.schemas(agent).map(schema => schema.name), ...(held.taskGlobalDenied ?? [])])
+      const served = new Set([...servedToolNames(agent), ...(held.taskGlobalDenied ?? [])])
       const deny = new Set()
       if (isTask) {
         for (const name of TASK_HIDDEN_GLOBAL_TOOLS) {
@@ -2676,7 +2688,8 @@ export function install(rt) {
   }
   let reapplyDepth = 0
   let toolsChangedDuringReapply = false
-  const reapplyToolMasks = () => {
+  const reapplyToolMasks = (notify = false) => {
+    if (notify) toolsChangedDuringReapply = true
     reapplyDepth += 1
     try {
       for (const held of scoped.values()) {
@@ -2727,7 +2740,9 @@ export function install(rt) {
   // through ask_user instead, so it is taken out of their tool list, as are the goal
   // and delegation tools. The restricts are kept with the Session's scope, so they
   // lift with it.
-  const hideBotUnusedTools = (agent) => {
+  let scopeDepth = 0
+  let toolsChangedDuringScope = false
+  const scopeBotTools = (agent) => {
     try {
       rt.scopeCodeMode?.(agent)
     } catch (error) {
@@ -2749,19 +2764,36 @@ export function install(rt) {
     held.agent = agent
     scoped.set(id, held)
     if (held.restricted !== true && typeof agent.ctx?.tools?.restrict === 'function') {
-      maskHiddenTools(agent, held, new Set(ctx.tools.schemas(agent).map(schema => schema.name)))
+      maskHiddenTools(agent, held, new Set(servedToolNames(agent)))
     }
     maskTaskGlobalTools(agent, held)
     maskConnectorTools(agent, held)
     maskPluginTools(agent, held)
+  }
+  const hideBotUnusedTools = (agent) => {
+    scopeDepth += 1
+    try {
+      scopeBotTools(agent)
+    } finally {
+      scopeDepth -= 1
+      if (scopeDepth === 0 && toolsChangedDuringScope) {
+        toolsChangedDuringScope = false
+        reapplyToolMasks(true)
+      }
+    }
   }
   ctx.on('tools/change', () => {
     if (reapplyDepth > 0) {
       toolsChangedDuringReapply = true
       return
     }
-    reapplyToolMasks()
-    rt.notifyLocalAgentToolsChanged?.()
+    // Registers and restrictions emit synchronously. Reapply once after the
+    // scope settles, before its caller can start a model request.
+    if (scopeDepth > 0) {
+      toolsChangedDuringScope = true
+      return
+    }
+    reapplyToolMasks(true)
   })
   // A new Bot, part, or group Session gets its Agent before ds-bot records it, so the
   // recording path resolves it again once the session is known as a Bot's; meanwhile

@@ -1309,7 +1309,8 @@ test('one turn keeps its identity across two earlier pages', async (t) => {
     resolveAgent: async (sessionId) => ({ agent: { id: sessionId, session: sessionId === 'cur' ? session : { id: sessionId, seq: 1, snapshotEvents: () => [] } } }),
     page: async ({ address, throughSeq, beforeSeq, maxMessages }) => {
       if (address.sessionId !== 'cur') return { records: [], hasMore: false }
-      let list = log.filter(event => event.seq <= throughSeq && (!Number.isInteger(beforeSeq) || event.seq < beforeSeq))
+      let list = log.filter(event => (!Number.isInteger(throughSeq) || event.seq <= throughSeq)
+        && (!Number.isInteger(beforeSeq) || event.seq < beforeSeq))
       const hasMore = list.length > maxMessages
       if (hasMore) list = list.slice(-maxMessages)
       return { records: list.map(event => ({ event })), hasMore }

@@ -749,8 +749,9 @@ test('startup and empty-to-nonempty attachments track existing Bot Agents', asyn
   const resolved = []
   const env = await setup({
     state,
-    beforeLoad: ({ rt, mounts, skills }) => {
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
       const existing = Object.fromEntries(['chief', 'room-chief', 'worker', 'helper'].map(id => [id, testAgent(id, mounts, skills)]))
+      ctx.provide('agents', new Map([['chief', existing.chief], ['room-chief', existing['room-chief']]]))
       rt.chatOf = botId => botId
       rt.groupSessionsOf = botId => botId === 'chief' ? ['room-chief', 'room-chief'] : []
       rt.resolveAgent = async sessionId => {
@@ -762,14 +763,99 @@ test('startup and empty-to-nonempty attachments track existing Bot Agents', asyn
   t.after(() => env.dispose())
   await new Promise(resolve => setImmediate(resolve))
   await env.rt.scheduleCapabilitiesReconcile()
-  assert.deepEqual(resolved, ['chief', 'room-chief'])
+  assert.deepEqual(resolved, [])
   assert.deepEqual(env.mounts.map(mount => mount.sessionId), ['chief', 'room-chief'])
 
   await env.rt.changeCapabilityAttachment('attach', { name: 'echo' }, 'worker')
   await env.rt.capabilityEndpoint('bot-capability', { botId: 'helper', name: 'echo', attached: true })
   await env.rt.scheduleCapabilitiesReconcile()
-  assert.deepEqual(resolved, ['chief', 'room-chief', 'worker', 'helper'])
+  assert.deepEqual(resolved, ['worker', 'helper'])
   assert.deepEqual(env.mounts.filter(mount => !mount.disposed).map(mount => mount.sessionId), ['chief', 'room-chief', 'worker', 'helper'])
+})
+
+test('capability startup does not resolve retained Sessions without an Agent registry', async t => {
+  const state = team()
+  state.rooms.room.name = 'You, Chief'
+  state.capabilities = { items: { echo: { ...mcp('echo'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 } } }
+  state.bots.chief.capabilities = ['echo']
+  const resolves = []
+  const env = await setup({
+    state,
+    beforeLoad: ({ rt, mounts, skills }) => {
+      const chief = testAgent('chief', mounts, skills)
+      rt.resolveAgent = async sessionId => {
+        resolves.push(sessionId)
+        return sessionId === 'chief' ? chief : undefined
+      }
+    },
+  })
+  t.after(() => env.dispose())
+  await new Promise(resolve => setImmediate(resolve))
+  await env.rt.scheduleCapabilitiesReconcile()
+  assert.deepEqual(resolves, [])
+  assert.deepEqual(env.mounts, [])
+
+  await env.rt.ensureCapabilities('chief')
+  assert.deepEqual(resolves, ['chief'])
+  assert.deepEqual(env.mounts.map(mount => mount.sessionId), ['chief'])
+})
+
+test('capability startup mounts live Agents without opening retained history', async t => {
+  const state = team()
+  state.capabilities = { items: { echo: { ...mcp('echo'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 } } }
+  for (const bot of Object.values(state.bots)) bot.capabilities = ['echo']
+  const resolves = []
+  let cold
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      const chief = testAgent('chief', mounts, skills)
+      cold = testAgent('worker', mounts, skills)
+      ctx.provide('agents', new Map([['chief', chief]]))
+      rt.resolveAgent = async sessionId => {
+        if (Object.hasOwn(state.bots, sessionId)) resolves.push(sessionId)
+        return sessionId === 'worker' ? cold : undefined
+      }
+    },
+  })
+  t.after(() => env.dispose())
+  await new Promise(resolve => setImmediate(resolve))
+  await env.rt.scheduleCapabilitiesReconcile()
+  assert.deepEqual(resolves, [])
+  assert.deepEqual(env.mounts.map(mount => mount.sessionId), ['chief'])
+
+  await env.rt.ensureCapabilities('worker')
+  await created(env)({ agent: cold })
+  assert.deepEqual(resolves, ['worker'])
+  assert.deepEqual(env.mounts.map(mount => mount.sessionId), ['chief', 'worker'])
+  assert.equal(env.rt.capabilityStatusesView().worker.echo.state, 'ready')
+})
+
+test('opening a joined mirror does not mount capabilities that execute on its node', async t => {
+  const state = team()
+  state.capabilities = { items: { echo: { ...mcp('echo'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 } } }
+  state.bots.chief.capabilities = ['echo']
+  Object.assign(state.bots.worker, {
+    origin: 'joined', worker: { home: 'remote', nodeId: 'node' }, capabilities: ['echo'],
+  })
+  let mirror
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, mounts, skills }) => {
+      const chief = testAgent('chief', mounts, skills)
+      mirror = testAgent('worker', mounts, skills)
+      ctx.provide('agents', new Map([['chief', chief], ['worker', mirror]]))
+    },
+  })
+  t.after(() => env.dispose())
+  await created(env)({ agent: mirror })
+  await env.rt.scheduleCapabilitiesReconcile()
+  assert.deepEqual(env.mounts.map(mount => mount.sessionId), ['chief'])
+  let resolves = 0
+  env.rt.resolveAgent = async () => { resolves++; return mirror }
+  await env.rt.ensureCapabilities('worker')
+  assert.equal(resolves, 0)
+  assert.deepEqual(env.rt.capabilityStatusesView().worker, {})
 })
 
 test('one-item attach changes keep the other attachments', async t => {

@@ -177,6 +177,58 @@ test('rt.gateway wiring: setSource callback is synchronous and accepts nodeId', 
   rmSync(tmpHome, { recursive: true, force: true })
 })
 
+test('gateway-ready fan-out keeps each node’s gateway credential and schema separate', { timeout: 5_000 }, async (t) => {
+  const profiles = {
+    alpha: { api: 'openai-completions', apiKeyEnv: 'ALPHA_KEY', models: [{ id: 'm1' }], gateway: true },
+  }
+  const { rt } = makeRt({ profiles })
+  rt.dshHome = mkdtempSync(join(tmpdir(), 'ds-bot-gw-fanout-'))
+  t.after(() => rmSync(rt.dshHome, { recursive: true, force: true }))
+  writeFileSync(join(rt.dshHome, '.credentials.yaml'), 'refs:\n  ALPHA_KEY: fake-provider-key\n  GATEWAY_TOKEN_n1: fake-token-n1\n  GATEWAY_TOKEN_n2: fake-token-n2\n')
+  const settings = rt.ctx.get('settings')
+  const describe = settings.describe
+  settings.describe = () => [{ ns: 'ds-bot', value: { gatewayHost: '127.0.0.1', gatewayPort: 0, gatewayLoopback: true } }, ...describe()]
+  let startGateway
+  rt.ctx.effect = start => { startGateway = start }
+  rt.ctx.provide = () => {}
+  const batch = new Map()
+  let nodes = []
+  const { promise: pushed, resolve } = Promise.withResolvers()
+  const service = {
+    setSource(fn) { this.source = fn },
+    sendPush(nodeId) {
+      batch.set(nodeId, this.source(nodeId))
+      if (batch.size === 2) resolve()
+      return true
+    },
+  }
+  const registry = {
+    onlineNodes: () => nodes,
+    getNode: nodeId => nodeId === 'n2' ? { hello: { caps: ['config-sync/2'] } } : undefined,
+  }
+  const get = rt.ctx.get
+  rt.ctx.get = name => {
+    if (name === 'remote-agent:config-sync') return service
+    if (name === 'remote-agent:registry') return registry
+    return get(name)
+  }
+  install(rt)
+  await new Promise(resolve => setImmediate(resolve))
+  nodes = [{ nodeId: 'n1' }, { nodeId: 'n2' }]
+  const stop = startGateway()
+  try {
+    await pushed
+    assert.equal(batch.get('n1').schema, undefined)
+    assert.equal(batch.get('n2').schema, 2)
+    assert.equal(batch.get('n1').providers[0].apiKeyEnv, 'GATEWAY_TOKEN_n1')
+    assert.equal(batch.get('n2').providers[0].apiKeyEnv, 'GATEWAY_TOKEN_n2')
+    assert.equal(batch.get('n1').providers[0].apiKey, 'fake-token-n1')
+    assert.equal(batch.get('n2').providers[0].apiKey, 'fake-token-n2')
+  } finally {
+    await stop()
+  }
+})
+
 // --- 1O-token-missing: gateway running but token undefined -> warn + fallback to direct ---
 // Knife: delete gwTokenMissingCount += 1 -> warn absent -> RED
 test('1O-token-missing: port set but token undefined -> warn + direct fallback', () => {

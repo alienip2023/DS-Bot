@@ -154,6 +154,8 @@ function hubIdOf(rt, nodeId, id) {
 function hubSource(rt, nodeId, source) {
   if (!source || typeof source !== 'object' || source.kind !== 'bot') return source
   const out = { ...source }
+  // Download locators belong to the machine that recorded the result.
+  delete out.workArtifacts
   if (typeof out.senderSessionId === 'string') out.senderSessionId = hubIdOf(rt, nodeId, out.senderSessionId)
   if (Array.isArray(out.resultFrom)) out.resultFrom = out.resultFrom.map(id => hubIdOf(rt, nodeId, id))
   return out

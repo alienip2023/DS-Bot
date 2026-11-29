@@ -112,7 +112,8 @@ export function install(rt) {
 
   const library = () => state.capabilities.items
   // Something to look after for this Bot: what it attached, or what the hub shares with it and it did not turn off.
-  const hasCapabilities = bot => (bot?.capabilities ?? []).length > 0 || impliedFor(bot, library()).length > 0
+  const hasCapabilities = bot => Boolean(bot && !joinedShadow(bot)
+    && ((bot.capabilities ?? []).length > 0 || impliedFor(bot, library()).length > 0))
   const ensureLibrary = () => {
     state.capabilities ??= { items: {} }
     state.capabilities.items ??= {}
@@ -643,6 +644,8 @@ export function install(rt) {
   }
   const desiredFor = (agent, bot) => {
     const sessionId = agent.session.id
+    // A Hub mirror has history but its turn and capabilities run on the owning node.
+    if (joinedShadow(bot)) return new Set()
     const desired = bot ? expandCapabilityNames(bot.capabilities, library()) : new Set()
     if (bot) for (const name of impliedFor(bot, library())) desired.add(name)
     const entries = loaded.get(sessionId)
@@ -720,7 +723,7 @@ export function install(rt) {
     void syncHosts().catch(error => rt.warn('ds-bot: the hub mounts of shared MCP servers could not be brought up to date: %s', rt.redactSecrets(String(error?.message ?? error))))
     // A Bot with nothing attached still has what the hub shares: its Agents are looked after too.
     for (const bot of Object.values(state.bots)) {
-      if ((bot.capabilities ?? []).length === 0 && impliedFor(bot, library()).length > 0) await trackBotAgents(bot)
+      if ((bot.capabilities ?? []).length === 0 && hasCapabilities(bot)) await trackBotAgents(bot, { onlyLive: true })
     }
     const runs = []
     for (const [sessionId, reference] of agents) {
@@ -768,7 +771,7 @@ export function install(rt) {
   async function ensureCapabilities(sessionId) {
     await rt.load()
     const bot = botOfSession(sessionId)
-    if (!bot) return
+    if (!bot || joinedShadow(bot)) return
     if (!hasCapabilities(bot) && !loaded.get(sessionId)?.size && !mounts.get(agents.get(sessionId)?.deref())?.size) return
     let agent
     try {
@@ -797,7 +800,9 @@ export function install(rt) {
       mounts.delete(agent)
     }, `ds-bot: capabilities ${sessionId}`)
   }
-  const trackBotAgents = async bot => {
+  const trackBotAgents = async (bot, { onlyLive = false } = {}) => {
+    const liveAgents = onlyLive ? ctx.get?.('agents') : undefined
+    if (onlyLive && typeof liveAgents?.get !== 'function') return
     const sessionIds = new Set()
     try {
       const sessionId = rt.chatOf(bot.id)
@@ -814,7 +819,8 @@ export function install(rt) {
     }
     for (const sessionId of sessionIds) {
       try {
-        trackAgent(await rt.resolveAgent(sessionId))
+        if (onlyLive) trackAgent(liveAgents.get(sessionId))
+        else trackAgent(await rt.resolveAgent(sessionId))
       } catch (error) {
         rt.warn('ds-bot: capability Agent for %s could not be resolved: %s', sessionId, error)
       }
@@ -874,7 +880,7 @@ export function install(rt) {
   }
   const renderCatalog = sessionId => {
     const bot = botOfSession(sessionId)
-    if (!bot) return ''
+    if (!bot || joinedShadow(bot)) return ''
     const lines = [...(bot.packs ?? [])].sort().flatMap(name => {
       const item = own(library(), name)
       if (!item) return []
@@ -967,8 +973,10 @@ export function install(rt) {
   })
   ctx.effect(() => {
     void rt.load().then(async () => {
+      // New Agents prepare capabilities on creation. Warming a retained chat
+      // would open its history and connect its MCP servers during startup.
       for (const bot of Object.values(state.bots)) {
-        if (hasCapabilities(bot)) await trackBotAgents(bot)
+        if (hasCapabilities(bot)) await trackBotAgents(bot, { onlyLive: true })
       }
       await scheduleReconcile()
     }).catch(error => rt.warn('ds-bot: capability startup failed: %s', error))

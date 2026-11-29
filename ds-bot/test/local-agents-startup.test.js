@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import fs from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
-import { setImmediate } from 'node:timers/promises'
+import { setImmediate, setTimeout } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmAdapter, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
@@ -35,13 +36,62 @@ async function localHost(t) {
   return { llm, rt, warnings }
 }
 
+test('startup leaves the host responsive while executable discovery is pending', async (t) => {
+  const { llm, rt } = await localHost(t)
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  t.after(release.resolve)
+  const stat = fs.stat
+  t.mock.method(fs, 'stat', async (file) => {
+    if (file === process.execPath) {
+      entered.resolve()
+      await release.promise
+    }
+    return stat(file)
+  })
+  install(rt)
+  try {
+    assert.equal(await Promise.race([entered.promise.then(() => true), setTimeout(2_000, false, { ref: false })]), true)
+    await setImmediate()
+    assert.equal(llm.listProviders().length, 0)
+  } finally {
+    release.resolve()
+  }
+  await rt.localAgentsReady()
+  assert.ok(llm.listProviders().some(p => p.id === 'local-codex-cli'))
+})
+
+test('startup discovery cannot register routes after plugin disposal', async (t) => {
+  const { llm, rt } = await localHost(t)
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const stat = fs.stat
+  t.mock.method(fs, 'stat', async (file) => {
+    if (file === process.execPath) {
+      entered.resolve()
+      await release.promise
+    }
+    return stat(file)
+  })
+  install(rt)
+  try {
+    assert.equal(await Promise.race([entered.promise.then(() => true), setTimeout(2_000, false, { ref: false })]), true)
+    await rt.ctx.dispose()
+    release.resolve()
+    await rt.localAgentsReady()
+    assert.equal(llm.listProviders().length, 0)
+  } finally {
+    release.resolve()
+  }
+})
+
 test('startup skips a taken CLI route and registers the other routes (#1390)', async (t) => {
   const { llm, rt, warnings } = await localHost(t)
   const other = new LlmAdapter()
   other.providerInfo = id => ({ id, name: 'Other adapter' })
   llm.registerAdapter(['local-opencode'], other)
   assert.doesNotThrow(() => install(rt))
-  await setImmediate()
+  await rt.localAgentsReady()
   assert.equal(llm.listProviders().find(p => p.id === 'local-opencode').name, 'Other adapter')
   assert.ok(llm.listProviders().some(p => p.id === 'local-codex-cli'))
   assert.ok(warnings.some(args => args.join(' ').includes('local-opencode')))
@@ -51,7 +101,7 @@ test('OpenCode provider and detected local OpenCode CLI coexist (#1390)', async 
   const { llm, rt } = await localHost(t)
   llm.registerAdapter(['opencode'], new LlmAdapter())
   install(rt)
-  await setImmediate()
+  await rt.localAgentsReady()
   assert.ok(llm.listProviders().some(p => p.id === 'opencode'))
   assert.ok(llm.listProviders().some(p => p.id === 'local-opencode'))
 })
@@ -59,7 +109,7 @@ test('OpenCode provider and detected local OpenCode CLI coexist (#1390)', async 
 test('replace skips a newly taken custom route and retains its own routes (#1390)', async (t) => {
   const { llm, rt } = await localHost(t)
   install(rt)
-  await setImmediate()
+  await rt.localAgentsReady()
   llm.registerAdapter(['local-acp-taken'], new LlmAdapter())
   rt.state.localAgents.custom.push({ id: 'taken', name: 'Taken', command: process.execPath, args: [] }, { id: 'remove', name: 'Remove', command: process.execPath, args: [] })
   await assert.doesNotReject(rt.localAgentsEndpoint('local-agent-remove', { id: 'remove' }))
@@ -71,7 +121,7 @@ test('startup with every detected route taken leaves the other adapter intact (#
   const { llm, rt } = await localHost(t)
   llm.registerAdapter(Object.keys(ENGINES), new LlmAdapter())
   install(rt)
-  await setImmediate()
+  await rt.localAgentsReady()
   assert.deepEqual(llm.listProviders().map(p => p.id), Object.keys(ENGINES))
   assert.ok(llm.listProviders().every(p => p.name === p.id))
 })
@@ -80,7 +130,7 @@ test('initial scan failures are logged rather than unhandled (#1390)', async (t)
   const { llm, rt, warnings } = await localHost(t)
   t.mock.method(llm, 'registerAdapter', () => { throw new Error('registry unavailable') })
   install(rt)
-  await setImmediate()
+  await rt.localAgentsReady()
   assert.ok(warnings.some(args => args.join(' ').includes('registry unavailable')))
 })
 
@@ -89,7 +139,7 @@ test('synchronous route registration failures do not abort installation (#1390)'
   rt.state.bots.saved = { model: 'local-acp-saved/default' }
   t.mock.method(llm, 'registerAdapter', () => { throw new Error('registry unavailable') })
   assert.doesNotThrow(() => install(rt))
-  await setImmediate()
+  await rt.localAgentsReady()
   assert.ok(warnings.some(args => args.join(' ').includes('registry unavailable')))
   assert.equal(typeof rt.localAgentsEndpoint, 'function')
 })
@@ -107,7 +157,7 @@ test('taken routes cannot be selected or probed as local agents (#1390)', async 
   })
   install(rt)
   modelsInstall(rt)
-  await setImmediate()
+  await rt.localAgentsReady()
   await t.test('model probes skip routes owned by another adapter', async () => {
     assert.deepEqual(await rt.localAgentModels('local-opencode'), [])
     assert.deepEqual(await rt.localAgentModels('local-acp-taken'), [])

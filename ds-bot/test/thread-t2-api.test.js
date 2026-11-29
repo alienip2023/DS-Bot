@@ -120,6 +120,54 @@ test("T2-chat with threadId reads that thread's Session", async () => {
   assert.notEqual(w.pageCalls.at(-1).address.sessionId, bot.id)
 })
 
+test('T2-cold thread chat keeps the turn across pages without starting an Agent', async () => {
+  const services = {}
+  const w = threadWorld({ services })
+  services.agents = w.agents
+  services.sessions = w.ctx.sessions
+  const bot = await makeBot(w)
+  const created = await w.call('thread-create', { botId: bot.id, title: 'Research' })
+  assert.equal(created.ok, true, JSON.stringify(created))
+  const { thread, sessionId } = created.value
+  assert.equal(w.agents.delete(sessionId), true)
+  const activations = []
+  const resolveAgent = w.rt.resolveAgent
+  w.rt.resolveAgent = (...args) => {
+    activations.push(args[0])
+    return resolveAgent(...args)
+  }
+
+  const message = (seq, text) => ({
+    type: 'assistant/message', seq, time: seq,
+    data: { message: { content: [{ type: 'text', text }] } },
+  })
+  const pages = new Map([
+    [undefined, [message(30, 'Last reply')]],
+    [30, [message(20, 'Middle reply')]],
+    [20, [{ type: 'turn/start', seq: 10, time: 10, data: { turn: 7 } }, message(11, 'First reply')]],
+  ])
+  w.ctx.sessionController.page = async (request) => {
+    assert.deepEqual(request.address, { kind: 'session', sessionId })
+    assert.equal(request.throughSeq, undefined)
+    const events = pages.get(request.beforeSeq)
+    assert.ok(events, `unexpected beforeSeq: ${request.beforeSeq}`)
+    return { records: events.map(event => ({ event })), hasMore: request.beforeSeq !== 20 }
+  }
+
+  const latest = await w.call('chat', { botId: bot.id, threadId: thread.id })
+  assert.equal(latest.ok, true, JSON.stringify(latest))
+  assert.equal(latest.value.sessionId, sessionId)
+  assert.deepEqual(latest.value.items.map(({ seq, turn }) => ({ seq, turn })), [{ seq: 30, turn: 7 }])
+  assert.deepEqual(latest.value.cursor, { beforeSeq: 30 })
+
+  const earlier = await w.call('chat', { botId: bot.id, threadId: thread.id, cursor: latest.value.cursor })
+  assert.equal(earlier.ok, true, JSON.stringify(earlier))
+  assert.deepEqual(earlier.value.items.map(({ seq, turn }) => ({ seq, turn })), [{ seq: 20, turn: 7 }])
+  assert.deepEqual(earlier.value.cursor, { beforeSeq: 20 })
+  assert.deepEqual(activations, [])
+  assert.equal(w.agents.has(sessionId), false)
+})
+
 test('T2-send to an archived thread is refused', async () => {
   const w = threadWorld()
   const bot = await makeBot(w)

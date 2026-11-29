@@ -657,6 +657,63 @@ test('chat with steps folds the turn tool calls into a steps row after its last 
   await stop()
 })
 
+test('cold chat reads the journal without starting an Agent or rereading a turn boundary', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const sessionId = rt.chatOf(chief)
+  history[sessionId] = [
+    { seq: 1, time: 1, type: 'turn/start', data: { turn: 4 } },
+    user(2, 'A saved message'),
+  ]
+  const originalResolve = rt.resolveAgent
+  let activations = 0
+  rt.resolveAgent = id => {
+    activations++
+    return originalResolve(id)
+  }
+  const originalPage = ctx.sessionController.page
+  const reads = []
+  ctx.sessionController.page = (request, signal) => {
+    if (request.address.sessionId === sessionId) reads.push(request)
+    return originalPage(request, signal)
+  }
+  const page = await call('chat', { botId: chief })
+  assert.equal(page.ok, true)
+  assert.deepEqual(page.value.items.map(row => [row.text, row.turn]), [['A saved message', 4]])
+  assert.equal(activations, 0)
+  assert.equal(reads.length, 1)
+})
+
+test('cold sidebar previews limit concurrent reads while the open chat can still page', async (t) => {
+  const { call, ctx, rt, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const ids = await Promise.all(Array.from({ length: 8 }, async (_, i) => (
+    (await call('create-bot', { name: `Preview ${i}` })).value.id
+  )))
+  let active = 0
+  let peak = 0
+  const release = Promise.withResolvers()
+  const originalPage = ctx.sessionController.page
+  ctx.sessionController.page = (request, signal) => {
+    if (!ids.includes(request.address.sessionId)) return originalPage(request, signal)
+    active++
+    peak = Math.max(peak, active)
+    return release.promise.then(() => originalPage(request, signal)).finally(() => active--)
+  }
+  try {
+    for (const id of ids) rt.chatTail(id)
+    await settle()
+    assert(active > 0)
+    assert(peak <= 2)
+    assert.equal((await call('chat', { botId: chief })).ok, true)
+  } finally {
+    release.resolve()
+    await waitFor(() => ids.every(id => rt.chatTail(id) !== undefined))
+  }
+})
+
 test('chat items carry imageRefs and image returns bytes for an owned session only', async () => {
   const { ctx, call, history, stop } = start()
   const { chief } = await team(call)
@@ -950,6 +1007,40 @@ test('file-download sends a presented file back to the phone, and disambiguates 
   assert.deepEqual([wrong.ok, wrong.error.code], [false, 'bot/not-found'])
   const unowned = await call('file-download', { sessionId: 's-unknown', seq: 9, index: 0 })
   assert.deepEqual([unowned.ok, unowned.error.code], [false, 'bot/not-found'])
+})
+
+test('a result file download is bound to a receipt, preserves the bytes, and refuses a changed file', async (t) => {
+  const { call, ctx, history, stop } = start()
+  t.after(stop)
+  const { chief, writer } = await team(call)
+  const data = Buffer.from('node result')
+  const file = {
+    name: 'result.txt', nodeId: 'worker', artifactId: 'a'.repeat(48), mime: 'text/plain',
+    sha256: createHash('sha256').update(data).digest('hex'), size: data.length,
+  }
+  let reads = 0
+  let current = data
+  const get = ctx.get
+  ctx.get = name => name === 'remote-agent:registry' ? {
+    async fsRequest(node, method, payload) {
+      reads++
+      assert.deepEqual([node, method, payload], ['worker', 'botWorkArtifactRead', { artifactId: file.artifactId, offset: 0 }])
+      return { bytes: current.toString('base64'), size: current.length, nextOffset: current.length, done: true }
+    },
+  } : get.call(ctx, name)
+  history[chief] = [{ seq: 9, type: 'user/message', data: {
+    source: { kind: 'bot', role: 'results', workArtifacts: [file] },
+  } }]
+  const target = { sessionId: chief, seq: 9, index: 0, workArtifactId: file.artifactId, offset: 0 }
+  assert.equal((await call('file-download', { ...target, sessionId: writer.id })).ok, false)
+  assert.equal((await call('file-download', { ...target, seq: 8 })).ok, false)
+  assert.equal(reads, 0)
+  const saved = await call('file-download', target)
+  assert.equal(saved.ok, true)
+  assert.equal(saved.value.name, 'result.txt')
+  assert.deepEqual(Buffer.from(saved.value.bytes, 'base64'), data)
+  current = Buffer.from('fake result')
+  assert.equal((await call('file-download', target)).ok, false)
 })
 
 test('file-download sends a file attachment and refuses an unknown session or attachment', async (t) => {
@@ -1260,7 +1351,10 @@ test('file attachment ranges read each byte once and locate history once', async
   history[sessionId] = [{ seq: 1, type: 'user/message', data: { content: [{ type: 'file', attachment: ref }] } }]
   let pages = 0
   const page = ctx.sessionController.page
-  ctx.sessionController.page = (...args) => { pages++; return page(...args) }
+  ctx.sessionController.page = (request, signal) => {
+    if (request.address.sessionId === sessionId && request.maxMessages === 500) pages++
+    return page(request, signal)
+  }
   const chunks = []
   for await (const part of fileChunks(async (endpoint, payload) => {
     const result = await call(endpoint, payload)

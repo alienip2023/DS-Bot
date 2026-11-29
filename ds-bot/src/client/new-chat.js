@@ -8,6 +8,7 @@ import { QUICK_EDGES, useFlip, useGlide, useMorph } from './motion.js'
 import { t } from './i18n.js'
 import { sendsOnEnter } from './enter-key.js'
 import { PasteCard, foldPastedText } from './paste-card.js'
+import { botRowClick, remoteHomeOf } from './row-actions.js'
 
 export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [query, setQuery] = useState('')
@@ -58,8 +59,7 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
       await actions.setFlags(bot.id, { ...(bot.hidden ? { hidden: false } : {}), ...(sectionId ? { sectionId } : {}) })
     }
     if (draftText().trim()) await actions.send(bot.id, draftText().trim())
-    actions.openSession(bot.id)
-    close()
+    if (await botRowClick(remoteHomeOf(bot), bot.id, actions) !== false) close()
   })
   const createBot = () => {
     if (busy) return
@@ -68,10 +68,10 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   }
   // Close first: closing the new-chat pane keeps the details panel, while closing
   // nothing would clear it.
-  const created = (bot) => {
+  const created = async (bot) => {
     close()
-    actions.openSession(bot.id)
-    actions.showDetails(bot.id, 'settings')
+    const joined = typeof bot.remoteBotId === 'string' || remoteHomeOf(bot)
+    if (await botRowClick(joined, bot.id, actions) !== false) actions.showDetails(bot.id, 'settings')
   }
   // The admin and at least one more Bot make a group; a message typed below goes with it,
   // else the admin opens by asking what the group is for.
@@ -91,8 +91,7 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
     if (picked.length === 1) {
       if (sectionId) await actions.setFlags(picked[0], { sectionId })
       await actions.send(picked[0], text)
-      actions.openSession(picked[0])
-      close()
+      if (await botRowClick(remoteHomeOf(pickedBots[0]), picked[0], actions) !== false) close()
       return
     }
     const room = await actions.createRoom(picked, sectionId ? { sectionId } : {})

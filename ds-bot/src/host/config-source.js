@@ -126,10 +126,22 @@ export function gatewayReachableHost(host) {
   return h.includes(':') ? `[${h}]` : h
 }
 
-export function buildConfigPayload(rt, { defaultModel = null, readRefs = readRefsFile, gateway, schema = 1 } = {}) {
+function readConfigInputs(rt, readRefs) {
   const ctx = rt.ctx
   const settings = ctx.get?.('settings')
   const entries = typeof ctx.llm?.listConfigurableProviders === 'function' ? ctx.llm.listConfigurableProviders() : []
+  if (!settings || entries.length === 0) return null
+  // Preserve the credential read even when the settings service throws.
+  const refs = readRefs(rt)
+  const sections = new Map(settings.describe({ redactSecrets: true }).map(section => [section.ns, section]))
+  return { entries, refs, sections }
+}
+
+export function buildConfigPayload(rt, { defaultModel = null, readRefs = readRefsFile, gateway, schema = 1 } = {}) {
+  return buildPayload(rt, readConfigInputs(rt, readRefs), { defaultModel, gateway, schema })
+}
+
+function buildPayload(rt, inputs, { defaultModel, gateway, schema }) {
   const providers = []
   const plugins = []
   let skipped = 0
@@ -137,11 +149,8 @@ export function buildConfigPayload(rt, { defaultModel = null, readRefs = readRef
   let loopbackBaseURLs = 0
   const providerTally = { n: 0 }
   const v2 = schema === 2
-  if (settings && entries.length > 0) {
-    // Read before describe: a settings service that throws must not skip the credential
-    // read, and a tick that could not fingerprint cheaply still counts as a full build.
-    const refs = readRefs(rt)
-    const sections = new Map(settings.describe({ redactSecrets: true }).map(section => [section.ns, section]))
+  if (inputs !== null) {
+    const { entries, refs, sections } = inputs
     // The main's local CLI routes are never pushed to a node. Upstream v0.3.2 moved them under `local-`
     // (local-claude-code/...); a main before the move (or a saved ref) still says claude-code/..., so both count.
     const LOCAL_CLI_PREFIX = /^(?:local-)?(claude-code|codex-cli)(\/|$)/
@@ -292,7 +301,15 @@ export function install(rt) {
   const settingsDir = homeOf(rt)
   rt.warn?.('ds-bot: settings and credentials from %s', settingsDir)
 
-  const pushOnline = (service, reason) => {
+  let configBatch
+  const withConfigBatch = (push) => {
+    if (configBatch !== undefined) return push()
+    configBatch = {}
+    try { return push() }
+    finally { configBatch = undefined }
+  }
+
+  const pushOnline = (service, reason) => withConfigBatch(() => {
     try {
       const registry = ctx?.get?.('remote-agent:registry')
       if (registry && typeof registry.onlineNodes === 'function') {
@@ -306,7 +323,7 @@ export function install(rt) {
         }
       }
     } catch { /* no registry */ }
-  }
+  })
 
   const readGatewaySettings = () => {
     let host, port, loopback, from = 'default'
@@ -352,11 +369,11 @@ export function install(rt) {
   let gwServer = null
 
   // ensureToken(nodeId): synchronous — register + read creds + generate if missing + persist async
-  const ensureToken = (nodeId) => {
+  const ensureToken = (nodeId, readRefs) => {
     const { refName } = tokenStore.register(nodeId)     // idempotent
     if (secrets.has(refName)) return { refName, value: secrets.get(refName) }
     // credSvc is async; source callback must return synchronously — file read only.
-    const refs = readRefsFile(rt)
+    const refs = readRefs()
     const existing = refs.get(refName)
     const value = (typeof existing === 'string' && existing !== '') ? existing : randomBytes(32).toString('base64url')
     secrets.set(refName, value)
@@ -561,7 +578,7 @@ export function install(rt) {
     const fingerprint = await baseFingerprint()
     if (!service || typeof service.sendPush !== 'function') return
     if (fingerprint === lastFingerprint) return
-    pushRound(service, fingerprint)
+    withConfigBatch(() => pushRound(service, fingerprint))
   }
 
   // A failing config push stays visible: `bot-create-targets` reads this per node.
@@ -640,10 +657,15 @@ export function install(rt) {
         warnedUnreachable = true
         rt.warn?.('ds-bot: model gateway listens on %s, which other machines cannot reach; providers are pushed direct. Set the gateway host to this machine\'s LAN address to use it.', gwHost)
       }
+      // Only the common inputs are shared during an explicit, synchronous fan-out.
+      // Reconnects outside a batch read fresh config, and node payloads stay separate.
+      const batch = configBatch ?? {}
+      const readRefs = () => batch.refs ??= readRefsFile(rt)
       const gw = (nodeId && actualPort !== null && reachable !== undefined)
-        ? { host: reachable, port: actualPort, token: ensureToken(nodeId) }
+        ? { host: reachable, port: actualPort, token: ensureToken(nodeId, readRefs) }
         : null
-      return buildConfigPayload(rt, { defaultModel, gateway: gw, schema: schemaOf(nodeId) })
+      if (batch.inputs === undefined) batch.inputs = readConfigInputs(rt, readRefs)
+      return buildPayload(rt, batch.inputs, { defaultModel, gateway: gw, schema: schemaOf(nodeId) })
     })
     rt.warn?.('ds-bot: config-sync source attached')
     pushOnline(service, 'attach')

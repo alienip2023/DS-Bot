@@ -16,6 +16,7 @@ import { addressOf } from './session-follow.js'
 import { presentedFileName, presentedFiles, relayRange, stripRelayPrefix } from '../shared/group-replies.js'
 import { textOf } from './text.js'
 import { hourKeys } from './usage.js'
+import { downloadWorkArtifact, mergeWorkArtifacts } from './work-artifacts.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
 
@@ -636,6 +637,29 @@ export function install(rt) {
   const tooLarge = () => Object.assign(new Error('This file is too large to save here (over 16 MB)'), { code: 'bot/refused' })
   const unavailable = () => Object.assign(new Error('This file is no longer available'), { code: 'bot/not-found' })
   const fileLocators = new Map()
+  let verifiedWorkFile
+
+  async function workArtifactChunk(sessionId, seq, body, offset, chunked) {
+    if (!chunked || seq < 0 || seq >= Number.MAX_SAFE_INTEGER || !Number.isSafeInteger(body.index) || body.index < 0) throw unavailable()
+    const page = await ctx.sessionController.page({
+      address: { kind: 'session', sessionId }, beforeSeq: seq + 1, maxMessages: 1,
+    }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
+    const event = page.records.find(record => record.event?.seq === seq)?.event
+    const source = event?.data?.source
+    if (event?.type !== 'user/message' || source?.kind !== SOURCE_KIND || source.role !== 'results') throw unavailable()
+    const file = mergeWorkArtifacts(source.workArtifacts)[body.index]
+    if (file === undefined || file.artifactId !== body.workArtifactId || offset > file.size
+      || (body.version !== undefined && body.version !== file.sha256)) throw unavailable()
+    const key = JSON.stringify([sessionId, seq, body.index, file.artifactId, file.sha256])
+    const cached = verifiedWorkFile
+    const data = offset > 0 && cached?.key === key && cached.expires > Date.now()
+      ? cached.data : await downloadWorkArtifact(rt, file)
+    const target = Math.min(offset + FILE_CHUNK_BYTES, data.length)
+    const done = target === data.length
+    verifiedWorkFile = done ? undefined : { key, data, expires: Date.now() + 30_000 }
+    return { name: file.name, mime: file.mime, size: file.size, version: file.sha256,
+      bytes: data.subarray(offset, target).toString('base64'), nextOffset: target, done }
+  }
   const FILE_LOCATOR_TTL = 60_000
   const FILE_LOCATORS_KEPT = 200
 
@@ -700,6 +724,10 @@ export function install(rt) {
     ].filter(Boolean))
     // Presented files keep their own part's sessionId, because seq is local to one Session.
     if (presentedSeq !== undefined && !owned.has(sessionId)) throw unavailable()
+    if (body.workArtifactId !== undefined) {
+      if (presentedSeq === undefined || attachmentId !== undefined) throw unavailable()
+      return workArtifactChunk(sessionId, presentedSeq, body, offset, chunked)
+    }
     const sessions = presentedSeq !== undefined ? [sessionId] : [...owned].reverse()
     const locatorKey = chunked && attachmentId !== undefined && presentedSeq === undefined ? `${sessionId}\n${attachmentId}` : undefined
     const locator = fileLocators.get(locatorKey)

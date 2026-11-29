@@ -105,10 +105,10 @@ async function cluster(t, { secrets = [{ name: 'ERP_KEY', value: SECRET, purpose
   const detachNode = attachNodeReliable({ nodeId: 'node010', transport, send, network })
   registry.nodes.set('node010', { nodeId: 'node010', online: true, tasks: new Map(), hello: { hostname: 'box-node010', os: 'linux' },
     conn: { closed: false, send: text => { if (!transport.online) throw new Error('closed'); const frame = JSON.parse(text); queueMicrotask(() => dispatch(frame, frame.d)) } } })
-  const node = world('cap-node-', team([bot('e10', 'Exec10'), bot('e11', 'Exec11')]), { 'remote-agent:bot-network': network, loader })
+  const agents = new Map()
+  const node = world('cap-node-', team([bot('e10', 'Exec10'), bot('e11', 'Exec11')]), { 'remote-agent:bot-network': network, loader, agents })
   // The node's Agents: what they register is what the Bot could call.
   const registered = new Map()
-  const agents = new Map()
   node.rt.resolveAgent = async id => {
     if (!agents.has(id)) {
       const tools = new Map()
@@ -139,11 +139,21 @@ async function cluster(t, { secrets = [{ name: 'ERP_KEY', value: SECRET, purpose
     detachHub(); detachNode()
     for (const w of [hub, node]) await w.ctx.dispose?.()
   })
-  return { hub, node, registry, transport, registered, hold, network, hubNetwork }
+  const openNodeAgent = async id => {
+    if (agents.has(id)) return
+    const agent = await node.rt.resolveAgent(id)
+    await node.ctx.emitAsync('agent/created', { agent })
+  }
+  return { hub, node, registry, transport, registered, hold, network, hubNetwork, openNodeAgent }
 }
 const toolOf = (c, botId, name) => c.registered.get(botId)?.get(name)
 const pushToNode = async c => { await c.hub.rt.pushSharedCatalog('node010'); await settle() }
-const settleNode = async c => { await c.node.rt.reconcileCapabilities(); await settle() }
+const settleNode = async c => {
+  await c.openNodeAgent('e10')
+  await c.openNodeAgent('e11')
+  await c.node.rt.reconcileCapabilities()
+  await settle()
+}
 
 test('CAPS-1 the catalog tells a node what a shared MCP can do and nothing of how it runs: no command, no secret', { skip }, async t => {
   const c = await cluster(t)
@@ -168,6 +178,8 @@ test('CAPS-2 a Bot of the node that attached nothing has the hub\'s tools under 
   const c = await cluster(t)
   await c.hub.rt.capabilitySave(erp(), { ui: true })
   await pushToNode(c)
+  await c.node.rt.reconcileCapabilities()
+  assert.equal(c.registered.size, 0, 'the catalog does not activate cold agents')
   await settleNode(c)
   assert.deepEqual(c.node.rt.state.bots.e10.capabilities, [], 'nothing attached')
   const lookup = toolOf(c, 'e10', 'mcp__erp__lookup')

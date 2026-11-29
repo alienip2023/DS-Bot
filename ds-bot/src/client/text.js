@@ -308,6 +308,11 @@ export const stripToolCallTags = (text) => {
       return before && after && !/\s/.test(before) && !/\s/.test(after) ? ' ' : ''
     })
 }
+// Some providers leave an empty leading reasoning marker in the assistant text.
+// Keep nonempty tags and tags within prose or code as the model wrote them.
+const EMPTY_THINKING_PREFIX = /^<thinking>[ \t\r\n]*<\/thinking>(?:(?:[ \t]*\r?\n)+| {1,3}(?![ \t]))?/i
+export const assistantDisplayText = text => stripToolCallTags(text).replace(EMPTY_THINKING_PREFIX, '')
+
 export const contentText = content => (content ?? [])
   .filter(block => block?.type === 'text')
   .map(block => (typeof block.text === 'string' ? stripToolCallTags(block.text) : ''))
@@ -476,7 +481,8 @@ export function previewOf(list, id, hiddenTurns = []) {
   for (let index = outline.length - 1; index >= 0; index -= 1) {
     const entry = outline[index]
     if (hiddenTurns.includes(entry.turn)) continue
-    const text = entry.response || entry.prompt || ''
+    const response = entry.response ? assistantDisplayText(entry.response).trim() : ''
+    const text = response || entry.prompt || ''
     if (text !== '') return stripHeader(text).replace(/\s+/g, ' ').trim()
   }
   return ''

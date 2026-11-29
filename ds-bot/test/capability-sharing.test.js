@@ -25,13 +25,14 @@ async function world(t, { privateBot = false, proposals = { proposal } } = {}) {
   registry.onlineNodes = () => [{ nodeId: 'n1', hello: { caps: ['peer/v1'] } }]
   registry.send = (nodeId, type, data) => { sent.push({ nodeId, type, data: structuredClone(data) }); return true }
   const reports = []
+  const agents = new Map()
   const ctx = fakeContext({ services: {
+    agents,
     'remote-agent:registry': registry,
     'remote-agent:roster-report': report => reports.push(structuredClone(report)),
   } })
   const rt = createRuntime(ctx, { home, github: false, diagnosticsFile: false, agentsMd: false, learningTimes: { tickMs: 100_000 } })
   await rt.load()
-  const agents = new Map()
   const skills = new Map()
   rt.resolveAgent = async id => {
     if (agents.has(id)) return agents.get(id)
@@ -49,7 +50,7 @@ async function world(t, { privateBot = false, proposals = { proposal } } = {}) {
     return agent
   }
   t.after(async () => { await ctx.dispose(); await tick(); rmSync(home, { recursive: true, force: true }) })
-  return { rt, ctx, home, registry, sent, reports, skills }
+  return { rt, ctx, home, registry, sent, reports, skills, agents }
 }
 
 
@@ -164,15 +165,20 @@ test('SHARE-7 one bad item from the hub is left out and the rest still arrive; a
   assert.equal(importedOf(node.rt, 'forged'), undefined, 'the bad one is not taken')
 })
 
-test('SHARE-8 a push that arrives while the node runs mounts the skill for Bots that attached nothing, with no other call', async t => {
+test('SHARE-8 a push mounts skills for live Bots that attached nothing without opening cold chats', async t => {
   const hub = await world(t)
   const node = await world(t)
+  await node.rt.resolveAgent('helper')
+  await node.rt.resolveAgent('worker')
   addSkill(hub.rt, 'release-checks')
   await toNode(hub, node)
   for (let i = 0; i < 12; i += 1) await tick()
   const name = importedOf(node.rt, 'release-checks').name
   assert.equal(node.skills.get('helper')?.has(name), true, 'mounted for helper')
   assert.equal(node.skills.get('worker')?.has(name), true, 'mounted for worker')
+  assert.equal(node.agents.has('chief'), false, 'the skill push leaves the cold chat closed')
+  await node.rt.ensureCapabilities('chief')
+  assert.equal(node.skills.get('chief')?.has(name), true, 'the first turn prepares the skill')
 })
 
 test('SHARE-9 list_capabilities says which skills go to the nodes and why one does not, and which the hub shares with this Bot', async t => {

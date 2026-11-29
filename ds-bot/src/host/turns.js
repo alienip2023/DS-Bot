@@ -21,6 +21,7 @@ import { remoteError } from './joined-prompt.js'
 import { usageChunk } from './usage.js'
 import { classifyLlmFailure, retryDecision, nextRequestAttempt } from './failure-policy.js'
 import { detectDeferral } from './deferral-guard.js'
+import { presentationLocators, rememberWorkPresentations } from './work-artifacts.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
 // until it is fixed (`bot.blocked`, for the repair card).
@@ -1548,6 +1549,7 @@ export function install(rt) {
         recordTurn(id, event.data?.turn)
         entry.since = event.time ?? Date.now()
         entry.texts = []
+        entry.presented = []
         entry.shown = 0
         entry.step = undefined
         entry.info = undefined
@@ -1899,6 +1901,12 @@ export function install(rt) {
         entry.step = called && text !== HANDOFF_ACK ? stripWrittenCalls(text) || undefined : undefined
         break
       }
+      case 'deliverables/presented': {
+        if (entry.turn !== undefined && (entry.presented?.length ?? 0) < 16) {
+          (entry.presented ??= []).push(...presentationLocators(id, event))
+        }
+        break
+      }
       case 'turn/end': {
         setActivity(id, undefined)
         // A steer cut leaves the turn's routing state for the fresh turn that
@@ -1932,8 +1940,10 @@ export function install(rt) {
         // turn is settled from the Session's log, is not one (resume.js does that).
         const watched = entry.turn !== undefined
         const turn = entry.turn
+        const presented = entry.presented
         const since = entry.since
         entry.turn = undefined
+        entry.presented = undefined
         entry.info = undefined
         entry.texts = []
         entry.shown = 0
@@ -1992,7 +2002,7 @@ export function install(rt) {
             ...(result.info.roomId ? { roomId: result.info.roomId } : {}),
             ...(result.info.taskId ? { taskId: result.info.taskId } : {}),
             ...(result.info.imOrigin ? { imOrigin: result.info.imOrigin } : {}),
-            ...(result.info.role === 'results' ? { note: result.info.note, results: result.info.results, resultFrom: result.info.resultFrom } : {}),
+            ...(result.info.role === 'results' ? { note: result.info.note, results: result.info.results, resultFrom: result.info.resultFrom, workArtifacts: result.info.workArtifacts } : {}),
             deferred: true,
           }).catch(error => rt.warn('ds-bot: handing back a result failed: %s', error))
         }
@@ -2203,6 +2213,7 @@ export function install(rt) {
           const asker = rt.workAsker(work)
           if (stoppedByUser) rt.stopHandedOn?.(work)
           if (failure !== undefined || reason?.kind === 'aborted') return answer(asker, reply)
+          rememberWorkPresentations(rt, work, presented)
           if (['need_input', 'paused', 'closed'].includes(rt.workStateOf?.(work)) || askedBackWork === work) return
           // Still waiting for what it handed on: the answer is held, and the Bot goes on with this work in one turn
           // here once all of it is back (handoffs.js resumeWork).

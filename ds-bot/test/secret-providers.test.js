@@ -465,6 +465,7 @@ test('startup drains all async effects with zero op spawns when no connector or 
     },
   }
   ctx.sessionController = { resolveAgent: async () => ({ agent }) }
+  ctx.provide('agents', new Map([['m1', agent]]))
   ctx.sessions = { flush: async () => {} }
   ctx.workspaceRegistry = { archiveSession: async () => {} }
   ctx.llm.stream = () => (async function* () {})()

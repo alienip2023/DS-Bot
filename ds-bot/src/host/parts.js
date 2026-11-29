@@ -31,6 +31,7 @@ import { RESUME_DELAY_MS } from './resume.js'
 import { clip, createClock, escapeRegExp, estimateTokens, reminderPrompts, splitRef, textOf } from './text.js'
 import { pageThinkingMs } from './thinking.js'
 import { viaOf } from '../shared/im-platforms.js'
+import { workMessageText } from '../shared/work-message.js'
 import { isMissingSessionError, ownChatSessions, pushThreadPart, successorOfMovedPart, threadCurrent, threadCurrentOfPart, threadOf, threadOfPart } from './threads.js'
 import { checkShownView, normalizeView, readViewReply, viewCardText, viewReply, viewReplyText } from 'deep-view/core'
 
@@ -183,6 +184,23 @@ export function canonicalHeadings(note, names) {
   if (at.some((index, n) => names.includes(heading(index)) && heading(index) !== names[n])) return note
   at.forEach((index, n) => { lines[index] = `## ${names[n]}` })
   return lines.join('\n')
+}
+
+// A cold Session has no live projection to identify the turn at the page boundary.
+export async function historySeedTurn(controller, { address, maxMessages }, firstEvent, signal) {
+  if (firstEvent?.type === 'turn/start') return undefined
+  let beforeSeq = firstEvent?.seq
+  while (Number.isInteger(beforeSeq)) {
+    const back = await controller.page({ address, beforeSeq, maxMessages }, signal)
+    const lastStart = back.records.findLast(record => record.event.type === 'turn/start')
+    if (lastStart !== undefined) {
+      const turn = lastStart.event.data?.turn
+      return Number.isInteger(turn) ? turn : undefined
+    }
+    const nextBefore = back.records[0]?.event?.seq
+    if (!back.hasMore || !Number.isInteger(nextBefore) || nextBefore >= beforeSeq) break
+    beforeSeq = nextBefore
+  }
 }
 
 export function install(rt) {
@@ -4276,7 +4294,7 @@ export function install(rt) {
         const body = stripRelayHeader(textOf(event.data.content))
         if (body !== '') stamp(event, { kind: 'task-brief', name: source.senderName ?? null, text: body, time: event.time })
       } else if (source?.kind === SOURCE_KIND && source.handoff !== true && source.deferred !== true && source.silent !== true && ['request', 'reply', 'report', 'stopped'].includes(source.role)) {
-        const body = source.foregroundWork === true && source.role === 'request' ? textOf(event.data.content) : undefined
+        const body = source.foregroundWork === true && source.role === 'request' ? workMessageText(textOf(event.data.content)) : undefined
         stamp(event, { kind: 'event', role: source.role, botId: source.senderSessionId ?? null, name: source.senderName ?? null, roomId: source.roomId ?? null, time: event.time, ...(body === undefined ? {} : { text: body.slice(body.indexOf('\n') + 1) }) })
       } else if (source?.kind === 'schedule') {
         const prompts = reminderPrompts(textOf(event.data.content))
@@ -4300,10 +4318,12 @@ export function install(rt) {
     const identities = options?.identities === true
     const part = parts[index]
     const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
-    // An archived earlier part may have no live agent left; its stored events
-    // still page fine, so resolve failure only drops the live-session cap.
-    const agent = await rt.resolveAgent(part.sessionId).catch(() => undefined)
-    const liveSeq = agent?.session?.seq
+    // Opening a chat is a read. Do not mount an Agent and its preset on a cold
+    // Session. Explicit history import still needs the source's full turn state.
+    const session = identities
+      ? (await rt.resolveAgent(part.sessionId).catch(() => undefined))?.session
+      : ctx.get?.('agents')?.get?.(part.sessionId)?.session ?? ctx.get?.('sessions')?.get?.(part.sessionId)
+    const liveSeq = session?.seq
     const liveThroughSeq = typeof liveSeq === 'number' && Number.isInteger(liveSeq) && liveSeq >= 0
       ? liveSeq - 1
       : undefined
@@ -4314,12 +4334,13 @@ export function install(rt) {
     if (boundThroughSeq !== undefined && boundThroughSeq < 0) {
       return { items: [], cursor: index > 0 ? { part: index - 1 } : null }
     }
-    const page = await ctx.sessionController.page({
+    const request = {
       address: { kind: 'session', sessionId: part.sessionId },
       ...(throughSeq !== undefined ? { throughSeq } : {}),
       ...(Number.isInteger(cursor?.beforeSeq) ? { beforeSeq: cursor.beforeSeq } : {}),
       maxMessages: EARLIER_PAGE,
-    }, signal)
+    }
+    const page = await ctx.sessionController.page(request, signal)
     const rawEvents = page.records.map(record => record.event)
       .filter(event => boundThroughSeq === undefined || !Number.isInteger(event?.seq) || event.seq <= boundThroughSeq)
     const minSeq = Number.isInteger(options.minSeq) && options.minSeq > 0 ? options.minSeq : undefined
@@ -4327,28 +4348,10 @@ export function install(rt) {
       ? rawEvents
       : rawEvents.filter(event => !Number.isInteger(event?.seq) || event.seq >= minSeq)
     const hitFloor = minSeq !== undefined && (rawEvents.length === 0 || (Number.isInteger(rawEvents[0]?.seq) && rawEvents[0].seq <= minSeq))
-    let seedTurn
-    if (agent === undefined) {
-      // Without the live session's projection, rows on a page that does not
-      // hold its own turn/start would lose their turn; walk back for it.
-      let before = events[0]?.seq
-      while (Number.isInteger(before) && seedTurn === undefined) {
-        const back = await ctx.sessionController.page({
-          address: { kind: 'session', sessionId: part.sessionId },
-          beforeSeq: before,
-          maxMessages: EARLIER_PAGE,
-        }, signal)
-        const starts = back.records.map(record => record.event).filter(event => event.type === 'turn/start')
-        if (starts.length > 0) {
-          const last = starts.at(-1).data?.turn
-          if (Number.isInteger(last)) seedTurn = last
-          break
-        }
-        if (!back.hasMore) break
-        before = back.records[0]?.event?.seq
-      }
-    }
-    const items = displayItems(part.sessionId, events, agent?.session, seedTurn, options)
+    const seedTurn = session === undefined && page.hasMore
+      ? await historySeedTurn(ctx.sessionController, request, events[0], signal)
+      : undefined
+    const items = displayItems(part.sessionId, events, session, seedTurn, options)
     if (options.taskView === true) {
       for (const item of items) {
         if (item.sessionId === undefined) item.sessionId = part.sessionId
@@ -4365,7 +4368,7 @@ export function install(rt) {
     const hasPartRows = items.length > 0 || options.hasBtw === true || Number.isInteger(cursor?.beforeSeq)
     if (!more && index > 0 && hasPartRows) items.unshift({ kind: 'divider', time: part.startedAt })
     if (identities) {
-      const closedTurns = new Set([...(agent?.session?.log ?? []), ...events]
+      const closedTurns = new Set([...(session?.log ?? []), ...events]
         .filter(event => event.type === 'turn/end' && (throughSeq === undefined || event.seq <= throughSeq)).map(event => event.data?.turn))
       for (const item of items) {
         item.partId = part.sessionId
@@ -4475,6 +4478,11 @@ export function install(rt) {
   // preview. Read once per part, then kept by session/event.
   const PREVIEWABLE = new Set(['bot', 'user', 'answer', 'post', 'view'])
   const tails = new Map()
+  const pendingTails = new Set()
+  const tailConcurrency = 2
+  let tailReaders = 0
+  let tailPump
+  let tailsDisposed = false
   const previewText = item => String(item.text || item.title || item.texts?.join(' ') || (Array.isArray(item.presented) ? item.presented.map(file => presentedFileName(file.path)).join(', ') : '')).replace(/\s+/g, ' ').trim()
   const isBotReplyItem = item => item.kind === 'bot' || (item.kind === 'view' && item.pending !== true)
   const positiveTurn = value => (typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : undefined)
@@ -4555,10 +4563,33 @@ export function install(rt) {
         ...(mergedBotAt !== undefined ? { lastBotAt: mergedBotAt } : {}),
         ...(mergedTurn !== undefined ? { latestTurn: mergedTurn } : {}),
       })
-    } catch { tails.set(sessionId, { lastAt: 0, preview: '' }) }
+    } catch {
+      if (tails.get(sessionId) === null) tails.set(sessionId, { lastAt: 0, preview: '' })
+    }
   }
+  const scheduleTails = () => {
+    if (tailsDisposed || tailPump !== undefined || tailReaders >= tailConcurrency || pendingTails.size === 0) return
+    tailPump = setImmediate(() => {
+      tailPump = undefined
+      while (tailReaders < tailConcurrency && pendingTails.size > 0) {
+        const sessionId = pendingTails.values().next().value
+        pendingTails.delete(sessionId)
+        tailReaders++
+        void fillTail(sessionId).finally(() => { tailReaders--; scheduleTails() })
+      }
+    })
+  }
+  ctx.effect(() => () => {
+    tailsDisposed = true
+    clearImmediate(tailPump)
+    pendingTails.clear()
+  }, 'ds-bot: sidebar history reads')
   rt.chatTail = sessionId => {
-    if (!tails.has(sessionId)) { tails.set(sessionId, null); void fillTail(sessionId); return undefined }
+    if (!tails.has(sessionId)) {
+      tails.set(sessionId, null)
+      pendingTails.add(sessionId)
+      scheduleTails()
+    }
     return tails.get(sessionId) ?? undefined
   }
   ctx.on('session/event', (session, event) => {

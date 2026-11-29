@@ -12,6 +12,7 @@ import { viewReply } from '../parts.js'
 import { textOf } from '../text.js'
 import { turnFailure } from '../turns.js'
 import { usageChunk } from '../usage.js'
+import { mergeWorkArtifacts } from '../work-artifacts.js'
 
 const RUNS_FILE = 'api-runs.json'
 const MAX_RUNS = 1_000
@@ -263,14 +264,22 @@ export function createRunCoordinator(rt, auth) {
       for (const pair of saved.runFiles.slice(-MAX_FILE_REFS)) {
         if (!Array.isArray(pair)) continue
         const [ref, locator] = pair
-        if (typeof ref !== 'string' || !/^file_[a-f0-9]{16}$/.test(ref) || locator?.kind !== 'presented') continue
-        const run = runs.get(locator.runId)
-        if (run === undefined || typeof locator.sessionId !== 'string' ||
-          !Number.isSafeInteger(locator.seq) || locator.seq < 0 ||
-          !Number.isSafeInteger(locator.index) || locator.index < 0) continue
+        if (typeof ref !== 'string' || !/^file_[a-f0-9]{16}$/.test(ref)) continue
+        const run = runs.get(locator?.runId)
+        if (run === undefined) continue
         const deliverables = run.output?.deliverables
         const file = Array.isArray(deliverables) ? deliverables.find(item => item?.fileRef === ref) : undefined
         if (file === undefined) continue
+        if (locator.kind === 'work-artifact') {
+          const [artifact] = mergeWorkArtifacts([locator])
+          if (artifact !== undefined && run.target.kind === 'bot' && workArtifactRef(run.runId, artifact) === ref) {
+            runFiles.set(ref, { ...artifact, runId: run.runId, kind: 'work-artifact', botId: run.target.id })
+          }
+          continue
+        }
+        if (locator.kind !== 'presented' || typeof locator.sessionId !== 'string'
+          || !Number.isSafeInteger(locator.seq) || locator.seq < 0
+          || !Number.isSafeInteger(locator.index) || locator.index < 0) continue
         runFiles.set(ref, {
           runId: run.runId, kind: 'presented', sessionId: locator.sessionId, seq: locator.seq, index: locator.index,
           botId: run.target.kind === 'bot' ? run.target.id : undefined,
@@ -308,7 +317,23 @@ export function createRunCoordinator(rt, auth) {
 
   function finishWorkRun(tracker, settled) {
     if (settled.text) tracker.run.output.text = settled.text
+    addWorkArtifacts(tracker.run, settled.artifacts)
     finishRun(tracker, settled.status, { error: settled.error ?? null })
+  }
+
+  function workArtifactRef(runId, file) {
+    const key = JSON.stringify([runId, file.nodeId, file.artifactId])
+    return 'file_' + createHash('sha256').update(key).digest('hex').slice(0, 16)
+  }
+
+  function addWorkArtifacts(run, files) {
+    const output = run.output.deliverables ??= []
+    for (const file of mergeWorkArtifacts(files)) {
+      const ref = workArtifactRef(run.runId, file)
+      runFiles.set(ref, { ...file, runId: run.runId, kind: 'work-artifact', botId: run.target.id })
+      while (runFiles.size > MAX_FILE_REFS) runFiles.delete(runFiles.keys().next().value)
+      if (!output.some(item => item.fileRef === ref)) output.push({ fileRef: ref, name: file.name, mime: file.mime, size: file.size })
+    }
   }
 
   function restoreRuns() {
@@ -334,6 +359,7 @@ export function createRunCoordinator(rt, auth) {
         run.pendingAction = null
         run.error = terminal.error ?? null
         if (terminal.text) run.output.text = terminal.text
+        addWorkArtifacts(run, terminal.artifacts)
       } else if (run.target.kind === 'bot' && run.mode === 'chat' && root?.work.to === run.target.id) {
         run.sessionId = root.work.part
         run.partId = root.work.part

@@ -51,14 +51,30 @@ const openAIError = { ...openAI, respond: (attempt, res) => res.end(`data: ${JSO
 async function boot(t, recover, provider = openAI, { retryPolicy } = {}) {
   let attempts = 0
   const server = createServer(async (req, res) => {
+    if (req.method === 'HEAD') {
+      res.writeHead(204).end()
+      return
+    }
     req.setEncoding('utf8')
     let body = ''
     for await (const chunk of req) body += chunk
     res.writeHead(200, { 'content-type': 'text/event-stream' })
     provider.respond(++attempts, res, JSON.parse(body))
   })
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(() => new Promise(resolve => server.close(resolve)))
+  // Windows can assign an ephemeral port reserved by Fetch. Validate the
+  // transport before making the first counted model request.
+  for (let attempt = 1; ; attempt += 1) {
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const probe = await fetch(`http://127.0.0.1:${server.address().port}/`, { method: 'HEAD', signal: AbortSignal.timeout(5000) })
+      assert.equal(probe.status, 204)
+      break
+    } catch (error) {
+      if (error.cause?.message !== 'bad port' || attempt === 5) throw error
+      await new Promise(resolve => server.close(resolve))
+    }
+  }
   const ctx = new Context()
   t.after(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx)

@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto'
 import { LATE_ANSWER, WORK_DEPTH_MAX } from './constants.js'
 import { joinedShadow, shadowId } from './roster-join.js'
 import { addressedSession, returnAddress, threadCurrentOfPart } from './threads.js'
+import { checkedWorkArtifacts, grantWorkArtifacts, readGrantedWorkArtifact } from './work-artifacts.js'
 
 const HUB = 'hub'
 const TEXT_MAX = 65_536
@@ -24,6 +25,7 @@ const OUTCOMES = new Set(['done', 'failed', 'stopped'])
 const CHAIN_MAX = 16
 const sameRef = (a, b) => a?.id === b?.id && a?.nodeId === b?.nodeId
 const sendingResults = new WeakSet()
+const preparingResults = new WeakMap()
 const sendingHandoffs = new WeakMap()
 const sendingCancels = new WeakSet()
 const admittingHandoffs = new WeakMap()
@@ -140,7 +142,10 @@ export async function handoff(rt, { sender, target, text, parent, fromPart, when
   // The asker's conversation, for peers that still route deliveries by part.
   const part = `${fromRef.nodeId}:${rt.partKeyOf?.(fromPart) ?? fromPart ?? 'main'}`
   const chain = chainFor(rt, parent, sender)
-  const remote = { nodeId: machine, pendingHandoff: { rid: id, frame: { id, from: fromRef, to: toRef, part, text: body, chain, when: when === 'queue' ? 'queue' : 'now' } } }
+  const returnFiles = fromRef.nodeId === HUB && machine !== HUB && rt.state.works?.[parent] !== undefined
+  const remote = { nodeId: machine, ...(returnFiles ? { returnFiles: true } : {}),
+    pendingHandoff: { rid: id, frame: { id, from: fromRef, to: toRef, part, text: body, chain,
+      when: when === 'queue' ? 'queue' : 'now', ...(returnFiles ? { returnFiles: true } : {}) } } }
   const work = rt.openWork(id, { from: sender.id, to: target.id, parent, fromPart, remote, imOrigin }) ?? rt.state.works[id]
   try {
     await rt.save({ required: true })
@@ -191,22 +196,32 @@ export async function answer(rt, { id, text, outcome = 'done' }) {
   const work = rt.state.works?.[id]
   const link = work?.link
   if (link === undefined) return false
-  link.pendingResult ??= {
-    rid: randomUUID(), text: String(text ?? '').slice(0, TEXT_MAX),
-    outcome: OUTCOMES.has(outcome) ? outcome : 'done',
+  if (link.pendingResult === undefined) {
+    let preparing = preparingResults.get(work)
+    if (preparing === undefined) {
+      preparing = (async () => {
+        const artifacts = outcome === 'done' ? await grantWorkArtifacts(rt, work) : []
+        link.pendingResult = {
+          rid: randomUUID(), text: String(text ?? '').slice(0, TEXT_MAX),
+          outcome: OUTCOMES.has(outcome) ? outcome : 'done', ...(artifacts.length ? { artifacts } : {}),
+        }
+      })()
+      preparingResults.set(work, preparing)
+    }
+    try { await preparing } finally { preparingResults.delete(work) }
   }
   return sendPendingResult(rt, id, work)
 }
 
 async function sendPendingResult(rt, id, work) {
   const link = work.link
-  const { rid, outcome, text } = link.pendingResult
+  const { rid, outcome, text, artifacts } = link.pendingResult
   if (sendingResults.has(work)) return false
   sendingResults.add(work)
   try {
     await rt.save({ required: true })
     if (rt.state.works?.[id] !== work || rt.isStoppedWork?.(id)) return false
-    if (!post(rt, link.nodeId, 'work/result', { id, outcome, text }, { rid })) return false
+    if (!post(rt, link.nodeId, 'work/result', { id, outcome, text, ...(artifacts !== undefined ? { artifacts } : {}) }, { rid })) return false
     await notePair(rt, { from: work.to, to: work.from, id: rid, role: 'reply', text, replyTo: id })
     await rt.markPairDelivered?.(work.to, work.from, rid)
     const me = rt.botOf(work.to)
@@ -313,7 +328,8 @@ async function onHandoff(rt, msg) {
     // Older senders did not opt into next-step delivery.
     when: data.when === 'now' ? 'now' : 'queue',
   }
-  const link = { nodeId: msg.from, from: data.from, foreground: true, pendingRequest }
+  const link = { nodeId: msg.from, from: data.from, foreground: true, pendingRequest,
+    ...(msg.from === HUB && data.returnFiles === true ? { returnFiles: true } : {}) }
   const work = rt.openWork(data.id, { from: asker.id, to: to.id, link, chain }) ?? rt.state.works?.[data.id]
   if (work !== undefined) await admitPendingHandoff(rt, data.id, work, false)
 }
@@ -511,7 +527,10 @@ async function onResult(rt, msg) {
   const parent = work.parent !== undefined && rt.state.works[work.parent] !== undefined ? work.parent : undefined
   if (parent !== undefined) {
     // One result among what its work waits for (W1): written into it; the asker goes on once all is back.
-    rt.closeWork(data.id, name, text, { resume: true, ...(failed ? { outcome: data.outcome } : {}) })
+    const artifacts = failed || !work.remote.returnFiles ? []
+      : checkedWorkArtifacts(data.artifacts).map(file => ({ ...file, nodeId: msg.from }))
+    rt.closeWork(data.id, name, text, { resume: true, ...(failed ? { outcome: data.outcome } : {}),
+      ...(artifacts.length ? { artifacts } : {}) })
     await saveClosedResult(rt, data.id, { nodeId: msg.from, parent })
     return
   }
@@ -592,6 +611,7 @@ const HANDLERS = { 'work/handoff': onHandoff, 'work/status': onStatus, 'work/cla
 
 export function install(rt) {
   const { ctx } = rt
+  ctx?.provide?.('remote-agent:bot-work-artifact', input => readGrantedWorkArtifact(rt, input))
   let stopped = false
   let attached
   let off = []

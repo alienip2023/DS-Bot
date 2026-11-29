@@ -2,7 +2,7 @@ import { createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useR
 import { createPortal } from 'react-dom'
 import { MarkdownText, writeClipboard } from './dsh-primitives.js'
 import { inkText } from './inks.js'
-import { linkMentions, normalizeFileLinks, mentionTarget, dayLabel, contentText, stripHeader, stripToolCallTags, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, elapsedLabel, clockLabel, messageClock } from './text.js'
+import { linkMentions, normalizeFileLinks, mentionTarget, dayLabel, contentText, stripHeader, stripToolCallTags, assistantDisplayText, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, elapsedLabel, clockLabel, messageClock } from './text.js'
 import { SmileIcon, ReplyIcon, DotsIcon, CheckIcon, DownloadIcon, CopyIcon, EyeIcon, HideIcon, GoalIcon, MemoryIcon } from './icons.js'
 import { detectSecrets, projectSecretsToSlice } from '../shared/secret-mask.js'
 import { ChangesCard } from './changes-card.js'
@@ -21,6 +21,7 @@ import { call } from './api.js'
 import { failureLabel } from './diagnostics.js'
 import { turnReasoning, thinkingStep, opensReply, stepActivity } from './turn-reasoning.js'
 import { compressedRelayPreview, parseReplies, presentedFiles, relayRange, stackReplies } from '../shared/group-replies.js'
+import { workMessageText } from '../shared/work-message.js'
 import { FOLD_AT, FOLD_HUGE, stripLongNote, useFold } from './fold.js'
 import { ReplyGuide } from './reading.js'
 import { noHover, useViewport, viewBottom } from './motion.js'
@@ -46,6 +47,7 @@ export const TOOL_ROSTER_FIELDS = ['bots', 'byId', 'rooms', 'roomsById', 'exchan
 const sameStringList = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => item === b[i]))
 
 const sameBubbles = (a, b) => sameStringList(a.texts, b.texts)
+  && a.prepared === b.prepared
   && a.selfId === b.selfId
   && a.actions === b.actions
   && a.streaming === b.streaming
@@ -67,7 +69,7 @@ const sameBubbles = (a, b) => sameStringList(a.texts, b.texts)
 // `fold`: past what a bubble folds (fold.js); `whole`: the last text is only the start
 // of its message (see useFold). `time` marks the bubbles' message below them; a caller
 // whose own head already shows one (the flat speaker line, the group name row) leaves it unset.
-export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, lang, fold = FOLD_AT, whole, time, textInteractionSource }) {
+export const Bubbles = memo(function Bubbles({ texts, prepared = false, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, lang, fold = FOLD_AT, whole, time, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event)
     if (target === null) return
@@ -76,7 +78,7 @@ export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, s
     const mentionedBot = roster.byId?.[target]
     botRowClick(mentionedBot?.origin === 'joined' && mentionedBot?.worker?.home === 'remote', target, actions)
   }
-  const cleaned = texts.map(stripToolCallTags).filter(text => text.trim() !== '')
+  const cleaned = prepared ? texts : texts.map(stripToolCallTags).filter(text => text.trim() !== '')
   const useReadUi = useUi ?? useNullUi
   const reactions = useReadUi(state => (msgKey ? state.reactions?.[msgKey] ?? null : null))
   return h('div', { className: 'bt-astack', 'data-lead': lead ? '' : undefined, onClickCapture: onClick },
@@ -363,7 +365,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   const hidden = Boolean(roster.roomsById[sessionId]) || isHiddenTurn(roster, sessionId, data.turn)
   const texts = groupPart === 'reasoning' ? [] : data.blocks
     .filter(block => block.kind === 'text')
-    .map(block => stripToolCallTags(block.text))
+    .map(block => assistantDisplayText(block.text))
     .filter(text => text.trim() !== '')
   const running = data.status === 'running'
   const textInteractionSource = data.status === 'settled' && data.finalNode?.messageId !== undefined
@@ -392,10 +394,10 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   return h(Fragment, null,
     relays.map(relay => {
       const source = relay.source
-      if (source.role === 'results') return h(ResultsLine, { key: relay.seq, source, roster, selfId, actions })
+      if (source.role === 'results') return h(ResultsLine, { key: relay.seq, source, roster, selfId, actions, sessionId, seq: relay.seq })
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
       if (source.role === 'request' && source.foregroundWork === true) {
-        return h(ReceivedMessage, { key: relay.seq, bot: sender, text: stripHeader(contentText(relay.content)), sessionId, selfId, roster, actions, time: relay.time })
+        return h(ReceivedMessage, { key: relay.seq, bot: sender, text: stripHeader(workMessageText(contentText(relay.content))), sessionId, selfId, roster, actions, time: relay.time })
       }
       return h(EventLine, {
         key: relay.seq,
@@ -413,20 +415,25 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
       // time makes one Elapsed show settled + running.
       ...(thinking !== undefined ? { at: typeof thinking.time === 'number' ? thinking.time - (ms ?? 0) : undefined } : { ms }),
     }) : null,
-    texts.length ? h(Bubbles, { texts, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ''}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === undefined ? data.time : undefined, textInteractionSource }) : null)
+    texts.length ? h(Bubbles, { texts, prepared: true, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ''}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === undefined ? data.time : undefined, textInteractionSource }) : null)
 }
 
 // Everything handed back for one work, in the one message that resumes it (work model): who handed back, each
 // opening the pair's conversation, where what came back is read.
-export function ResultsLine({ source, roster, selfId, actions }) {
+export function ResultsLine({ source, roster, selfId, actions, sessionId, seq }) {
   const bots = Object.values(roster.byId)
   let from = (Array.isArray(source.resultFrom) ? source.resultFrom : []).map(id => roster.byId[id]).filter(Boolean)
   if (from.length === 0) {
     from = String(source.note ?? source.senderName ?? '').split(', ').filter(Boolean)
       .map(name => bots.find(bot => bot?.name === name) ?? { id: undefined, name, color: 'gray' })
   }
-  if (from.length === 0) return h('div', { className: 'bt-event' }, t('Work handed back'))
-  return h(EventLine, { prefix: t('Work handed back by'), bots: from, onOpen: bot => { if (bot.id) actions.openExchange(selfId, bot.id) }, whole: true })
+  const line = from.length === 0 ? h('div', { className: 'bt-event' }, t('Work handed back'))
+    : h(EventLine, { prefix: t('Work handed back by'), bots: from, onOpen: bot => { if (bot.id) actions.openExchange(selfId, bot.id) }, whole: true })
+  if (!Number.isSafeInteger(seq) || !Array.isArray(source.workArtifacts) || !source.workArtifacts.length) return line
+  const files = source.workArtifacts.map((file, index) => ({
+    path: file.artifactId, name: file.name, description: file.nodeId, sessionId, seq, index, workArtifactId: file.artifactId,
+  }))
+  return h(Fragment, null, line, h(PresentedFiles, { files, actions }))
 }
 
 // `code` in an activity line is the command or path the agent works on.
@@ -854,14 +861,16 @@ export function ChatRows({ items, sessionId, roster, actions, useUi, clock = fal
   const selfId = roster.byId[sessionId]?.id
   const rows = []
   for (const item of items) {
+    const text = item.kind === 'bot' ? assistantDisplayText(item.text) : undefined
+    if (text !== undefined && text.trim() === '') continue
     const last = rows.at(-1)
     if (item.kind === 'divider' && last?.kind === 'divider') {
       // Collapse consecutive dividers from empty parts into one, keeping the latest start time.
       rows[rows.length - 1] = item
     } else if (item.kind === 'bot' && last?.kind === 'bot') {
-      last.texts.push(item.text)
+      last.texts.push(text)
       last.end = item.time
-    } else rows.push(item.kind === 'bot' ? { kind: 'bot', texts: [item.text], time: item.time, end: item.time } : item)
+    } else rows.push(item.kind === 'bot' ? { kind: 'bot', texts: [text], time: item.time, end: item.time } : item)
   }
   let before
   return rows.flatMap((row, index) => {
@@ -892,7 +901,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
     // A display-only view replays from the blueprint the host kept on the call.
     case 'view': return h(WidgetCell, { key, sessionId, callId: row.callId, args: { text: name => name === 'title' ? row.title : undefined, value: name => name === 'view' ? row.view : undefined }, done: true, isError: false, roster, actions })
     case 'bot': {
-      const bubbles = h(Bubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : undefined, msgKey: useUi ? `${sessionId}:${row.time}` : undefined, useUi, fold: FOLD_HUGE, textInteractionSource: true })
+      const bubbles = h(Bubbles, { key, texts: row.texts, prepared: true, roster, selfId, actions, sessionId: useUi ? sessionId : undefined, msgKey: useUi ? `${sessionId}:${row.time}` : undefined, useUi, fold: FOLD_HUGE, textInteractionSource: true })
       const speaker = layoutOf(roster.prefs) === 'flat' ? roster.byId[selfId] : undefined
       return speaker ? h(Fragment, { key }, h(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles
     }
@@ -1003,7 +1012,7 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
       }
       // Everything handed back for one work, in the one message that resumes it: who handed back, each opening the
       // pair's conversation (work model, docs/plans/2026-11-24-work-model.md).
-      if (source.role === 'results') return h(ResultsLine, { source, roster, selfId, actions })
+      if (source.role === 'results') return h(ResultsLine, { source, roster, selfId, actions, sessionId, seq: data.seq })
       // A request carried on keeps its role, but its message line was shown already.
       if (source.role === 'resume' || source.resumed === true) return h('div', { className: 'bt-event' }, t('Picked up its work after a restart'))
       if (source.role === 'retry' || source.retried === true) return h('div', { className: 'bt-event' }, t('Asked to make the tool call it wrote as text'))
@@ -1011,7 +1020,7 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
       if (source.role === 'continue') return h('div', { className: 'bt-event' }, t('Went on after the failed turn'))
       if (source.role === 'request' && source.foregroundWork === true) {
         const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
-        return h(ReceivedMessage, { bot: sender, text: stripHeader(contentText(data.content)), sessionId, selfId, roster, actions, time: data.time })
+        return h(ReceivedMessage, { bot: sender, text: stripHeader(workMessageText(contentText(data.content))), sessionId, selfId, roster, actions, time: data.time })
       }
       const run = relayed ? commRunOf(
         order.split(',').filter(Boolean).map(Number),

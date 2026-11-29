@@ -13,6 +13,7 @@ import { test } from 'node:test'
 import { threadWorld } from './thread-t2-world.js'
 import { publishDirectory } from '../src/host/bot-network.js'
 import { handlePeerRoster } from '../src/host/federation.js'
+import { WORK_FILE_HINT, workMessageText } from '../src/shared/work-message.js'
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
 const repo = [process.env.REMOTE_AGENT_REPO, resolve(PLUGIN, '../../dsh-ai-cluster'), resolve(PLUGIN, '../../../Projects/dsh-ai-cluster')]
@@ -187,6 +188,7 @@ test('a remote assignment and its answer are readable in both Main pages when Bo
   await until(() => target.followups.length === 1, 'the busy Main accepts the assignment into the next turn immediately')
   const [job] = target.followups
   assert.equal(job.sessionId, 'e10-live')
+  assert.ok(textOf(job.message).endsWith(WORK_FILE_HINT), 'the target model gets the file delivery instruction')
   assert.equal(target.steers.length, 0, 'the current model turn must not see the task body')
   busy.end('Finished the existing turn.')
   assert.equal(delivered(hub).filter(d => d.message.source.role === 'results').length, 0)
@@ -590,7 +592,7 @@ test('W3-E2E-1 a hub Bot hands work to a node Bot: it runs in the receiving Bot\
 
   assert.equal(workThread(n10.w.rt, 'e10'), undefined)
   const request = delivered(n10.w).find(d => d.sessionId === 'e10').message
-  assert.equal(textOf(request), '[Message from Chief]\ncheck the build')
+  assert.equal(textOf(request), `[Message from Chief]\ncheck the build${WORK_FILE_HINT}`)
   // Exec10 answers in a real turn; the result goes home, and Chief goes on with it once.
   runTurn(n10.w, 'e10', request, 'the build is green')
   await until(() => delivered(hub).some(d => d.sessionId === 'chief' && d.message.source?.role === 'results'), 'Chief was resumed')
@@ -644,12 +646,12 @@ test('W3-E2E-3 a node that is away gets the work when it is back: kept at the hu
   assert.equal(hub.rt.ctx.get('remote-agent:bot-network').reliablePending('node010').length, 1, 'kept at the hub for node010')
   assert.equal(workThread(n10.w.rt, 'e10'), undefined)
   comeBack('node010')
-  await until(() => delivered(n10.w).some(d => d.sessionId === 'e10' && textOf(d.message).endsWith('when you are back')), 'delivered once node010 is back')
+  await until(() => delivered(n10.w).some(d => d.sessionId === 'e10' && workMessageText(textOf(d.message)).endsWith('when you are back')), 'delivered once node010 is back')
 
   const request = delivered(n10.w).find(d => d.sessionId === 'e10').message
   runTurn(n10.w, 'e10', request, 'back and done')
   await until(() => delivered(hub).some(d => d.sessionId === 'chief' && /back and done/.test(textOf(d.message))), 'Chief got the result')
-  assert.equal(delivered(n10.w).filter(d => textOf(d.message).endsWith('when you are back')).length, 1, 'handled exactly once')
+  assert.equal(delivered(n10.w).filter(d => workMessageText(textOf(d.message)).endsWith('when you are back')).length, 1, 'handled exactly once')
 })
 
 test('W3-E2E-4 giving up the wait stops the work on the other machine, and its answer settles nothing here', { skip }, async t => {
@@ -657,7 +659,7 @@ test('W3-E2E-4 giving up the wait stops the work on the other machine, and its a
   const chief = userTurn(hub, 'chief', 'ask Exec10')
   await messageBot(hub.rt, 'chief', 'Exec10', 'long job')
   chief.end('asked')
-  await until(() => delivered(n10.w).some(d => d.sessionId === 'e10' && textOf(d.message).endsWith('long job')), 'the request reached node010')
+  await until(() => delivered(n10.w).some(d => d.sessionId === 'e10' && workMessageText(textOf(d.message)).endsWith('long job')), 'the request reached node010')
 
   const request = delivered(n10.w).find(d => d.sessionId === 'e10').message
   const running = runTurn(n10.w, 'e10', request)

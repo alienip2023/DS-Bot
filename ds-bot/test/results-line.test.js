@@ -61,6 +61,16 @@ test('a results message is a relay context, so a copied page draws it', () => {
   assert.equal(isRelayContext({ source: { kind: 'bot', role: 'request' } }), false, 'a request still needs its sender')
 })
 
+test('the hand-back adds the node file to the receipt using its session and event', () => {
+  const source = { kind: 'bot', role: 'results', note: 'Writer',
+    workArtifacts: [{ artifactId: 'node-file-id', name: 'report.txt', nodeId: 'worker' }] }
+  const node = ResultsLine({ source, roster: { byId: {} }, selfId: 'chief', actions: {}, sessionId: 'part-1', seq: 9 })
+  const files = collect(node).find(child => child.props?.files)?.props.files
+  assert.deepEqual(JSON.parse(JSON.stringify(files)), [{
+    path: 'node-file-id', name: 'report.txt', description: 'worker', sessionId: 'part-1', seq: 9, index: 0, workArtifactId: 'node-file-id',
+  }])
+})
+
 test('silent peer notices neither render in Main nor join a visible relay run', () => {
   const roster = { byId: {}, roomsById: {}, exchangeTurns: {} }
   const draw = (source, turn) => TriggerCell({

@@ -98,14 +98,14 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
       if (isRemoteNode) {
         if (!model) { setError(t('Please select a model')); setBusy(false); return }
         const result = await actions.createBot({ nodeId: targetNodeId, name: finalName, role: role.trim(), model, effort: effort || undefined, ...(instructions.trim() ? { instructions: instructions.trim() } : {}) })
-        onCreated(result?.value ?? result)
+        await onCreated(result?.value ?? result)
         return
       }
       const extra = botType === 'remote-worker'
         ? { type: 'remote-worker', worker: { hubUrl: hubUrl.trim() || undefined, remotePort: remotePort ? Number(remotePort) : undefined, token: workerToken.trim() || undefined } }
         : {}
       const bot = await actions.createBot({ ...createPayload({ name: finalName, look, image, model: chosen, effort: local ? undefined : effort, brief, agentPreset: presetAvailable ? agentPreset : undefined, ownLook, sectionId: start?.sectionId }), ...(role.trim() ? { role: role.trim() } : {}), ...(instructions.trim() ? { instructions: instructions.trim() } : {}), memoryConfig: { backend: memoryBackend }, ...extra })
-      onCreated(bot)
+      await onCreated(bot)
     } catch (failure) {
       setError(failureText(failure))
       setBusy(false)

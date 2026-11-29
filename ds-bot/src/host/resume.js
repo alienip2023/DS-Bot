@@ -23,6 +23,7 @@ import { answerSender, cutOffText, failureLine, turnFailure } from './turns.js'
 import { textOf } from './text.js'
 import { addressedSession, isActiveTask, ownChatSessions, returnAddress, sessionRoomId, threadCurrentOfPart, threadOfPart } from './threads.js'
 import { joinedShadow } from './roster-join.js'
+import { presentationLocators, rememberWorkPresentations } from './work-artifacts.js'
 
 // Long enough for DSH to finish opening its workspaces after a start.
 export const RESUME_DELAY_MS = 3000
@@ -52,6 +53,10 @@ export function turnsOf(events) {
       continue
     }
     if (current === undefined) continue
+    if (event.type === 'deliverables/presented' && current.end === undefined && (current.presented?.length ?? 0) < 16) {
+      (current.presented ??= []).push(event)
+      continue
+    }
     if (event.type === 'step/start') {
       current.stepFrom = current.texts.length
       continue
@@ -126,6 +131,7 @@ function chainSteerCuts(turns, startAt) {
       messages: { ...found.messages, ...follow.messages },
       messageSeqs: { ...found.messageSeqs, ...follow.messageSeqs },
       texts: [...kept, ...follow.texts],
+      ...((found.presented?.length || follow.presented?.length) ? { presented: [...(found.presented ?? []), ...(follow.presented ?? [])].slice(0, 16) } : {}),
       toolCount: (found.toolCount ?? 0) + (follow.toolCount ?? 0),
       stepFrom: kept.length + (follow.stepFrom ?? follow.texts.length),
     }
@@ -1251,6 +1257,7 @@ export function install(rt) {
         })
       }
       const answer = cutOff ? cutOffText(said) : said
+      rememberWorkPresentations(rt, workId, turn.presented?.flatMap(event => presentationLocators(sessionId, event)))
       // The turn ended with what it said: the answer goes up the way a finished turn's
       // does, with the results that came back for it and the text it held. A work that
       // still waits for what it handed on keeps its part until that comes back.

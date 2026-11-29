@@ -63,6 +63,48 @@ async function settled(t, w) {
   await flush()
 }
 
+test('a fan-out reads provider settings and credentials once, with fresh standalone reads', async (t) => {
+  const w = world()
+  const registry = w.store['remote-agent:registry']
+  registry.onlineNodes = () => [{ nodeId: 'n1' }, { nodeId: 'n2' }, { nodeId: 'n3' }]
+  registry.getNode = nodeId => nodeId === 'n2' ? { hello: { caps: ['config-sync/2'] } } : undefined
+  const service = w.store['remote-agent:config-sync']
+  const payloads = new Map()
+  service.sendPush = nodeId => { payloads.set(nodeId, service.source(nodeId)); return true }
+  const settings = w.store.settings
+  const describe = settings.describe
+  let descriptions = 0
+  settings.describe = () => { descriptions += 1; return describe() }
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'] })
+
+  install(w.rt)
+
+  assert.deepEqual([...payloads.keys()], ['n1', 'n2', 'n3'])
+  assert.equal(payloads.get('n1').schema, undefined)
+  assert.equal(payloads.get('n2').schema, 2)
+  assert.equal(payloads.get('n3').providers[0].models[0].id, 'm1')
+  // The initial fingerprint hint also describes settings synchronously.
+  assert.equal(descriptions, 2)
+  assert.equal(w.builds(), 1)
+
+  w.profiles.alpha.models = [{ id: 'm2' }]
+  const updated = service.source('n1')
+  assert.equal(updated.providers[0].models[0].id, 'm2')
+  assert.equal(descriptions, 3)
+  assert.equal(w.builds(), 2)
+
+  // Finish the initial fingerprint before testing the next compare-and-push round.
+  await flush()
+  payloads.clear()
+  const before = w.builds()
+  w.profiles.alpha.models = [{ id: 'm3' }]
+  t.mock.timers.tick(5_000)
+  await flush()
+  assert.deepEqual([...payloads.keys()], ['n1', 'n2', 'n3'])
+  assert.equal(payloads.get('n2').providers[0].models[0].id, 'm3')
+  assert.equal(w.builds() - before, 2, 'one fingerprint build and one shared fan-out read')
+})
+
 test('three ticks with nothing changed add no repeated count warning', async (t) => {
   const w = world()
   await settled(t, w)

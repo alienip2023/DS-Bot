@@ -184,6 +184,19 @@ const hasShowView = (host, id) => host.scoped.some(entry => entry.sessionId === 
 const denied = (host, id) => host.restricted.some(entry => entry.sessionId === id && entry.deny.includes('ask_user_question'))
 const scopedNames = (host, id) => host.scoped.filter(entry => entry.sessionId === id).map(entry => entry.name)
 
+test('joined display sessions omit local team tool registrations while preserving host masks', async t => {
+  const team = structuredClone(TEAM)
+  Object.assign(team.bots.b, { origin: 'joined', worker: { home: 'remote', nodeId: 'node' } })
+  const host = start(team)
+  t.after(host.stop)
+  await host.call('state', {})
+  await host.agentCreated('a')
+  await host.agentCreated('b')
+  assert.equal(hasShowView(host, 'a'), true)
+  assert.deepEqual(scopedNames(host, 'b'), [])
+  assert.equal(denied(host, 'b'), true)
+})
+
 test('a Bot assembly can omit sections and tools without per-Agent hooks', async (t) => {
   const host = start()
   t.after(host.stop)
@@ -924,6 +937,21 @@ test('reapplying a connector mask keeps tools that the current scope already hid
   assert.equal(host.restricted.some(entry => entry.sessionId === 'a' && entry.deny.includes(name)), false)
 })
 
+test('tool masks read definition names without projecting model schemas', async (t) => {
+  const host = start()
+  t.after(host.stop)
+  await host.call('state', {})
+  await host.agentCreated('a')
+  const name = 'mcp__notion__search'
+  host.ctx.tools.definitions = () => [{ name }]
+  let schemaReads = 0
+  host.ctx.tools.schemas = () => { schemaReads++; return [{ name }] }
+  rt.connectorOffFor = () => ['mcp__notion__']
+  rt.reapplyToolMasks()
+  assert.ok(host.restricted.some(entry => entry.sessionId === 'a' && entry.deny.includes(name)))
+  assert.equal(schemaReads, 0)
+})
+
 test('role and context tool pruning adapts across groupless/group, Main/Worker, packs, and task transitions', async (t) => {
   const team = {
     ...structuredClone(TEAM),
@@ -1268,7 +1296,9 @@ test('real DSH ToolsService + ReactLoopAgent contract: mail_* unmount/restore wi
   const agentA = await root.agentLoop.create(SessionId('a'), { provider: 'mail-mask-test', model: 'test' })
   const agentB = await root.agentLoop.create(SessionId('b'), { provider: 'mail-mask-test', model: 'test' })
   await created({ agent: agentA })
+  localCliNotifications = 0
   await created({ agent: agentB })
+  assert.equal(localCliNotifications, 1, 'opening one Agent announces its completed scope once')
 
   const namesOf = (agent) => root.tools.schemas(agent).map(s => s.name)
   assert.equal(namesOf(agentA).includes('mail_search'), true)

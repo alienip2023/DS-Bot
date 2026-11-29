@@ -82,6 +82,7 @@ import { createQuestionDrafts } from './question-draft.js'
 import { OPENING_CSS, bindOpeningWait } from './opening.js'
 import { noticeApprovals } from './approval-notices.js'
 import { listedOpener } from './open-listed.js'
+import { rosterProjectionWarmup } from './roster-projections.js'
 import { installTitle } from './branding.js'
 import { threadSessionOpener } from './thread-open.js'
 import { threadOwnerResolver } from './thread-owner.js'
@@ -92,7 +93,7 @@ import { installMotionRest } from './motion-rest.js'
 import { agentSessionToReuse, singleFlight } from './agent-new.js'
 import { TextSelectionAction, ANNOTATION_CSS } from './text-annotation.js'
 import { installAgentForks } from './agent-fork.js'
-import { createAvatarRefCache } from './avatar-refs.js'
+import { createAvatarRefCache, rosterBeforePhotos } from './avatar-refs.js'
 import { watchBotCompletions } from './bot-completions.js'
 import { callServiceMethod, createSessionStatusSource, hasContextProperty, readServiceMember } from './host-service.js'
 
@@ -246,13 +247,26 @@ export function apply(ctx) {
     const unread = unreadStore.update(marks => setUnread(marks, id, value), ui.getSnapshot().unread)
     ui.set(state => (JSON.stringify(state.unread) === JSON.stringify(unread) ? state : { ...state, unread }))
   }
-  const refreshed = new Set()
+  const projectionWarmup = rosterProjectionWarmup({
+    read: id => ctx.sessions.refreshProjections?.(id),
+    canRead: () => {
+      const pending = ui.getSnapshot().pendingOpen
+      if (pending && pending.failed !== true) return false
+      const list = ctx.sessions.list.getSnapshot()
+      if (list.phase === 'pending') return false
+      const id = shownSessionId()
+      const state = id === undefined ? undefined : ctx.sessions.binding?.(id)?.session?.getSnapshot?.()?.openState
+      return state !== 'cold' && state !== 'loading'
+    },
+    onError: quietly('refresh projections'),
+  })
   const avatarRefs = createAvatarRefCache(call)
   // Pulls can overlap (the poll and a navigation); an older answer never wins.
   let pulls = 0
   let applied = 0
   const foldWrites = sectionFoldWrites()
   let avatarIncomplete = false
+  let disposed = false
   const pull = async () => {
     const order = ++pulls
     const known = roster.getSnapshot()
@@ -302,19 +316,32 @@ export function apply(ctx) {
       if (Object.keys(live).length > 0 && current.ready) roster.set({ ...current, ...live })
       return value.liveKey !== undefined && value.liveKey !== prevLiveKey
     }
-    const { state: hydrated, incomplete } = await avatarRefs.hydrate(value)
-    if (order < applied) return false
-    avatarIncomplete = incomplete
-    const latest = roster.getSnapshot()
-    const sameState = hydrated.revision === latest.revision && hydrated.modelsKey === latest.modelsKey && latest.ready
-    const avatarsChanged = sameState && (
-      (hydrated.bots ?? []).some(bot => bot?.avatar?.image !== latest.byId?.[bot.id]?.avatar?.image)
-      || (hydrated.rooms ?? []).some(room => room?.avatar?.image !== latest.roomsById?.[room.id]?.avatar?.image)
-    )
-    if (sameState && !avatarsChanged) {
-      if (Object.keys(live).length > 0) roster.set({ ...latest, ...live })
-      return value.liveKey !== undefined && value.liveKey !== prevLiveKey
+    const finishPhotos = async () => {
+      const { state: hydrated, incomplete } = await avatarRefs.hydrate(value)
+      if (disposed || order < applied) return false
+      avatarIncomplete = incomplete
+      const latest = roster.getSnapshot()
+      const sameState = hydrated.revision === latest.revision && hydrated.modelsKey === latest.modelsKey && latest.ready
+      const avatarsChanged = sameState && (
+        hydrated.bots.some(bot => bot?.avatar?.image !== latest.byId?.[bot.id]?.avatar?.image)
+        || hydrated.rooms.some(room => room?.avatar?.image !== latest.roomsById?.[room.id]?.avatar?.image)
+      )
+      if (sameState && !avatarsChanged) {
+        if (Object.keys(live).length > 0) roster.set({ ...latest, ...live })
+        return value.liveKey !== undefined && value.liveKey !== prevLiveKey
+      }
+      return publishRoster(hydrated)
     }
+    if (!current.ready && [...value.bots, ...value.rooms].some(entry => entry?.avatar?.imageRef)) {
+      avatarIncomplete = true
+      publishRoster(rosterBeforePhotos(value))
+      void finishPhotos().catch(quietly('load roster photos'))
+      return true
+    }
+    return finishPhotos()
+  }
+
+  function publishRoster(hydrated) {
     // On a browser with no visit record yet, everything already there counts as seen.
     if (Object.keys(seenAt).length === 0) leaveVisits([...hydrated.bots, ...hydrated.rooms].map(entry => entry.id))
     roster.set(indexRoster({ ...hydrated, sections: foldWrites.reconcile(hydrated.sections, hydrated.revision) }))
@@ -331,15 +358,7 @@ export function apply(ctx) {
     for (const [agentId, sessionId] of pendingAgentSession) {
       if (listed[sessionId] !== undefined || roster.getSnapshot().agentOf[sessionId] !== agentId) pendingAgentSession.delete(agentId)
     }
-    const activeIds = new Set([...hydrated.bots.map(currentPart), ...hydrated.rooms.map(room => room.sessionId ?? room.id)])
-    for (const id of refreshed) {
-      if (!activeIds.has(id)) refreshed.delete(id)
-    }
-    for (const id of activeIds) {
-      if (refreshed.has(id)) continue
-      refreshed.add(id)
-      void Promise.resolve(ctx.sessions.refreshProjections?.(id)).catch(quietly('refresh projections'))
-    }
+    projectionWarmup.update([...hydrated.bots.map(currentPart), ...hydrated.rooms.map(room => room.sessionId ?? room.id)])
     return true
   }
 
@@ -452,7 +471,7 @@ export function apply(ctx) {
     }, 'ds-bot: Bot browsers')
   }
 
-  ctx.effect(() => () => { markupCache.clear(); avatarRefs.clear(); avatarIncomplete = false }, 'ds-bot: character markup')
+  ctx.effect(() => () => { disposed = true; markupCache.clear(); avatarRefs.clear(); projectionWarmup.dispose() }, 'ds-bot: character markup')
   ctx.effect(() => installMotionRest(), 'ds-bot: motion rest')
 
   // Mentions wear each Bot's color and character silhouette (or its photo). User text

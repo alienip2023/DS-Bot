@@ -1,3 +1,5 @@
+import { assistantDisplayText } from './text.js'
+
 // Settled and live reasoning of every loaded step in a Turn, shown once on the last
 // step that has reasoning: only steps with reasoning get a reasoning part to render
 // it. Sitting under the Turn's tool lines keeps the row directly above the reply.
@@ -13,16 +15,16 @@ export function turnReasoning(steps, current) {
 export function opensReply(steps, current, withReasoning = true) {
   const members = steps.length ? steps : [current]
   const reasoner = withReasoning ? members.findLast(step => stepReasoning(step) !== '') : undefined
-  return members.find(step => texts(step).length > 0 || step === reasoner)?.step === current.step
+  return members.find(step => hasReplyText(step) || step === reasoner)?.step === current.step
 }
 
 // A step still streaming reasoning with no reply text yet is thinking: the row
 // counts its clock from `step.time`, the time its first visible chunk arrived.
 export const thinkingStep = steps => steps.find(thinkingLive)
 
-const thinkingLive = step => step.status === 'running' && texts(step).length === 0 && step.blocks.some(block => block.kind === 'reasoning')
+const thinkingLive = step => step.status === 'running' && !hasReplyText(step) && step.blocks.some(block => block.kind === 'reasoning')
 
-const texts = step => step.blocks.filter(block => block.kind === 'text' && block.text.trim() !== '')
+const hasReplyText = step => step.blocks.some(block => block.kind === 'text' && assistantDisplayText(block.text).trim() !== '')
 
 // Reasoning can open with a `<signature>` block meant for the model, not the
 // reader; DSH's chat hides it since 0.2.1-rc.5 and the Bot chat strips it the

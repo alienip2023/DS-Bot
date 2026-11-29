@@ -212,8 +212,13 @@ export function PresentedFiles({ files, openFile, actions }) {
         meta ? h('span', { className: 'bt-ufile-meta' }, meta) : null),
     ]
     const target = typeof file.sessionId === 'string' && file.sessionId !== '' && Number.isInteger(file.seq) && Number.isInteger(file.index)
-      ? { sessionId: file.sessionId, seq: file.seq, index: file.index }
+      ? { sessionId: file.sessionId, seq: file.seq, index: file.index, ...(file.workArtifactId ? { workArtifactId: file.workArtifactId } : {}) }
       : null
+    if (file.workArtifactId && target !== null) return h('button', {
+      key: file.path, type: 'button', className: 'bt-ufile bt-pfile',
+      'aria-label': t('Save') + ' ' + name,
+      onClick: () => { void savePresentedFile(target).catch(() => actions?.notice?.(t('Could not save this file'))) },
+    }, body)
     const canOpen = typeof openFile === 'function' || typeof actions?.openFile === 'function'
     if (!canOpen && target === null) return h('span', { key: file.path, className: 'bt-ufile', title: file.path }, body)
     const open = () => {

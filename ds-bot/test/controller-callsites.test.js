@@ -29,6 +29,10 @@ function scan() {
     const text = code(readFileSync(path, 'utf8'))
     const file = relative(ROOT, path).split(sep).join('/')
     for (const match of text.matchAll(/sessionController\??\.([A-Za-z]+)\(/g)) (direct[`${file} ${match[1]}`] ??= []).push(match.index)
+    // historySeedTurn takes the Session Controller itself to share the read across chat paths.
+    if (file === 'src/host/parts.js') {
+      for (const match of text.matchAll(/\bcontroller\.page\(/g)) (direct[`${file} page (history seed)`] ??= []).push(match.index)
+    }
     for (const match of text.matchAll(/wrapControllerMethod\(\s*[^,]+,\s*[^,]+,\s*'([A-Za-z]+)'/g)) (wraps[`${file} ${match[1]}`] ??= []).push(match.index)
   }
   const count = table => Object.fromEntries(Object.entries(table).map(([key, hits]) => [key, hits.length]).sort(([a], [b]) => a.localeCompare(b)))
@@ -39,6 +43,7 @@ function scan() {
 // P1-T2 adds one direct page read: channel.js serves a non-Main Thread's own Session history.
 // v0.3.9 adds two parts.js fork calls (fresh member part) and a groups.js page read (upstream).
 // v0.3.5 adds mobile.js page reads and one more parts.js page read for the phone and group views.
+// A linked work artifact adds one exact receipt read in mobile.js before download.
 // Upstream dev (merged at fork.128) adds a second changes.js page read (the announced turn of a
 // given turn number, on a cache miss, has its own read beside the latest-turn one) and channel.js's second prompt: a steer the
 // Session cannot take is sent again as a queued turn, through the same wrapped prompt.
@@ -52,9 +57,10 @@ const DIRECT = {
   'src/host/engine-settings.js list': 1,
   'src/host/groups.js page': 1,
   'src/host/models.js selectModel': 1,
-  'src/host/mobile.js page': 4,
+  'src/host/mobile.js page': 5,
   'src/host/parts.js fork': 2,
-  'src/host/parts.js page': 3,
+  'src/host/parts.js page': 2,
+  'src/host/parts.js page (history seed)': 1,
   'src/host/parts.js projections': 1,
   'src/host/roster.js create': 1,
   'src/host/usage.js list': 1,

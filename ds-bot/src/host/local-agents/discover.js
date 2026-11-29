@@ -3,6 +3,7 @@
 // keeps their own sign-in but leaks nothing of ours.
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
+import fs from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join, posix, win32 } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
@@ -323,10 +324,10 @@ export function refreshSearchDirs() {
 }
 
 // Every folder a CLI may hide in, in lookup order.
-function searchDirs() {
+function searchDirCandidates() {
   const home = homedir()
   const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
-  for (const extra of [
+  const extras = [
     ...found.dirs,
     join(home, '.local', 'bin'),
     join(home, '.local', 'share', 'devin', 'cli', '_versions', 'current', 'bin'),
@@ -341,28 +342,29 @@ function searchDirs() {
     join(home, 'bin'),
     '/opt/homebrew/bin',
     '/usr/local/bin',
-  ]) {
-    if (extra !== '' && !dirs.includes(extra) && existsSync(extra)) dirs.push(extra)
-  }
-  return dirs
+  ]
+  return { dirs, extras: [...new Set(extras)].filter(extra => extra !== '' && !dirs.includes(extra)) }
 }
 
-// The executable's full path, or undefined when the CLI is not installed. Only
-// file checks: the folders from refreshSearchDirs() join once it has run.
-export function findExecutable(name, { platform = process.platform, env = process.env, isFile: fileExists = isFile } = {}) {
+function searchDirs() {
+  const { dirs, extras } = searchDirCandidates()
+  return [...dirs, ...extras.filter(extra => existsSync(extra))]
+}
+
+function* executableCandidates(name, platform, env, lookupDirs) {
   const windows = platform === 'win32'
   const pathJoin = windows ? win32.join : join
   const allowedExt = ['.cmd', '.exe', '.bat', '.com']
   const hasExtension = allowedExt.includes(win32.extname(name).toLowerCase())
   if (name.includes('/') || name.includes('\\')) {
-    if (windows && !hasExtension) return undefined
-    const path = name.startsWith('~') ? join(homedir(), name.slice(1)) : name
-    return fileExists(path) ? path : undefined
+    if (windows && !hasExtension) return
+    yield name.startsWith('~') ? join(homedir(), name.slice(1)) : name
+    return
   }
   const pathExt = env.PATHEXT === undefined ? allowedExt : env.PATHEXT.split(';').map(ext => ext.toLowerCase()).filter(ext => allowedExt.includes(ext))
   const extensions = windows && !hasExtension ? pathExt : ['']
   const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
-  const dirs = windows ? [...(env[pathKey] ?? '').split(';').filter(Boolean), ...(platform === process.platform ? searchDirs() : [])] : searchDirs()
+  const dirs = windows ? [...(env[pathKey] ?? '').split(';').filter(Boolean), ...(platform === process.platform ? lookupDirs() : [])] : lookupDirs()
   const seen = windows ? new Set() : undefined
   for (const dir of dirs) {
     if (seen !== undefined) {
@@ -371,12 +373,15 @@ export function findExecutable(name, { platform = process.platform, env = proces
       if (seen.has(key)) continue
       seen.add(key)
     }
-    for (const ext of extensions) {
-      const path = pathJoin(dir, `${name}${ext}`)
-      if (fileExists(path)) return path
-    }
+    for (const ext of extensions) yield pathJoin(dir, `${name}${ext}`)
   }
-  return undefined
+}
+
+// Explicit launches and startup discovery share the executable search order.
+export function findExecutable(name, { platform = process.platform, env = process.env, isFile: fileExists = isFile } = {}) {
+  for (const path of executableCandidates(name, platform, env, searchDirs)) {
+    if (fileExists(path)) return path
+  }
 }
 
 export function findEngineExecutable(spec, find = findExecutable) {
@@ -385,6 +390,39 @@ export function findEngineExecutable(spec, find = findExecutable) {
     if (path !== undefined) return path
   }
   return undefined
+}
+
+export async function discoverEngineExecutables(engines, { signal } = {}) {
+  await refreshSearchDirs()
+  if (signal?.aborted) return new Map()
+  const { dirs, extras } = searchDirCandidates()
+  const present = await Promise.all(extras.map(extra => fs.access(extra).then(() => true, () => false)))
+  const lookupDirs = [...dirs, ...extras.filter((_, i) => present[i])]
+  const probes = new Map()
+  async function find(name) {
+    for (const path of executableCandidates(name, process.platform, process.env, () => lookupDirs)) {
+      if (signal?.aborted) return undefined
+      if (!probes.has(path)) probes.set(path, fs.stat(path).then(stat => stat.isFile(), () => false))
+      if (await probes.get(path)) return path
+    }
+  }
+
+  const pending = Object.entries(engines)
+  const paths = new Map()
+  // Limit demand on Node's shared filesystem pool while the host opens sessions.
+  let next = 0
+  await Promise.all(Array.from({ length: Math.min(pending.length, 4) }, async () => {
+    while (!signal?.aborted && next < pending.length) {
+      const [route, spec] = pending[next++]
+      for (const command of spec.commands ?? [spec.command]) {
+        const path = await find(command)
+        if (path === undefined) continue
+        paths.set(route, path)
+        break
+      }
+    }
+  }))
+  return paths
 }
 
 // npm's shims name their runner in _prog: "%dp0%\node.exe" when one lies beside them, else "node".

@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
+import { setImmediate } from 'node:timers/promises'
 import { build } from 'esbuild'
 
 // jsdom comes from the harness that test/harness-resolve.mjs found, like the dsh packages.
@@ -12,9 +13,9 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 
 // The Create Bot form, bundled once and rendered with the minimal React stand-in of
 // connectors-page.test.js: state is scoped to its component, and node tests run
-// only the root form's mount effects against explicit stubs.
+// mount effects against explicit stubs.
 const { outputFiles } = await build({
-  stdin: { contents: "export { CreateBot } from './src/client/create-bot.js'", resolveDir: PLUGIN },
+  stdin: { contents: "export { CreateBot } from './src/client/create-bot.js'\nexport { NewChat } from './src/client/new-chat.js'", resolveDir: PLUGIN },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
@@ -41,7 +42,8 @@ const expand = (node, path) => {
   }
   return { ...node, props: { ...node.props, children: expand(node.props?.children, path) } }
 }
-const rerender = () => { concrete = expand(phase({ type: module.exports.CreateBot, props }, 'root'), 'root') }
+let rootType
+const rerender = () => { concrete = expand(phase({ type: rootType, props }, 'root'), 'root') }
 const react = {
   createElement: (type, p, ...children) => ({ type, props: { ...p, children } }),
   Fragment: 'fragment',
@@ -49,7 +51,7 @@ const react = {
   useMemo: make => make(),
   useEffect(effect, deps) {
     const i = idx++
-    if (key === 'root' && deps?.length === 0 && !(i in slots)) {
+    if ((key === 'root' || key.includes(':CreateBot:')) && deps?.length === 0 && !(i in slots)) {
       slots[i] = true
       mountEffects.push(effect)
     }
@@ -96,10 +98,11 @@ const collect = (match) => {
   return out
 }
 const button = text => collect(n => n.type === 'button' && flatten(n).join('') === text)[0]
-const render = (roster, extra = {}) => {
+const render = (roster, extra = {}, component = module.exports.CreateBot) => {
   frames.clear()
   mountEffects.length = 0
-  props = { roster: { bots: [], rooms: [], prefs: {}, ...roster }, actions: {}, onBack() {}, onCreated() {}, ...extra }
+  rootType = component
+  props = { roster: { bots: [], byId: {}, rooms: [], prefs: {}, ...roster }, actions: {}, onBack() {}, onCreated() {}, ...extra }
   rerender()
 }
 
@@ -140,6 +143,33 @@ test('on Local agent, Create waits for a CLI', () => {
 
 const node = { nodeId: 'n1', hostname: 'box', defaultModel: 'node/beta', models: [{ ref: 'node/alpha', name: 'Alpha' }, { ref: 'node/beta', name: 'Beta' }] }
 const chooseMachine = value => collect(n => n.type === 'select' && n.props['aria-label'] === 'Machine')[0].props.onChange({ target: { value } })
+
+test('creating a joined Bot from New Chat initializes its mirror before opening details', async () => {
+  const calls = []
+  const created = { id: 'joined:n1:b1', remoteBotId: 'b1', name: 'Remote test' }
+  const mirrorReady = Promise.withResolvers()
+  render({ models: MODELS }, {
+    mode: 'create',
+    actions: {
+      botCreateTargets: async () => [node],
+      createBot: async () => created,
+      closeOverlay: () => calls.push(['close']),
+      openSession: id => calls.push(['local', id]),
+      openJoinedHome: id => { calls.push(['joined', id]); return mirrorReady.promise },
+      showDetails: (id, page) => calls.push(['details', id, page]),
+    },
+  }, module.exports.NewChat)
+  for (const effect of mountEffects.splice(0)) effect()
+  await Promise.resolve()
+  chooseMachine('n1')
+  assert.equal(button('Create').props.disabled, false)
+  button('Create').props.onClick()
+  await setImmediate()
+  assert.deepEqual(calls, [['close'], ['joined', created.id]])
+  mirrorReady.resolve(true)
+  await setImmediate()
+  assert.deepEqual(calls, [['close'], ['joined', created.id], ['details', created.id, 'settings']])
+})
 async function renderWithNodes(nodes, calls) {
   render({ models: MODELS, prefs: { defaultBotModel: 'ds/flash' } }, { actions: {
     botCreateTargets: async () => nodes,

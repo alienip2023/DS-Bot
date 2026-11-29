@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { threadWorld } from './thread-t2-world.js'
 
 const bot = (id, name) => ({ id, sessionId: id, name, role: 'Bot', instructions: '', createdAt: 1 })
-async function world(t, { inSession, marked = true, batch = false, partial = false, remote = false, stopped = false, pendingLink = false, beforeLoad }) {
+async function world(t, { inSession, marked = true, batch = false, partial = false, remote = false, stopped = false, pendingLink = false, beforeLoad, artifacts }) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-resume-lost-'))
   const open = batch ? ['r1', 'r2'] : ['r1']
   const results = [{ id: 'r1', name: 'Writer', from: 'writer', text: 'the plan', at: 1, resume: true }]
@@ -18,7 +18,7 @@ async function world(t, { inSession, marked = true, batch = false, partial = fal
     bots: { chief: bot('chief', 'Chief'), writer: bot('writer', 'Writer') },
     ...(stopped ? { stoppedWorks: { 'cancelled-request': Date.now() } } : {}),
     works: {
-      w1: { to: 'chief', origin: 'person', part: 'chief', open, results, ...(marked ? { resume: open } : {}), at: 1 },
+      w1: { to: 'chief', origin: 'person', part: 'chief', open, results, ...(artifacts ? { artifacts } : {}), ...(marked ? { resume: open } : {}), at: 1 },
       ...(partial ? { r2: { to: 'writer', from: 'chief', parent: 'w1', open: [], results: [], at: 1, ...(remote ? { remote: { nodeId: 'node-b' } } : {}) } } : {}),
       ...(pendingLink ? { 'linked-request': {
         to: 'writer', from: 'chief', open: [], results: [], at: Date.now(),
@@ -62,6 +62,14 @@ test('startup resumes a batch whose last result was saved before the resume mark
   assert.equal(sent.length, 1)
   assert.deepEqual(sent[0].message.source.results, ['r1', 'r2'])
   assert.match(sent[0].message.content[0].text, /Reviewer:\nreview failed/)
+})
+
+test('a recovered chat batch carries the available node file in its single receipt', async t => {
+  const file = { nodeId: 'node-b', artifactId: 'a'.repeat(48), sha256: 'b'.repeat(64), mime: 'text/plain', size: 17, name: 'proof.txt' }
+  const w = await world(t, { batch: true, marked: true, artifacts: [file] })
+  const sent = [...w.followups, ...w.steers].filter(d => d.sessionId === 'chief')
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0].message.source.workArtifacts, [file])
 })
 
 test('a past batch in the same conversation does not hide a lost current resume', async t => {

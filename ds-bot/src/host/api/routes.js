@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { openTasksOf } from '../tasks.js'
 import { API_ACTOR } from '../roster.js'
 import { AvatarValidationError, mimeOf } from '../avatar.js'
+import { downloadWorkArtifact } from '../work-artifacts.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'))
 
@@ -996,6 +997,15 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       bytes = Buffer.from(dl.bytes, 'base64')
       mime = dl.mime || mime
       name = dl.name || name
+    } else if (desc.kind === 'work-artifact') {
+      const access = runs.getRunForPrincipal(desc.runId, principal)
+      if (!access.ok) throw httpError(access.status, access.code, access.message)
+      try {
+        bytes = await downloadWorkArtifact(rt, desc, () => principal.isCurrent?.())
+      } catch (error) {
+        if (principal.isCurrent?.() === false) throw httpError(401, 'api/unauthorized', 'API token is no longer active')
+        throw httpError(404, 'file/not-found', error.message)
+      }
     } else {
       throw httpError(404, 'file/not-found', 'File not found')
     }

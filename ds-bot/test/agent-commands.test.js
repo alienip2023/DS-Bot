@@ -8,12 +8,13 @@ import { install } from '../src/host/agent-commands.js'
 function world({ config = {} } = {}) {
   let dshRuns = 0
   let registers = 0
+  let changes = 0
   const global = new Map()
   const scoped = new Map()
   const listeners = new Map()
   const agents = []
   const emit = (event, payload) => { for (const listener of listeners.get(event) ?? []) listener(payload) }
-  const notify = () => emit('commands/change', {})
+  const notify = () => { changes += 1; emit('commands/change', {}) }
   const effective = (sessionId) => {
     const map = new Map(global)
     for (const [name, definition] of scoped.get(sessionId) ?? []) map.set(name, definition)
@@ -87,7 +88,7 @@ function world({ config = {} } = {}) {
     agents.push(entry)
     return entry
   }
-  return { cleanups, ctx, rt, service, registerGlobal, emit, agent, agents, scoped, registers: () => registers, runs: () => dshRuns }
+  return { cleanups, ctx, rt, service, registerGlobal, emit, agent, agents, scoped, changes: () => changes, registers: () => registers, runs: () => dshRuns }
 }
 
 test('the shield shadows every command a Bot sees and refuses a typed command with its arguments', () => {
@@ -294,4 +295,23 @@ test('unloading the plugin lifts commands from agents that stay alive', async ()
   assert.equal(w.service.find(a, 'plan').description, 'global plan')
   for (const saved of w.rt.saved) saved()
   assert.equal((await w.service.execute(a, '/plan')).result.kind, 'success')
+})
+
+test('disposing one Bot only publishes changes for its own command shadows', async () => {
+  const w = world()
+  install(w.rt)
+  const names = ['plan', 'goal', 'compact']
+  for (const name of names) w.registerGlobal(name)
+  w.rt.chatOwners.set('a', 'a').set('b', 'b')
+  const a = w.agent('a')
+  const b = w.agent('b')
+  const regular = w.agent('regular')
+  for (const agent of [a, b, regular]) w.emit('agent/created', { agent })
+
+  const before = w.changes()
+  w.emit('agent/disposed', { agent: a })
+
+  assert.equal(w.changes() - before, names.length)
+  assert.equal((await w.service.execute(b, '/plan text')).result.kind, 'error')
+  assert.equal((await w.service.execute(regular, '/plan text')).result.kind, 'success')
 })

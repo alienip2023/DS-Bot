@@ -9,7 +9,7 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const MarkdownText = () => null
 const bundle = await build({
   stdin: {
-    contents: "export { AssistantCell, Bubbles, ChatRows, ThinkingRow, ToolCell } from './src/client/cells.js'\nexport { UserMessageCell } from './src/client/user-message.js'",
+    contents: "export { AssistantCell, Bubbles, ChatRows, ThinkingRow, ToolCell } from './src/client/cells.js'\nexport { UserMessageCell } from './src/client/user-message.js'\nexport { previewOf } from './src/client/text.js'",
     resolveDir: root,
   },
   bundle: true, format: 'cjs', platform: 'node', write: false, logLevel: 'silent',
@@ -35,7 +35,14 @@ runInNewContext(bundle.outputFiles[0].text, {
     return platform[name]
   },
 })
-const { AssistantCell, Bubbles, ChatRows, ThinkingRow, ToolCell, UserMessageCell } = module.exports
+const { AssistantCell, Bubbles, ChatRows, ThinkingRow, ToolCell, UserMessageCell, previewOf } = module.exports
+
+test('sidebar previews strip empty assistant thinking without altering the user prompt', () => {
+  const preview = entry => previewOf({ byId: { bot: { projectionValues: { turnOutline: [entry] } } } }, 'bot')
+  assert.equal(preview({ response: '<thinking>\n </thinking>\n The answer.' }), 'The answer.')
+  assert.equal(preview({ response: '<thinking></thinking>', prompt: 'What is the answer?' }), 'What is the answer?')
+  assert.equal(preview({ prompt: '<thinking></thinking> Explain this snippet.' }), '<thinking></thinking> Explain this snippet.')
+})
 
 const renderers = ['Bubbles', 'Bubble', 'ChatRows', 'EarlierUser', 'GroupMessage', 'GroupReplies', 'SpeakerHead', 'ThinkingRow', 'ToolCell', 'ProjectedContent']
 const expand = (node) => {
@@ -179,4 +186,32 @@ test('a folded code preview stays inside its bubble source without marking previ
 
   const preview = expand(Bubbles({ texts: ['Preview only'], roster, selfId: 'b', actions: {}, useUi: select => select({ reactions: {} }) }))
   assert.equal(sources(preview).length, 0)
+})
+
+test('assistant bubbles omit empty leading thinking markers and keep literal examples', () => {
+  const answer = 'F148-NODE006-OK'
+  const cases = [
+    ['<thinking>\r\n \r\n</thinking>\r\n\r\n' + answer, answer],
+    ['<thinking></thinking> ' + answer, answer],
+    ['<thinking></thinking>    indented code', '    indented code'],
+    ['<thinking></thinking>\n\n    indented code', '    indented code'],
+    ['<thinking></thinking><thinking></thinking>\n' + answer, '<thinking></thinking>\n' + answer],
+    ['<thinking>content</thinking>\n' + answer, '<thinking>content</thinking>\n' + answer],
+    ['Example: <thinking></thinking>', 'Example: <thinking></thinking>'],
+    ['~~~html\n<thinking></thinking>\n~~~', '~~~html\n<thinking></thinking>\n~~~'],
+  ]
+  for (const [source, expected] of cases) {
+    const tree = expand(AssistantCell(assistantProps({ blocks: [{ kind: 'text', text: source }] })))
+    const rendered = findAll(tree, node => node.type === MarkdownText)
+    assert.equal(rendered.length, 1)
+    assert.equal(rendered[0].props.text, expected)
+  }
+})
+
+test('only assistant history removes the empty leading marker', () => {
+  const text = '<thinking></thinking> Example text.'
+  const history = expand(ChatRows({ items: [{ kind: 'bot', text, time: 1 }], sessionId: 'b', roster, actions: {} }))
+  assert.equal(findAll(history, node => node.type === MarkdownText)[0].props.text, 'Example text.')
+  const generic = expand(Bubbles({ texts: [text], roster, selfId: 'b', actions: {} }))
+  assert.equal(findAll(generic, node => node.type === MarkdownText)[0].props.text, text)
 })

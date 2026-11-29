@@ -152,9 +152,17 @@ export function install(rt) {
     const shield = shields.get(sessionId)
     if (shield === undefined) return
     shields.delete(sessionId)
-    for (const lift of shield.lifts) { try { lift() } catch { /* already lifted */ } }
-    shield.lifts = []
-    try { shield.fiber?.dispose?.() } catch { /* already gone */ }
+    // Lifting our own shadows emits the same global change event as registration.
+    // Those removals cannot alter any other agent's command view.
+    const wasApplying = applying
+    applying = true
+    try {
+      for (const lift of shield.lifts) { try { lift() } catch { /* already lifted */ } }
+      shield.lifts = []
+      try { shield.fiber?.dispose?.() } catch { /* already gone */ }
+    } finally {
+      applying = wasApplying
+    }
   }
 
   ctx.on('agent/created', ({ agent }) => mountReady(agent))

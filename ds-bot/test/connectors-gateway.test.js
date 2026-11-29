@@ -1,8 +1,39 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { createServer } from 'node:http'
+import { Server, createServer } from 'node:http'
 import { test } from 'node:test'
 import { createGateway } from '../src/host/connectors/gateway.js'
+
+test('gateway chooses a Fetch-compatible loopback port and retries a bind collision', async (t) => {
+  const occupied = createGateway({})
+  t.after(() => occupied.close())
+  await occupied.listen()
+  const listen = Server.prototype.listen
+  const address = Server.prototype.address
+  const assignedLow = new WeakSet()
+  let triedOccupiedPort = false
+  t.mock.method(Server.prototype, 'listen', function (port, ...args) {
+    if (port === 0) {
+      assignedLow.add(this)
+    } else if (!triedOccupiedPort) {
+      triedOccupiedPort = true
+      return listen.call(this, occupied.port, ...args)
+    }
+    return listen.call(this, port, ...args)
+  })
+  t.mock.method(Server.prototype, 'address', function () {
+    const bound = address.call(this)
+    return bound && assignedLow.has(this) ? { ...bound, port: 10080 } : bound
+  })
+  const gw = createGateway({})
+  t.after(() => gw.close())
+  await Promise.all([gw.listen(), gw.listen()])
+  assert.ok(gw.port > 10080)
+  assert.equal(triedOccupiedPort, true)
+  assert.notEqual(gw.port, occupied.port)
+  const response = await fetch(gw.urlFor('notion'))
+  assert.equal(response.status, 404)
+})
 
 for (const refreshing of [false, true]) {
   test(`an upstream stream error cannot crash the engine${refreshing ? ' during refresh' : ''}`, () => {

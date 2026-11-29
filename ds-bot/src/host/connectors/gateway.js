@@ -5,7 +5,8 @@
 // When a connector's read-only switch is on, tools/list answers are filtered to
 // readOnlyHint tools and write tools/call is refused locally.
 import { createServer } from 'node:http'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
+import { once } from 'node:events'
 
 // Loaded on the first call, not with this file, so that undici's own start-up (it installs a
 // default global dispatcher when none exists) happens after the launcher's proxy policy.
@@ -15,6 +16,21 @@ const loadUndici = () => undici ??= import('undici')
 const FORWARD_HEADERS = ['mcp-session-id', 'mcp-protocol-version', 'last-event-id', 'accept', 'content-type']
 const RETURN_HEADERS = ['content-type', 'mcp-session-id', 'mcp-protocol-version']
 const RETRYABLE = new Set(['GET', 'POST', 'DELETE'])
+
+async function bindLoopback(server) {
+  // Some hosts assign ports blocked by Fetch when told to listen on port 0.
+  // Bind in the dynamic/private range so the MCP client can use the URL.
+  for (let attempt = 1; ; attempt += 1) {
+    const listening = once(server, 'listening')
+    server.listen(randomInt(49152, 65536), '127.0.0.1')
+    try {
+      await listening
+      return
+    } catch (error) {
+      if (attempt === 16 || (error.code !== 'EADDRINUSE' && error.code !== 'EACCES')) throw error
+    }
+  }
+}
 
 const nonceMatches = (header, nonce) => {
   const given = /^Bearer\s+(.+)$/i.exec(String(header ?? ''))?.[1] ?? ''
@@ -47,6 +63,7 @@ const readAll = stream => new Promise((resolve, reject) => {
 export function createGateway({ credential, readOnly, onUnauthorized, log = () => {} }) {
   const nonce = randomBytes(24).toString('base64url')
   let server = null
+  let binding = null
   let port = 0
   // Tool annotations seen in tools/list answers, per connector, for read-only checks.
   const annotations = new Map()
@@ -281,8 +298,9 @@ export function createGateway({ credential, readOnly, onUnauthorized, log = () =
     headers() { return { Authorization: `Bearer ${nonce}` } },
     forget(id) { annotations.delete(id) },
     async listen() {
+      if (binding !== null) return binding
       if (server !== null) return
-      server = createServer((req, res) => {
+      const candidate = createServer((req, res) => {
         req.on('error', () => res.destroy())
         res.on('error', () => req.destroy())
         const found = /^\/c\/([A-Za-z0-9_-]{1,32})/.exec(req.url ?? '')
@@ -297,14 +315,15 @@ export function createGateway({ credential, readOnly, onUnauthorized, log = () =
           else { res.writeHead(502); res.end() }
         })
       })
-      server.on('error', error => log('ds-bot: connector gateway server failed: %s', error?.code ?? 'error'))
-      await new Promise((resolve, reject) => {
-        server.once('error', reject)
-        server.listen(0, '127.0.0.1', resolve)
+      binding = bindLoopback(candidate).then(() => {
+        candidate.on('error', error => log('ds-bot: connector gateway server failed: %s', error?.code ?? 'error'))
+        server = candidate
+        port = candidate.address().port
       })
-      port = server.address().port
+      try { await binding } finally { binding = null }
     },
     async close() {
+      if (binding !== null) await binding.catch(() => {})
       for (const controller of active) controller.abort()
       active.clear()
       const closing = server

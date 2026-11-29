@@ -31,7 +31,7 @@ import {
   validateProfile,
   validateProfileDirUnique,
 } from './engines.js'
-import { findEngineExecutable, findExecutable, probeEnv, probeSignIn, probeVersion, refreshSearchDirs } from './discover.js'
+import { discoverEngineExecutables, findExecutable, probeEnv, probeSignIn, probeVersion, refreshSearchDirs } from './discover.js'
 
 const SIGNED_IN_TTL_MS = 60_000
 const SIGNED_IN_RETRY_MS = 20_000
@@ -102,6 +102,8 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
   const profileProbes = new Map()
   let nextProbeEpoch = 0
   let disposed = false
+  let scanning
+  const scanAbort = new AbortController()
   const clearProfileProbe = (route) => {
     const pState = profileProbes.get(route)
     pState?.signInAbort?.abort()
@@ -112,12 +114,12 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       if (splitProfileRoute(route)?.baseRoute === baseRoute) clearProfileProbe(route)
     }
   }
-  async function scan() {
-    await refreshSearchDirs()
+  async function scanOnce() {
+    const paths = await discoverEngineExecutables(ENGINES, { signal: scanAbort.signal })
     if (disposed) return []
-    for (const route of Object.keys(ENGINES)) {
-      const spec = ENGINES[route]
-      const path = findEngineExecutable(spec, findExecutable)
+    const previousRoutes = registeredRoutes
+    for (const [route, spec] of Object.entries(ENGINES)) {
+      const path = paths.get(route)
       if (path === undefined) {
         const prev = found.get(route)
         prev?.versionAbort?.abort()
@@ -129,7 +131,14 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       }
     }
     applyRoutes()
+    if (registeredRoutes.size !== previousRoutes.size || [...registeredRoutes].some(route => !previousRoutes.has(route))) {
+      rt.dropCatalog?.()
+    }
     return [...found.values()]
+  }
+  function scan() {
+    scanning ??= scanOnce().finally(() => { scanning = undefined })
+    return scanning
   }
   async function probeEntryVersion(entry, { force = false } = {}) {
     if (entry === undefined) return
@@ -380,6 +389,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
   // setup would leave the adapter disposed from the moment it installs.
   ctx.effect(() => async () => {
     disposed = true
+    scanAbort.abort()
     for (const entry of found.values()) {
       entry.versionAbort?.abort()
       entry.signInAbort?.abort()
@@ -389,7 +399,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     }
     profileProbes.clear()
     registration?.()
-    await Promise.all([initialScan, adapter.dispose()])
+    await adapter.dispose()
   }, 'ds-bot: local agents')
 
   // ---------------------------------------------------------------------------
@@ -523,7 +533,10 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
   }
 
   // One CLI's models: the first look starts that CLI, later ones read what it said.
-  const localAgentModels = route => (registeredRoutes.has(route) ? adapter.probeModels(route) : Promise.resolve([]))
+  const localAgentModels = async (route) => {
+    if (!registeredRoutes.has(route)) await initialScan
+    return !disposed && registeredRoutes.has(route) ? adapter.probeModels(route) : []
+  }
 
   async function localAgentsEndpoint(endpoint, body) {
     switch (endpoint) {
@@ -697,6 +710,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
   Object.assign(rt, {
     isLocalAgentRoute, isLocalAgentRef, engineOf, engineOfBot, localAgentOf, isLocalAgentSession,
     localAgentRoutes: allRoutes, localAgentsEndpoint, localAgentModels,
+    localAgentsReady: () => initialScan,
     isLocalAgentAvailable: route => registeredRoutes.has(route),
     localAgentSupportsFork,
     ensureLocalAgentForkCapability,

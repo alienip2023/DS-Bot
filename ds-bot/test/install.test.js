@@ -184,6 +184,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on workspace/session-activity',
     'on agent/status',
     'on llm/stream',
+    'effect ds-bot: sidebar history reads',
     'on session/event',
     'on agent/disposed',
     // bot-tasks.js: approval status bridge, foreground inbox handoff, and turn/end task settlement.
@@ -288,6 +289,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'provide remote-agent:bot-delete',
     'effect ds-bot: local agents',
     'effect ds-bot: Bot network',
+    'provide remote-agent:bot-work-artifact',
     'effect ds-bot: work across machines',
     'on session/event',
     'effect ds-bot: node Bot pages as copies',

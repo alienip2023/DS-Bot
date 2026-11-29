@@ -17,7 +17,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { PUBLISH_ISSUE } from './issue-report.js'
 import { install as installBtw } from './btw.js'
 import { install as installSide } from './side.js'
-import { handoffReply, questionReply, viewReply } from './parts.js'
+import { handoffReply, historySeedTurn, questionReply, viewReply } from './parts.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { validateViewAnswer } from 'deep-view/core'
 import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, HISTORY_TIMEOUT_MS, ROUTE, THREAD_TITLE_MAX } from './constants.js'
@@ -362,22 +362,24 @@ export function threadView(thread, live) {
   }
 }
 
-// The history of a Thread that is not its Bot's Main one. The address is the Thread's
-// own Session; nothing here reads or writes the Bot's current part.
+// A non-Main Thread reads its own Session independently of the Bot's current part.
 async function threadPage(rt, ctx, thread, cursor) {
   const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
-  // An archived Thread may have no live agent left; its stored events still page fine.
-  const agent = await rt.resolveAgent(thread.sessionId).catch(() => undefined)
-  const page = await ctx.sessionController.page({
+  const session = ctx.get?.('agents')?.get?.(thread.sessionId)?.session ?? ctx.get?.('sessions')?.get?.(thread.sessionId)
+  const request = {
     address: { kind: 'session', sessionId: thread.sessionId },
-    ...(agent ? { throughSeq: Number(agent.session.seq) - 1 } : {}),
+    ...(Number.isSafeInteger(session?.seq) ? { throughSeq: session.seq - 1 } : {}),
     ...(Number.isInteger(cursor?.beforeSeq) ? { beforeSeq: cursor.beforeSeq } : {}),
     maxMessages: 60,
-  }, signal)
+  }
+  const page = await ctx.sessionController.page(request, signal)
   const events = page.records.map(record => record.event)
+  const seedTurn = session === undefined && page.hasMore
+    ? await historySeedTurn(ctx.sessionController, request, events[0], signal)
+    : undefined
   return {
     sessionId: thread.sessionId,
-    items: rt.displayItems(thread.sessionId, events, agent?.session),
+    items: rt.displayItems(thread.sessionId, events, session, seedTurn),
     cursor: page.hasMore && events.length > 0 ? { beforeSeq: events[0].seq } : null,
   }
 }

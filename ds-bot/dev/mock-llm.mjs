@@ -145,6 +145,12 @@ function decide(body) {
   }
   if (process.env.MOCK_DESKTOP_CHECK === '1' && last?.role === 'user') {
     const line = textOf(last.content).trimStart()
+    const localCommand = /^转告\s*(\S+?)\s*[:：]\s*(.*\bcodex-delegated-[a-f0-9]{12}\b.*)$/.exec(line.split(/\r?\n/, 1)[0].trimEnd())
+    if (localCommand && tools.has('message_bot')) {
+      const [, to, message] = localCommand
+      const request_id = /\bcodex-delegated-[a-f0-9]{12}\b/.exec(message)[0]
+      return [tool('message_bot', { to, message, request_id }), tool('message_bot', { to, message, request_id })]
+    }
     const clarifyCommand = /^codex-clarify ([a-f0-9]{12}) (\S+)$/.exec(line.split(/\r?\n/, 1)[0].trimEnd())
     if (clarifyCommand) {
       const [, run, to] = clarifyCommand
@@ -515,11 +521,6 @@ function decide(body) {
   }
   if ((order = /^删群\s*(\S+)$/.exec(userText))) return [tool('delete_group', { group: order[1] })]
   if ((order = /^转告\s*(\S+?)\s*[:：]\s*([\s\S]+)$/.exec(userText))) {
-    const requestId = process.env.MOCK_DESKTOP_CHECK === '1' ? /\bcodex-delegated-[a-f0-9]{12}\b/.exec(order[2])?.[0] : undefined
-    if (requestId !== undefined) {
-      const args = { to: order[1], message: order[2].split('\n<system-reminder>')[0], request_id: requestId }
-      return [tool('message_bot', args), tool('message_bot', args)]
-    }
     return [tool('message_bot', { to: order[1], message: order[2] })]
   }
   if ((order = /^插话\s*(\S+?)\s*[:：]\s*(.+)$/.exec(userText))) return [tool('message_bot', { to: order[1], message: order[2], when: 'now' })]

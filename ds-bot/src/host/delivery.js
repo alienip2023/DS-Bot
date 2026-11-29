@@ -8,6 +8,7 @@ import { classify } from './msg-classes.js'
 import { isContextOnlySource } from './context-messages.js'
 import { addressedSession, sameConversation, threadCurrentOfPart } from './threads.js'
 import { workNotes } from './work-notes.js'
+import { WORK_FILE_HINT } from '../shared/work-message.js'
 
 // For remote dispatch, control is local, an answer is refused, everything else is work.
 // An answer is not new work: never dispatch it to another machine.
@@ -546,7 +547,7 @@ export function install(rt) {
   // result that came back goes on with. `merged`: a request that takes in an earlier
   // one its recipient had not read, under that one's exchange. `fromPart`: the Session
   // of the sending Bot, which a reply comes back to when that is a background part.
-  async function deliver({ fromId, fromName: senderName, pairFrom, toId, sessionId, address, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), transferId, untilSent = false, steer = false, wake = true, afterCancel = false, deferred = false, resumed = false, retried = false, resent = false, merged = false, abandoned = false, abandonedReason, recordExchange = true, askedBy, resultRef, follows, batchKey, resumedUpstream = false, fromRoomId, fromPart, images = [], files = [], length, work, workRef, askWork, taskId, imOrigin, failureRequestId, joinedTurn = false, joinedAsync = false, wait = false, stopped = false, results, resultFrom, stillWanted }) {
+  async function deliver({ fromId, fromName: senderName, pairFrom, toId, sessionId, address, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), transferId, untilSent = false, steer = false, wake = true, afterCancel = false, deferred = false, resumed = false, retried = false, resent = false, merged = false, abandoned = false, abandonedReason, recordExchange = true, askedBy, resultRef, follows, batchKey, resumedUpstream = false, fromRoomId, fromPart, images = [], files = [], length, work, workRef, askWork, taskId, imOrigin, failureRequestId, joinedTurn = false, joinedAsync = false, wait = false, stopped = false, results, resultFrom, workArtifacts, stillWanted }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw Object.assign(new Error(`Unknown Bot ${toId}`), { delivered: false })
@@ -644,6 +645,7 @@ export function install(rt) {
       ...(Array.isArray(results) && results.length > 0 ? { results } : {}),
       ...(Array.isArray(resultFrom) && resultFrom.length > 0 ? { resultFrom } : {}),
       ...(role === 'results' && note ? { note } : {}),
+      ...(role === 'results' && workArtifacts?.length ? { workArtifacts } : {}),
     }
     await writeBook()
     const targetSessionId = address
@@ -659,15 +661,17 @@ export function install(rt) {
     } catch (error) {
       throw withAdmission(error, false)
     }
+    const returningFiles = role === 'request' && state.works?.[exchangeId]?.link?.returnFiles === true
     const foregroundRequest = role === 'request' && !deferred && !roomId && address?.foreground === true
     const mainRequest = foregroundRequest && audience !== 'user'
     const wanted = () => stillWanted?.() !== false && (!mainRequest || (
       rt.isStoppedWork?.(exchangeId) !== true && rt.closedWorkOf?.(exchangeId)?.status !== 'cancelled'
     ))
     const admitWhileBusy = mainRequest && steer && isBusyAgent(agent, targetSessionId)
+    const fileHint = returningFiles ? WORK_FILE_HINT : ''
     const message = createUserMessage({
       content: [
-        { type: 'text', text: `${headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, abandonedReason, asker, workRef: resolvedWorkRef })}\n${text}` },
+        { type: 'text', text: `${headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, abandonedReason, asker, workRef: resolvedWorkRef })}\n${text}${fileHint}` },
         ...images.map(attachment => ({ type: 'image', attachment })),
         ...files.map(attachment => ({ type: 'file', attachment })),
       ],

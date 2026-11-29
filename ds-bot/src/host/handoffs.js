@@ -13,6 +13,7 @@ import { isAckLikeText, LATE_ANSWER, MESSAGE_INLINE_MAX, PAIR_LOOP_TTL_MS, TEXT_
 import { normalizeImOrigin, sameImOrigin } from './im/origin.js'
 import { headOf } from './text.js'
 import { addressedSession, isActiveTask, ownChatSessions, returnAddress, sessionRoomId, threadCurrentOfPart, threadOfPart } from './threads.js'
+import { mergeWorkArtifacts } from './work-artifacts.js'
 
 const own = (obj, key) => (obj != null && typeof key === 'string' && Object.hasOwn(obj, key) ? obj[key] : undefined)
 const safeKey = key => typeof key === 'string' && key !== '' && key !== '__proto__' && key !== 'constructor' && key !== 'prototype'
@@ -684,6 +685,7 @@ export function install(rt) {
     log('resume', id, { results: ids })
     save()
     const body = parts.join('\n\n')
+    const workArtifacts = mergeWorkArtifacts(work.artifacts)
     // Only a definite rejection can retry in this process. Ambiguous admission stays in the journal for recovery.
     const send = (args, attempt) => rt.deliver(args).catch((error) => {
       rt.warn('ds-bot: work handed back to %s did not reach it: %s', bot.name, error)
@@ -707,6 +709,7 @@ export function install(rt) {
         fromName: names.join(', '), toId: owner, sessionId, address, role: 'results', exchangeId, work: id, results: ids, untilSent: true, ...(running !== undefined ? { steer: true } : {}),
         ...(from.length > 0 ? { resultFrom: from } : {}), note: names.join(', '),
         text: long?.text ?? body, ...(long?.length !== undefined ? { files: long.files, length: long.length } : {}),
+        ...(workArtifacts.length ? { workArtifacts } : {}),
       }, 1))
       .catch(error => rt.warn('ds-bot: work handed back to %s was not prepared: %s', bot.name, error))
     return true
@@ -745,9 +748,11 @@ export function install(rt) {
     const above = works()[work.parent]
     if (above !== undefined) {
       if (worked) above.worked = true
+      if (work.artifacts?.length || extra.artifacts?.length) above.artifacts = mergeWorkArtifacts(above.artifacts, work.artifacts, extra.artifacts)
       // The whole result goes into a file of its own before the team file names it.
       const file = keepResult(id, text)
-      above.results.push({ id, name, ...(work.to ? { from: work.to } : {}), text: headOf(text, TEXT_KEPT), ...(work.child ? { child: work.child } : {}), ...(text.length > TEXT_KEPT ? { length: text.length } : {}), ...(file ? { file } : {}), at: Date.now(), ...extra })
+      const { artifacts: _artifacts, ...result } = extra
+      above.results.push({ id, name, ...(work.to ? { from: work.to } : {}), text: headOf(text, TEXT_KEPT), ...(work.child ? { child: work.child } : {}), ...(text.length > TEXT_KEPT ? { length: text.length } : {}), ...(file ? { file } : {}), at: Date.now(), ...result })
       whole.set(id, text)
     }
     for (const result of work.results ?? []) whole.delete(result.id)
@@ -823,7 +828,8 @@ export function install(rt) {
     const status = settlement?.status ?? 'stopped'
     const text = settlement?.text?.slice(0, TEXT_KEPT)
     const error = settlement?.error ?? (status === 'stopped' ? { code: 'api/stopped', message: 'Delegated work was stopped' } : undefined)
-    return { runIds, botId: work.to, at, status, text, error }
+    const artifacts = mergeWorkArtifacts(work.artifacts)
+    return { runIds, botId: work.to, at, status, text, error, ...(artifacts.length ? { artifacts } : {}) }
   }
 
   function recordApiWorkSettlement(id, { runIds, ...receipt }) {

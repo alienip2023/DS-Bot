@@ -8,6 +8,13 @@ function stripRef(avatar, image) {
   return typeof image === 'string' ? { ...rest, image } : rest
 }
 
+export function rosterBeforePhotos(value) {
+  const withoutPhotoRef = entry => entry?.avatar?.imageRef
+    ? { ...entry, avatar: stripRef(entry.avatar, entry.avatar.image) }
+    : entry
+  return { ...value, bots: value.bots.map(withoutPhotoRef), rooms: value.rooms.map(withoutPhotoRef) }
+}
+
 /**
  * Create a per-window avatar reference cache.
  * @param {(endpoint: string, payload: object) => Promise<any>} call

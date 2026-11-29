@@ -443,3 +443,33 @@ test('W3 result survives a failed transport enqueue and is retried after restart
     after.dispose()
   }
 })
+
+test('W3 presents only the granted worker file in the retried result', async () => {
+  const frames = []
+  const bytes = Buffer.from('final file')
+  const work = { to: 'worker', link: { nodeId: 'hub', returnFiles: true },
+    presented: [{ sessionId: 'part', seq: 7, index: 0 }] }
+  const rt = {
+    state: { works: { work } },
+    ctx: { get: name => name === 'remote-agent:bot-network'
+      ? { nodeId: 'worker-node', post: (_type, data) => { frames.push(data); return false } }
+      : undefined },
+    botOf: () => ({ id: 'worker' }),
+    selfOf: () => 'worker',
+    mobileEndpoint: async (endpoint, body) => {
+      assert.equal(endpoint, 'file-download')
+      assert.deepEqual(body, { sessionId: 'part', seq: 7, index: 0 })
+      return { bytes: bytes.toString('base64'), name: 'report.txt', mime: 'text/plain', size: bytes.length }
+    },
+    save: async () => {},
+  }
+  await answer(rt, { id: 'work', text: 'finished' })
+  await answer(rt, { id: 'work', text: 'finished' })
+  assert.equal(frames[0].artifacts?.length, 1)
+  const file = frames[0].artifacts[0]
+  assert.deepEqual(frames[1].artifacts, [file])
+  assert.equal(file.name, 'report.txt')
+  assert.equal(file.size, bytes.length)
+  assert.equal(Object.hasOwn(file, 'sessionId'), false)
+  assert.equal(rt.state.workArtifactReceipts[file.artifactId].sessionId, 'part')
+})

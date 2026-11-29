@@ -76,3 +76,12 @@ test("with the reasoning hidden, only a step's own text opens the reply", () => 
   assert.equal(opener([step(1, [{ kind: 'text', text: 'Looking' }, tool]), step(2, [think('B'), tool]), step(3, [think('C'), { kind: 'text', text: 'Done' }])]), 0)
   assert.equal(opener([step(1, [think('B'), tool])]), -1)
 })
+
+test('an empty assistant reasoning marker does not open a reply or stop the reasoning clock', () => {
+  const running = step(1, [think('Checking'), { kind: 'text', text: '<thinking>\n</thinking>' }], 'running')
+  assert.equal(thinkingStep([running]), running)
+  const first = { ...running, status: 'settled' }
+  const reply = step(2, [{ kind: 'text', text: '<thinking></thinking>\nDone' }])
+  assert.deepEqual([first, reply].map(current => opensReply([first, reply], current, false)), [false, true])
+  assert.equal(thinkingStep([{ ...reply, status: 'running', blocks: [think('Finished'), ...reply.blocks] }]), undefined)
+})
