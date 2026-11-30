@@ -1,8 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
@@ -19,22 +18,21 @@ function botRowRefPattern() {
   return /('data-bot-id': id, title: wide \? undefined : bot\.name,)\r?\n    ref: peer \? undefined : bindPointerMenu\(actions\.openMenu, \(\) => \(\{ kind: 'bot', id \}\)\),/
 }
 
-function sha256(bytes) {
-  return createHash('sha256').update(bytes).digest('hex')
-}
-
 function stripBotRowRef(source) {
   const pattern = botRowRefPattern()
-  if (!pattern.test(source)) return source
-  return source.replace(botRowRefPattern(), '$1')
+  assert.match(source, pattern, 'the mutation must find the wide Bot-row handler')
+  return source.replace(pattern, '$1')
 }
 
-// esbuild reads the disk source. A string snapshot of the handler is not the assertion.
-async function loadSidebar() {
+async function loadSidebar(mutatedSource) {
   const { outputFiles } = await build({
-    stdin: {
+    stdin: mutatedSource === undefined ? {
       contents: "export { TeamSidebar } from './src/client/sidebar.js'",
       resolveDir: PLUGIN,
+    } : {
+      contents: mutatedSource,
+      resolveDir: dirname(SIDEBAR),
+      sourcefile: SIDEBAR,
     },
     bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
     external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
@@ -219,28 +217,13 @@ test('disk source: the kebab still opens the same menu from the button rect', as
 })
 
 test('deleting the bot-row pointer handler turns the same clientX assertion red', async () => {
-  const original = readFileSync(SIDEBAR)
-  const hash = sha256(original)
-  const restore = () => {
-    if (sha256(readFileSync(SIDEBAR)) !== hash) writeFileSync(SIDEBAR, original)
-  }
-  process.on('exit', restore)
-  try {
-    writeFileSync(SIDEBAR, stripBotRowRef(original.toString('utf8')))
-    const { TeamSidebar } = await loadSidebar()
-    let failed = null
-    try {
-      openBotRowAtPointer(TeamSidebar)
-    } catch (error) {
-      failed = error
-    }
-    assert.ok(failed, 'the same assertion must fail once the bot-row handler line is gone')
-    assert.equal(failed.expected, 12, failed.message)
-    assert.equal(failed.actual, undefined)
-    assert.match(failed.message, /clientX 12/)
-  } finally {
-    restore()
-    process.removeListener('exit', restore)
-    assert.equal(sha256(readFileSync(SIDEBAR)), hash)
-  }
+  const original = readFileSync(SIDEBAR, 'utf8')
+  // Build the mutant in memory so parallel tests can read the original file.
+  const { TeamSidebar } = await loadSidebar(stripBotRowRef(original))
+  assert.throws(() => openBotRowAtPointer(TeamSidebar), {
+    code: 'ERR_ASSERTION',
+    expected: 12,
+    actual: undefined,
+    message: /clientX 12/,
+  })
 })

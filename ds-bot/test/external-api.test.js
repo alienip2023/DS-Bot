@@ -1165,3 +1165,56 @@ test('run cancel, verified export, deliverable recovery, and global SSE stream f
   assert.ok(firstChunk.includes('event: hello'))
   controller.abort()
 })
+
+test('answering an API question then delegating uses its original Run root', async t => {
+  const h = createHarness(undefined, {
+    onPrompt({ sessionId, emitSessionEvent, nextSeq, rt }) {
+      rt.state.questions[sessionId] = { id: 'q_1', callId: 'q_tool_1', question: 'Proceed?', options: [{ label: 'Yes' }] }
+      emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+    }
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'review fixture', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }
+  const response = await fetch(view.baseUrl + '/v1/bots/b1/messages', {
+    method: 'POST', headers, body: JSON.stringify({ text: 'ask then delegate', wait: 5 }),
+  })
+  assert.equal(response.status, 202)
+  const run = await response.json()
+  assert.equal(run.status, 'waiting_human')
+  const { sessionId } = run.pendingAction
+  const { workId: fg } = h.rt.resolveWorkForSession(sessionId)
+  assert.ok(fg.startsWith('fg:'))
+  const agent = h.agents.get(sessionId)
+  let cardMessage
+  t.mock.method(agent, 'followup', msg => { cardMessage = msg })
+  t.mock.method(agent, 'steer', msg => { cardMessage = msg })
+  const findBot = h.rt.findBot
+  t.mock.method(h.rt, 'findBot', ref => {
+    const bot = findBot(ref)
+    return bot?.id === 'b2' ? { ...bot, origin: 'peer', homeNodeId: 'test-node', remoteBotId: 'test-bot' } : bot
+  })
+  let parent
+  t.mock.method(h.rt.link, 'handoff', async input => {
+    parent = input.parent
+    return { ok: true }
+  })
+  const answer = await fetch(view.baseUrl + '/v1/runs/' + run.runId + '/respond', {
+    method: 'POST', headers, body: JSON.stringify({ actionId: run.pendingAction.actionId, answer: 'Yes' }),
+  })
+  assert.equal(answer.status, 200)
+  assert.ok(cardMessage)
+  const emit = (type, seq, data) => h.emitSessionEvent(sessionId, { type, seq, time: Date.now(), data })
+  emit('turn/start', 90, { turn: 2 })
+  emit('user/message', 91, { content: cardMessage.content, source: cardMessage.source })
+  assert.equal(cardMessage.source.kind, 'user-question-reply')
+  emit('assistant/message', 92, { message: { content: [{ type: 'text', text: 'Resumed original run' }] } })
+  const receipt = await h.rt.teamTools.find(d => d.name === 'message_bot').execute({ to: 'Analyst', message: 'Collect the test sample' }, { agent })
+  assert.match(receipt, /^Handed to /)
+  const observed = await fetch(view.baseUrl + '/v1/runs/' + run.runId, { headers }).then(r => r.json())
+  assert.match(observed.output.text, /Resumed original run/)
+  assert.notEqual(parent, fg, 'a resumed API Run attached its first remote handoff to generic foreground work')
+  assert.deepEqual(h.rt.state.works[parent]?.apiRunIds, [run.runId])
+})

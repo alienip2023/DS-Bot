@@ -1187,12 +1187,30 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
-  function bindApiRootWork(workId, userRpcIds, sessionId) {
-    const ids = []
+  function apiTurnTrackers(sessionId, userRpcIds) {
+    const trackers = new Set()
+    const turn = rt.live.get(sessionId)?.turn
+    // Card replies and handoff resumes are bound by session events, without a new API rpcId.
+    if (turn !== undefined) {
+      for (const tracker of activeSessionTrackers(sessionId)) {
+        if (tracker.run.mode === 'chat' && tracker.run.target.kind === 'bot'
+          && tracker.run.sessionId === sessionId && tracker.chatTurn?.number === turn) trackers.add(tracker)
+      }
+    }
     for (const requestId of userRpcIds ?? []) {
       const tracker = active.get(byRequestId.get(requestId))
       if (tracker?.run.mode !== 'chat' || tracker.run.target.kind !== 'bot' || !tracker.sessions.has(sessionId)
         || !collecting(tracker)) continue
+      trackers.add(tracker)
+    }
+    return trackers
+  }
+
+  const hasApiChatTurn = (sessionId) => apiTurnTrackers(sessionId, rt.live.get(sessionId)?.userRpcIds).size > 0
+
+  function bindApiRootWork(workId, userRpcIds, sessionId) {
+    const ids = []
+    for (const tracker of apiTurnTrackers(sessionId, userRpcIds)) {
       tracker.run.rootWorkId = workId
       syncWorkMeta(tracker.run)
       ids.push(tracker.run.runId)
@@ -2211,6 +2229,7 @@ export function createRunCoordinator(rt, auth) {
     disposed = true
     if (rt.reconcileApiRuns === reconcileInterruptedApiRunsAsync) rt.reconcileApiRuns = undefined
     if (rt.onApiCardClosed === onApiCardClosed) rt.onApiCardClosed = undefined
+    if (rt.hasApiChatTurn === hasApiChatTurn) rt.hasApiChatTurn = undefined
     if (rt.bindApiRootWork === bindApiRootWork) rt.bindApiRootWork = undefined
     if (rt.onApiRootSettled === onApiRootSettled) rt.onApiRootSettled = undefined
     detachListeners()
@@ -2239,6 +2258,7 @@ export function createRunCoordinator(rt, auth) {
 
   rt.reconcileApiRuns = reconcileInterruptedApiRunsAsync
   rt.onApiCardClosed = onApiCardClosed
+  rt.hasApiChatTurn = hasApiChatTurn
   rt.bindApiRootWork = bindApiRootWork
   rt.onApiRootSettled = onApiRootSettled
   reconcileInterruptedApiRuns()

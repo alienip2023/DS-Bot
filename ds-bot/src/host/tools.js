@@ -981,7 +981,14 @@ export function install(rt) {
           if (typeof rt.link?.handoff !== 'function') refuse(`Not sent to ${target.name}: work across machines is not available on this machine.`)
           const works = worksOf(exec)
           if (rt.upstreamOf(works).has(target.id)) return upstreamRefusal(exec, sender, target, String(args.message).trim(), args)
-          const work = works[0] ?? rt.rootWorkOf?.(exec.agent?.id)
+          const sessionId = exec.agent?.id
+          const foregroundOnly = works[0]?.startsWith('fg:') === true
+          const apiTurn = foregroundOnly && rt.hasApiChatTurn?.(sessionId) === true
+          // The foreground row lives across turns. An API chat Run needs the root
+          // for this turn so its remote results settle the same Run after restart.
+          const work = apiTurn
+            ? (rt.rootWorkOf?.(sessionId) ?? works[0])
+            : (works[0] ?? rt.rootWorkOf?.(sessionId))
           const deep = depthRefusal(work)
           if (deep !== undefined) return deep
           const { fromPart } = callerPart(exec)

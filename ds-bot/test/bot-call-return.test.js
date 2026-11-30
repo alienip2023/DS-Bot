@@ -540,6 +540,40 @@ test('a group answer returns once; mentioning the worker while reporting a resul
   assert.equal(rt.state.rooms.r1.paused, undefined)
 })
 
+test('an API turn groups remote handoffs under its own work even with a saved foreground row', async (t) => {
+  const { rt, emit, tool, stop } = await start()
+  t.after(stop)
+  const findBot = rt.findBot
+  t.mock.method(rt, 'findBot', ref => {
+    const bot = findBot(ref)
+    return bot && { ...bot, origin: 'peer', homeNodeId: 'node-' + bot.id, remoteBotId: bot.id + '-remote' }
+  })
+  const foreground = rt.resolveWorkForSession('a')
+  assert.equal(foreground?.kind, 'foreground')
+  const runId = 'run_83dbf0b615cd'
+  const rpcId = `api:fixture:${runId}`
+  t.mock.method(rt, 'hasApiChatTurn', sid => rt.live.get(sid)?.userRpcIds?.has(rpcId) === true)
+  t.mock.method(rt, 'bindApiRootWork', (_id, rpcIds) => rpcIds?.has(rpcId) ? [runId] : [])
+  const parents = []
+  t.mock.method(rt.link, 'handoff', async ({ parent }) => {
+    parents.push(parent)
+    return { ok: true }
+  })
+
+  emit('a', 'turn/start', { turn: 1 })
+  emit('a', 'user/message', { content: textBlock('Send two assignments'), source: { kind: 'user', rpcId } })
+  const receipts = await Promise.all([
+    tool('message_bot', { to: 'Writer', message: 'Collect the first sample' }, 'a'),
+    tool('message_bot', { to: 'Reviewer', message: 'Collect the second sample' }, 'a'),
+  ])
+  assert.ok(receipts.every(receipt => receipt.startsWith('Handed to ')), receipts.join('\n'))
+  assert.equal(parents.length, 2)
+  assert.ok(parents[0])
+  assert.equal(parents[0], parents[1])
+  assert.notEqual(parents[0], foreground.workId)
+  assert.deepEqual(rt.state.works[parents[0]]?.apiRunIds, [runId])
+})
+
 test('work cancellation does not cancel a new Main turn while resolving its agent', async (t) => {
   const { rt, agentOf, emit, stop } = await start()
   t.after(stop)

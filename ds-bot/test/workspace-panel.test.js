@@ -1293,18 +1293,24 @@ test('workspace-search respects root and nested .gitignore, searches unexpanded 
   // No artificial result count cap: > 600 matching files are all returned across batches.
   const bulkDir = join(workDir, 'bulk')
   mkdirSync(bulkDir, { recursive: true })
-  for (let i = 0; i < 620; i += 1) {
+  const bulkCount = 620
+  for (let i = 0; i < bulkCount; i += 1) {
     writeFileSync(join(bulkDir, `item-${String(i).padStart(4, '0')}.txt`), 'x')
   }
   const allFound = []
   let searchId = ''
-  for (let guard = 0; guard < 100; guard += 1) {
-    const page = await rt.workspaceEndpoint('search', searchId ? { sessionId: 'b1', searchId, batchMs: 10 } : { sessionId: 'b1', query: 'item-', batchMs: 10 })
+  let page
+  // Under load a 10 ms slice may advance by only one entry.
+  for (let guard = 0; guard < bulkCount * 2; guard += 1) {
+    page = await rt.workspaceEndpoint('search', searchId ? { sessionId: 'b1', searchId, batchMs: 10 } : { sessionId: 'b1', query: 'item-', batchMs: 10 })
     allFound.push(...page.entries)
     if (page.done) break
+    assert.ok(page.searchId, 'non-final batch must return a searchId cursor')
     searchId = page.searchId
   }
-  assert.equal(allFound.length, 620, 'returns all 620 matching files with no artificial count cap')
+  assert.equal(page?.done, true)
+  assert.equal(page.incomplete, false)
+  assert.equal(allFound.length, bulkCount, 'returns all matching files with no artificial count cap')
 
   // AbortSignal cancellation marks incomplete + cancelled cleanly.
   const ac = new AbortController()
@@ -1481,8 +1487,10 @@ test('workspace-search time-slices inside a single wide directory without skippi
   const seen = []
   let batches = 0
   let searchId = ''
-  for (let guard = 0; guard < 200; guard += 1) {
-    const page = await rt.workspaceEndpoint(
+  let page
+  // A slice always advances one entry, plus a slice to open the directory.
+  for (let guard = 0; guard <= total; guard += 1) {
+    page = await rt.workspaceEndpoint(
       'search',
       searchId ? { sessionId: 'b1', searchId, batchMs: 10 } : { sessionId: 'b1', query: 'wide-', batchMs: 10 },
     )
@@ -1493,6 +1501,8 @@ test('workspace-search time-slices inside a single wide directory without skippi
     searchId = page.searchId
   }
 
+  assert.equal(page?.done, true)
+  assert.equal(page.incomplete, false)
   assert.equal(seen.length, total, 'must return all 1500 wide-directory matches across batches')
   assert.equal(new Set(seen).size, total, 'must not duplicate entries when resuming inside a wide directory')
   assert.ok(batches >= 2, `wide directory with ${total} entries should slice across >=2 batches at batchMs=10 (got ${batches})`)
