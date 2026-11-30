@@ -17,6 +17,7 @@
  * @property {(session: Object, blocks: Object[], options: Object) => Promise<unknown>} prompt Start a turn.
  * @property {(session: Object, input: string | Object[]) => Promise<unknown>} [steer] Send input to a running turn.
  * @property {(session?: Object) => boolean} [supportsImages] Check image support for the engine or a session.
+ * @property {(session: Object) => boolean} [toolRunning] Check whether a live tool call is still running.
  */
 
 export const PROVIDER_ADAPTER_REQUIRED_METHODS = Object.freeze(['listModels', 'open', 'prompt'])
@@ -38,6 +39,7 @@ const supportedMethods = [
   'prompt',
   'steer',
   'supportsImages',
+  'toolRunning',
 ]
 
 export const PROVIDER_ADAPTER_OPTIONAL_METHODS = Object.freeze(

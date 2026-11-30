@@ -81,6 +81,24 @@ const LANGUAGES = {
   de: 'German (Deutsch)',
 }
 const RUN_STATS = ['sessionStats', 'tokenUsage', 'contextPressure']
+const positiveInt = value => (Number.isSafeInteger(value) && value > 0 ? value : undefined)
+const nonNegativeInt = value => (Number.isSafeInteger(value) && value >= 0 ? value : undefined)
+
+// Local CLI agents run many internal tool steps inside one DSH turn, so their
+// `assistant/message.usage` carries cumulative billed tokens. Replace DSH's
+// cumulative `contextPressure` wholesale with the CLI's per-step occupancy, or
+// omit it when the CLI has no fresh occupancy sample yet (e.g. after compaction).
+export function runStatsValues(values, localContext) {
+  if (values === null || values === undefined || typeof values !== 'object') return values
+  const used = localContext?.stale === true ? undefined : nonNegativeInt(localContext?.used)
+  const contextWindow = positiveInt(localContext?.size) ?? positiveInt(values.contextPressure?.contextWindow)
+  return {
+    ...values,
+    contextPressure: used !== undefined && contextWindow !== undefined
+      ? { pressureTokens: used, projectedTokens: used, contextWindow }
+      : undefined,
+  }
+}
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 // Programming and file system errors are DS Bot's own faults, logged with their stack;
@@ -165,8 +183,8 @@ function pumpJoinedQueue(rt, bot) {
  * @param {object} rt
  * @param {{ ctx: object, ownThreadTarget: Function }} deps
  */
-export function createSendUser(rt, { ctx, ownThreadTarget } = {}) {
-  return async function sendUser({ sessionId: ref, content, requestId: providedRequestId, wait = false, mode = 'queue', queueReceipt = false, keepForeground = false }) {
+export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forgetOwnerPrompt } = {}) {
+  return async function sendUser({ sessionId: ref, content, requestId: providedRequestId, wait = false, mode = 'queue', queueReceipt = false, keepForeground = false, ownerComposer = false }) {
     const callerSupplied = providedRequestId !== undefined
     const requestId = providedRequestId ?? randomUUID()
     // Joined shadow: ensureMirrorSession + startPageTurn (user message on the page first, node answer after)
@@ -271,21 +289,25 @@ export function createSendUser(rt, { ctx, ownThreadTarget } = {}) {
     }
     // This turn already went through sendThreadTurn above (or is a joined turn); the
     // prompt gate must let it pass instead of queueing it behind itself.
-    rt.markThreadPromptAdmitted?.(request)
+    // Linked clients choose their own idempotency key, which must not claim another channel's ID.
+    const registerOwner = ownerComposer && !requestId.startsWith('im:') && !requestId.startsWith('api:')
+    if (registerOwner) markOwnerPrompt?.(sessionId, requestId)
+    let accepted = false
     try {
-      await _ctx.sessionController.prompt(request, AbortSignal.timeout(30_000))
-      rt.noteSendPrompted?.(sessionId, requestId)
-      return { sessionId, alreadyAdmitted: false, durable: false }
-    } catch (error) {
-      // A Session that cannot take a steer right now takes the message as the next turn.
-      if (promptMode === 'steer' && error?.code === 'session/steer-unavailable') {
+      rt.markThreadPromptAdmitted?.(request)
+      try {
+        await _ctx.sessionController.prompt(request, AbortSignal.timeout(30_000))
+      } catch (error) {
+        if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
         const queued = { ...request, mode: 'queue' }
         rt.markThreadPromptAdmitted?.(queued)
         await _ctx.sessionController.prompt(queued, AbortSignal.timeout(30_000))
-        rt.noteSendPrompted?.(sessionId, requestId)
-        return { sessionId, alreadyAdmitted: false, durable: false }
       }
-      throw error
+      accepted = true
+      rt.noteSendPrompted?.(sessionId, requestId)
+      return { sessionId, alreadyAdmitted: false, durable: false }
+    } finally {
+      if (registerOwner && !accepted) forgetOwnerPrompt?.(sessionId, requestId)
     }
   }
 }
@@ -437,6 +459,164 @@ export function install(rt) {
   // changes the view without a new revision.
   const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}`
   const publicCards = cards => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, { imOrigin, ...card }]) => [sessionId, card]))
+
+  // Secondary (read-only) windows read coordination.sqlite directly in readonly mode
+  // (WAL on Unix/macOS; DELETE journal mode on Windows) without taking write locks or scheduling.
+  const existingCoord = () => (typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : (rt.coordDb && !rt.coordDb.isClosed?.() ? rt.coordDb : null))
+  const readOnlyCoord = () => (rt.readOnly() !== undefined ? existingCoord() : null)
+
+  const coordTaskStatus = (work, openWaits) => {
+    if (work.status === 'done') return 'completed'
+    if (work.status === 'failed') return 'failed'
+    if (work.status === 'stopped') return 'stopped'
+    if (openWaits.some(w => w.kind === 'approval')) return 'waiting_approval'
+    if (work.status === 'waiting' || openWaits.length > 0) return 'waiting_work'
+    return 'running'
+  }
+
+  const readOnlyTasksForBot = (bot) => {
+    const base = rt.taskViewOf?.(bot) ?? []
+    const db = readOnlyCoord()
+    if (!db) return base
+    try {
+      const works = db.listWorks({ botId: bot.id, kind: 'task', limit: 100 }).filter(w => w.apiRunId === null && w.originKind !== 'request_dedup')
+      if (works.length === 0) return base
+      const seen = new Set(base.map(item => item.id))
+      const merged = [...base]
+      for (const work of works) {
+        const taskId = work.meta?.taskId ?? work.meta?.legacyTaskId ?? (work.workId.startsWith('task:') ? work.workId.slice(5) : work.workId)
+        if (seen.has(taskId)) continue
+        seen.add(taskId)
+        const waits = db.listWaits({ workId: work.workId, status: 'open', limit: 20 })
+        merged.push({
+          id: taskId,
+          sessionId: work.sessionId ?? work.logicalAddress,
+          title: work.title ?? 'Background task',
+          status: coordTaskStatus(work, waits),
+          createdAt: work.createdAt,
+          updatedAt: work.updatedAt,
+          ...(work.startedAt != null ? { startedAt: work.startedAt } : {}),
+          ...(work.finishedAt != null ? { finishedAt: work.finishedAt } : {}),
+          ...(work.roomId != null ? { roomId: work.roomId } : {}),
+          ...(work.resultSummary != null ? { summary: work.resultSummary } : {}),
+          ...(work.error?.message ? { error: work.error.message } : {}),
+        })
+      }
+      return merged
+    } catch {
+      return base
+    }
+  }
+
+  const readOnlyLiveOverlay = (baseLive) => {
+    const db = readOnlyCoord()
+    if (!db) return baseLive
+    try {
+      const activeWorks = db.listWorks({ activeOnly: true, limit: 500 }).filter(w => w.apiRunId === null && w.originKind !== 'request_dedup')
+      const botsWork = { ...baseLive.work.bots }
+      const activity = { ...baseLive.activity }
+      const paused = [...baseLive.work.paused]
+      const seenPaused = new Set(paused.map(item => item?.id).filter(Boolean))
+
+      for (const work of activeWorks) {
+        if (work.status === 'running' && work.botId && rt.botOf(work.botId)) {
+          if (botsWork[work.botId] === undefined) {
+            botsWork[work.botId] = {
+              sessionId: work.sessionId ?? rt.chatOf(work.botId),
+              since: work.claimedAt ?? work.startedAt ?? work.updatedAt,
+              ...(work.kind === 'task' ? { taskId: work.meta?.taskId ?? work.meta?.legacyTaskId ?? (work.workId.startsWith('task:') ? work.workId.slice(5) : work.workId) } : {}),
+            }
+          }
+          if (activity[work.botId] === undefined || activity[work.botId] === 'idle') {
+            activity[work.botId] = 'working'
+          }
+        }
+        if ((work.status === 'paused' || work.status === 'needs_verification') && !seenPaused.has(work.workId)) {
+          seenPaused.add(work.workId)
+          paused.push({
+            id: work.workId,
+            ...(work.workRef ? { ref: work.workRef } : {}),
+            botId: work.botId,
+            to: work.botId,
+            reason: work.pauseReason ?? work.status,
+            detail: work.pauseDetail ?? null,
+            status: work.status,
+            at: work.updatedAt,
+          })
+        }
+      }
+
+      // `baseLive.work.waiting` (`rt.waitingView()`) already reads `rt.coordDb` directly
+      // and returns `{ bots, rooms, for, waits }`; keep its exact shape intact.
+      return {
+        ...baseLive,
+        activity,
+        work: {
+          ...baseLive.work,
+          bots: botsWork,
+          paused,
+        },
+      }
+    } catch {
+      return baseLive
+    }
+  }
+
+  // Closes any open `waits(kind='user_question')` matching a question or view card when the
+  // user submits or dismisses it. Runs only on the writable lock-holding host.
+  const resolveUserQuestionWait = ({ sessionId, kind, cardId, status = 'resolved', resolution }) => {
+    const db = existingCoord()
+    if (!db || db.readonly || db.isClosed?.()) return
+    try {
+      const candidateTargets = new Set([
+        ...(cardId ? [String(cardId), `${kind}:${cardId}`] : []),
+        ...(sessionId ? [`${kind}:${sessionId}`, `question:${sessionId}`, `view:${sessionId}`] : []),
+      ])
+      const workBySession = sessionId ? db.getWorkBySessionId(sessionId) : undefined
+      const open = db.listWaits({ kind: 'user_question', status: 'open', limit: 200 })
+      const matches = open.filter((w) => {
+        if (candidateTargets.has(w.targetId)) return true
+        if (cardId !== undefined && (w.meta?.cardId === cardId || w.meta?.questionId === cardId || w.meta?.viewId === cardId)) return true
+        if (sessionId && w.meta?.sessionId === sessionId && w.targetId.startsWith(`${kind}:`)) return true
+        if (workBySession && w.workId === workBySession.workId && w.targetId.startsWith(`${kind}:`)) return true
+        return false
+      })
+      if (matches.length === 0) return
+      const realWokenWorkIds = []
+      db.transaction(() => {
+        for (const w of matches) {
+          db.resolveWait({
+            waitId: w.waitId,
+            status,
+            resolution: { kind, cardId, sessionId, ...resolution },
+            wake: false,
+          })
+          // `answerQuestion` / `answerView` already delivered the reply via `agent.followup`
+          // (and `dismiss-*` must not start a turn). Wake the work only when no required waits
+          // remain open AND there is at least one unread waking message waiting in its inbox,
+          // so we never fire a phantom `"(continue work)"` turn when inbox is empty.
+          const openReq = db.listWaits({ workId: w.workId, status: 'open', limit: 20 })
+            .filter(item => item.required)
+          if (openReq.length === 0) {
+            const work = db.getWork(w.workId)
+            if (work && (work.status === 'waiting' || work.status === 'idle')) {
+              const unreadWaking = db.listInbox(w.workId, { unreadOnly: true, includeNotes: false, limit: 1 })
+              if (unreadWaking.length > 0) {
+                db.requeueInterruptedWork(w.workId, { reason: 'pending_inbox_after_user_question' })
+                realWokenWorkIds.push(w.workId)
+              }
+            }
+          }
+        }
+      })
+      for (const workId of realWokenWorkIds) {
+        void Promise.resolve(rt.kickScheduler?.({ workId })).catch(() => {})
+      }
+    } catch (error) {
+      rt.warn?.('ds-bot: resolving user_question wait (%s) failed: %s', cardId ?? sessionId, error?.message ?? error)
+    }
+  }
+
   const botTailOf = (botId) => {
     const partId = rt.chatOf?.(botId) ?? botId
     const tail = rt.chatTail?.(partId)
@@ -467,7 +647,7 @@ export function install(rt) {
     bots: Object.values(state.bots).map(({ segments, kickoff, agentPresetDefault, agentPresetDefaultPending, tasks: _rawTasks, nodeTasks, ...bot }) => {
       const peer = bot.origin === 'peer'
       const own = peer ? null : rt.chatOf(bot.id)
-      const botTasks = joinedShadow(bot) ? remoteTasksOf(bot, nodeTasks, state.replicas?.[bot.id]?.tasks) : rt.taskViewOf?.(state.bots[bot.id]) ?? []
+      const botTasks = joinedShadow(bot) ? remoteTasksOf(bot, nodeTasks, state.replicas?.[bot.id]?.tasks) : readOnlyTasksForBot(state.bots[bot.id])
       return {
         ...bot, sessionId: own, parts: (peer ? [] : segments ?? []).map(segment => segment.sessionId),
         ...(botTasks.length > 0 ? { tasks: botTasks } : {}), ...compatOf(rt, bot),
@@ -517,6 +697,22 @@ export function install(rt) {
     permissions: rt.permissionCatalog?.() ?? null,
     modelsKey: modelsKey(),
     prefs: state.prefs,
+    imageLimits: (() => {
+      const hostLimits = ctx.get?.('attachments')?.imageLimits
+      const hostImageMax = hostLimits?.maxImageBytes
+      const maxImageBytes = Number.isFinite(hostImageMax) && hostImageMax > 0
+        ? Math.min(hostImageMax, STAGED_FILE_MAX)
+        : STAGED_FILE_MAX
+      const mediaTypes = Array.isArray(hostLimits?.mediaTypes)
+        ? hostLimits.mediaTypes.filter(type => STAGED_TYPES.has(type))
+        : undefined
+      return {
+        maxImageBytes,
+        maxFileBytes: STAGED_FILE_MAX,
+        maxBatchBytes: STAGED_TOTAL_MAX,
+        ...(mediaTypes && mediaTypes.length > 0 ? { mediaTypes } : {}),
+      }
+    })(),
     approvalReviews: rt.approvalReviewsView?.() ?? [],
     // Whether a Desktop window should serve Bot browser reads (see browser.js).
     browser: rt.browserEnabled,
@@ -539,7 +735,7 @@ export function install(rt) {
   // running; `work`: per Bot, the turn it runs and its tool; per group, the members whose
   // turn there runs; the approvals waiting; per Bot, who it waits for to hand back work;
   // and per Session, when its running turn began.
-  const live = () => ({
+  const live = () => readOnlyLiveOverlay({
     secretStore: rt.secretStoreStatus(),
     secrets: rt.secretsView(),
     activity: rt.activityView(),
@@ -611,7 +807,7 @@ export function install(rt) {
   }
   // What a host that only reads the team may still answer.
   // Updates change the dsh profile, not the team, so a reading host may run them too.
-  const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'telemetry-status', 'telemetry-client-error', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'engine-settings-list', 'engine-account-state', 'engine-plugins-list', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail', 'changes-summary', 'changes-diff', 'threads', 'thread-queue', 'thread-owner', 'remote-tasks'])
+  const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-detail', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'telemetry-status', 'telemetry-client-error', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-search', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'terminal-shells', 'engine-settings-list', 'engine-account-state', 'engine-account-running-tasks', 'engine-plugins-list', 'engine-plugins-inventory', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-credentials-describe', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail', 'changes-summary', 'changes-diff', 'threads', 'thread-queue', 'thread-owner', 'remote-tasks'])
   READS.add('chatgpt')
 
   const modelRequests = { approvalModel: 0, defaultBotModel: 0 }
@@ -718,7 +914,15 @@ export function install(rt) {
       if (body.enterToSend === false) state.prefs.enterToSend = false
       else if (body.enterToSend === true || body.enterToSend === null) delete state.prefs.enterToSend
     }
-    if (body.steerAsk !== undefined) { if (body.steerAsk === true) state.prefs.steerAsk = true; else delete state.prefs.steerAsk } if (body.backgroundAfterSec !== undefined) {
+    if (body.steerAsk !== undefined) {
+      if (body.steerAsk === true) state.prefs.steerAsk = true
+      else delete state.prefs.steerAsk
+    }
+    if (body.runningEnter !== undefined) {
+      if (body.runningEnter === 'steer') state.prefs.runningEnter = 'steer'
+      else if (body.runningEnter === 'queue' || body.runningEnter === null) delete state.prefs.runningEnter
+    }
+    if (body.backgroundAfterSec !== undefined) {
       const seconds = body.backgroundAfterSec
       if (seconds === null) delete state.prefs.backgroundAfterSec
       else if (Number.isInteger(seconds) && seconds >= 0 && seconds <= BACKGROUND_AFTER_MAX_SEC) state.prefs.backgroundAfterSec = seconds
@@ -789,7 +993,12 @@ export function install(rt) {
       }
       await rt.refresh()
       const readOnly = rt.readOnly()
-      if (readOnly !== undefined && !READS.has(endpoint)) return fail(readOnly, 'bot/read-only'); const nodeOnly = joinedRouteRefusal(rt, endpoint, body); if (nodeOnly !== undefined) return fail(nodeOnly, 'bot/refused')
+      if (readOnly !== undefined) {
+        rt.refreshCoordDb?.()
+        if (!READS.has(endpoint)) return fail(readOnly, 'bot/read-only')
+      }
+      const nodeOnly = joinedRouteRefusal(rt, endpoint, body)
+      if (nodeOnly !== undefined) return fail(nodeOnly, 'bot/refused')
       switch (endpoint) {
         case 'state': {
           if (typeof body.locale === 'string' && /^[a-z]{2,3}(-[\w-]+)?$/i.test(body.locale)) uiLocale = body.locale
@@ -871,8 +1080,10 @@ export function install(rt) {
           return ok(await rt.addProvider(body))
         case 'provider-models':
           return ok(await rt.discoverModels(body))
-        case 'provider-models-save':
-          return ok(await rt.saveProviderModels(body))
+        case 'provider-detail':
+          return ok(await rt.providerDetail(String(body.provider ?? ''), { custom: body.custom === true }))
+        case 'provider-save':
+          return ok(await rt.saveProvider(body))
         case 'provider-remove':
           return ok(await rt.removeProvider(String(body.provider ?? '')))
         case 'duplicate-bot':
@@ -954,13 +1165,12 @@ export function install(rt) {
           const isLocal = measured?.isLocal === true
           if (values && isLocal) {
             const resolved = await rt.contextRuntime.resolveWindow(agent.session).catch(() => undefined)
-            const contextWindow = (resolved?.source !== 'default' ? resolved?.window : undefined) ?? values.contextPressure?.contextWindow
-            return ok({
-              ...values,
-              contextPressure: Number.isFinite(measured.workingTokens) && contextWindow > 0
-                ? { ...values.contextPressure, pressureTokens: measured.workingTokens, projectedTokens: measured.workingTokens, contextWindow }
-                : undefined,
-            })
+            const size = (resolved?.source !== 'default' ? positiveInt(resolved?.window) : undefined) ?? positiveInt(measured.reportedWindow)
+            return ok(runStatsValues(values, {
+              used: measured.workingTokens,
+              size,
+              stale: measured.stale,
+            }))
           }
           return ok(values)
         }
@@ -1400,16 +1610,32 @@ export function install(rt) {
         case 'dismiss-question':
           await rt.load()
           if (rt.own(state.questions, body.sessionId) !== undefined) {
-            rt.closeCard(body.sessionId, state.questions[body.sessionId], 'dismissed')
+            const card = state.questions[body.sessionId]
+            rt.closeCard(body.sessionId, card, 'dismissed')
             delete state.questions[body.sessionId]
+            resolveUserQuestionWait({
+              sessionId: body.sessionId,
+              kind: 'question',
+              cardId: card?.id,
+              status: 'cancelled',
+              resolution: { dismissed: true },
+            })
             await rt.save()
           }
           return ok(true)
         case 'dismiss-view':
           await rt.load()
           if (rt.own(state.views, body.sessionId) !== undefined) {
-            rt.closeCard(body.sessionId, state.views[body.sessionId], 'dismissed')
+            const card = state.views[body.sessionId]
+            rt.closeCard(body.sessionId, card, 'dismissed')
             delete state.views[body.sessionId]
+            resolveUserQuestionWait({
+              sessionId: body.sessionId,
+              kind: 'view',
+              cardId: card?.id,
+              status: 'cancelled',
+              resolution: { dismissed: true },
+            })
             await rt.save()
           }
           return ok(true)
@@ -1619,7 +1845,12 @@ export function install(rt) {
             ? Math.min(hostImageMax, STAGED_FILE_MAX)
             : STAGED_FILE_MAX
           const decoded = decodeCanonicalBase64(data, maxBytes, { allowEmpty: false })
-          if (decoded.tooLarge) return fail('This file is too large to send (max 16 MB)', 'bot/refused')
+          if (decoded.tooLarge) {
+            const label = maxBytes >= 1024 * 1024
+              ? `${Math.round((maxBytes / (1024 * 1024)) * 10) / 10} MB`
+              : `${Math.max(1, Math.round(maxBytes / 1024))} KB`
+            return fail(`This file is too large to send (max ${label})`, 'bot/refused')
+          }
           if (decoded.invalid) return fail('This is not a photo DS Bot can send', 'bot/invalid')
           const name = body.name === undefined ? '' : sanitizeFileName(body.name)
           const now = Date.now()
@@ -1688,7 +1919,10 @@ export function install(rt) {
               ...images.map(({ mediaType, data, name }) => ({ type: 'image', mediaType, data, ...(name ? { name } : {}) })),
               ...files.map(({ name, bytes }) => ({ type: 'file', name, data: bytes })),
             ]
-            const run = (_, queueReceipt) => rt.sendUser({ sessionId, requestId, mode, content, queueReceipt })
+            const run = (_, queueReceipt) => rt.sendUser({
+              sessionId, requestId, mode, content, queueReceipt,
+              ownerComposer: meta?.ownerComposer === true,
+            })
             const recipient = rt.botOf(owner?.botId)
             const steerJoined = mode === 'steer' && joinedShadow(recipient)
             if (typeof rt.sendThreadTurn === 'function' && !steerJoined) {
@@ -1894,8 +2128,20 @@ export function install(rt) {
           const bot = rt.botOf(String(body.botId ?? ''))
           if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
           const taskId = String(body.taskId ?? '')
-          const task = (bot.tasks ?? []).find(item => item?.id === taskId) ?? rt.nodeTaskOf?.(bot, taskId)
-          if (task === undefined) return fail('Unknown task', 'bot/not-found')
+          const hasTask = (bot.tasks ?? []).some(item => item?.id === taskId)
+            || rt.nodeTaskOf?.(bot, taskId) !== undefined
+            || rt.taskById?.(taskId)?.bot?.id === bot.id
+            || (() => {
+              const db = existingCoord()
+              if (!db || db.isClosed?.()) return false
+              try {
+                const work = db.getWork(`task:${taskId}`) ?? db.getWork(taskId)
+                return work !== undefined && work.botId === bot.id
+              } catch {
+                return false
+              }
+            })()
+          if (!hasTask) return fail('Unknown task', 'bot/not-found')
           const text = String(body.text ?? '').trim()
           if (text === '') return fail('Message text is required', 'bot/invalid')
           return ok(await rt.deliverToTask(taskId, { text, role: 'task-followup', note: 'User follow-up' }))
@@ -2073,13 +2319,39 @@ export function install(rt) {
       const code = errorCode(error)
       const message = error?.message ?? String(error)
       const details = error?.details && typeof error.details === 'object' ? error.details : {}
-      if (code === 'bot/internal') rt.noteFailure?.({ source: 'api', text: `${endpoint}: ${message}`, code: error?.code ?? error?.name, stack: error?.stack })
+      if (code === 'bot/internal') {
+        rt.noteFailure?.({
+          source: 'api',
+          text: `${endpoint}: ${message}`,
+          errorName: typeof error?.name === 'string' && error.name !== '' ? error.name : undefined,
+          code: error?.code ?? error?.name,
+          stack: error?.stack,
+        })
+      }
       return fail(message, code, details)
     }
   }
 
   rt.channelCall = handle
-  if (typeof rt.phoneServe === 'function') rt.phoneServe((endpoint, payload, signal) => handle(endpoint, payload, signal, true))
+  rt.phoneServe?.((endpoint, payload, signal) => handle(endpoint, payload, signal, { remote: true, ownerComposer: true }))
+
+  const ownerPrompts = new Map()
+  const forgetOwnerPrompt = (sid, requestId) => {
+    const pending = ownerPrompts.get(sid)
+    const marked = pending?.delete(requestId) === true
+    if (pending?.size === 0) ownerPrompts.delete(sid)
+    return marked
+  }
+  const markOwnerPrompt = (sid, requestId) => {
+    const pending = ownerPrompts.get(sid) ?? new Set()
+    pending.add(requestId)
+    ownerPrompts.set(sid, pending)
+  }
+  rt.takeOwnerComposerPrompt = forgetOwnerPrompt
+  ctx.on('agent/inbox/discarded', ({ agent, message }) => {
+    forgetOwnerPrompt(agent.id, message?.source?.rpcId)
+  })
+  ctx.on('agent/disposed', ({ agent }) => ownerPrompts.delete(agent.id))
 
   // How a user message reaches a Session: a Bot id, a group chat's id, or an earlier
   // part of either resolves to its current part. `content` is the prompt blocks DSH
@@ -2106,7 +2378,7 @@ export function install(rt) {
   // Channel only creates and owns the tracker instance + sweep interval.
 
   // Exported via createSendUser for testing — install() consumes it via rt.sendUser.
-  const sendUser = createSendUser(rt, { ctx, ownThreadTarget })
+  const sendUser = createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forgetOwnerPrompt })
 
   // The user's answer to an ask_user card, from the web or an IM chat. A Bot id or an
   // earlier part of its own chat means the current one.
@@ -2127,6 +2399,13 @@ export function install(rt) {
       state.questions[sessionId] ??= question
       throw error
     }
+    resolveUserQuestionWait({
+      sessionId,
+      kind: 'question',
+      cardId: questionId,
+      status: 'resolved',
+      resolution: { answer },
+    })
     await rt.save()
     return true
   }
@@ -2159,11 +2438,18 @@ export function install(rt) {
       if (!consumed) state.views[sessionId] ??= pending
       throw error
     }
+    resolveUserQuestionWait({
+      sessionId,
+      kind: 'view',
+      cardId: viewId,
+      status: 'resolved',
+      resolution: { action, ...(values !== undefined ? { values } : {}) },
+    })
     await rt.save()
     return issueReportResult === undefined ? true : { issueReportResult }
   }
 
-  Object.assign(rt, { sendUser, answerQuestion, answerView })
+  Object.assign(rt, { sendUser, answerQuestion, answerView, resolveUserQuestionWait })
 
   // Wire turn-tracker for joined shadow timeout sweep (a backstop beyond the turn's own timeout)
   rt.turnTracker = createTurnTracker()

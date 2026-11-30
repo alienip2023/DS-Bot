@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { installLocale, t } from '../src/client/i18n.js'
+import { ensureLocale, installLocale, t } from '../src/client/i18n.js'
 
-test('peer group headings follow the Chinese and English locales', () => {
+test('peer group headings follow the Chinese and English locales', async () => {
   let active = 'zh'
   const dicts = new Map()
   const off = installLocale({
@@ -17,6 +17,7 @@ test('peer group headings follow the Chinese and English locales', () => {
     getLocale: () => ({ active }),
   })
   try {
+    await ensureLocale('zh')
     assert.equal(t('This machine'), '本机')
     assert.equal(t('Other machines'), '其他机器')
     active = 'en'

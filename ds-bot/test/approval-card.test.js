@@ -8,6 +8,7 @@ import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { CARD_STATES, planAnswer, rowBinding, stateAfterError } from '../src/client/approval-card-model.js'
 import { DICTIONARY } from '../src/client/i18n.js'
+import '../src/client/locales/all.js'
 import { withDeadline } from './approval-deadline.js'
 
 const ROW = { id: 'a1', botId: 'b1', roomId: 'r1', answerable: true, tool: 'shell', sessionId: 's1', fingerprint: 'f1' }

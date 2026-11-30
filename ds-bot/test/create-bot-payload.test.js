@@ -55,7 +55,10 @@ const textOf = node => { const parts = []; walk(node, n => { for (const c of [n.
 
 const ROSTER = {
   bots: [{ name: 'Existing' }], ready: true, defaultModel: 'piion/m1', prefs: {},
-  models: [{ ref: 'piion/m1', provider: 'piion', providerName: 'piion', name: 'Piion M1' }],
+  models: [
+    { ref: 'piion/m1', provider: 'piion', providerName: 'piion', name: 'Piion M1' },
+    { ref: 'piion/m2', provider: 'piion', providerName: 'piion', name: 'Piion M2' },
+  ],
 }
 const NODE_MODEL = { ref: 'ccmax/claude-sonnet-5-5', provider: 'ccmax', id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' }
 
@@ -186,9 +189,10 @@ test('M-create-local-then-node: switching the Machine to a node after choosing a
 test('M-create-effort-cleared: picking another model drops the effort of the previous one', async () => {
   const m = await mount()
   await m.act(tree => named(tree, 'ModelMenu')[0].props.onPickEffort('high'))
-  await m.act(tree => named(tree, 'ModelMenu')[0].props.onPick('piion/m1'))
+  assert.equal(named(m.view(), 'ModelMenu')[0].props.bot.effort, 'high')
+  await m.act(tree => named(tree, 'ModelMenu')[0].props.onPick('piion/m2'))
   await m.act(tree => m.createButton(tree).props.onClick())
-  assert.equal(m.created[0].model, 'piion/m1')
+  assert.equal(m.created[0].model, 'piion/m2')
   assert.equal(m.created[0].effort, undefined, 'an effort belongs to the model it was picked for')
 })
 

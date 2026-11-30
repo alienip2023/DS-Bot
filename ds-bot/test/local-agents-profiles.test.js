@@ -921,7 +921,15 @@ test('updating or removing a profile during an active reply fails the stream exp
 
   const owner = new Context()
   const llm = new LlmRuntime(owner)
-  const ctx = fakeContext({ services: { llm } })
+  const session = { header: { cwd: root } }
+  const ctx = fakeContext({ services: {
+    llm,
+    agents: { get: () => ({ session }) },
+    permissionPresets: {
+      current: () => 'workspace-write',
+      resolve: sandbox => ({ sandbox, approval: 'ask' }),
+    },
+  } })
   const rt = {
     ctx,
     home,
@@ -933,7 +941,7 @@ test('updating or removing a profile during an active reply fails the stream exp
     roomOf: () => undefined,
     selfOf: () => undefined,
     groupOwners: new Map(),
-    resolveAgent: async () => ({ session: { header: { cwd: root } } }),
+    resolveAgent: async () => ({ session }),
     teamFolder: () => root,
   }
   t.after(async () => {

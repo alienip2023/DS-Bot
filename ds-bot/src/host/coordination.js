@@ -58,7 +58,7 @@ export function eventMatchesReceipt(event, args) {
 
 export function install(rt) {
   const { ctx, home } = rt
-  const dbPath = join(home, 'coordination.sqlite')
+  const dbPath = rt.coordinationPaths?.legacy ?? join(home, 'coordination.sqlite')
   const legacyInflightPath = join(home, 'inflight.json')
 
   let db = null

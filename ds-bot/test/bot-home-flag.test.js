@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { botRowClick } from '../src/client/row-actions.js'
 import { teamActions } from '../src/client/team-actions.js'
 import { realTeamActions, hostRoster, joinedRuntime } from './bot-home-fixtures.js'
-import { installLocale } from '../src/client/i18n.js'
+import { ensureLocale, installLocale } from '../src/client/i18n.js'
 
 function spyActions() {
   const calls = []
@@ -172,6 +172,7 @@ describe('S23b: openJoinedHome (real teamActions)', () => {
         getLocale: () => ({ active: 'zh' }),
       })
       try {
+        await ensureLocale('zh')
         const { actions, ui } = harness({ mirrorSessionId: 'sess-mirror', listed: { now: false, afterRefresh: false } })
         await actions.openJoinedHome('bot-j1')
         const text = sayings(ui)
@@ -199,6 +200,7 @@ describe('S23b: openJoinedHome (real teamActions)', () => {
         getLocale: () => ({ active: 'zh' }),
       })
       try {
+        await ensureLocale('zh')
         const { actions, ui } = harness({ mirrorSessionId: 'sess-mirror', listed: { now: false, afterRefresh: true, refreshFails: true } })
         await actions.openJoinedHome('bot-j1')
         assert.match(sayings(ui), /会话列表刷新失败/)

@@ -21,8 +21,8 @@ in a comment or **IMPLEMENTED** when enforced by code.
 - The sidebar opens a local Bot's Main or a node Bot's mirrored Main directly from its row.
   Use the row's actions menu to open available legacy threads and work history.
 - At most `MAX_THREADS_PER_BOT = 10` Threads per Bot, Main included (`src/host/constants.js:22-23`). **IMPLEMENTED**:
-  `createThread` refuses the eleventh Thread with `bot/refused` (`src/host/roster.js:518-520`), reached by the
-  `thread-create` route (`src/host/channel.js:1178-1182`) and tested by `test/thread-t2-api.test.js:55-65`.
+  `createThread` refuses the eleventh Thread with `bot/refused` (`src/host/roster.js:619-621`), reached by the
+  `thread-create` route (`src/host/channel.js:1388-1392`) and tested by `test/thread-t2-api.test.js:55-65`.
 - One turn per Bot runs at a time across its Threads (section 4.5).
 
 ### 1.3 Process / profile-wide
@@ -62,7 +62,7 @@ in a comment or **IMPLEMENTED** when enforced by code.
 | Limit | Class | Source |
 |---|---|---|
 | one running turn per Bot | IMPLEMENTED (slot) / DOCUMENTED (`maxParallelThreads = 1`) | `src/host/thread-queue.js:5`, `:326` |
-| Threads per Bot = 10 | IMPLEMENTED | `src/host/constants.js:22-23`, `src/host/roster.js:518` |
+| Threads per Bot = 10 | IMPLEMENTED | `src/host/constants.js:22-23`, `src/host/roster.js:619` |
 | accept wait 60 s | IMPLEMENTED | `src/host/thread-queue.js:17` |
 | one active answer per approval | IMPLEMENTED | `src/host/approvals.js:455-477` |
 
@@ -95,25 +95,25 @@ Checked by `test/thread-model-anchors.test.js`: each row's line must contain its
 |---|---|
 | `src/host/bot-store.js:155` | `thread-model.md §1.1` |
 | `src/host/executor.js:219` | `thread-model §4.5` |
-| `src/host/store.js:1132` | `chatOwners` |
-| `src/host/store.js:1136` | `groupOwners` |
-| `src/host/store.js:1145` | `thread-model.md §1.2` |
-| `src/host/store.js:1146` | `bySessionIdFullMap` |
-| `src/host/store.js:1203` | `bySessionIdFullMap.set` |
+| `src/host/store.js:1145` | `chatOwners` |
+| `src/host/store.js:1167` | `groupOwners` |
+| `src/host/store.js:1176` | `thread-model.md §1.2` |
+| `src/host/store.js:1177` | `bySessionIdFullMap` |
 | `src/host/store.js:1235` | `bySessionIdFullMap.set` |
-| `src/host/store.js:1433` | `thread-model.md §1.3` |
-| `src/host/channel.js:614` | `READS` |
-| `src/host/channel.js:1178` | `thread-create` |
-| `src/host/channel.js:1336` | `approval-answer` |
-| `src/host/channel.js:1695` | `sendThreadTurn` |
-| `src/host/delivery.js:775` | `thread-model §4.5` |
+| `src/host/store.js:1279` | `bySessionIdFullMap.set` |
+| `src/host/store.js:1486` | `thread-model.md §1.3` |
+| `src/host/channel.js:810` | `READS` |
+| `src/host/channel.js:1388` | `thread-create` |
+| `src/host/channel.js:1546` | `approval-answer` |
+| `src/host/channel.js:1929` | `sendThreadTurn` |
+| `src/host/delivery.js:646` | `thread-model §4.5` |
 | `src/host/thread-queue.js:5` | `maxParallelThreads` |
 | `src/host/thread-queue.js:35` | `slots` |
 | `src/host/thread-queue.js:37` | `slotOf` |
 | `src/host/thread-queue.js:326` | `slotOf(owner.botId)` |
 | `src/host/thread-queue.js:346` | `slot.queue.push` |
-| `src/host/roster.js:518` | `MAX_THREADS_PER_BOT` |
+| `src/host/roster.js:619` | `MAX_THREADS_PER_BOT` |
 | `src/host/constants.js:23` | `MAX_THREADS_PER_BOT` |
 | `test/thread-t2-api.test.js:55` | `eleventh` |
 | `src/client/sidebar.js:196` | `botRowClick` |
-| `src/client/context-menu.js:112` | `historyItems` |
+| `src/client/context-menu.js:135` | `historyItems` |

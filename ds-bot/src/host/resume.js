@@ -21,9 +21,10 @@ import { replaceFile } from './files.js'
 import { stripOwnName } from './groups.js'
 import { answerSender, cutOffText, failureLine, turnFailure } from './turns.js'
 import { textOf } from './text.js'
-import { addressedSession, isActiveTask, ownChatSessions, returnAddress, sessionRoomId, threadCurrentOfPart, threadOfPart } from './threads.js'
+import { addressedSession, isActiveTask, legacyReturnAddress, ownChatSessions, sessionRoomId, threadCurrentOfPart, threadOfPart } from './threads.js'
 import { joinedShadow } from './roster-join.js'
 import { presentationLocators, rememberWorkPresentations } from './work-artifacts.js'
+import { install as installSchedulerRecovery } from './resume-scheduler.js'
 
 // Long enough for DSH to finish opening its workspaces after a start.
 export const RESUME_DELAY_MS = 3000
@@ -292,6 +293,14 @@ export async function resumeTurn(rt, sessionId, record) {
 }
 
 export function install(rt) {
+  installSchedulerRecovery(rt)
+  const scheduler = {
+    unreadOf: rt.unreadOf,
+    forgetDelivery: rt.forgetDelivery,
+    forgetWorkDeliveries: rt.forgetWorkDeliveries,
+    hasPendingRecovery: rt.hasPendingRecovery,
+    hasPendingTaskReport: rt.hasPendingTaskReport,
+  }
   const { ctx, home } = rt
   const file = join(home, 'inflight.json')
   const coord = rt.coordination
@@ -303,6 +312,7 @@ export function install(rt) {
   // Startup reconciliation must not mistake this process's new work for an orphan left by the last one.
   let startupOpenedWorks = new Set()
   rt.noteWorkOpened = id => startupOpenedWorks?.add(id)
+  rt.workOpenedDuringStartup = id => startupOpenedWorks?.has(id) === true
 
   /** @type {Record<string, {botId:string, roomId?:string, turn?:number, since:number, trigger?:any, approval?:{tool:string, reason:string}, resumed?:boolean, unverified?:boolean}>} */
   let turns = {}
@@ -387,6 +397,13 @@ export function install(rt) {
     coord?.upsertTurn?.(id, turns[id])
     persist()
   }
+  const forgetLiveSessionTurn = rt.forgetSessionTurn
+  rt.forgetSessionTurn = (id) => {
+    forgetLiveSessionTurn?.(id)
+    if (stopped || rt.readOnly() !== undefined) return
+    update(id, () => undefined)
+    retireRecovered(id)
+  }
   const noteFailure = rt.noteFailure
   rt.noteFailure = function (failure) {
     if (failure?.source === 'prompt' && failure.sessionId !== undefined) {
@@ -465,6 +482,7 @@ export function install(rt) {
   // entry, so a retry in this run really sends it.
   const sending = new Map()
   rt.deliver = async (args) => {
+    if (args.coordWorkId !== undefined) return deliver(args)
     const address = inferAddress(args)
     const noted = { ...args, exchangeId: args.exchangeId ?? randomUUID(), transferId: args.transferId ?? randomUUID(), ...(address !== undefined ? { address } : {}) }
     // Non-waking silent notices (note_bot, cancel_work, stop_bot) do not open turns, so
@@ -537,8 +555,16 @@ export function install(rt) {
   }
 
   // What a Session was sent and no turn has read yet.
-  rt.unreadOf = sessionId => (queued[sessionId] ?? []).map(item => item.args)
-  rt.forgetDelivery = forgetQueued
+  rt.unreadOf = sessionId => {
+    const durable = (queued[sessionId] ?? []).map(item => item.args)
+    const durableIds = new Set(durable.map(args => args.exchangeId))
+    return [...durable, ...scheduler.unreadOf(sessionId).filter(args =>
+      args.exchangeId === undefined || !durableIds.has(args.exchangeId))]
+  }
+  rt.forgetDelivery = exchangeId => {
+    scheduler.forgetDelivery(exchangeId)
+    forgetQueued(exchangeId)
+  }
   rt.forgetTaskStartDeliveries = forgetTaskStartDeliveries
   rt.restoreDelivery = (sessionId, args) => {
     if (sessionId === undefined || args?.exchangeId === undefined) return
@@ -550,11 +576,15 @@ export function install(rt) {
     coord?.upsertDelivery?.(sessionId, args, at)
     persist()
   }
-  rt.forgetWorkDeliveries = forgetWorkDeliveries
+  rt.forgetWorkDeliveries = workId => {
+    scheduler.forgetWorkDeliveries(workId)
+    forgetWorkDeliveries(workId)
+  }
   rt.hasPendingRecovery = sessionId => Object.hasOwn(recoveringTurns, sessionId) || Object.hasOwn(turns, sessionId)
-    || (queued[sessionId]?.length ?? 0) > 0
+    || (queued[sessionId]?.length ?? 0) > 0 || scheduler.hasPendingRecovery(sessionId)
   rt.hasPendingTaskReport = taskId => Object.values(queued).some(list => Array.isArray(list)
     && list.some(item => item?.args?.role === 'task-report' && item.args.taskId === taskId))
+    || scheduler.hasPendingTaskReport(taskId)
     || (!rt.isTaskSettling?.(taskId) && coord?.hasPendingObligation?.(`task-report:${taskId}`) === true)
 
   // A message is done with once a turn takes it up, or once it leaves the inbox untaken
@@ -566,8 +596,11 @@ export function install(rt) {
   ctx.on('agent/inbox/discarded', ({ agent, message } = {}) => {
     if (rt.isMovingInboxMessage?.(message?.id) === true) return
     const source = message?.source
-    // A withdrawal can emit this before the Harness inbox removal reaches disk.
-    if (source?.kind === SOURCE_KIND && source.exchangeId && !cancelledDelivery(source)) forgetQueued(source.exchangeId)
+    if (source?.kind === SOURCE_KIND && source.exchangeId) {
+      scheduler.forgetDelivery(source.exchangeId)
+      // A withdrawal can emit this before the Harness inbox removal reaches disk.
+      if (!cancelledDelivery(source)) forgetQueued(source.exchangeId)
+    }
     if (source?.kind === SOURCE_KIND && (source.role === 'post' || source.role === 'goal') && typeof source.roomId === 'string') {
       rt.roomRelayDiscarded?.(source, agent?.id ?? agent?.session?.id)
     }
@@ -592,7 +625,7 @@ export function install(rt) {
     if (event.type === 'user/message' && event.data?.source?.kind === SOURCE_KIND && event.data.source.exchangeId) {
       rt.workNoteTaken?.(session, event.data.source)
       taken?.add(event.data.source.exchangeId)
-      forgetQueued(event.data.source.exchangeId)
+      rt.forgetDelivery(event.data.source.exchangeId)
     }
     if (event.type === 'turn/end') {
       // Only a turn cut by DSH shutdown is kept to pick up at the next start; a stopped task has already left the
@@ -616,6 +649,7 @@ export function install(rt) {
         const botId = owner?.botId ?? rt.chatOwners.get(id)
         // turns.js runs first and has already claimed or restored the trigger.
         const info = rt.live.get(id)?.info
+        if (info?.coordWorkId !== undefined) break
         if (firstTurn !== undefined || coord?.hadInitialReadFailure?.() === true) superseded.add(id)
         update(id, () => ({
           botId,
@@ -631,6 +665,10 @@ export function install(rt) {
         if (event.data?.source?.kind !== SOURCE_KIND || event.data?.source?.silent === true) break
         // turns.js, installed earlier, has already claimed the turn's trigger.
         const info = rt.live.get(id)?.info
+        if (info?.coordWorkId !== undefined) {
+          update(id, () => undefined)
+          break
+        }
         update(id, record => (record === undefined || record.trigger !== undefined || info === undefined ? record
           : { ...record, trigger: triggerOf(info), ...(info.resumed ? { resumed: true } : {}) }))
         break
@@ -686,7 +724,7 @@ export function install(rt) {
     if (record.resumed) return false
     // Resolve by logical address: a closed/retired background task never falls back to
     // the Bot's private foreground chat.
-    const address = returnAddress(bot, sessionId)
+    const address = legacyReturnAddress(bot, sessionId)
     const dest = addressedSession(rt, bot.id, address)
     if (dest === undefined) return false
     const ownPart = { sessionId: dest, address }
@@ -725,10 +763,10 @@ export function install(rt) {
       // Legacy group reports carry the SOURCE group in `args.roomId`; infer the recipient
       // conversation solely from the saved session id (current or past group part, task, or DM).
       const destRoomId = sessionRoomId(rt.state, args.toId, sessionId)
-      addr = returnAddress(bot, sessionId, destRoomId)
+      addr = legacyReturnAddress(bot, sessionId, destRoomId)
     } else {
       const destRoomId = sessionRoomId(rt.state, args.toId, sessionId) ?? (args.role === 'room' ? args.roomId : undefined)
-      addr = returnAddress(bot, sessionId, destRoomId)
+      addr = legacyReturnAddress(bot, sessionId, destRoomId)
     }
     const resolved = addressedSession(rt, args.toId, addr)
     if (resolved !== undefined) return { sessionId: resolved, address: addr }
@@ -2110,6 +2148,16 @@ export function install(rt) {
   }
   rt.peekStartupSilent = peekStartupSilent
   rt.clearStartupSilent = clearStartupSilent
+  rt.restoreMissingSessionNotes = async (sessionId) => {
+    const entries = peekStartupSilent(sessionId)
+    if (entries.length === 0) return
+    const owner = rt.selfOf?.(sessionId) ?? rt.state.switching?.[sessionId]?.botId
+    const bot = owner === undefined ? undefined : rt.botOf(owner)
+    if (bot === undefined || joinedShadow(bot) || rt.taskOwners?.has(sessionId) || rt.groupOwners?.has(sessionId)) return
+    await rt.restoreSilentNotes({ [sessionId]: entries }, { persistOnly: true })
+    if ((silent[sessionId]?.length ?? 0) > 0) throw new Error('Missing Session notes are still pending')
+    clearStartupSilent(sessionId)
+  }
 
   async function resumeAll() {
     await rt.load()
@@ -2283,7 +2331,7 @@ export function install(rt) {
       await recoverObligations(keepTaskSessions).catch(error => rt.warn('ds-bot: replaying pending obligations failed: %s', error))
       await rt.reconcileTasksAfterRestart?.(keepTaskSessions).catch(error => rt.warn('ds-bot: reconciling background tasks failed: %s', error))
       // What a group's members were asked for and will not pick up is settled now.
-      await rt.settleRoomBatches?.()
+      await rt.settleRoomBatches?.({ startup: true })
       await rt.settleRoomReports?.(undefined, { startup: true })
       await reconcileStartupOrphanWorks(keptWorks).catch(error => rt.warn('ds-bot: reconciling orphan works failed: %s', error))
     } finally {
@@ -2320,7 +2368,7 @@ export function install(rt) {
               ? reconcileTerminalMarkers().then(() => recoverObligations()).then(() => rt.reconcileTasksAfterRestart?.(new Set()))
               : rt.reconcileTasksAfterRestart?.(new Set())
           })
-          .then(() => rt.settleRoomBatches?.())
+          .then(() => rt.settleRoomBatches?.({ startup: true }))
           .then(() => rt.settleRoomReports?.(undefined, { startup: true }))
           .catch(error => rt.warn('ds-bot: settling group batches failed: %s', error))
       }, 0)

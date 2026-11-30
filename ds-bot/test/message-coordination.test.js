@@ -892,7 +892,7 @@ test('hot rollback journal replays the committed report without replaying an acc
   // (spilled dirty pages + non-zero page count, as left by a hard crash mid-write).
   const { DatabaseSync } = await import('node:sqlite')
   const { copyFileSync } = await import('node:fs')
-  const dbPath = join(home, 'coordination.sqlite')
+  const dbPath = host1.rt.coordinationPaths.legacy
   const rawDb = new DatabaseSync(dbPath)
   rawDb.exec('PRAGMA journal_mode = DELETE')
   rawDb.exec('PRAGMA cache_size = 1')
@@ -1040,7 +1040,7 @@ test('hot journal recovery with stale _coordGen mirror and live startup delivery
   // Synthesize a genuine hot rollback journal so pre-lock read-only open fails.
   const { DatabaseSync } = await import('node:sqlite')
   const { copyFileSync } = await import('node:fs')
-  const dbPath = join(home, 'coordination.sqlite')
+  const dbPath = host1.rt.coordinationPaths.legacy
   const rawDb = new DatabaseSync(dbPath)
   rawDb.exec('PRAGMA journal_mode = DELETE')
   rawDb.exec('PRAGMA cache_size = 1')

@@ -1,11 +1,15 @@
-// Delivery: how one Bot, the user, or DS Bot itself puts a message into a Bot Session.
+// Delivery: how one Bot, the user, or DS Bot itself puts a message into a Bot Session,
+// plus the pair exchange ledger (`pair-*.jsonl`) and long-message file attachment helpers.
+//
+// Zero-wake silent notices (`wake: false`) are routed exclusively through `rt.dispatchNote`
+// (DSH D1 `appendNote` or SQLite `inbox(kind='note')` on 0.2.2-rc.5 fallback) — never via
+// in-memory `pendingSilent` buffers or `agent.inject()` while busy.
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { HISTORY_TIMEOUT_MS, LONG_HEAD, MESSAGE_INLINE_MAX, READ_LINE_MAX, SOURCE_KIND, TEXT_KEPT, TEXT_SHOW_MAX } from './constants.js'
 import { joinedShadow, refuseJoinedDispatch } from './roster-join.js'
 import { headOf, textOf } from './text.js'
 import { classify } from './msg-classes.js'
-import { isContextOnlySource } from './context-messages.js'
 import { addressedSession, sameConversation, threadCurrentOfPart } from './threads.js'
 import { workNotes } from './work-notes.js'
 import { WORK_FILE_HINT } from '../shared/work-message.js'
@@ -22,14 +26,9 @@ export function install(rt) {
   const { ctx, state } = rt
   const visibleTurns = new WeakMap()
   // A delivery waiting for its Bot's turn, by Bot and message: the same message sent again meanwhile is not queued twice (D6).
-  const queuedDeliveries = new Set()
+  const queuedDeliveries = new Map()
   let disposed = false
   ctx.effect?.(() => () => { disposed = true }, 'ds-bot: visible delivery turns')
-  const addressedNotes = workNotes(rt)
-  rt.enqueueWorkNote = addressedNotes.enqueue
-  rt.workNoteTaken = addressedNotes.taken
-  rt.unreadWorkNotes = addressedNotes.unreadCount
-  rt.clearWorkNotes = addressedNotes.clear
 
   const resolveAgent = async (sessionId) => {
     if (ctx.fiber?.uid === null || ctx.sessionController === undefined) {
@@ -37,7 +36,7 @@ export function install(rt) {
     }
     const resolved = await ctx.sessionController.resolveAgent(sessionId)
     if ('error' in resolved) throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
-    rt.hideBotUnusedTools(resolved.agent)
+    rt.hideBotUnusedTools?.(resolved.agent)
     return resolved.agent
   }
 
@@ -51,10 +50,10 @@ export function install(rt) {
     const label = note ?? 'new message'
     const reportLabel = note ?? 'replies to your post'
     const tag = workRef ? ` #${workRef}` : ''
-    // What came back for work another Bot gave this one says where its answer goes.
     const goesOn = asker === undefined ? '' : ` · for the work ${asker} asked you for; your answer goes to ${asker} once everything you handed on is back`
-    // Silent one-way notices keep their exact header regardless of deferred/resent flags.
+    if (role === 'cancelled') return `[Work${tag} cancelled by ${fromName} · no reply needed]`
     if (role === 'note') return `[Note from ${fromName} · FYI only, no reply needed]`
+    if (role === 'stopped') return `[Stopped by ${fromName} · no reply needed]`
     // Everything a Bot handed on for one work, back together: it goes on with that work now (work model, W1).
     const allBack = asker === undefined ? ' · everything you handed on is back' : ` · everything you handed on for the work ${asker} asked you for is back; your answer goes to ${asker}`
     if (role === 'results' && deferred) return `[Work handed back to you · from ${note} · you read it during your last task; go on with that work now${allBack}]`
@@ -70,7 +69,6 @@ export function install(rt) {
     if (role === 'continue' && note !== undefined) return `[Retry after a failed turn · ${note}]`
     if (retried && role !== 'room') return '[Your last reply wrote a tool call as text, so nothing ran]'
     if (resumed && role === 'resume') return '[DeepSeek Harness restarted while you were working]'
-    if (resumed && role === 'reply') return `[Work${tag} closed · continue processing its result after restart]`
     if (resumed && role !== 'room') return `[Work${tag} from ${fromName} · DeepSeek Harness restarted while you were working on it]`
     if (resent && role === 'reply') return `[Work${tag} completed by ${fromName} · DeepSeek Harness restarted before it could reach you]`
     if (resent && role === 'ask_back') return `[Work${tag} · ${fromName} asks before continuing · DeepSeek Harness restarted before it could reach you · call answer_work or cancel_work]`
@@ -79,13 +77,10 @@ export function install(rt) {
     if (role === 'reply') return `[Work${tag} completed by ${fromName} · closed${goesOn}; reply [PASS] if nothing needs to be told to the user]`
     if (role === 'ask_back') return `[Work${tag} · ${fromName} asks before continuing${goesOn} · call answer_work to unblock or cancel_work to stop]`
     if (role === 'answer') return `[Work${tag} · ${fromName} answered your question · continue and reply when done]`
-    if (role === 'stopped') return `[Stopped by ${fromName}]`
     if (role === 'room') return `[Group chat "${roomName}" · ${label}]`
     if (role === 'report') return `[Group chat "${roomName}" · ${reportLabel}${goesOn}]`
     if (role === 'kickoff') return '[Bot team setup]'
     if (role === 'continue') return '[Retry after a failed turn]'
-    // The editor can be the user or a Bot (its own tool call, or a Main Bot's):
-    // the header stays neutral about who changed the profile.
     if (role === 'update') return '[Your profile was updated — follow the latest version]'
     if (role === 'secret') return '[Secret card]'
     if (role === 'task') return `[Background task · ${label}]`
@@ -95,251 +90,82 @@ export function install(rt) {
     return `[Message from ${fromName}]`
   }
 
-
-  // Silent (zero-wake) messages buffered while a target Session is busy.
-  // In real DSH (`dsh-agent-loop`), `agent.inject()` puts messages into `inbox.nextStep`,
-  // which while `agent.status === 'running'` forces an extra step or starts a spurious
-  // turn when checked at `turnEnds`. Buffering until idle (and prepending before step 1
-  // via `agent/pre-step` if another turn starts first) guarantees true zero-wake AND
-  // deterministic causal ordering ahead of queued delegations. Persisted in `inflight.json`
-  // with no silent drop cap so notices survive restarts and bursts intact.
-  /** @type {Map<string, {message:any, ledger?:{book:string, id:string, sessionId:string, failureRequestId?:string, work?:string}}[]>} */
-  const pendingSilent = new Map()
-  const flushingSilent = new Set()
   const isBusyAgent = (agent, sessionId) => agent?.status === 'running' || rt.live?.get(sessionId)?.turn !== undefined
-  const syncSilent = (sessionId) => { rt.noteSilent?.(sessionId, pendingSilent.get(sessionId)) }
-  const switchingOwnerOf = (sessionId) => (
-    sessionId !== undefined && state.switching != null && Object.hasOwn(state.switching, sessionId)
-      ? state.switching[sessionId]
-      : undefined
-  )
-  const appendUniqueSilent = (targetList, entries, toSessionId) => {
-    const seenIds = new Set(targetList.map(item => item?.message?.source?.exchangeId).filter(Boolean))
-    const seenMsgIds = new Set(targetList.map(item => item?.message?.id).filter(Boolean))
-    for (const entry of entries ?? []) {
-      if (entry?.message === undefined) continue
-      const exId = entry.message?.source?.exchangeId
-      const msgId = entry.message?.id
-      if ((exId !== undefined && seenIds.has(exId)) || (msgId !== undefined && seenMsgIds.has(msgId))) continue
-      if (exId !== undefined) seenIds.add(exId)
-      if (msgId !== undefined) seenMsgIds.add(msgId)
-      targetList.push({
-        message: entry.message,
-        ...(entry.ledger !== undefined ? { ledger: { ...entry.ledger, sessionId: toSessionId } } : {}),
-      })
-    }
-  }
-  const waitIdleBriefly = (agent, timeoutMs = 2000) => {
-    if (typeof agent?.whenIdle !== 'function') return Promise.resolve()
-    return new Promise((resolve) => {
-      let settled = false
-      const done = () => { if (!settled) { settled = true; clearTimeout(timer); resolve() } }
-      const timer = setTimeout(done, timeoutMs)
-      timer?.unref?.()
-      Promise.resolve(agent.whenIdle()).then(done, done)
+  const markLedgerDelivered = (ledger, overrideSessionId) => {
+    if (ledger?.book === undefined) return Promise.resolve()
+    rt.ledger.append(ledger.book, {
+      event: 'delivered',
+      id: ledger.id,
+      sessionId: overrideSessionId ?? ledger.sessionId,
+      time: Date.now(),
+      ...(typeof ledger.failureRequestId === 'string' && ledger.failureRequestId !== '' ? { failureRequestId: ledger.failureRequestId } : {}),
+      ...(typeof ledger.work === 'string' && ledger.work !== '' ? { work: ledger.work } : {}),
     })
+    return rt.ledger.written(ledger.book).catch(() => {})
   }
-  const markSilentDelivered = (entries, overrideSessionId) => {
-    const writes = []
-    for (const entry of entries ?? []) {
-      const ledger = entry?.ledger
-      if (ledger?.book === undefined) continue
-      rt.ledger.append(ledger.book, {
-        event: 'delivered',
-        id: ledger.id,
-        sessionId: overrideSessionId ?? ledger.sessionId,
-        time: Date.now(),
-        ...(typeof ledger.failureRequestId === 'string' && ledger.failureRequestId !== '' ? { failureRequestId: ledger.failureRequestId } : {}),
-        ...(typeof ledger.work === 'string' && ledger.work !== '' ? { work: ledger.work } : {}),
-      })
-      writes.push(rt.ledger.written(ledger.book).catch(() => {}))
-    }
-    return writes.length > 0 ? Promise.all(writes) : Promise.resolve()
-  }
-  const bufferSilent = (sessionId, message, agent, ledger) => {
-    const list = pendingSilent.get(sessionId) ?? []
-    const exchangeId = message?.source?.exchangeId
-    if (exchangeId !== undefined && list.some(item => item?.message?.source?.exchangeId === exchangeId)) return
-    list.push({ message, ...(ledger !== undefined ? { ledger } : {}) })
-    pendingSilent.set(sessionId, list)
-    syncSilent(sessionId)
-    if (typeof agent?.whenIdle === 'function') {
-      void Promise.resolve(agent.whenIdle()).then(() => flushSilentNotes(sessionId)).catch(() => {})
-    }
-  }
-  const putBackSilentNotes = (sessionId, entries) => {
-    if (typeof sessionId !== 'string' || sessionId === '' || !Array.isArray(entries) || entries.length === 0) return
-    const existing = pendingSilent.get(sessionId) ?? []
-    const existingIds = new Set(existing.map(item => item?.message?.source?.exchangeId).filter(Boolean))
-    const restored = entries.filter(item => {
-      if (item?.message === undefined) return false
-      const exId = item.message?.source?.exchangeId
-      return exId === undefined || !existingIds.has(exId)
-    })
-    if (restored.length === 0) return
-    pendingSilent.set(sessionId, [...restored, ...existing])
-    syncSilent(sessionId)
-  }
-  const pendingMessageIds = (agent) => new Set([
-    ...(agent?.inbox?.nextStep ?? []),
-    ...(agent?.inbox?.nextTurn ?? []),
-  ].map(item => item?.id).filter(Boolean))
-  const injectIfNotPending = (agent, message, pendingIds) => {
-    if (message?.id !== undefined && pendingIds.has(message.id)) return false
-    agent.inject(message)
-    if (message?.id !== undefined) pendingIds.add(message.id)
-    return true
-  }
-  async function flushSilentNotes(sessionId, { rethrow = false } = {}) {
-    if (!pendingSilent.has(sessionId) || flushingSilent.has(sessionId)) return
-    if (rt.live?.get(sessionId)?.turn !== undefined) return
-    flushingSilent.add(sessionId)
-    let queued
+  const addressedNotes = workNotes(rt, { markLedgerDelivered })
+  rt.enqueueWorkNote = addressedNotes.enqueue
+  rt.workNotesAtStep = addressedNotes.atStep
+  rt.workNoteTaken = addressedNotes.taken
+  rt.unreadWorkNotes = addressedNotes.unreadCount
+  rt.clearWorkNotes = addressedNotes.clear
+
+  async function deliverNote(target, sessionId, message, renderedText, { idemKey, fromId, role, exchangeId, coordWorkId, persistOnly } = {}) {
+    let accepted = false
     try {
-      const agent = await resolveAgent(sessionId).catch(() => undefined)
-      if (agent === undefined) {
-        if (rt.selfOf?.(sessionId) === undefined && switchingOwnerOf(sessionId) === undefined) {
-          pendingSilent.delete(sessionId)
-          syncSilent(sessionId)
-        }
-        return
+      if (typeof rt.dispatchNote === 'function') {
+        const admission = await rt.dispatchNote(target, message, {
+          idempotencyKey: idemKey, dedupKey: idemKey, sessionId, senderBotId: fromId, persistOnly,
+          bodyPreview: renderedText.slice(0, 400), payload: { renderedText, role, exchangeId },
+          ...(coordWorkId !== undefined ? { workId: coordWorkId } : {}),
+        })
+        return admission?.delivered === true || admission?.queuedInDb === true
       }
-      if (isBusyAgent(agent, sessionId)) {
-        if (typeof agent.whenIdle === 'function') {
-          void Promise.resolve(agent.whenIdle()).then(() => flushSilentNotes(sessionId)).catch(() => {})
-        }
-        return
-      }
-      queued = pendingSilent.get(sessionId)
-      if (queued === undefined || queued.length === 0) return
-      pendingSilent.delete(sessionId)
-      const pendingIds = pendingMessageIds(agent)
-      for (const entry of queued) injectIfNotPending(agent, entry.message, pendingIds)
+      if (persistOnly) return false
+      await rt.ensureCapabilities?.(sessionId)
+      const agent = await resolveAgent(sessionId)
+      if (typeof agent.appendNote !== 'function') return false
+      agent.appendNote(message, { idempotencyKey: idemKey })
+      accepted = true
       await ctx.sessions.flush(agent.session)
-      syncSilent(sessionId)
-      void markSilentDelivered(queued, sessionId)
-      queued = undefined
+      return true
     } catch (error) {
-      if (queued !== undefined && queued.length > 0) putBackSilentNotes(sessionId, queued)
-      if (rethrow) throw error
-      rt.warn('ds-bot: flushing silent notes for %s failed: %s', sessionId, error)
-    } finally {
-      flushingSilent.delete(sessionId)
+      throw withAdmission(error, error?.delivered ?? accepted)
     }
-  }
-  const takeSilentEntries = (sessionId) => {
-    const queued = pendingSilent.get(sessionId)
-    if (queued === undefined) return []
-    pendingSilent.delete(sessionId)
-    syncSilent(sessionId)
-    return queued
-  }
-  const takeSilentNotes = (sessionId) => takeSilentEntries(sessionId).map(entry => entry.message)
-  const moveSilentNotes = (fromSessionId, toSessionId, { awaitFlush = false, rethrow = false } = {}) => {
-    if (fromSessionId === undefined || toSessionId === undefined || fromSessionId === toSessionId) return Promise.resolve()
-    const fromStartup = rt.peekStartupSilent?.(fromSessionId) ?? []
-    const fromMemory = pendingSilent.get(fromSessionId) ?? []
-    const entries = fromStartup.length > 0 ? [...fromStartup, ...fromMemory] : fromMemory
-    const toStartup = rt.peekStartupSilent?.(toSessionId) ?? []
-    if (entries.length > 0 || toStartup.length > 0) {
-      const existingTarget = pendingSilent.get(toSessionId) ?? []
-      const targetList = []
-      appendUniqueSilent(targetList, toStartup, toSessionId)
-      appendUniqueSilent(targetList, existingTarget, toSessionId)
-      appendUniqueSilent(targetList, entries, toSessionId)
-      // Persist destination before removing source so a crash mid-move never drops notes.
-      if (targetList.length > 0) {
-        pendingSilent.set(toSessionId, targetList)
-        syncSilent(toSessionId)
-      }
-      if (toStartup.length > 0) rt.clearStartupSilent?.(toSessionId)
-      if (pendingSilent.has(fromSessionId) || fromStartup.length > 0) {
-        pendingSilent.delete(fromSessionId)
-        rt.clearStartupSilent?.(fromSessionId)
-        syncSilent(fromSessionId)
-      }
-    } else if (pendingSilent.has(fromSessionId)) {
-      pendingSilent.delete(fromSessionId)
-      syncSilent(fromSessionId)
-    }
-    if (!pendingSilent.has(toSessionId)) return Promise.resolve()
-    if (awaitFlush) return flushSilentNotes(toSessionId, { rethrow })
-    queueMicrotask(() => void flushSilentNotes(toSessionId))
-    return Promise.resolve()
-  }
-  async function restoreSilentNotes(savedMap) {
-    if (savedMap === null || typeof savedMap !== 'object') return
-    const touched = new Set()
-    for (const [oldSid, list] of Object.entries(savedMap)) {
-      if (!Array.isArray(list) || list.length === 0) continue
-      const switching = switchingOwnerOf(oldSid)
-      const botId = rt.selfOf?.(oldSid) ?? switching?.botId
-      const bot = botId === undefined ? undefined : rt.botOf(botId)
-      if (bot === undefined) continue
-      const groupOwner = rt.groupOwners?.get(oldSid)
-      const switchingRoom = switching?.roomId !== undefined ? rt.roomOf(switching.roomId) : undefined
-      const destSid = groupOwner !== undefined
-        ? (rt.roomOf(groupOwner.roomId)?.sessions?.[botId] ?? oldSid)
-        : switchingRoom !== undefined
-          ? (switchingRoom.sessions?.[botId] ?? oldSid)
-          : (threadCurrentOfPart(bot, oldSid)
-            ?? (switching?.next !== undefined && rt.chatOwners?.has(switching.next) ? switching.next : undefined)
-            ?? (rt.isBotSession?.(oldSid) ? oldSid : rt.chatOf(botId)))
-      if (destSid === undefined) continue
-      const destList = pendingSilent.get(destSid) ?? []
-      appendUniqueSilent(destList, list, destSid)
-      if (destList.length > 0) {
-        pendingSilent.set(destSid, destList)
-        syncSilent(destSid)
-        touched.add(destSid)
-      }
-      if (destSid !== oldSid) {
-        pendingSilent.delete(oldSid)
-        rt.clearStartupSilent?.(oldSid)
-        syncSilent(oldSid)
-      }
-    }
-    for (const sid of touched) await flushSilentNotes(sid)
-  }
-  const injectSilent = (sessionId, message, agent, ledger) => {
-    if (isBusyAgent(agent, sessionId)) {
-      bufferSilent(sessionId, message, agent, ledger)
-      return false
-    }
-    injectIfNotPending(agent, message, pendingMessageIds(agent))
-    return true
   }
 
-  const isWakingPreStepMessage = (msg) => {
-    const src = msg?.source
-    if (src === undefined) return true
-    return !isContextOnlySource(src)
-  }
-
-  // Deterministically prepend any buffered silent notices before step 1 of a real
-  // waking turn so queued work (e.g. a request queued after a silent note) never runs
-  // ahead of them, while never waking an empty or snapshot-only wake boundary.
-  ctx.on?.('agent/pre-step', async ({ agent, step, messages, signal }, next) => {
-    const raw = await next()
-    if (raw?.kind === 'reject' || signal?.aborted || !Array.isArray(raw?.messages)) return raw
-    const decision = addressedNotes.atStep(agent, step, raw)
-    if (step !== 1 || !decision.messages.some(isWakingPreStepMessage) || (Array.isArray(messages) && !messages.some(isWakingPreStepMessage))) return decision
-    if (!pendingSilent.has(agent.id)) return decision
-    const entries = takeSilentEntries(agent.id)
-    if (entries.length === 0) return decision
-    const alreadyIds = new Set(decision.messages.map(m => m?.id).filter(Boolean))
-    const alreadyExchanges = new Set(decision.messages.map(m => m?.source?.exchangeId).filter(Boolean))
-    const toPrepend = entries
-      .map(entry => entry.message)
-      .filter(msg => (msg?.id === undefined || !alreadyIds.has(msg.id))
-        && (msg?.source?.exchangeId === undefined || !alreadyExchanges.has(msg.source.exchangeId)))
-    void markSilentDelivered(entries, agent.id)
-    if (toPrepend.length === 0) return decision
-    return {
-      ...decision,
-      messages: [...toPrepend, ...decision.messages],
+  async function restoreSilentNotes(saved, { persistOnly = false } = {}) {
+    for (const [sessionId, entries] of Object.entries(saved ?? {})) {
+      const switching = state.switching?.[sessionId]
+      const owner = rt.taskOwners?.get(sessionId)
+      const botId = owner?.botId ?? rt.selfOf?.(sessionId) ?? switching?.botId
+      const bot = botId !== undefined ? rt.botOf(botId) : undefined
+      if (!bot || joinedShadow(bot)) continue
+      const roomId = rt.groupOwners?.get(sessionId)?.roomId ?? switching?.roomId
+      const targetSessionId = roomId !== undefined
+        ? rt.roomOf(roomId)?.sessions?.[botId]
+        : (threadCurrentOfPart(bot, sessionId) ?? switching?.next ?? (rt.isBotSession?.(sessionId) ? sessionId : rt.chatOf(botId)))
+      if (!targetSessionId || (owner && rt.taskOwners?.get(targetSessionId)?.taskId !== owner.taskId)) continue
+      const target = targetSessionId === rt.chatOf(botId) ? "fg:" + botId : targetSessionId
+      const failed = []
+      for (const entry of Array.isArray(entries) ? entries : []) {
+        if (entry?.message === undefined) continue
+        const { message, ledger } = entry
+        const { idempotencyKey, exchangeId, senderSessionId: fromId, role } = message.source ?? {}
+        try {
+          const admitted = await deliverNote(target, targetSessionId, message, textOf(message.content), {
+            idemKey: idempotencyKey ?? exchangeId ?? message.id, fromId, role, exchangeId, persistOnly,
+          })
+          if (admitted) await markLedgerDelivered(ledger, targetSessionId)
+          else failed.push(entry)
+        } catch (error) {
+          failed.push(entry)
+          rt.warn('ds-bot: could not restore silent note for %s: %s', sessionId, error)
+        }
+      }
+      rt.noteSilent?.(sessionId, failed)
     }
-  })
+  }
 
   // Roles recorded as team exchanges.
   const EXCHANGE_ROLES = new Set(['request', 'reply', 'stopped', 'ask_back', 'answer', 'cancelled', 'note'])
@@ -350,13 +176,10 @@ export function install(rt) {
   // What two Bots say to each other is in the book of the pair (ledger.js), whole, written
   // before the message goes out. A message is shown once a record says it was delivered.
   const pairBook = (a, b) => `pair-${[String(a), String(b)].sort().join('-')}`
-  // A pair's book starts from the exchanges a team kept in state.json before the ledger.
   rt.ledger.importer('pair-', book => state.exchanges
     .filter(entry => entry.from !== undefined && entry.to !== undefined && pairBook(entry.from, entry.to) === book)
     .map(entry => ({ ...entry, delivered: true })))
-  // Incremental per-pair index cache: advances only over newly appended records and
-  // rebuilds in O(1) detection whenever `ledger.js` replaces the array reference
-  // (rollback, prepend, drop, or read-only reload).
+
   const pairCache = new Map()
   function pairRecords(a, b) {
     const book = pairBook(a, b)
@@ -449,10 +272,6 @@ export function install(rt) {
     }
   }
 
-  // One-time transparent migration for teams saved before the pair ledger (#1316):
-  // durably moves legacy `state.exchanges` entries into `bot/ledger/pair-*.jsonl`
-  // without losing entries for books that already exist on disk, and keeps any pair's
-  // entries fail-closed in `state.exchanges` if its ledger write fails.
   async function migrateLegacyExchanges() {
     if (rt.readOnly?.() !== undefined || !Array.isArray(state.exchanges) || state.exchanges.length === 0) return false
     const snapshot = state.exchanges.slice()
@@ -466,7 +285,6 @@ export function install(rt) {
       const from = typeof entry.from === 'string' && entry.from !== '' ? entry.from : undefined
       const to = typeof entry.to === 'string' && entry.to !== '' ? entry.to : undefined
       if (from === undefined || to === undefined || rt.botOf(from) === undefined || rt.botOf(to) === undefined) {
-        // Legacy records for deleted Bots or non-Bot senders cannot be opened as a pair chat.
         migratedRefs.add(entry)
         continue
       }
@@ -547,7 +365,62 @@ export function install(rt) {
   // result that came back goes on with. `merged`: a request that takes in an earlier
   // one its recipient had not read, under that one's exchange. `fromPart`: the Session
   // of the sending Bot, which a reply comes back to when that is a background part.
-  async function deliver({ fromId, fromName: senderName, pairFrom, toId, sessionId, address, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), transferId, untilSent = false, steer = false, wake = true, afterCancel = false, deferred = false, resumed = false, retried = false, resent = false, merged = false, abandoned = false, abandonedReason, recordExchange = true, askedBy, resultRef, follows, batchKey, resumedUpstream = false, fromRoomId, fromPart, images = [], files = [], length, work, workRef, askWork, taskId, imOrigin, failureRequestId, joinedTurn = false, joinedAsync = false, wait = false, stopped = false, results, resultFrom, workArtifacts, stillWanted }) {
+  async function deliver({
+    fromId,
+    fromName: senderName,
+    pairFrom,
+    toId,
+    sessionId,
+    logicalAddress,
+    address,
+    text,
+    role,
+    replyTo,
+    roomId,
+    audience,
+    note,
+    exchangeId = randomUUID(),
+    transferId,
+    idempotencyKey,
+    untilSent = false,
+    steer = false,
+    wake = true,
+    deferred = false,
+    resumed = false,
+    retried = false,
+    resent = false,
+    merged = false,
+    abandoned = false,
+    abandonedReason,
+    recordExchange = true,
+    askedBy,
+    resultRef,
+    follows,
+    batchKey,
+    resumedUpstream = false,
+    fromRoomId,
+    fromPart,
+    images = [],
+    files = [],
+    length,
+    work,
+    workRef,
+    askWork,
+    taskId,
+    imOrigin,
+    failureRequestId,
+    coordWorkId,
+    coordThroughSeq,
+    coordExactSeq,
+    joinedTurn = false,
+    joinedAsync = false,
+    wait = false,
+    stopped = false,
+    results,
+    resultFrom,
+    workArtifacts,
+    stillWanted,
+  }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw Object.assign(new Error(`Unknown Bot ${toId}`), { delivered: false })
@@ -572,7 +445,7 @@ export function install(rt) {
     const writeBook = async () => {
       if (book === undefined) return
       if (!merged && pairRecords(bookPeer, toId).written.has(exchangeId)) return
-      rt.ledger.append(book, { id: exchangeId, from: fromId ?? 'user', to: toId, role, text, time: Date.now(), ...(length !== undefined ? { length, files } : {}), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}), ...(roomId ? { roomId } : {}) })
+      rt.ledger.append(book, { id: exchangeId, from: fromId ?? 'user', to: toId, role, text, time: Date.now(), ...(resolvedWorkRef ? { workRef: resolvedWorkRef } : {}), ...(follows ? { follows } : {}), ...(length !== undefined ? { length, files } : {}), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}), ...(roomId ? { roomId } : {}) })
       await rt.ledger.written(book)
     }
     // A joined shadow is visible in the sidebar. Step 2 sends the turn to that
@@ -610,15 +483,18 @@ export function install(rt) {
     }
     const fromName = senderName ?? from?.name ?? 'You'
     const room = rt.roomOf(roomId)
-    const asker = work === undefined ? undefined : rt.botOf(state.works?.[work]?.from)?.name
-    // Session events reject `undefined` members, so optional fields are omitted instead.
+    const asker = work === undefined ? undefined : rt.botOf(rt.resolveWork?.(work)?.work?.from ?? state.works?.[work]?.from)?.name
+    const idemKey = idempotencyKey ?? exchangeId
+    const resolvedTransferId = transferId ?? (wake === false ? undefined : randomUUID())
+    // Session events reject undefined members, so optional fields are omitted.
     const source = {
       kind: SOURCE_KIND,
       form: 'relay',
       role,
       exchangeId,
       ...(role === 'request' && (address?.foreground === true || state.works?.[exchangeId]?.link?.foreground === true) ? { foregroundWork: true } : {}),
-      ...(transferId ? { transferId } : {}),
+      ...(resolvedTransferId ? { transferId: resolvedTransferId } : {}),
+      idempotencyKey: idemKey,
       senderName: fromName,
       ...(wake === false ? { silent: true } : {}),
       ...(work ? { work } : {}),
@@ -646,18 +522,18 @@ export function install(rt) {
       ...(Array.isArray(resultFrom) && resultFrom.length > 0 ? { resultFrom } : {}),
       ...(role === 'results' && note ? { note } : {}),
       ...(role === 'results' && workArtifacts?.length ? { workArtifacts } : {}),
+      ...(coordWorkId ? { coordWorkId } : {}),
+      ...(Number.isInteger(coordThroughSeq) ? { coordThroughSeq } : {}),
+      ...(Number.isInteger(coordExactSeq) ? { coordExactSeq } : {}),
     }
-    await writeBook()
     const targetSessionId = address
       ? (addressedSession(rt, toId, address) ?? (['reply', 'report'].includes(role) ? rt.chatOf(toId) : undefined))
-      : (sessionId ?? rt.chatOf(toId))
-    if (targetSessionId === undefined && address) {
+      : (sessionId ?? (logicalAddress ? rt.resolveLogicalSession?.(logicalAddress) : rt.chatOf(toId)))
+    if (!targetSessionId) {
       throw Object.assign(new Error('The delivery recipient is no longer active'), { code: 'bot/unresolved-return', delivered: false })
     }
-    let agent
     try {
-      await rt.ensureCapabilities(targetSessionId)
-      agent = await resolveAgent(targetSessionId)
+      await writeBook()
     } catch (error) {
       throw withAdmission(error, false)
     }
@@ -667,18 +543,16 @@ export function install(rt) {
     const wanted = () => stillWanted?.() !== false && (!mainRequest || (
       rt.isStoppedWork?.(exchangeId) !== true && rt.closedWorkOf?.(exchangeId)?.status !== 'cancelled'
     ))
-    const admitWhileBusy = mainRequest && steer && isBusyAgent(agent, targetSessionId)
     const fileHint = returningFiles ? WORK_FILE_HINT : ''
+    const renderedText = `${headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, abandonedReason, asker, workRef: resolvedWorkRef })}\n${text}${fileHint}`
     const message = createUserMessage({
       content: [
-        { type: 'text', text: `${headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, abandonedReason, asker, workRef: resolvedWorkRef })}\n${text}${fileHint}` },
+        { type: 'text', text: renderedText },
         ...images.map(attachment => ({ type: 'image', attachment })),
         ...files.map(attachment => ({ type: 'file', attachment })),
       ],
       source,
     })
-    // The book holds the text already; its mark says the message went out. A mark
-    // that is lost only hides it from the dialog.
     const ledgerMeta = book !== undefined
       ? {
           book,
@@ -688,17 +562,24 @@ export function install(rt) {
           ...(typeof work === 'string' && work !== '' ? { work } : {}),
         }
       : undefined
-    const markDelivered = () => markSilentDelivered([{ ledger: ledgerMeta }])
-    // A non-waking notice is put into the conversation only while it is idle (buffered until then, or prepended
-    // before step 1 of the next turn), so DSH never runs an extra model step or starts a turn for it.
+    const markDelivered = () => markLedgerDelivered(ledgerMeta, targetSessionId)
     if (wake === false) {
-      if (afterCancel && isBusyAgent(agent, targetSessionId)) await waitIdleBriefly(agent)
-      if (injectSilent(targetSessionId, message, agent, ledgerMeta)) {
-        await ctx.sessions.flush(agent.session)
-        if (book !== undefined) await markDelivered()
+      const noteTarget = logicalAddress ?? (targetSessionId === rt.chatOf(toId) ? "fg:" + toId : targetSessionId)
+      const admitted = await deliverNote(noteTarget, targetSessionId, message, renderedText, { idemKey, fromId, role, exchangeId, coordWorkId })
+      if (!admitted) {
+        throw Object.assign(new Error('The silent notice could not be added to the inbox'), { code: 'bot/note-not-admitted', delivered: false })
       }
+      await markDelivered()
       return exchangeId
     }
+    let agent
+    try {
+      await rt.ensureCapabilities?.(targetSessionId)
+      agent = await resolveAgent(targetSessionId)
+    } catch (error) {
+      throw withAdmission(error, false)
+    }
+    const admitWhileBusy = mainRequest && steer && isBusyAgent(agent, targetSessionId)
     // A message between Bots is an event line ("Reply from X", opened for the whole text), as it is
     // between Bots on one machine: it keeps `kind: 'bot'`, so it is not drawn as something the
     // user typed. Other visible roles (group, report, task) are still written as user text.
@@ -726,7 +607,7 @@ export function install(rt) {
         const pending = previous.catch(() => {}).then(async () => {
           await agent.whenIdle()
           if (disposed) return
-          agent.followup(wake)
+          agent.followup(wake, { idempotencyKey: idemKey })
           await agent.whenIdle()
           await ctx.sessions.flush(agent.session)
         })
@@ -735,26 +616,16 @@ export function install(rt) {
           if (visibleTurns.get(agent) === pending) visibleTurns.delete(agent)
         })
       } else {
-        // Notices buffered while the conversation was busy go in ahead of this message.
-        const takenSilent = !isBusyAgent(agent, targetSessionId) && pendingSilent.has(targetSessionId)
-          ? takeSilentEntries(targetSessionId)
-          : []
-        let woke = false
         try {
-          const pendingIds = pendingMessageIds(agent)
-          for (const entry of takenSilent) injectIfNotPending(agent, entry.message, pendingIds)
           // Bot relays do not trigger the user-only interruption path.
           const task = role === 'request' && steer ? rt.taskBySession?.(targetSessionId)?.task : undefined
           const samePair = task?.origin === 'bot-work' && task.workFor?.botId === fromId && task.workFor?.part === rt.partKeyOf?.(fromPart)
-          if (steer && !mainRequest && (role !== 'request' || samePair || !isBusyAgent(agent, targetSessionId))) agent.steer(message)
-          else agent.followup(message)
-          woke = true
+          if (steer && !mainRequest && (role !== 'request' || samePair || !isBusyAgent(agent, targetSessionId))) agent.steer(message, { idempotencyKey: idemKey })
+          else agent.followup(message, { idempotencyKey: idemKey })
         } catch (error) {
-          if (takenSilent.length > 0) putBackSilentNotes(targetSessionId, takenSilent)
-          if (error !== null && typeof error === 'object' && error.delivered === undefined) error.delivered = false
-          throw error
+          throw withAdmission(error, error?.delivered ?? false)
         }
-        if (woke && takenSilent.length > 0) void markSilentDelivered(takenSilent, targetSessionId)
+        rt.notePendingDelivery?.(targetSessionId, { exchangeId, transferId: resolvedTransferId, role, work, replyTo, ...(taskId ? { taskId } : {}) })
       }
       try {
         await ctx.sessions.flush(agent.session)
@@ -780,29 +651,41 @@ export function install(rt) {
     if (typeof rt.sendThreadTurn === 'function') {
       // The same message waiting for this Bot already (sent again before the first went out) is not queued twice.
       const key = `${toId}\u0000${exchangeId}`
-      if (queuedDeliveries.has(key)) return exchangeId
+      const pending = queuedDeliveries.get(key)
+      if (pending !== undefined) {
+        if (untilSent) await pending
+        return exchangeId
+      }
       // The Session decides the Bot; a group's own Session has no Bot and stays ungated.
       const full = rt.bySessionIdFull?.(targetSessionId)
       const bot = full === undefined ? (targetSessionId === rt.chatOf(toId) ? to : undefined) : undefined
       const threadId = full?.threadId ?? (bot === undefined ? undefined : rt.mainThreadOf?.(bot.id)?.id)
-      queuedDeliveries.add(key)
       // With `untilSent`, a delivery that waits for its turn resolves once it went out, and fails if it could not:
       // the caller can send it again (what comes back for a work must not be lost in the queue).
-      let settle
-      const sent = new Promise((resolve, reject) => { settle = { resolve, reject } })
-      sent.catch(() => {})
+      const { promise: sent, resolve, reject } = Promise.withResolvers()
+      queuedDeliveries.set(key, sent)
+      void sent.catch(() => {})
+      const clearQueued = () => {
+        if (queuedDeliveries.get(key) === sent) queuedDeliveries.delete(key)
+      }
       let outcome
       try {
         outcome = await rt.sendThreadTurn({
           botId: full?.botId ?? bot?.id, threadId, sessionId: targetSessionId, kind: 'dispatch', preview: text,
           ...(foregroundRequest && !steer ? { waitForActiveTurn: () => isBusyAgent(agent, targetSessionId) } : {}),
-          onCancel: () => { queuedDeliveries.delete(key); settle.reject(new Error('the delivery was withdrawn before it went out')) },
+          onCancel: () => {
+            clearQueued()
+            reject(Object.assign(new Error('the delivery was withdrawn before it went out'), { delivered: false }))
+          },
           run: async () => {
-            try { await run(); settle.resolve() } catch (error) { settle.reject(error); throw error } finally { queuedDeliveries.delete(key) }
+            try { await run(); resolve() } catch (error) { reject(error); throw error } finally { clearQueued() }
           },
         })
+      } catch (error) {
+        reject(error)
+        throw error
       } finally {
-        if (outcome?.queued !== true) queuedDeliveries.delete(key)
+        if (outcome?.queued !== true) clearQueued()
       }
       if (untilSent && outcome?.queued === true) await sent
     } else {
@@ -811,11 +694,7 @@ export function install(rt) {
     return exchangeId
   }
 
-  // A message between Bots, whole, from the Session it was delivered to: the message
-  // there is its header line, then the text. `whole` is false when only the start could
-  // be read (the Session is gone, or the message is past what the dialog shows).
   async function exchangeText(entry) {
-    // A message of the ledger is whole there, or in its file when it went as one.
     if (entry.ledger === true && entry.files?.length > 0) return await fileText(entry.files[0]) ?? { text: headOf(entry.text, TEXT_SHOW_MAX), whole: false }
     if (entry.ledger === true) return { text: headOf(entry.text, TEXT_SHOW_MAX), whole: entry.text.length <= TEXT_SHOW_MAX }
     if (entry.length === undefined) return { text: entry.text, whole: true }
@@ -833,15 +712,11 @@ export function install(rt) {
     return { text: entry.text, whole: false }
   }
 
-  // A message a Bot sends past MESSAGE_INLINE_MAX goes as a DSH file: it is stored once,
-  // not in every Session it reaches, and the model reads it with its file tools when it
-  // needs it. Undefined when this DSH cannot store files.
   async function attachLong(text, name) {
     if (text.length <= MESSAGE_INLINE_MAX) return { text, files: [] }
     try {
       const file = await ctx.get?.('attachments')?.saveFile({ data: new TextEncoder().encode(text), name })
       if (file === undefined) return undefined
-      // The file stays verbatim, so a line past what the read tool shows needs another way.
       const wide = text.split('\n').some(line => line.length > READ_LINE_MAX)
       const note = `[A long message: ${text.length} characters. Its start is below; all of it is in the attached file. Read the file before you act on it.${wide ? ` Some lines are longer than the ${READ_LINE_MAX} characters the read tool shows of a line; read those with a shell command.` : ''}]`
       return { text: `${note}\n${headOf(text, LONG_HEAD)}…`, files: [file], length: text.length }
@@ -851,7 +726,6 @@ export function install(rt) {
     }
   }
 
-  // The text of a stored file, limited to what the dialogs show by default.
   async function fileText(file, maxLength = TEXT_SHOW_MAX) {
     const attachments = ctx.get?.('attachments')
     if (attachments === undefined) return undefined
@@ -922,7 +796,6 @@ export function install(rt) {
   })
   const formatExchangeRecord = (record) => {
     if (record === undefined) return undefined
-    // Imported from before the ledger: as whole as it was kept then.
     if (record.sessionId !== undefined || (record.length !== undefined && !(record.files?.length > 0))) return record
     return { ...record, ledger: true }
   }
@@ -948,9 +821,20 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    resolveAgent, deliver, flushSilentNotes, takeSilentNotes, takeSilentEntries, putBackSilentNotes,
-    markSilentDelivered, moveSilentNotes, restoreSilentNotes, injectSilent, dropBotLedgers,
-    migrateLegacyExchanges, exchangeText, attachLong, fileText, exchangesOf, exchangeOf, exchangeById,
-    deliveredReplyOf, wasReplyDelivered, deliveredFailuresOf, wasFailureRequestDelivered,
+    resolveAgent,
+    deliver,
+    restoreSilentNotes,
+    dropBotLedgers,
+    migrateLegacyExchanges,
+    exchangeText,
+    attachLong,
+    fileText,
+    exchangesOf,
+    exchangeOf,
+    exchangeById,
+    deliveredReplyOf,
+    wasReplyDelivered,
+    deliveredFailuresOf,
+    wasFailureRequestDelivered,
   })
 }

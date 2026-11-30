@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Session } from '@deepseek-ai/dsh-session'
 import { createBotTurnReceiver, handleJoinedTurn, replyToSender } from '../src/host/joined-turn.js'
-import { DICTIONARY, installLocale, language, t } from '../src/client/i18n.js'
+import { DICTIONARY, ensureLocale, installLocale, language, t } from '../src/client/i18n.js'
 
 const sender = { id: 'sender', name: 'Chief' }
 const joined = {
@@ -90,7 +90,7 @@ test('replyToSender delivers joinedTurn: true', async () => {
 })
 
 // Knife 4: remove ReplyFrom from the ZH dictionary; a fallback key is not a translation.
-test('ReplyFrom i18n key exists in zh locale', () => {
+test('ReplyFrom i18n key exists in zh locale', async () => {
   const dicts = new Map()
   const off = installLocale({
     getLocale: () => ({ active: 'zh', locales: [] }),
@@ -101,6 +101,7 @@ test('ReplyFrom i18n key exists in zh locale', () => {
     bind: ns => key => dicts.get(`${ns}:zh`)?.[key] ?? key,
   })
   try {
+    await Promise.all([ensureLocale('zh'), ensureLocale('zh-TW')])
     assert.equal(language(), 'zh')
     assert.ok(Object.hasOwn(DICTIONARY.zh, 'ReplyFrom'))
     assert.equal(t('ReplyFrom'), '收到来自跨机 Bot 的回复：')

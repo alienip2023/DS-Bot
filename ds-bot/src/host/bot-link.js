@@ -10,9 +10,10 @@
 // there is one (AC 0.4.40), else the hub stores and forwards them; the two ways keep no common order.
 // Who sent a frame is the link's fact (`msg.from`), never what the frame says.
 import { randomUUID } from 'node:crypto'
-import { LATE_ANSWER, WORK_DEPTH_MAX } from './constants.js'
+import { LATE_ANSWER, MESSAGE_INLINE_MAX, WORK_DEPTH_MAX } from './constants.js'
+import { TERMINAL_WORK_STATUSES } from './coordination-db.js'
 import { joinedShadow, shadowId } from './roster-join.js'
-import { addressedSession, returnAddress, threadCurrentOfPart } from './threads.js'
+import { addressedSession, legacyReturnAddress, threadCurrentOfPart } from './threads.js'
 import { checkedWorkArtifacts, grantWorkArtifacts, readGrantedWorkArtifact } from './work-artifacts.js'
 
 const HUB = 'hub'
@@ -142,8 +143,13 @@ export async function handoff(rt, { sender, target, text, parent, fromPart, when
   // The asker's conversation, for peers that still route deliveries by part.
   const part = `${fromRef.nodeId}:${rt.partKeyOf?.(fromPart) ?? fromPart ?? 'main'}`
   const chain = chainFor(rt, parent, sender)
-  const returnFiles = fromRef.nodeId === HUB && machine !== HUB && rt.state.works?.[parent] !== undefined
+  const coordParent = parent && rt.state.works?.[parent] === undefined ? rt.coordDb?.getWork(parent) : undefined
+  if (coordParent && (coordParent.botId !== sender.id || TERMINAL_WORK_STATUSES.has(coordParent.status))) {
+    return { ok: false, error: 'The calling work is no longer active.' }
+  }
+  const returnFiles = fromRef.nodeId === HUB && machine !== HUB && (rt.state.works?.[parent] !== undefined || coordParent !== undefined)
   const remote = { nodeId: machine, ...(returnFiles ? { returnFiles: true } : {}),
+    ...(coordParent ? { coordParentId: coordParent.workId } : {}),
     pendingHandoff: { rid: id, frame: { id, from: fromRef, to: toRef, part, text: body, chain,
       when: when === 'queue' ? 'queue' : 'now', ...(returnFiles ? { returnFiles: true } : {}) } } }
   const work = rt.openWork(id, { from: sender.id, to: target.id, parent, fromPart, remote, imOrigin }) ?? rt.state.works[id]
@@ -161,6 +167,31 @@ export async function handoff(rt, { sender, target, text, parent, fromPart, when
   return { ok: true, id, away }
 }
 
+// The transport record is saved first. Every send or retry then registers the
+// same remote child in the SQLite parent's wait graph before posting the frame.
+function registerCoordinatedChild(rt, id, work) {
+  const parentId = work.remote.coordParentId
+  if (parentId === undefined) return true
+  const db = rt.coordDb
+  if (!db || db.readonly) throw new Error('The work scheduler is unavailable')
+  return db.transaction(() => {
+    const parent = db.getWork(parentId)
+    if (!parent || parent.botId !== work.from || TERMINAL_WORK_STATUSES.has(parent.status)) return false
+    const existing = db.getWork(id)
+    if (existing) return !TERMINAL_WORK_STATUSES.has(existing.status)
+    db.createWork({
+      workId: id, botId: work.to, parentWorkId: parentId, status: 'waiting', originKind: 'remote_handoff',
+      imOrigin: work.imOrigin, privacyScoped: parent.privacyScoped || rt.botOf(work.to)?.private === true,
+      meta: { nodeId: work.remote.nodeId },
+    })
+    db.createCall({
+      callId: 'remote:' + id, parentWorkId: parentId, childWorkId: id, callerBotId: work.from, calleeBotId: work.to,
+      returnAddress: parent.logicalAddress, meta: { imOrigin: work.imOrigin },
+    })
+    return true
+  })
+}
+
 async function sendPendingHandoff(rt, id, work) {
   const existing = sendingHandoffs.get(work)
   if (existing !== undefined) return existing
@@ -171,6 +202,10 @@ async function sendPendingHandoff(rt, id, work) {
     const wanted = () => rt.state.works?.[id] === work && !rt.isStoppedWork?.(id) && rt.state.pendingWorkCancels?.[id] === undefined
     await rt.save({ required: true })
     if (!wanted()) return false
+    if (!registerCoordinatedChild(rt, id, work)) {
+      await rt.dropWork(id)
+      return false
+    }
     const { rid, frame } = pending
     await notePair(rt, { from: work.from, to: work.to, id, role: 'request', text: frame.text })
     if (!wanted()) return false
@@ -437,7 +472,7 @@ async function onClarification(rt, msg) {
   if (bot === undefined || isRemoteBot(bot)) throw new Error('The local Bot for this work clarification is unavailable')
   const part = question ? work.fromPart : work.toSession
   const room = question ? work.fromRoom : undefined
-  const address = !question && work.toTaskId ? { taskId: work.toTaskId } : returnAddress(bot, part, room)
+  const address = !question && work.toTaskId ? { taskId: work.toTaskId } : legacyReturnAddress(bot, part, room)
   const callerTaskEnded = () => question && (address.retired === true
     || (address.taskId !== undefined && addressedSession(rt, toId, address) === undefined))
   const cancelForEndedCaller = async () => {
@@ -524,6 +559,30 @@ async function onResult(rt, msg) {
   const failed = data.outcome === 'failed' || data.outcome === 'stopped'
   const imOrigin = rt.workImOrigin?.(data.id)
   if (imOrigin !== undefined) rt.rememberImReplyOrigin?.(data.id, imOrigin)
+  if (work.remote.coordParentId !== undefined) {
+    const db = rt.coordDb
+    if (!db || db.readonly) throw new Error('The work scheduler is unavailable')
+    const child = db.getWork(data.id)
+    if (child && !TERMINAL_WORK_STATUSES.has(child.status)) {
+      const long = text.length > MESSAGE_INLINE_MAX ? await rt.attachLong?.(text, 'Work from ' + name + '.txt') : undefined
+      const artifacts = failed || !work.remote.returnFiles ? []
+        : checkedWorkArtifacts(data.artifacts).map(file => ({ ...file, nodeId: msg.from }))
+      const summary = long?.text ?? text
+      const result = db.settleWork({
+        workId: data.id, outcome: failed ? data.outcome : 'done', force: true, archiveLate: false, summary,
+        resultMeta: {
+          role: 'reply', replyTo: data.id, senderName: name, text: summary,
+          ...(long?.files?.length ? { files: long.files, length: long.length } : {}),
+          ...(artifacts.length ? { workArtifacts: artifacts } : {}),
+        },
+      })
+      if (result.settled) rt.emitWorkSettled?.({ outcome: failed ? data.outcome : 'done', summary, ...result })
+    }
+    await rt.kickScheduler?.({ workId: work.remote.coordParentId })
+    rt.closeWork(data.id, name, text)
+    await saveClosedResult(rt, data.id, { nodeId: msg.from })
+    return
+  }
   const parent = work.parent !== undefined && rt.state.works[work.parent] !== undefined ? work.parent : undefined
   if (parent !== undefined) {
     // One result among what its work waits for (W1): written into it; the asker goes on once all is back.

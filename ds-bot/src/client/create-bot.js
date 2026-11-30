@@ -41,6 +41,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const [hubUrl, setHubUrl] = useState('')
   const [remotePort, setRemotePort] = useState('19387')
   const [workerToken, setWorkerToken] = useState('')
+  const [agentEffort, setAgentEffort] = useState(undefined)
   const [agentPreset, setAgentPreset] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -61,6 +62,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const { presets, error: presetError, refresh: refreshPresets } = useAgentPresets(presetAvailable ? actions : undefined)
   const [reading, readModels] = useAgentModels(actions)
   const chosen = local ? agentModel : model
+  const chosenEffort = local ? agentEffort : effort
   useEscape(onBack)
   // Fetch online nodes so the user can pick a machine.
   useEffect(() => {
@@ -104,7 +106,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
       const extra = botType === 'remote-worker'
         ? { type: 'remote-worker', worker: { hubUrl: hubUrl.trim() || undefined, remotePort: remotePort ? Number(remotePort) : undefined, token: workerToken.trim() || undefined } }
         : {}
-      const bot = await actions.createBot({ ...createPayload({ name: finalName, look, image, model: chosen, effort: local ? undefined : effort, brief, agentPreset: presetAvailable ? agentPreset : undefined, ownLook, sectionId: start?.sectionId }), ...(role.trim() ? { role: role.trim() } : {}), ...(instructions.trim() ? { instructions: instructions.trim() } : {}), memoryConfig: { backend: memoryBackend }, ...extra })
+      const bot = await actions.createBot({ ...createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, agentPreset: presetAvailable ? agentPreset : undefined, ownLook, sectionId: start?.sectionId }), ...(role.trim() ? { role: role.trim() } : {}), ...(instructions.trim() ? { instructions: instructions.trim() } : {}), memoryConfig: { backend: memoryBackend }, ...extra })
       await onCreated(bot)
     } catch (failure) {
       setError(failureText(failure))
@@ -117,7 +119,11 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
     avatarImage(file).then(setImage, failure => setError(failure?.message ?? String(failure)))
   }
   const pickAgent = (agent) => {
-    setAgentModel(`${agent.route}/default`)
+    const next = `${agent.route}/default`
+    if (next !== agentModel) {
+      setAgentModel(next)
+      setAgentEffort(undefined)
+    }
     readModels(agent.route)
   }
   const worn = local && chosen !== '' && !ownLook ? agentAvatar(routeOf(chosen))?.image : undefined
@@ -202,7 +208,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
       h(CliList, { ...localAgents, selected: routeOf(chosen), onPick: pickAgent, actions })) : null,
     !local || chosen !== '' ? h('div', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Model'), local && reading ? h(ReadingModels) : null),
-      h(ModelMenu, { bot: { id: 'new-bot', name: finalName, model: chosen || undefined, effort: local ? undefined : effort, ...(isRemoteNode ? { origin: 'joined', worker: { home: 'remote' } } : {}) }, roster: isRemoteNode ? nodeRoster : roster, actions, wide: true, onPick: (ref) => { if (local) { setAgentModel(ref); return } setModel(ref); setEffort(undefined) }, onPickEffort: picked => setEffort(picked ?? null) }),
+      h(ModelMenu, { bot: { id: 'new-bot', name: finalName, model: chosen || undefined, effort: chosenEffort, ...(isRemoteNode ? { origin: 'joined', worker: { home: 'remote' } } : {}) }, roster: isRemoteNode ? nodeRoster : roster, actions, wide: true, onPick: (ref) => { if (local) { if (ref !== agentModel) { setAgentModel(ref); setAgentEffort(undefined) } return } if (ref !== model) { setModel(ref); setEffort(undefined) } }, onPickEffort: picked => (local ? setAgentEffort(picked ?? null) : setEffort(picked ?? null)) }),
       h('span', { className: 'bt-note' }, chosen
         ? t('The Bot runs on this model. You can change it later in its details.')
         : (isRemoteNode ? nodeRoster.models : modelsFor(roster.models)).length > 0

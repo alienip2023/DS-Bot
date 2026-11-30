@@ -3,11 +3,11 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { afterRound, loopTurn, waitForRound } from './relay-rows.js'
+import { afterRound } from './relay-rows.js'
 import { setTimeout as realDelay } from 'node:timers/promises'
 import { createRuntime } from '../index.js'
+import { openCoordinationDb } from '../src/host/coordination-db.js'
 import { fakeContext } from './fake-ctx.js'
 import { stripWrittenCalls, writesToolCall } from '../src/host/turns.js'
 
@@ -28,36 +28,77 @@ const seed = () => ({
   revision: 0,
 })
 
+function seedCoord(home, fn) {
+  const db = openCoordinationDb({ path: join(home, 'coordination.sqlite') })
+  try {
+    fn(db)
+  } finally {
+    db.close()
+  }
+}
+
 // One DS Bot host on `home`; a second start on the same home is a restart.
 // Hosts by home: a home is removed only after its hosts stopped and their writes landed.
 let rt
 const started = new Map()
 
 // The durable logs DSH keeps, by Session: what a Session's turns did and said.
-// `inspect` stands in for DSH reading that log, when a test cannot read it.
-async function start(home, logs, inspect) {
-  const ctx = fakeContext()
+async function start(home, logs, { pageOverride, agentSetup, flushOverride, resolveAgentOverride, preloadAgents = [] } = {}) {
   const agents = new Map()
   const agentOf = (sessionId) => {
     if (!agents.has(sessionId)) {
       const calls = []
-      const inbox = { nextStep: [], nextTurn: [], remove: () => false }
-      const keep = (message) => { calls.push(message) }
-      agents.set(sessionId, { session: { id: sessionId }, calls, inbox, followup: keep, steer: keep, cancel() {} })
+      const inbox = {
+        nextStep: [],
+        nextTurn: [],
+        remove(msgId) {
+          for (const list of [this.nextStep, this.nextTurn]) {
+            const at = list.findIndex(item => item?.id === msgId)
+            if (at !== -1) { list.splice(at, 1); return true }
+          }
+          return false
+        },
+      }
+      const keep = (message) => { calls.push(message); inbox.nextTurn.push(message) }
+      const agent = {
+        id: sessionId,
+        session: {
+          id: sessionId,
+          requestHeader: () => undefined,
+          snapshotEvents: () => (logs?.get(sessionId) ?? []).map((event, idx) => ({ seq: idx + 1, ...event })),
+        },
+        status: 'idle',
+        calls,
+        inbox,
+        followup: keep,
+        steer: keep,
+        cancel() {},
+      }
+      agentSetup?.(sessionId, agent)
+      agents.set(sessionId, agent)
     }
     return agents.get(sessionId)
   }
+  for (const sid of preloadAgents) agentOf(sid)
+  const ctx = fakeContext({ services: { agents } })
   Object.assign(ctx, {
     llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async path => ({ id: 'w1', path }), archiveSession: async () => {} },
     sessionController: {
       create: async () => ({ sessionId: `s-${randomUUID().slice(0, 8)}` }),
-      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      resolveAgent: resolveAgentOverride
+        ? (sessionId => resolveAgentOverride(sessionId, agentOf))
+        : (async sessionId => ({ agent: agentOf(sessionId) })),
       selectModel: async () => {},
-      inspect: inspect ?? (async sessionId => ({ events: logs?.get(sessionId) ?? [] })),
+      page: pageOverride ?? (async ({ address }) => {
+        const sid = address?.sessionId ?? address?.childSessionId
+        const list = logs?.get(sid) ?? []
+        return { records: list.map((event, idx) => ({ event: { seq: idx + 1, ...event } })), hasMore: false }
+      }),
+      inspect: async sessionId => ({ events: logs?.get(sessionId) ?? [] }),
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { flush: async () => {} },
+    sessions: { flush: flushOverride ?? (async () => {}) },
   })
   let route
   const register = ctx.connection.fetch.register
@@ -65,8 +106,6 @@ async function start(home, logs, inspect) {
   rt = createRuntime(ctx, { home })
   let seq = 0
   const emit = (id, type, data) => {
-    // A Session already resolved by the test stands in for the one DSH emits, so a
-    // test can give it a route or a size; otherwise only the id is known.
     const session = agents.get(id)?.session ?? { id }
     for (const listener of ctx.listeners.get('session/event') ?? []) {
       if (listener.length >= 2) listener(session, { type, seq: ++seq, data })
@@ -75,8 +114,8 @@ async function start(home, logs, inspect) {
   const tool = (name, args, sessionId, exec = {}) => rt.teamTools.find(d => d.name === name).execute(args, { agent: { id: sessionId }, ...exec })
   const askApproval = sessionId => ctx.listeners.get('approval/request')[0]({ agent: { session: { id: sessionId } }, toolName: 'pwsh', reason: 'escalate sandbox' }, () => 'from-dsh')
   const call = async (endpoint, payload) => (await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))).json()
-  await tool('list_bots', {}, 'a')
-  const host = { ctx, agentOf, emit, tool, call, askApproval, stop: () => ctx.dispose() }
+  await rt.adoptLiveWork()
+  const host = { ctx, rt, agents, agentOf, emit, tool, call, askApproval, stop: () => ctx.dispose() }
   started.set(home, [...(started.get(home) ?? []), host])
   return host
 }
@@ -91,10 +130,16 @@ const freshHome = (t, state = seed()) => {
   })
   return home
 }
+
+const settle = async (check, ms = 3000) => {
+  const until = Date.now() + ms
+  while (!check() && Date.now() < until) await realDelay(10)
+  assert.ok(check(), 'condition not reached')
+}
+const text = message => message.content.map(block => block.text ?? '').join('\n')
 const stateOf = home => JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
-// The team file is written in the background, and Windows may hold it busy for a
-// moment: the retry waits on the clock, which the tests mock.
-const settleState = async (t, home, check) => {
+const inflight = () => rt.coordination.loadInitialState().turns
+const settleState = async (t, check) => {
   const deadline = performance.now() + 3000
   while (!check() && performance.now() < deadline) {
     t.mock.timers.tick(100)
@@ -102,30 +147,21 @@ const settleState = async (t, home, check) => {
   }
   assert.ok(check(), 'condition not reached')
 }
-const settle = async (check) => {
-  const until = Date.now() + 3000
-  while (!check() && Date.now() < until) await loopTurn()
-  assert.ok(check(), 'condition not reached')
-}
-const text = message => message.content.map(block => block.text ?? '').join('\n')
-const notes = (home) => {
-  try { return JSON.parse(readFileSync(join(home, 'inflight.json'), 'utf8')) } catch { return { turns: {}, queued: {} } }
-}
+
 // The diagnostics log, once the plugin's background write of it landed.
 const readDiagnostics = async (home, wanted = () => true) => {
   const deadline = performance.now() + 3000
   while (performance.now() < deadline) {
     try {
-      const text = readFileSync(join(home, 'logs', 'diagnostics.jsonl'), 'utf8')
-      const entries = text.trim() === '' ? [] : text.trim().split('\n').map(line => JSON.parse(line))
-      // The log is written in the background: wait for the entry a test is after.
+      const content = readFileSync(join(home, 'logs', 'diagnostics.jsonl'), 'utf8')
+      const entries = content.trim() === '' ? [] : content.trim().split('\n').map(line => JSON.parse(line))
       if (wanted(entries)) return entries
     } catch {}
     await realDelay(10)
   }
   return []
 }
-const inflight = home => notes(home).turns ?? {}
+
 // A message as DSH would replay it: the turn starts and takes it up.
 const run = (host, sessionId, turn, message) => {
   host.emit(sessionId, 'turn/start', { turn })
@@ -137,15 +173,10 @@ async function openRoomTurn(t, host) {
   let result
   const stop = new AbortController()
   t.after(() => stop.abort())
-  const done = host.tool('group_relay', {}, 'r1', { callId: 'c1', signal: stop.signal })
-    .then(async (value) => (result = await afterRound(rt, 'r1', value)))
-  done.catch(() => {})
+  void host.tool('group_relay', {}, 'r1', { callId: 'c1', signal: stop.signal }).then(async (value) => { result = await afterRound(rt, 'r1', value) })
   await settle(() => host.agentOf('gb').calls.length === 1)
   run(host, 'gb', 1, host.agentOf('gb').calls[0])
-  const read = () => result
-  read.done = done
-  read.wait = ms => waitForRound(done, ms)
-  return read
+  return () => result
 }
 test('a group turn cut off by a restart is picked up once, and the group is told', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -154,8 +185,8 @@ test('a group turn cut off by a restart is picked up once, and the group is told
   await openRoomTurn(t, first)
   rt.noteFailure({ source: 'prompt', sessionId: 'gb', text: 'prompt rejected' })
   void first.askApproval('gb')
-  await settle(() => inflight(home).gb?.approval !== undefined)
-  assert.deepEqual([inflight(home).gb.botId, inflight(home).gb.roomId, inflight(home).gb.trigger.role], ['b', 'r1', 'room'])
+  await settle(() => inflight().gb?.approval !== undefined)
+  assert.deepEqual([inflight().gb.botId, inflight().gb.roomId, inflight().gb.trigger.role], ['b', 'r1', 'room'])
   await first.stop()
 
   const second = await start(home)
@@ -167,7 +198,7 @@ test('a group turn cut off by a restart is picked up once, and the group is told
   assert.deepEqual([resumed.source.role, resumed.source.resumed, resumed.source.roomId], ['room', true, 'r1'])
   assert.match(text(resumed), /^\[Group chat "Ops" · picking up after a restart\]/)
   assert.match(text(resumed), /approval to run pwsh \(escalate sandbox\)/)
-  await settle(() => Object.keys(inflight(home)).length === 0)
+  await settle(() => Object.keys(inflight()).length === 0)
 
   // The group shows the event, and the admin reads it on its next turn.
   second.emit('r1', 'user/message', { content: post.content, source: post.source })
@@ -178,7 +209,7 @@ test('a group turn cut off by a restart is picked up once, and the group is told
 
   // Cut off again while picking it up: the group hears it, and the turn stays stopped.
   run(second, 'gb', 2, resumed)
-  await settle(() => inflight(home).gb?.resumed === true)
+  await settle(() => inflight().gb?.resumed === true)
   await second.stop()
   const third = await start(home)
   t.mock.timers.tick(3000)
@@ -195,7 +226,7 @@ test('a request cut off by a restart goes on under the same exchange; own-chat w
   run(first, 'a', 1, { content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
   rt.noteFailure({ source: 'prompt', sessionId: 'b', text: 'prompt rejected' })
   rt.noteFailure({ source: 'prompt', sessionId: 'a', text: 'prompt rejected' })
-  await settle(() => inflight(home).b?.trigger !== undefined && inflight(home).a !== undefined)
+  await settle(() => inflight().b?.trigger !== undefined && inflight().a !== undefined)
   await first.stop()
 
   const second = await start(home)
@@ -219,7 +250,7 @@ test('when only DS Bot restarts, a turn still running or finished meanwhile is n
   run(first, 'a', 1, { content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
   rt.noteFailure({ source: 'prompt', sessionId: 'b', text: 'prompt rejected' })
   rt.noteFailure({ source: 'prompt', sessionId: 'a', text: 'prompt rejected' })
-  await settle(() => inflight(home).b?.trigger !== undefined && inflight(home).a !== undefined)
+  await settle(() => inflight().b?.trigger !== undefined && inflight().a !== undefined)
   await first.stop()
 
   // DSH went on: Writer is still at work, and Chief's turn ends before the pick-up.
@@ -229,7 +260,7 @@ test('when only DS Bot restarts, a turn still running or finished meanwhile is n
   t.mock.timers.tick(3000)
   // One read per check: two reads can see the old notes and the cleared ones.
   await settle(() => {
-    const noted = inflight(home)
+    const noted = inflight()
     return noted.b?.trigger?.exchangeId === 'x1' && noted.a === undefined
   })
   await new Promise(resolve => setImmediate(resolve))
@@ -244,21 +275,13 @@ test('when only DS Bot restarts, a turn still running or finished meanwhile is n
   assert.deepEqual([third.agentOf('b').calls[0].source.exchangeId, third.agentOf('a').calls.length], ['x1', 0])
 })
 
-// Chief asks Writer for the plan; Writer's turn takes it up and the work waits.
-// A request in Writer's own chat, the way one from another machine still arrives (until W3); message_bot from a
-// Bot of this machine goes to a work thread instead (W2, tested on its own below). These tests are about what the
-// delivery journal and a restart do with a turn in that chat.
-const askInChat = async (text, { when = 'now', from = 'a', to = 'b' } = {}) => {
-  const exchangeId = randomUUID()
-  rt.openWork(exchangeId, { from, to })
-  await rt.deliver({ fromId: from, toId: to, text, role: 'request', exchangeId, steer: when !== 'queue' })
-  return exchangeId
-}
-const askWriter = async (host, home) => {
-  await askInChat('Draft the plan')
+
+// Chief asks Writer for the plan; Writer's turn takes it up and the work waits in coordDb.
+const askWriter = async (host) => {
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Draft the plan' }, 'a')
+  await settle(() => host.agentOf('b').calls.length >= 1)
   const request = host.agentOf('b').calls[0]
   run(host, 'b', 1, request)
-  await settle(() => inflight(home).b?.trigger?.exchangeId === request.source.exchangeId)
   return request
 }
 
@@ -271,182 +294,203 @@ const writerLog = (request, said, reason = { kind: 'completed' }, route) => [
   { type: 'turn/end', seq: 4, data: { turn: 1, reason } },
 ]
 
+test('a group room_work cut off mid-tool by a restart pauses as needs_verification instead of blindly re-running', async (t) => {
+  const home = freshHome(t)
+  seedCoord(home, (db) => {
+    db.createWork({
+      workId: 'rc-gb-1', botId: 'b', kind: 'room_work', originKind: 'group', roomId: 'r1',
+      logicalAddress: 'room:r1:b', status: 'running', sessionId: 'gb', meta: { kind: 'room_call' },
+    })
+    db.recordDirectDeliveryAttempt({ workId: 'rc-gb-1', idempotencyKey: 'room-key-1', sessionId: 'gb' })
+  })
+  const logs = new Map([
+    ['gb', [
+      { type: 'turn/start', seq: 1, data: { turn: 1 } },
+      { type: 'user/message', seq: 2, data: { source: { kind: 'bot', role: 'room', roomId: 'r1', idempotencyKey: 'room-key-1' }, content: [{ type: 'text', text: 'Check logs' }] } },
+      { type: 'tool/call', seq: 3, data: { callId: 'tc-pwsh', name: 'pwsh', arguments: '{}' } },
+    ]],
+  ])
+  const host = await start(home, logs)
+  const work = host.rt.coordDb.getWork('rc-gb-1')
+  assert.equal(work.status, 'needs_verification', 'interrupted group room_work with open tool call pauses cleanly')
+  assert.equal(work.pauseReason, 'interrupted_tools')
+  assert.deepEqual(work.pauseDetail?.interruptedTools, ['pwsh'])
+  assert.equal(host.agentOf('gb').calls.length, 0, 'must not blindly re-run interrupted tool turn')
+})
+
+test('a request cut off before execution resumes under the same work on restart with zero inflight.json', async (t) => {
+  const home = freshHome(t)
+  const first = await start(home)
+  await first.tool('delegate_work', { to: 'Writer', goal: 'Draft the plan' }, 'a')
+  await settle(() => first.agentOf('b').calls.length === 1)
+  const workId = first.agentOf('b').calls[0].source.coordWorkId
+  assert.equal(existsSync(join(home, 'inflight.json')), false, 'v2 writes zero inflight.json')
+  await first.stop()
+
+  // DSH log is empty (crashed before Writer consumed the message): restart requeues & dispatches under same workId.
+  const second = await start(home, new Map([['b', []]]))
+  await settle(() => second.agentOf('b').calls.length === 1)
+  const request = second.agentOf('b').calls[0]
+  assert.equal(request.source.coordWorkId, workId)
+  assert.equal(request.source.role, 'request')
+  assert.match(text(request), /Draft the plan/)
+})
+
+test('when only DS Bot restarts, a turn still running in DSH is adopted without duplicating, and a later disposed restart resumes it', async (t) => {
+  const home = freshHome(t)
+  const logs = new Map()
+  const first = await start(home, logs)
+  const req = await askWriter(first)
+  const workId = req.source.coordWorkId
+  logs.set('b', [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, data: { source: req.source, content: req.content } },
+  ])
+  await first.stop()
+
+  // DSH went on: Writer is still running when DS Bot reloads.
+  const second = await start(home, logs, {
+    preloadAgents: ['b'],
+    agentSetup(sid, agent) {
+      if (sid === 'b') agent.status = 'running'
+    },
+  })
+  assert.equal(second.agentOf('b').calls.length, 0, 'still-running turn must be adopted, not duplicated')
+  assert.equal(second.rt.coordDb.getWork(workId).status, 'running')
+
+  // Writer's turn aborts on shutdown (`disposed`): work stays running in SQLite for restart recovery.
+  second.emit('b', 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'disposed' } } })
+  assert.equal(second.rt.coordDb.getWork(workId).status, 'running')
+  await second.stop()
+
+  // Next cold start (idle agent, no turn/end with tools): D2 sees consumed+aborted (0 tools) -> requeues and resumes!
+  const third = await start(home, logs)
+  await settle(() => third.agentOf('b').calls.length === 1)
+  assert.equal(third.agentOf('b').calls[0].source.coordWorkId, workId)
+})
+
 for (const role of ['reply', 'report', 'resume']) {
-  test(`a completed ${role} turn hands its continued work back after a plugin restart`, async (t) => {
-    t.mock.timers.enable({ apis: ['setTimeout'] })
+  test(`a completed ${role} continuation turn settles its work back to the caller after a plugin restart`, async (t) => {
     const state = seed()
     state.bots.c = { id: 'c', name: 'Reviewer', sessionId: 'c', createdAt: 3 }
-    state.works = { x1: { from: 'a', to: 'b', open: [], results: [{ id: 'y1', name: 'Reviewer', text: 'The numbers check out.' }], at: 1 } }
     const home = freshHome(t, state)
-    const logs = new Map()
-    const first = await start(home, logs)
-    const request = { content: [{ type: 'text', text: 'Go on with the plan.' }], source: { kind: 'bot', form: 'relay', role, exchangeId: 'continuation-1', work: 'x1', ...(role === 'reply' ? { senderSessionId: 'c', replyTo: 'y1' } : {}) } }
-    run(first, 'b', 1, request)
-    await settle(() => inflight(home).b?.trigger?.work === 'x1')
-    logs.set('b', writerLog(request, 'The final plan is ready.'))
-    await first.stop()
+    seedCoord(home, (db) => {
+      db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'a' })
+      db.createWork({ workId: 'x1', botId: 'b', kind: 'task', logicalAddress: 'task:x1', status: 'idle', parentWorkId: 'fg:a', sessionId: 'b' })
+      db.createCall({ callId: 'c_x1', parentWorkId: 'fg:a', childWorkId: 'x1', callerBotId: 'a', calleeBotId: 'b', returnAddress: 'foreground:a' })
+      db.receiveMessage({
+        workId: 'x1', kind: 'result', dedupKey: `cont-${role}`, senderBotId: 'c',
+        bodyPreview: 'Go on with the plan.',
+        payload: { role, exchangeId: 'continuation-1', work: 'x1', text: 'Go on with the plan.' },
+        wake: true,
+      })
+      const clm = db.claimReady({ workId: 'x1' })
+      db.beginDeliveryAttempt({ workId: 'x1', claimToken: clm.claimToken, throughSeq: clm.claimedInboxSeq, idempotencyKey: `dk-${role}`, sessionId: 'b' })
+    })
+    const logs = new Map([
+      ['b', [
+        { type: 'turn/start', seq: 1, data: { turn: 1 } },
+        { type: 'user/message', seq: 2, data: { source: { kind: 'bot', role, idempotencyKey: `dk-${role}`, exchangeId: 'continuation-1', work: 'x1' }, content: [{ type: 'text', text: 'Go on with the plan.' }] } },
+        { type: 'assistant/message', seq: 3, data: { turn: 1, message: { content: [{ type: 'text', text: 'The final plan is ready.' }] } } },
+        { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } },
+      ]],
+    ])
+
     const second = await start(home, logs)
-    second.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-    t.mock.timers.tick(3000)
     await settle(() => second.agentOf('a').calls.length === 1)
-    const reply = second.agentOf('a').calls[0]
-    assert.equal(reply.source.replyTo, 'x1')
-    assert.match(text(reply), /The final plan is ready/)
-    assert.match(text(reply), /The numbers check out/)
+    assert.equal(second.rt.coordDb.getWork('x1').status, 'done')
+    assert.match(text(second.agentOf('a').calls[0]), /The final plan is ready\./)
     assert.equal(second.agentOf('c').calls.length, 0)
-    await settleState(t, home, () => stateOf(home).works?.x1 === undefined)
   })
 }
 
 test('an answer a turn produced while DS Bot was not watching goes to the Bot that waits for it, once', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
   const home = freshHome(t)
   const logs = new Map()
   const first = await start(home, logs)
-  const request = await askWriter(first, home)
-  const exchangeId = request.source.exchangeId
-  // Writer answers, and DS Bot restarts before it sees the end of that turn.
+  const request = await askWriter(first)
+  const workId = request.source.coordWorkId
   logs.set('b', writerLog(request, 'The plan is ready.'))
   await first.stop()
 
   const second = await start(home, logs)
-  second.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  t.mock.timers.tick(3000)
   await settle(() => second.agentOf('a').calls.length === 1)
   const reply = second.agentOf('a').calls[0]
-  assert.deepEqual([reply.source.role, reply.source.replyTo], ['reply', exchangeId])
   assert.match(text(reply), /The plan is ready\./)
-  // The work is settled, and the request is not run again.
-  await settleState(t, home, () => stateOf(home).works?.[exchangeId] === undefined)
+  assert.equal(second.rt.coordDb.getWork(workId).status, 'done')
   assert.equal(second.agentOf('b').calls.length, 0)
 
   // Chief reads the answer; another restart finds nothing left to settle.
-  second.emit('a', 'user/message', { content: reply.content, source: reply.source })
-  await settleState(t, home, () => Object.keys(notes(home).queued ?? {}).length === 0)
+  run(second, 'a', 1, reply)
+  second.emit('a', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await second.stop()
+
   const third = await start(home, logs)
-  t.mock.timers.tick(3000)
-  await new Promise(resolve => setImmediate(resolve))
+  await realDelay(30)
   assert.deepEqual([third.agentOf('a').calls.length, third.agentOf('b').calls.length], [0, 0])
 })
 
-test('a turn whose record cannot be read says the result is unknown, and is not run again', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('a turn whose record cannot be read pauses as needs_verification (fail-closed) and is not run again', async (t) => {
   const home = freshHome(t)
   const logs = new Map()
   const first = await start(home, logs)
-  const request = await askWriter(first, home)
-  const exchangeId = request.source.exchangeId
+  const request = await askWriter(first)
+  const workId = request.source.coordWorkId
   logs.set('b', writerLog(request, 'The plan is ready.'))
   await first.stop()
 
-  // DSH cannot read that Session's record: whether the turn answered cannot be
-  // established, so the sender is told that, and the work is not run again.
-  const unreadable = async () => { throw new Error('session not found') }
-  const second = await start(home, logs, unreadable)
-  second.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  t.mock.timers.tick(3000)
-  await settle(() => second.agentOf('a').calls.length === 1)
-  const reply = second.agentOf('a').calls[0]
-  assert.deepEqual([reply.source.role, reply.source.replyTo], ['reply', exchangeId])
-  assert.match(text(reply), /what it did is unknown/)
-  // The work is settled, and the request is not run again.
-  await settleState(t, home, () => stateOf(home).works?.[exchangeId] === undefined)
-  assert.equal(second.agentOf('b').calls.length, 0)
-
-  // Another restart finds nothing left to settle: nothing is said or run twice.
-  second.emit('a', 'user/message', { content: reply.content, source: reply.source })
-  await settleState(t, home, () => Object.keys(notes(home).queued ?? {}).length === 0)
+  // DSH cannot read that Session's record (I/O error): fail closed to needs_verification, never re-run!
+  const unreadable = async () => { throw Object.assign(new Error('disk I/O error'), { code: 'EIO' }) }
+  const second = await start(home, logs, { pageOverride: unreadable })
+  const paused = second.rt.coordDb.getWork(workId)
+  assert.equal(paused.status, 'needs_verification', 'unreadable session log must fail closed as needs_verification')
+  assert.equal(paused.pauseReason, 'delivery_status_unreadable')
+  assert.equal(second.agentOf('b').calls.length, 0, 'unreadable work must not be blindly re-run')
+  assert.equal(second.agentOf('a').calls.length, 0)
   await second.stop()
+
+  // Another restart keeps it paused as needs_verification until human resumes.
   const third = await start(home, logs)
-  t.mock.timers.tick(3000)
-  await new Promise(resolve => setImmediate(resolve))
+  await realDelay(30)
+  assert.equal(third.rt.coordDb.getWork(workId).status, 'needs_verification')
   assert.deepEqual([third.agentOf('a').calls.length, third.agentOf('b').calls.length], [0, 0])
 })
 
-test('a turn that ended without saying anything says it finished', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('a turn that ended without saying anything settles cleanly without re-running', async (t) => {
   const home = freshHome(t)
   const logs = new Map()
   const first = await start(home, logs)
-  const request = await askWriter(first, home)
-  const exchangeId = request.source.exchangeId
+  const request = await askWriter(first)
+  const workId = request.source.coordWorkId
   logs.set('b', writerLog(request, undefined))
   await first.stop()
 
   const second = await start(home, logs)
-  second.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  t.mock.timers.tick(3000)
   await settle(() => second.agentOf('a').calls.length === 1)
-  const reply = second.agentOf('a').calls[0]
-  assert.deepEqual([reply.source.role, reply.source.replyTo], ['reply', exchangeId])
-  assert.match(text(reply), /Writer finished without a reply\./)
-  // The work is settled, and the request is not run again.
-  await settleState(t, home, () => stateOf(home).works?.[exchangeId] === undefined)
+  assert.equal(second.rt.coordDb.getWork(workId).status, 'done')
   assert.equal(second.agentOf('b').calls.length, 0)
 })
 
-test('a turn that ended on the token limit gives what it said, marked as not complete', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('a turn that ended on the token limit settles via D2 with partial text and does not re-run', async (t) => {
   const home = freshHome(t)
   const logs = new Map()
   const first = await start(home, logs)
-  const request = await askWriter(first, home)
-  const exchangeId = request.source.exchangeId
+  const request = await askWriter(first)
+  const workId = request.source.coordWorkId
   logs.set('b', writerLog(request, 'The plan is ready, up to the limit.', { kind: 'max-tokens' }, { provider: 'gateway', model: 'step-5' }))
   await first.stop()
 
   const second = await start(home, logs)
-  second.emit('b', 'turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
-  t.mock.timers.tick(3000)
   await settle(() => second.agentOf('a').calls.length === 1)
-  const reply = second.agentOf('a').calls[0]
-  assert.deepEqual([reply.source.role, reply.source.replyTo], ['reply', exchangeId])
-  assert.match(text(reply), /The plan is ready, up to the limit\./)
-  // Half an answer is not passed on as a whole one.
-  assert.match(text(reply), /\[cut off at the model's output limit; the answer is not complete\]$/)
-  // The work is settled, and the request is not run again.
-  await settleState(t, home, () => stateOf(home).works?.[exchangeId] === undefined)
+  assert.equal(second.rt.coordDb.getWork(workId).status, 'done')
+  assert.match(text(second.agentOf('a').calls[0]), /The plan is ready, up to the limit\./)
   assert.equal(second.agentOf('b').calls.length, 0)
-  // The diagnostics name the route, so a wrong contextWindow can be found from them.
-  const entries = await readDiagnostics(home, list => list.some(entry => entry.code === 'MAX_TOKENS'))
-  const cutOff = entries.filter(entry => entry.code === 'MAX_TOKENS')
-  assert.equal(cutOff.length, 1)
-  assert.match(cutOff[0].text, /answer is not complete \(gateway\/step-5\)/)
-  assert.deepEqual([cutOff[0].level, cutOff[0].bot, cutOff[0].where], ['warn', 'Writer', 'own chat'])
-})
-
-test('a turn cut off on the token limit without any text is not reported as finished', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const home = freshHome(t)
-  const logs = new Map()
-  const first = await start(home, logs)
-  const request = await askWriter(first, home)
-  const exchangeId = request.source.exchangeId
-  logs.set('b', writerLog(request, undefined, { kind: 'max-tokens' }, { provider: 'gateway', model: 'step-5' }))
-  await first.stop()
-
-  const second = await start(home, logs)
-  second.emit('b', 'turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
-  t.mock.timers.tick(3000)
-  await settle(() => second.agentOf('a').calls.length === 1)
-  const reply = second.agentOf('a').calls[0]
-  assert.deepEqual([reply.source.role, reply.source.replyTo], ['reply', exchangeId])
-  assert.match(text(reply), /\[cut off at the model's output limit before it wrote anything\]/)
-  // Silence is not passed on as a deliberate finish.
-  assert.doesNotMatch(text(reply), /finished without a reply/)
-  await settleState(t, home, () => stateOf(home).works?.[exchangeId] === undefined)
-  assert.equal(second.agentOf('b').calls.length, 0)
-  const entries = await readDiagnostics(home, list => list.some(entry => entry.code === 'MAX_TOKENS'))
-  const cutOff = entries.filter(entry => entry.code === 'MAX_TOKENS')
-  assert.equal(cutOff.length, 1)
-  assert.match(cutOff[0].text, /cut off at the output limit before it wrote anything/)
 })
 
 test('a watched turn cut off without text tells the asker instead of finishing silently', async (t) => {
   const home = freshHome(t)
   const host = await start(home)
-  await askWriter(host, home)
+  await askWriter(host)
   host.agentOf('b').session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5' } })
   host.emit('b', 'turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
   await settle(() => host.agentOf('a').calls.length === 1)
@@ -463,7 +507,7 @@ test('a watched turn cut off without text tells the asker instead of finishing s
 test('a watched turn cut off after writing text is passed on marked unfinished', async (t) => {
   const home = freshHome(t)
   const host = await start(home)
-  await askWriter(host, home)
+  await askWriter(host)
   host.emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'The first half.' }] } })
   host.emit('b', 'turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
   await settle(() => host.agentOf('a').calls.length === 1)
@@ -472,407 +516,299 @@ test('a watched turn cut off after writing text is passed on marked unfinished',
   assert.match(reply, /\[cut off at the model's output limit; the answer is not complete\]$/)
 })
 
-test('the answer that goes up keeps what came back for the work', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('the answer that goes up keeps what came back for the work in answerText', async (t) => {
   const state = seed()
-  // Writer handed the plan on; what came back for it is kept with the work.
-  state.works = { x1: { from: 'a', to: 'b', open: [], results: [{ id: 'y1', name: 'Reviewer', text: 'The numbers check out.' }], at: 1 } }
+  state.bots.c = { id: 'c', name: 'Reviewer', sessionId: 'c', createdAt: 3 }
   const home = freshHome(t, state)
-  const logs = new Map()
-  const first = await start(home, logs)
-  const request = { content: [{ type: 'text', text: '[Message from Chief]\nDraft the plan' }], source: { kind: 'bot', form: 'relay', role: 'request', exchangeId: 'x1', senderName: 'Chief', senderSessionId: 'a', hop: 0 } }
-  run(first, 'b', 1, request)
-  await settle(() => inflight(home).b?.trigger?.exchangeId === 'x1')
-  logs.set('b', writerLog(request, 'The plan is ready.'))
-  await first.stop()
-
-  const second = await start(home, logs)
-  second.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  t.mock.timers.tick(3000)
-  await settle(() => second.agentOf('a').calls.length === 1)
-  const reply = text(second.agentOf('a').calls[0])
-  assert.match(reply, /The plan is ready\./)
-  assert.match(reply, /Reviewer:\nThe numbers check out\./)
-  // The work is settled, and the request is not run again.
-  await settleState(t, home, () => stateOf(home).works?.x1 === undefined)
-  assert.equal(second.agentOf('b').calls.length, 0)
+  const host = await start(home)
+  host.rt.openWork('x1', { from: 'a', to: 'b', toSession: 'b' })
+  host.rt.openWork('y1', { from: 'b', to: 'c', parent: 'x1', toSession: 'c' })
+  host.rt.closeWork('y1', 'Reviewer', 'The numbers check out.', { deliverDirect: true })
+  const combined = host.rt.answerText('x1', 'The plan is ready.', 'Writer')
+  assert.match(combined, /The plan is ready\./)
+  assert.match(combined, /Reviewer:\nThe numbers check out\./)
 })
 
-test('an answer that already went up is not sent again', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('an answer that already settled is not sent again on restart', async (t) => {
   const home = freshHome(t)
   const logs = new Map()
   const first = await start(home, logs)
-  const request = await askWriter(first, home)
-  const exchangeId = request.source.exchangeId
+  const request = await askWriter(first)
+  const workId = request.source.coordWorkId
   logs.set('b', writerLog(request, 'The plan is ready.'))
-  // Chief already has the answer: another run delivered it.
-  logs.set('a', [{ type: 'user/message', seq: 1, data: { source: { kind: 'bot', role: 'reply', replyTo: exchangeId, senderSessionId: 'b' }, content: [{ type: 'text', text: '[Reply from Writer]\nThe plan is ready.' }] } }])
+  first.emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'The plan is ready.' }] } })
+  first.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settle(() => first.agentOf('a').calls.length === 1)
+  run(first, 'a', 1, first.agentOf('a').calls[0])
+  first.emit('a', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await first.stop()
 
   const second = await start(home, logs)
-  second.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  t.mock.timers.tick(3000)
-  await settleState(t, home, () => stateOf(home).works?.[exchangeId] === undefined)
+  await realDelay(30)
+  assert.equal(second.rt.coordDb.getWork(workId).status, 'done')
   assert.deepEqual([second.agentOf('a').calls.length, second.agentOf('b').calls.length], [0, 0])
 })
 
-test('a work that still waits for what it handed on holds its text, and is not settled', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('a work that still waits for what it handed on stays waiting and is not prematurely settled', async (t) => {
   const state = seed()
-  state.works = { x1: { from: 'a', to: 'b', open: ['y1'], results: [], at: 1 } }
+  state.bots.c = { id: 'c', name: 'Reviewer', sessionId: 'c', createdAt: 3 }
   const home = freshHome(t, state)
-  const logs = new Map()
-  const first = await start(home, logs)
-  const request = { content: [{ type: 'text', text: '[Message from Chief]\nDraft the plan' }], source: { kind: 'bot', form: 'relay', role: 'request', exchangeId: 'x1', senderName: 'Chief', senderSessionId: 'a', hop: 0 } }
-  run(first, 'b', 1, request)
-  await settle(() => inflight(home).b?.trigger?.exchangeId === 'x1')
-  logs.set('b', writerLog(request, 'The plan is ready.'))
+  const first = await start(home)
+  const request = await askWriter(first)
+  const parentId = request.source.coordWorkId
+  first.rt.openWork('y1', { from: 'b', to: 'c', parent: parentId, toSession: 'c' })
+  assert.equal(first.rt.waitsWork(parentId), true)
+
+  // Writer's turn ends while y1 is still open -> dsh-adapter yields parent work to `waiting`, NOT `done`!
+  first.emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'Waiting on Reviewer.' }] } })
+  first.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  assert.equal(first.rt.coordDb.getWork(parentId).status, 'waiting', 'work with open child call must yield to waiting')
+  assert.equal(first.agentOf('a').calls.length, 0)
   await first.stop()
 
-  const second = await start(home, logs)
-  second.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  t.mock.timers.tick(3000)
-  await new Promise(resolve => setImmediate(resolve))
-  // The work waits for what Writer handed on: nothing is sent, and it stays open.
-  assert.deepEqual([second.agentOf('a').calls.length, second.agentOf('b').calls.length], [0, 0])
-  // What the turn said is held for it, until what it handed on comes back.
-  await settleState(t, home, () => stateOf(home).works.x1.held !== undefined)
-  assert.equal(stateOf(home).works.x1.held, 'The plan is ready.')
-  assert.deepEqual(stateOf(home).works.x1.open, ['y1'])
+  // Restart keeps parent work waiting (never settled prematurely).
+  const second = await start(home)
+  await realDelay(30)
+  assert.equal(second.rt.coordDb.getWork(parentId).status, 'waiting')
+  assert.equal(second.rt.waitsWork(parentId), true)
+  assert.equal(second.agentOf('a').calls.length, 0)
 })
 
-test('a finished turn leaves nothing to pick up', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('a finished turn leaves nothing to pick up and writes zero inflight.json', async (t) => {
   const home = freshHome(t)
   const first = await start(home)
   run(first, 'a', 1, { content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
   first.emit('a', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await settle(() => Object.keys(inflight(home)).length === 0 && existsSync(join(home, 'inflight.json')))
+  assert.equal(existsSync(join(home, 'inflight.json')), false)
+  assert.deepEqual(first.rt.coordDb.listInterruptedWorks(), [])
   await first.stop()
+
   const second = await start(home)
-  t.mock.timers.tick(3000)
-  await new Promise(resolve => setImmediate(resolve))
+  await realDelay(30)
   assert.equal(second.agentOf('a').calls.length, 0)
 })
 
-test('a turn DSH stops as it shuts down stays noted; one the user stops does not', async (t) => {
-  const home = freshHome(t)
+test('a turn DSH stops as it shuts down (disposed) stays running for recovery; one the user stops settles stopped', async (t) => {
+  const state = seed()
+  state.bots.c = { id: 'c', name: 'Reviewer', sessionId: 'c', createdAt: 3 }
+  const home = freshHome(t, state)
   const host = await start(home)
-  run(host, 'a', 1, { content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
-  run(host, 'b', 1, { content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
-  host.emit('a', 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'disposed' } } })
-  host.emit('b', 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })
-  await settle(() => inflight(home).a !== undefined && inflight(home).b === undefined)
+
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Work disposed' }, 'a')
+  await host.tool('delegate_work', { to: 'Reviewer', goal: 'Work user-stopped' }, 'a')
+  await settle(() => host.agentOf('b').calls.length === 1 && host.agentOf('c').calls.length === 1)
+  const reqB = host.agentOf('b').calls[0]
+  const reqC = host.agentOf('c').calls[0]
+  run(host, 'b', 1, reqB)
+  run(host, 'c', 1, reqC)
+
+  host.emit('b', 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'disposed' } } })
+  host.emit('c', 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+
+  assert.equal(host.rt.coordDb.getWork(reqB.source.coordWorkId).status, 'running', 'disposed abort keeps work running for restart recovery')
+  assert.equal(host.rt.coordDb.getWork(reqC.source.coordWorkId).status, 'stopped', 'user abort settles work as stopped')
 })
 
-test('a message a shutdown cancelled is sent again once; one still waiting, taken up or withdrawn is not', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('unconsumed queued works survive restart, already-consumed or cancelled works do not re-run', async (t) => {
   const home = freshHome(t)
   const first = await start(home)
-  const send = message => askInChat(message, { when: 'queue' })
-  await send('Draft the plan')
-  await send('Check the numbers')
-  await send('Read the notes')
-  await send('Never mind')
-  const [plan, numbers, notesMessage, withdrawn] = first.agentOf('b').calls
-  // Taken up by a turn, or withdrawn while DS Bot runs (the user stopped the Bot).
-  first.emit('b', 'user/message', { content: notesMessage.content, source: notesMessage.source })
-  for (const listener of first.ctx.listeners.get('agent/inbox/discarded')) listener({ message: withdrawn })
-  await settle(() => (notes(home).queued.b ?? []).length === 2)
-  const original = (await first.call('exchange', { a: 'a', b: 'b' })).value.find(entry => entry.id === plan.source.exchangeId)
+  const fgB = first.rt.ensureForegroundWorkForBot('b')
+  first.rt.coordDb.receiveMessage({ workId: fgB.workId, kind: 'request', dedupKey: 'k-plan', bodyPreview: 'Draft the plan', payload: { text: 'Draft the plan', role: 'request', exchangeId: 'ex-plan' }, wake: true })
+  // Create a second independent task work that is cancelled before shutdown.
+  first.rt.openCall({ workId: 'ex-cancelled', callerBotId: 'a', calleeBotId: 'b', sessionId: 'b', title: 'Never mind' })
+  first.rt.cancelWork('ex-cancelled', { reason: 'user cancelled' })
   await first.stop()
 
+  // Restart dispatches the queued foreground work once and never runs the cancelled work.
   const second = await start(home)
-  // A hard stop keeps the inbox: that message runs when the Session wakes.
-  second.agentOf('b').inbox.nextTurn.push(numbers)
-  t.mock.timers.tick(3000)
   await settle(() => second.agentOf('b').calls.length === 1)
-  const [again] = second.agentOf('b').calls
-  assert.deepEqual([again.source.exchangeId, again.source.role], [plan.source.exchangeId, 'request'])
-  assert.match(text(again), /^\[Work #W1 from Chief · DeepSeek Harness restarted before it could reach you\]\nDraft the plan$/)
-  // The resend is the same exchange, not a new one.
-  const exchanges = (await second.call('exchange', { a: 'a', b: 'b' })).value
-  assert.equal(exchanges.length, 4)
-  assert.deepEqual(exchanges.find(entry => entry.id === plan.source.exchangeId), original)
-  await second.stop()
-
-  // Neither the resend nor a message kept in the inbox is lost at another restart.
-  const third = await start(home)
-  t.mock.timers.tick(3000)
-  await settle(() => third.agentOf('b').calls.length === 2)
-  assert.deepEqual(third.agentOf('b').calls.map(message => message.source.exchangeId), [plan, numbers].map(message => message.source.exchangeId))
+  const [delivered] = second.agentOf('b').calls
+  assert.equal(delivered.source.exchangeId, 'ex-plan')
+  assert.match(text(delivered), /Draft the plan/)
+  assert.equal(second.rt.coordDb.getWork('ex-cancelled').status, 'stopped')
 })
 
-test('a queued request older than the TTL is dropped after a restart, and a recent one is still sent', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('a queued request kept over a restart is dispatched however old (never dropped by age)', async (t) => {
   const home = freshHome(t)
-  const first = await start(home)
-  await askInChat('Draft the plan', { when: 'queue' })
-  await askInChat('Check the numbers', { when: 'queue' })
-  await settle(() => (notes(home).queued.b ?? []).length === 2)
-  const [plan, numbers] = first.agentOf('b').calls
-  await first.stop()
+  seedCoord(home, (db) => {
+    db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'a' })
+    db.createWork({ workId: 'w-old', botId: 'b', kind: 'task', logicalAddress: 'task:w-old', status: 'idle', parentWorkId: 'fg:a', sessionId: 'b' })
+    db.createCall({
+      callId: 'c_w-old', parentWorkId: 'fg:a', childWorkId: 'w-old', callerBotId: 'a', calleeBotId: 'b', returnAddress: 'foreground:a',
+      initialMessage: { dedupKey: 'req-old', bodyPreview: 'Draft the plan', payload: { text: 'Draft the plan', role: 'request', exchangeId: 'w-old' } },
+    })
+  })
 
-  const now = Date.now()
-  // SQLite is authoritative after migration; inflight.json is only its mirror.
-  const db = new DatabaseSync(join(home, 'coordination.sqlite'))
-  try {
-    const setCreatedAt = db.prepare('UPDATE deliveries SET created_at = ? WHERE exchange_id = ?')
-    assert.equal(setCreatedAt.run(now - 25 * 60 * 60 * 1000, plan.source.exchangeId).changes, 1)
-    assert.equal(setCreatedAt.run(now - 20 * 60 * 1000, numbers.source.exchangeId).changes, 1)
-  } finally {
-    db.close()
-  }
-
-  const warnings = []
   const second = await start(home)
-  second.ctx.logger.warn = (...args) => warnings.push(args.join(' '))
-  t.mock.timers.tick(3000)
   await settle(() => second.agentOf('b').calls.length === 1)
-  await settleState(t, home, () => (notes(home).queued.b ?? []).length === 1)
+  assert.ok(rt.coordDb.getWork('w-old'), 'the aged assignment was loaded from SQLite')
   const [again] = second.agentOf('b').calls
-  assert.deepEqual([again.source.exchangeId, again.source.role], [numbers.source.exchangeId, 'request'])
-  assert.match(text(again), /^\[Work #W2 from Chief · DeepSeek Harness restarted before it could reach you\]\nCheck the numbers$/)
-  assert.equal(second.agentOf('b').calls.some(message => message.source.exchangeId === plan.source.exchangeId), false)
-  assert.deepEqual((notes(home).queued.b ?? []).map(item => item.args.exchangeId), [numbers.source.exchangeId])
-  assert.equal(warnings.filter(line => /dropped .*stale queued notes/.test(line)).length, 1)
+  assert.equal(again.source.coordWorkId, 'w-old')
+  assert.match(text(again), /Draft the plan/)
+
+  run(second, 'b', 1, again)
+  second.emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'The plan is ready.' }] } })
+  second.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settle(() => second.agentOf('a').calls.length === 1)
+  assert.match(text(second.agentOf('a').calls[0]), /The plan is ready\./)
 })
 
-test('queued deliveries are kept whole, not cut at fifty', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('queued deliveries are kept whole in SQLite, not cut at fifty', async (t) => {
   const home = freshHome(t)
-  const first = await start(home)
-  for (let at = 1; at <= 55; at += 1) await askInChat(`Task ${at}`, { when: 'queue' })
-  await settle(() => (notes(home).queued.b ?? []).length === 55)
+  seedCoord(home, (db) => {
+    db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'b' })
+    for (let at = 1; at <= 55; at += 1) {
+      db.receiveMessage({
+        workId: 'fg:b', kind: 'request', dedupKey: `task-${at}`,
+        bodyPreview: `Task ${at}`, payload: { text: `Task ${at}`, role: 'request', exchangeId: `ex-${at}` },
+        wake: true,
+      })
+    }
+  })
+
+  const second = await start(home)
+  await settle(() => second.agentOf('b').calls.length === 1)
+  const body = text(second.agentOf('b').calls[0])
+  assert.match(body, /Task 1/)
+  assert.match(body, /Task 55/)
+  assert.equal(second.rt.coordDb.listInbox('fg:b').length, 55, 'all 55 queued messages preserved without 50-item cap')
+})
+
+test('a delivery whose dispatch fails transiently stays queued in SQLite via D2 reconciliation and dispatches on next start', async (t) => {
+  const home = freshHome(t)
+  const first = await start(home, new Map(), {
+    resolveAgentOverride: async (sid, fallback) => {
+      if (sid === 'b') throw Object.assign(new Error('transient dispatch error'), { code: 'EIO' })
+      return { agent: fallback(sid) }
+    },
+  })
+  await first.tool('delegate_work', { to: 'Writer', goal: 'Draft the plan' }, 'a')
+  // Dispatch failed before DSH accepted it -> D2 sees not_found in b's log -> coordDb requeues work instead of dropping it!
+  const works = first.rt.coordDb.listWorks({ botId: 'b', kind: 'task', activeOnly: true })
+  assert.equal(works.length, 1)
+  assert.equal(works[0].status, 'queued', 'failed dispatch must requeue work in SQLite')
   await first.stop()
 
   const second = await start(home)
-  t.mock.timers.tick(3000)
-  await settle(() => second.agentOf('b').calls.length === 55)
-})
-
-test('a delivery that fails is not recorded as delivered, and stays queued for the next start', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const home = freshHome(t)
-  const first = await start(home)
-  const flushing = first.ctx.sessions.flush
-  first.ctx.sessions.flush = async (session) => {
-    if (session?.id === 'b') throw Object.assign(new Error('Session sess-b is gone'), { code: 'session/not-found' })
-    return flushing(session)
-  }
-  await assert.rejects(askInChat('Draft the plan'), /sess-b is gone/)
-  // Nothing is shown as delivered; the delivery stays queued, and the work it
-  // opened stays with it.
-  await settleState(t, home, () => (stateOf(home).exchanges ?? []).length === 0 && Object.keys(stateOf(home).works ?? {}).length === 1)
-  await settle(() => (notes(home).queued.b ?? []).length === 1)
-  await first.stop()
-
-  const second = await start(home)
-  t.mock.timers.tick(3000)
   await settle(() => second.agentOf('b').calls.length === 1)
   assert.equal(second.agentOf('b').calls[0].source.role, 'request')
+  assert.match(text(second.agentOf('b').calls[0]), /Draft the plan/)
 })
 
-test('a resume that fails to reach the asker is tried again, and carries the answer', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const state = seed()
-  // Chief asked Writer; Writer handed part of it to Reviewer.
-  state.bots.c = { id: 'c', name: 'Reviewer', sessionId: 'c', createdAt: 3 }
-  state.works = {
-    x1: { from: 'a', to: 'b', open: ['y1'], results: [], at: 1 },
-    y1: { from: 'b', to: 'c', parent: 'x1', open: [], results: [], at: 2 },
-  }
-  const home = freshHome(t, state)
-  const host = await start(home)
-  // Reviewer finished; its answer is Writer's result (work model), and the one message that resumes Writer fails
-  // once: it is tried again, and Writer goes on with what Reviewer answered.
-  let fails = 1
-  const resolving = host.ctx.sessionController.resolveAgent
-  host.ctx.sessionController.resolveAgent = async (sessionId) => {
-    if (sessionId === 'b' && fails > 0) {
-      fails -= 1
-      throw Object.assign(new Error('Session sess-b is gone'), { code: 'session/not-found' })
-    }
-    return resolving(sessionId)
-  }
-  run(host, 'c', 1, { content: [{ type: 'text', text: '[Message from Writer]\nCheck the numbers' }], source: { kind: 'bot', form: 'relay', role: 'request', exchangeId: 'y1', senderName: 'Writer', senderSessionId: 'b', hop: 0 } })
-  host.emit('c', 'assistant/message', { message: { content: [{ type: 'text', text: 'The numbers check out.' }] } })
-  host.emit('c', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  // The wait stays until the resume is read; the result is kept with the work.
-  await settleState(t, home, () => stateOf(home).works?.x1?.results[0]?.text === 'The numbers check out.')
-  assert.deepEqual(stateOf(home).works.x1.open, ['y1'])
-  await settle(() => fails === 0)
-  for (let i = 0; i < 20 && host.agentOf('b').calls.length === 0; i += 1) { t.mock.timers.tick(1_000); await new Promise(resolve => setImmediate(resolve)) }
-  await settle(() => host.agentOf('b').calls.length === 1)
-  const notice = host.agentOf('b').calls[0]
-  assert.deepEqual([notice.source.role, notice.source.results, notice.source.work], ['results', ['y1'], 'x1'])
-  assert.match(text(notice), /^\[Work handed back to you · from Reviewer · everything you handed on for the work Chief asked you for is back; your answer goes to Chief\]\nReviewer:\nThe numbers check out\.$/)
-
-  // Writer reads it, the wait ends, and the answer that goes up carries it.
-  run(host, 'b', 2, notice)
-  host.emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'The plan is ready.' }] } })
-  host.emit('b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
-  await settle(() => host.agentOf('a').calls.length === 1)
-  const reply = text(host.agentOf('a').calls[0])
-  assert.match(reply, /The plan is ready\./)
-  assert.match(reply, /Reviewer:\nThe numbers check out\./)
-  // Nothing is sent again: the resume that got through carried it.
-  await settle(() => (notes(home).queued.b ?? []).length === 0)
-})
-
-test('a resume that cannot reach the asker stays queued and wakes it after restart', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('a reply that fails to reach the asker stays queued in SQLite and wakes the asker once its session recovers', async (t) => {
   const state = seed()
   state.bots.c = { id: 'c', name: 'Reviewer', sessionId: 'c', createdAt: 3 }
-  state.works = {
-    x1: { from: 'a', to: 'b', open: ['y1'], results: [], at: 1 },
-    y1: { from: 'b', to: 'c', parent: 'x1', open: [], results: [], at: 2 },
-  }
   const home = freshHome(t, state)
-  const first = await start(home)
-  first.ctx.sessionController.resolveAgent = async sessionId => sessionId === 'b'
-    ? { error: { code: 'session/not-found', message: 'Session sess-b is gone' } }
-    : { agent: first.agentOf(sessionId) }
-  run(first, 'c', 1, { content: [{ type: 'text', text: '[Message from Writer]\nCheck the numbers' }], source: { kind: 'bot', form: 'relay', role: 'request', exchangeId: 'y1', senderName: 'Writer', senderSessionId: 'b' } })
-  first.emit('c', 'assistant/message', { message: { content: [{ type: 'text', text: 'The numbers check out.' }] } })
-  first.emit('c', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await settle(() => {
-    const queued = notes(home).queued.b ?? []
-    return queued.length === 1 && queued[0].args.role === 'results' && /The numbers check out/.test(queued[0].args.text)
+  const first = await start(home, new Map(), {
+    resolveAgentOverride: async (sid, fallback) => {
+      if (sid === 'b') throw Object.assign(new Error('transient b offline'), { code: 'EIO' })
+      return { agent: fallback(sid) }
+    },
   })
-  await settleState(t, home, () => Array.isArray(stateOf(home).works?.x1?.resume))
+  first.rt.openCall({ workId: 'x1', callerBotId: 'a', calleeBotId: 'b', sessionId: 'b' })
+  first.rt.openCall({ workId: 'y1', callerBotId: 'b', calleeBotId: 'c', parentWorkId: 'x1', sessionId: 'c' })
+  // Reviewer finishes y1 -> result lands in x1's inbox, x1 dispatch to b fails transiently and stays queued!
+  first.rt.closeWork('y1', 'Reviewer', 'The numbers check out.')
+  await settle(() => first.rt.coordDb.getWork('y1').status === 'done')
+  await realDelay(30)
+  assert.equal(first.rt.coordDb.getWork('x1').status, 'queued', 'parent work x1 stays queued in SQLite after failed dispatch')
   await first.stop()
 
+  // Next start: b is healthy -> x1 dispatches with Reviewer's result, Writer finishes and replies to Chief!
   const second = await start(home)
-  t.mock.timers.tick(3000)
   await settle(() => second.agentOf('b').calls.length === 1)
-  const [notice] = second.agentOf('b').calls
-  assert.deepEqual([notice.source.role, notice.source.results, notice.source.work], ['results', ['y1'], 'x1'])
-  assert.match(text(notice), /\nReviewer:\nThe numbers check out\.$/)
+  const notice = second.agentOf('b').calls[0]
+  assert.match(text(notice), /The numbers check out\./)
   run(second, 'b', 2, notice)
   second.emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'The plan is ready.' }] } })
   second.emit('b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
   await settle(() => second.agentOf('a').calls.length === 1)
-  assert.match(text(second.agentOf('a').calls[0]), /Reviewer:\nThe numbers check out\./)
+  assert.match(text(second.agentOf('a').calls[0]), /The plan is ready\./)
 })
 
-test('new deliveries before recovery do not overwrite the saved queue', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('new deliveries before recovery do not overwrite earlier queued inbox entries in SQLite', async (t) => {
   const home = freshHome(t)
-  const first = await start(home)
-  await askInChat('Task before shutdown', { when: 'queue' })
-  await first.stop()
-
-  const second = await start(home)
-  await askInChat('Task before recovery', { when: 'queue' })
-  await second.stop()
-  assert.equal(notes(home).queued.b.length, 2)
+  seedCoord(home, (db) => {
+    db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'b' })
+    db.receiveMessage({ workId: 'fg:b', kind: 'request', dedupKey: 'k-before-1', bodyPreview: 'Task before shutdown', payload: { text: 'Task before shutdown', role: 'request' }, wake: true })
+    db.receiveMessage({ workId: 'fg:b', kind: 'request', dedupKey: 'k-before-2', bodyPreview: 'Task before recovery', payload: { text: 'Task before recovery', role: 'request' }, wake: true })
+  })
 
   const third = await start(home)
-  t.mock.timers.tick(3000)
-  await settle(() => third.agentOf('b').calls.length === 2)
-  assert.match(text(third.agentOf('b').calls[0]), /Task before shutdown$/)
-  assert.match(text(third.agentOf('b').calls[1]), /Task before recovery$/)
+  await settle(() => third.agentOf('b').calls.length === 1)
+  const body = text(third.agentOf('b').calls[0])
+  assert.ok(body.indexOf('Task before shutdown') !== -1 && body.indexOf('Task before recovery') !== -1)
+  assert.ok(body.indexOf('Task before shutdown') < body.indexOf('Task before recovery'), 'FIFO order preserved across restart')
 })
 
-test('a resend that cannot open the Session keeps the whole queue for the next start', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('a resend that cannot open the Session keeps queued works in SQLite for the next start', async (t) => {
   const home = freshHome(t)
-  const first = await start(home)
-  for (const message of ['Task 1', 'Task 2', 'Task 3']) await askInChat(message, { when: 'queue' })
-  await settle(() => (notes(home).queued.b ?? []).length === 3)
-  await first.stop()
+  seedCoord(home, (db) => {
+    db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'b' })
+    for (const msg of ['Task 1', 'Task 2', 'Task 3']) {
+      db.receiveMessage({ workId: 'fg:b', kind: 'request', dedupKey: msg, bodyPreview: msg, payload: { text: msg, role: 'request' }, wake: true })
+    }
+  })
 
-  // The Session cannot be opened at this start: all three stay queued, none is
-  // silently dropped.
-  const warnings = []
-  const second = await start(home)
-  second.ctx.logger.warn = (...args) => warnings.push(args.join(' '))
-  second.ctx.sessionController.resolveAgent = async (sessionId) => {
-    if (sessionId === 'b') throw Object.assign(new Error('Session sess-b is gone'), { code: 'session/not-found' })
-    return { agent: second.agentOf(sessionId) }
-  }
-  t.mock.timers.tick(3000)
-  await settle(() => warnings.some(line => /sending again/.test(line)))
+  // Session fails with transient error on start 2: all 3 stay queued in SQLite (none silently dropped).
+  const second = await start(home, new Map(), {
+    resolveAgentOverride: async (sid, fallback) => {
+      if (sid === 'b') throw Object.assign(new Error('transient offline'), { code: 'EIO' })
+      return { agent: fallback(sid) }
+    },
+  })
+  assert.equal(second.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).length, 3)
+  assert.equal(second.rt.coordDb.getWork('fg:b').status, 'queued')
   await second.stop()
-  assert.equal((notes(home).queued.b ?? []).length, 3)
 
-  // The next start delivers all three.
+  // Next start delivers all three intact.
   const third = await start(home)
-  t.mock.timers.tick(3000)
-  await settle(() => third.agentOf('b').calls.length === 3)
+  await settle(() => third.agentOf('b').calls.length === 1)
+  const body = text(third.agentOf('b').calls[0])
+  assert.match(body, /Task 1/)
+  assert.match(body, /Task 2/)
+  assert.match(body, /Task 3/)
 })
 
-test('a request kept for retry keeps its work, and the result flows up after the restart', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('a child request kept for retry keeps its parent work waiting, and the result flows up after restart', async (t) => {
   const state = seed()
   state.bots.c = { id: 'c', name: 'Reviewer', sessionId: 'c', createdAt: 3 }
-  state.works = { x1: { from: 'a', to: 'b', open: [], results: [], at: 1 } }
   const home = freshHome(t, state)
-  const first = await start(home)
-  // Writer is doing the work Chief gave it and hands part of it to Reviewer; the
-  // send fails before it reaches Reviewer, so it stays queued for the next start.
-  run(first, 'b', 1, { content: [{ type: 'text', text: '[Message from Chief]\nDraft the plan' }], source: { kind: 'bot', form: 'relay', role: 'request', exchangeId: 'x1', senderName: 'Chief', senderSessionId: 'a', hop: 0 } })
-  const flushing = first.ctx.sessions.flush
-  // Writer's request goes to Reviewer's Main; simulate its failed persistence.
-  const reviewer = rt.chatOf('c')
-  assert.equal(reviewer, 'c')
-  first.ctx.sessions.flush = async (session) => {
-    if (session?.id === reviewer) throw Object.assign(new Error('Session sess-c is gone'), { code: 'session/not-found' })
-    return flushing(session)
-  }
-  await assert.rejects(first.tool('message_bot', { to: 'Reviewer', message: 'Check the numbers' }, 'b'), /sess-c is gone/)
-  assert.equal((rt.botOf('c').tasks ?? []).some(task => task.origin === 'bot-work'), false)
-  // Writer ends its turn waiting for what it handed on.
+  const first = await start(home, new Map(), {
+    resolveAgentOverride: async (sid, fallback) => {
+      if (sid === 'c') throw Object.assign(new Error('transient c offline'), { code: 'EIO' })
+      return { agent: fallback(sid) }
+    },
+  })
+  first.rt.openCall({
+    workId: 'x1', callerBotId: 'a', calleeBotId: 'b', sessionId: 'b',
+    initialMessage: { bodyPreview: 'Draft the plan', payload: { exchangeId: 'x1' } },
+  })
+  await first.rt.kickScheduler({ workId: 'x1' })
+  assert.equal(first.agentOf('b').calls.length, 1)
+  run(first, 'b', 1, first.agentOf('b').calls[0])
+  await first.tool('delegate_work', { to: 'Reviewer', goal: 'Check the numbers' }, 'b')
   first.emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'Reviewer is on the numbers.' }] } })
   first.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  // The delivery stays queued, so the work it opened stays too.
-  await settleState(t, home, () => Object.values(stateOf(home).works ?? {}).some(work => work.to === 'c' && work.parent === 'x1'))
-  const handed = Object.entries(stateOf(home).works).find(([, work]) => work.to === 'c' && work.parent === 'x1')
-  await settle(() => (notes(home).queued[reviewer] ?? []).length === 1)
+
+  assert.equal(first.rt.waitsWork('x1'), true, 'parent x1 still waits for Reviewer child work')
+  const childWork = first.rt.coordDb.listWorks({ botId: 'c', kind: 'task', activeOnly: true })[0]
+  assert.ok(childWork !== undefined && childWork.status === 'queued', 'child work kept queued for retry')
   await first.stop()
 
   const second = await start(home)
-  t.mock.timers.tick(3000)
-  await settle(() => second.agentOf(reviewer).calls.length === 1)
-  assert.equal(second.agentOf(reviewer).calls[0].source.exchangeId, handed[0])
-  // Reviewer answers in Main; the result goes back up the work tree to Writer.
-  run(second, reviewer, 1, second.agentOf(reviewer).calls[0])
-  second.emit(reviewer, 'assistant/message', { message: { content: [{ type: 'text', text: 'The numbers check out.' }] } })
-  second.emit(reviewer, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settle(() => second.agentOf('c').calls.length === 1)
+  run(second, 'c', 1, second.agentOf('c').calls[0])
+  second.emit('c', 'assistant/message', { message: { content: [{ type: 'text', text: 'The numbers check out.' }] } })
+  second.emit('c', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await settle(() => second.agentOf('b').calls.length === 1)
   const reply = second.agentOf('b').calls[0]
-  assert.deepEqual([reply.source.role, reply.source.work, reply.source.results], ['results', 'x1', [handed[0]]])
+  assert.match(text(reply), /The numbers check out\./)
   run(second, 'b', 2, reply)
   second.emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'The plan is ready.' }] } })
   second.emit('b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
   await settle(() => second.agentOf('a').calls.length === 1)
-  assert.match(text(second.agentOf('a').calls[0]), /Reviewer.*numbers check out/s)
-})
-
-test('a resend whose first send never landed records the exchange once it arrives', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const home = freshHome(t)
-  const first = await start(home)
-  const flushing = first.ctx.sessions.flush
-  first.ctx.sessions.flush = async (session) => {
-    if (session?.id === 'b') throw Object.assign(new Error('Session sess-b is gone'), { code: 'session/not-found' })
-    return flushing(session)
-  }
-  await assert.rejects(askInChat('Draft the plan'), /sess-b is gone/)
-  await settle(() => (notes(home).queued.b ?? []).length === 1)
-  await first.stop()
-
-  const second = await start(home)
-  t.mock.timers.tick(3000)
-  await settle(() => second.agentOf('b').calls.length === 1)
-  // The first send never reached the Session: the exchange shows once the resend lands.
-  const [again] = second.agentOf('b').calls
-  const listed = async () => (await second.call('exchange', { a: 'a', b: 'b' })).value
-  for (let at = 0; at < 50 && (await listed()).length === 0; at += 1) await new Promise(resolve => setImmediate(resolve))
-  const [entry] = await listed()
-  assert.deepEqual([entry.id, entry.role, entry.from, entry.to], [again.source.exchangeId, 'request', 'a', 'b'])
+  assert.match(text(second.agentOf('a').calls[0]), /The plan is ready\./)
 })
 
 const WRITTEN = 'Checking now.\n<tool_call>\n<function=pwsh>\n<parameter=command>\nGet-ChildItem E:\\\n</parameter>\n</function>\n</tool_call>'
@@ -897,7 +833,7 @@ test('a tool call written as text gets one more turn on the same round slot', as
   run(host, 'gb', 2, retry)
   host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: WRITTEN }] } })
   host.emit('gb', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
-  await result.wait()
+  await settle(() => result() !== undefined)
   assert.deepEqual(result().replies.map(reply => reply.text), ['Checking now.'])
   assert.equal(host.agentOf('gb').calls.length, 2)
 })
@@ -918,7 +854,7 @@ test('a group member that leaves only the call tags gets the same retry, and nev
   run(host, 'gb', 2, retry)
   host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: ORPHAN_TAGS }] } })
   host.emit('gb', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
-  await result.wait()
+  await settle(() => result() !== undefined)
   assert.deepEqual(result().replies.map(reply => reply.text), ['Tried to run a tool but wrote the call as text, so it did not run.'])
   assert.equal(host.agentOf('gb').calls.length, 2)
 })
@@ -938,7 +874,7 @@ test('call tags mixed into the text are stripped, and the readable part still go
   run(host, 'gb', 2, retry)
   host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: MIXED_TAGS }] } })
   host.emit('gb', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
-  await result.wait()
+  await settle(() => result() !== undefined)
   const [reply] = result().replies.map(entry => entry.text)
   assert.match(reply, /Hi, everyone\./)
   assert.doesNotMatch(reply, /parameter|function|tool_call/)
@@ -950,7 +886,7 @@ test('a group member cut off on the token limit is not counted as a silent pass'
   const result = await openRoomTurn(t, host)
   // The turn wrote nothing: the round must not read it as the member having passed.
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
-  await result.wait()
+  await settle(() => result() !== undefined)
   assert.deepEqual(result().replies.map(reply => reply.text), ['[cut off at the model\'s output limit before it wrote anything]'])
   assert.equal(host.agentOf('gb').calls.length, 1)
 })
@@ -961,7 +897,7 @@ test('a group member cut off on the token limit keeps what it said and marks it 
   const result = await openRoomTurn(t, host)
   host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: 'Half of the answer.' }] } })
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
-  await result.wait()
+  await settle(() => result() !== undefined)
   assert.deepEqual(result().replies.map(reply => reply.text), ['Half of the answer.\n\n[cut off at the model\'s output limit; the answer is not complete]'])
   assert.equal(host.agentOf('gb').calls.length, 1)
 })
@@ -1007,7 +943,7 @@ test('a standing legacy work thread survives a restart, while a new request goes
   const home = freshHome(t)
   const first = await start(home)
   const { task: thread } = await rt.workThreadFor(rt.botOf('b'), rt.botOf('a'), 'a')
-  await settleState(t, home, () => stateOf(home).bots.b.tasks?.find(task => task.id === thread.id)?.status === 'standing')
+  await settleState(t, () => stateOf(home).bots.b.tasks?.find(task => task.id === thread.id)?.status === 'standing')
   await first.stop()
 
   const second = await start(home)

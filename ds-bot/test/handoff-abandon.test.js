@@ -99,6 +99,8 @@ async function startHost(home, team, options = {}) {
   rt = createRuntime(ctx, { home })
   let seq = 0
   const emit = (id, type, data) => {
+    if (type === 'turn/start') agentOf(id).status = 'running'
+    if (type === 'turn/end') agentOf(id).status = 'idle'
     for (const listener of ctx.listeners.get('session/event') ?? []) {
       if (listener.length >= 2) listener({ id }, { type, seq: ++seq, data })
     }
@@ -121,7 +123,7 @@ async function startHost(home, team, options = {}) {
   }))).json()
   // Loading once fills the Session-owner indexes turns.js filters events by.
   await tool('list_bots', {}, 'a')
-  return { ctx, agents, agentOf, emit, emitScoped, tool, call, home, stop: () => ctx.dispose() }
+  return { rt, ctx, agents, agentOf, emit, emitScoped, tool, call, home, stop: () => ctx.dispose() }
 }
 
 // The plugin folder of a test, and the hosts over it. A second host over the same
@@ -332,6 +334,7 @@ test('a restart gives up a wait whose target no longer exists, and only those', 
   }
   const { home, start } = bench(t)
   const host = await start(team)
+  await host.rt.adoptLiveWork()
   await settled(() => {
     try {
       const saved = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
@@ -377,6 +380,7 @@ test('a restart leaves a subagent wait alone, whatever the Session read says', a
     }
     const { home, start } = bench(t)
     const host = await start(team, { inspect })
+    await host.rt.adoptLiveWork()
     // The sweep ran: the work for the deleted Bot is settled.
     await settled(() => {
       try {

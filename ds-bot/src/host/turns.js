@@ -1,7 +1,5 @@
-// Turns: what each Bot Session is doing now (for its mascot), which turns another Bot
-// triggered, the waiters and inboxes of group rounds, and routing a finished turn's reply.
-//
-// Turn tracking: which turns were triggered by another Bot, and what they said.
+// Turns: live Session activity & mascot views, group round waiters/inboxes, failure
+// diagnostics, and normalized turn lifecycle forwarding to `dsh-adapter.js` (`coordDb`).
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
@@ -14,9 +12,10 @@ import { isRemoteBot } from './bot-link.js'
 import { isReplicaPage } from './conv-replica.js'
 import { absoluteLinks } from './links.js'
 import { splitRef, textOf } from './text.js'
-import { addressedSession, returnAddress, sameConversation, threadCurrentOfPart } from './threads.js'
+import { addressedSession, legacyReturnAddress, sameConversation, threadCurrentOfPart } from './threads.js'
 import { viaOf } from '../shared/im-platforms.js'
 import { presentedFiles } from '../shared/group-replies.js'
+import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { remoteError } from './joined-prompt.js'
 import { usageChunk } from './usage.js'
@@ -125,7 +124,7 @@ export function answerSender(rt, id, source, text, long, options = {}) {
   const back = rt.roomOf(source.senderRoomId)?.sessions?.[source.senderSessionId]
   const fromId = rt.selfOf(id)
   const toId = source.senderSessionId
-  const rawAddress = returnAddress(rt.botOf(toId), source.senderPart, source.senderRoomId)
+  const rawAddress = legacyReturnAddress(rt.botOf(toId), source.senderPart, source.senderRoomId)
   const resolvedTarget = addressedSession(rt, toId, rawAddress)
   const address = resolvedTarget !== undefined ? rawAddress : { foreground: true }
   const target = resolvedTarget
@@ -377,10 +376,7 @@ export function prematureCutOff(usage, route) {
 }
 
 // A reply that only promises to start investigating/checking/running tools now without
-// actually calling a tool or handing off with @Name (#469). A verb followed by 过了,
-// 完了, 完毕 or 好了 reports work that is done; 查看过去… still promises. A miss leaves
-// the work undone, while a wrong match only costs a turn the member can pass, so the
-// rest of the reply is not judged.
+// actually calling a tool or handing off with @Name (#469).
 const PROMISED_WORK = /(?:^(?:收到|好的|明白|好|行|没问题|了解)[，,、。.!！：\s]*(?:我(?:现在|这就|先|马上|立刻|去|来)?(?:开始|着手|去|来|准备)?(?:排查|检查|调查|查看|看看|搜索|搜一下|分析|处理|执行|运行|跑一下|修改|修复|实现|编写|整理|验证|测试|读一下|翻一下)(?!过了|过(?:[，,。.!！、；;\s]|$)|完了|完毕|好了)|(?:现在|马上|立刻)?(?:开始|着手)(?:执行|处理|排查|检查|调查|干活|开工)(?!过了|过(?:[，,。.!！、；;\s]|$)|完了|完毕|好了)|开工(?:[。！!，,\s]|$))|^(?:开工(?:[。！!，,\s]|$)|我(?:现在|这就|先|马上|立刻)(?:开始|着手|去)(?:排查|检查|调查|查看|搜索|分析|处理|执行|运行|修改|修复|实现|编写|整理|验证|测试)(?!过了|过(?:[，,。.!！、；;\s]|$)|完了|完毕|好了))|\b(?:(?:i\s+will|i'll|let\s+me|going\s+to)\s+(?:start|begin|check|look\s+into|investigate|search|run|inspect|read|fix|implement|work\s+on)\b|(?:starting|beginning)\s+(?:the\s+)?(?:investigation|check|search|work|execution|analysis)\b|^on\s+it[,.\s!]+(?:i'll|i\s+will|let\s+me|starting|checking)\b))/i
 export const promisesWork = text => typeof text === 'string' && text.trim().length <= 240 && PROMISED_WORK.test(text.trim())
 
@@ -524,7 +520,7 @@ export function install(rt) {
   // Keys are session ids (the `id` parameter, which is a sessionId in this file).
   const attemptStore = new Map()
 
-  /** @type {Map<string, {turn?:number, pending?:any, pendingText?:string, info?:any, texts:string[], opened?:boolean, joined?:{info:any, from:number}[]}>} */
+  /** @type {Map<string, {turn?:number, pending?:any, pendingText?:string, info?:any, texts:string[], opened?:boolean}>} */
   const live = new Map()
   const timeoutRetries = new WeakMap()
   ctx.on('agent/request-error', async (payload, next) => {
@@ -566,10 +562,10 @@ export function install(rt) {
   const queueRoomMessage = (roomId, item) => roomInbox.set(roomId, [...(roomInbox.get(roomId) ?? []), item])
   // Member turns of a group round the user stopped: what they end with stays out of the group.
   const stoppedRoomTurns = new Set()
-  // Running DSH subagents spawned by each Bot Session: parentSessionId → Map<childId, {childId, label?, since}>.
+  // Running DSH subagents spawned by each Bot Session: parentSessionId -> Map<childId, {childId, label?, since}>.
   /** @type {Map<string, Map<string, {childId:string, label?:string, since:number}>>} */
   const subagentsByParent = new Map()
-  /** @type {Map<string, string>} childId → parentSessionId */
+  /** @type {Map<string, string>} childId -> parentSessionId */
   const subagentParent = new Map()
   // Subagent child IDs and parent Sessions whose subagents were stopped by the user;
   // late settlement notices from these stopped children must not wake the parent (#701).
@@ -669,7 +665,6 @@ export function install(rt) {
     for (const childId of childIds) {
       subagentParent.delete(childId)
       rememberStopped(stoppedSubagents, childId)
-      // Not in the plugin's inject list, where ctx.subagents throws; interrupt can throw too.
       try { await ctx.get?.('subagents')?.interrupt?.(childId, { kind: 'user', parentSessionId: sessionId }) } catch {}
       const childAgent = ctx.get?.('agents')?.get?.(childId)
       if (childAgent !== undefined) {
@@ -685,13 +680,10 @@ export function install(rt) {
     return true
   }
 
-  // A plugin update replaces the files under a running dsh and loads the plugin again
-  // in place: the process keeps its turns and child agents, while the maps above start
-  // empty. Adopt what dsh still runs from its live Agents, so Stop, the group view and
-  // a late child settle still see it: a subagent child belongs to the Session in its
-  // header, and a Bot Session whose Agent runs is mid-turn. A running call is not in
-  // dsh's registry, so an adopted turn shows as working without its call line.
-  async function adoptLiveWork() {
+  // Rebuilds process-local live turn and subagent maps from currently running DSH Agents
+  // after an in-place plugin reload. SQLite coordination adoption runs in `resume.js`
+  // (`rt.adoptLiveWork()`), which invokes this helper first.
+  async function adoptLiveTurnMaps() {
     const agents = ctx.get?.('agents')
     if (agents?.list === undefined) return
     await rt.load()
@@ -712,7 +704,6 @@ export function install(rt) {
       const entry = liveOf(sessionId)
       if (entry.turn !== undefined) continue
       entry.turn = RECOVERED_TURN
-      // Its input was consumed before the reload; a later request joins this turn.
       entry.opened = true
       entry.since ??= Date.now()
       // A legacy background task carries its exchange on the task record. A Main
@@ -757,7 +748,6 @@ export function install(rt) {
 
   // A stopped round stops the member work it started: the turn that answers it, or the
   // delivery still waiting for the member's Session. An earlier turn there keeps going.
-  // An exchange whose turn already ended stays in the set, so it is bounded.
   async function stopRoomTurn(sessionId, exchangeId) {
     rememberStopped(stoppedRoomTurns, exchangeId)
     await stopSubagents(sessionId)
@@ -803,8 +793,7 @@ export function install(rt) {
     return running.length > 0
   }
 
-  // The phone's Stop for a Bot's own-chat turn: the same cancel the group's
-  // member stop uses — end the running turn and any subagents it spawned.
+  // The phone's Stop for a Bot's own-chat turn: end the running turn and any subagents.
   async function stopChat(botId) {
     // A joined Bot's page turn is a wait for the node, not a local Agent turn: Stop ends the wait
     // (joined-prompt.js; false when this Bot has no page turn in flight).
@@ -822,6 +811,17 @@ export function install(rt) {
       agent?.cancel?.({ kind: 'user' })
     }
     return true
+  }
+
+  const handingBack = new Map()
+  const hasPendingHandback = sessionId => (handingBack.get(sessionId) ?? 0) > 0
+  const trackHandback = (sessionId, promise) => {
+    handingBack.set(sessionId, (handingBack.get(sessionId) ?? 0) + 1)
+    return promise.finally(() => {
+      const next = (handingBack.get(sessionId) ?? 1) - 1
+      if (next <= 0) handingBack.delete(sessionId)
+      else handingBack.set(sessionId, next)
+    })
   }
 
   const liveOf = id => {
@@ -847,22 +847,15 @@ export function install(rt) {
     else next[id] = value
     activity = next
   }
-  // An activity line starts with the tool's name, so only that name may mark a team
-  // call. Reading the whole line would treat a `dsbot/` path in a shell argument as the
-  // team server and hide real work from the group.
-  const LOCAL_TEAM_TOOL = /^(?:mcp(?:__|_)dsbot(?=[_:]|$)|dsbot(?=[_:]|$))/i
-  const localTeamCall = text => LOCAL_TEAM_TOOL.test(String(text ?? '').trim().split(/\s+/)[0] ?? '')
+  // A line naming one of DS Bot's own team tools counts nothing here: its real
+  // tool call is what DSH already tracks (shared with the adapter's own skip).
   const LOCAL_READ_TOOL = /^(?:read|view|cat|search|grep|glob|ls|find|list|fetch|browse|web_?search|web_?fetch|notebookread)\b/i
-  // A local CLI's activity line is `▸ <tool> <detail>`; keep it short and route read
-  // tools to the searching state instead of the generic working one.
   const localActivityOf = (raw) => {
     const line = String(raw ?? '').replace(/^\s*▸\s*/, '').replaceAll('`', '').replace(/\s+/g, ' ').trim()
     if (line === '') return undefined
     return { tool: LOCAL_READ_TOOL.test(line) ? 'read' : 'cli', note: line.slice(0, 120) }
   }
 
-  // The newest call still running, a program's sub-calls included, is what the Session
-  // is doing; a local agent CLI's own tool run stands in while no bridged call runs.
   const showCall = (id, entry) => {
     const name = [...(entry.calls?.values() ?? [])].at(-1)?.name ?? entry.localDoing?.tool
     entry.tool = name
@@ -897,13 +890,13 @@ export function install(rt) {
       }
       return
     }
+    if (event.type === 'thought' && entry.localDoing !== undefined) {
+      entry.localDoing = undefined
+      showCall(id, entry)
+    }
     if (rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
     if (event.type !== 'activity' && event.type !== 'status') return
     const text = String(event.text ?? '').replace(/^\s*▸\s*/, '').trim()
-    // A call to DS Bot's own MCP server is dispatched by DSH and counted there. An
-    // adapter that knows the call is a team call marks it; the name fallback covers a
-    // CLI that reports the tool name without that marker, and stays out of the way when
-    // the adapter says the call is the CLI's own.
     if (event.team === true) return
     if (event.team !== false && localTeamCall(text)) return
     const doing = localActivityOf(text)
@@ -937,8 +930,6 @@ export function install(rt) {
     void rt.save().catch(() => {})
   }
 
-  // A request whose audience is the user is answered in the recipient's own chat: that
-  // turn stays visible there and its reply is not routed back to the sender.
   const answersUser = info => info.role === 'request' && info.audience === 'user'
   // A request owes the sender its answer, and a Bot that was stopped owes the one that stopped it a line back
   // (this fork's stop_bot wakes the Bot). Silent notes and cancellations never echo back.
@@ -954,9 +945,6 @@ export function install(rt) {
   // message to it is answered privately.
   const speaksInGroup = (id, info) => rt.groupOwners.has(id) && !(info !== undefined && expectsReply(info))
 
-  // The group hears what the member says while it works. A text with a tool call goes
-  // on at once; one without may be the turn's last, so it waits for the next text or the
-  // turn's end, which shows the rest as the turn's reply.
   const showSteps = (id, entry, upTo) => {
     const info = entry.info
     if (entry.suppressedSubagent || !speaksInGroup(id, info) || (info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))) return
@@ -966,35 +954,56 @@ export function install(rt) {
     }
   }
 
-  // The reply a sender waits for, also when it wrote from a group, where it gets the
-  // reply in its Session there while it is still a member. A sender that asked for it
-  // while working on another Bot's request goes on with that work when it reads it.
-  // `long`: the text as attachLong sends it, when it went as a file.
-  let turnEndSeq = 0
   const tellSender = (id, source, text, long, options) => answerSender(rt, id, source, text, long, options)
 
-  // Runs before a deleted Bot leaves the team. Its Sessions stop with it, and the
-  // turn/end that follows is no longer the team's, so their activity and turn records go
-  // now. Every Bot still waiting for its reply hears that it was deleted: the turn's
-  // trigger, requests that joined the turn, and requests it has not read yet.
+  // Runs before a deleted Bot leaves the team: stops its sessions/subagents, settles
+  // open works owned by this Bot in SQLite + legacy maps, and aborts outgoing works.
   async function releaseBot(botId, sessionIds) {
-    const text = `${rt.botOf(botId)?.name ?? 'The other Bot'} was deleted before it could answer your message.`
+    const deletedName = rt.botOf(botId)?.name ?? 'The other Bot'
+    const text = `${deletedName} was deleted before it could answer your message.`
+    const cancelReason = `${deletedName} was deleted before this work finished.`
     const waiting = new Map()
     for (const id of sessionIds) {
       rt.abortRoomWaiters?.(id, { left: true })
       await stopSubagents(id)
       const entry = live.get(id)
-      const held = [entry?.info, entry?.pending, ...(entry?.joined ?? []).map(joined => joined.info)]
-      if (entry?.turn !== undefined) {
-        const agent = await rt.resolveAgent(id).catch(() => undefined)
-        held.push(...[...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])].map(message => message.source))
-      }
+      const held = [entry?.info, entry?.pending]
       for (const source of held) {
-        if (source?.kind === SOURCE_KIND && expectsReply(source) && !answersUser(source)) waiting.set(source.exchangeId, [id, source])
+        if (source?.kind === SOURCE_KIND && source.coordWorkId === undefined && expectsReply(source) && !answersUser(source)) {
+          waiting.set(source.exchangeId, [id, source])
+        }
       }
       live.delete(id)
       stoppedSubagentParents.delete(id)
       setActivity(id, undefined)
+    }
+    // Stop all non-terminal SQLite works owned by this deleted Bot so parent callers wake immediately.
+    const existingDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (existingDb && !existingDb.readonly && !existingDb.isClosed()) {
+      for (const work of existingDb.listWorks({ botId })) {
+        if (['done', 'failed', 'stopped'].includes(work.status)) continue
+        const tag = work.workRef ? ` #${work.workRef}` : ''
+        const res = existingDb.stopWork(work.workId, {
+          reason: cancelReason,
+          by: 'system',
+          cascadeChildren: true,
+          summary: text,
+          resultMeta: {
+            role: 'reply',
+            replyTo: work.workId,
+            ...(work.workRef ? { workRef: work.workRef } : {}),
+            senderName: deletedName,
+            renderedText: `[Work${tag} stopped · ${deletedName}]\n${text}`,
+            source: {
+              replyTo: work.workId,
+              ...(work.workRef ? { workRef: work.workRef } : {}),
+              senderName: deletedName,
+            },
+          },
+        })
+        if (res.settled) rt.emitWorkSettled?.({ outcome: 'stopped', ...res })
+      }
+      queueMicrotask(() => void rt.kickScheduler?.())
     }
     // Work it was asked for and still waits on, outside any running turn.
     for (const source of (await rt.forgetBotWork?.(botId)) ?? []) {
@@ -1003,14 +1012,8 @@ export function install(rt) {
     for (const [id, source] of waiting.values()) tellSender(id, source, text)
   }
 
-  // A group Session is hidden as a whole, so its turns need no marking. A handoff
-  // package that only opens a part is acknowledged with a fixed line, also hidden.
   const claimTrigger = (sessionId, entry, info) => {
     entry.info = info
-    // A turn that was stopped for a part switch brings its joined requests along.
-    if (Array.isArray(info.joined) && info.joined.length > 0) {
-      entry.joined = info.joined.filter(item => item?.info !== undefined && item.info !== null)
-    }
     if (rt.groupOwners.has(sessionId)) return
     const work = rt.workOf?.(info)
     if (info.foregroundWork === true || state.works?.[work]?.link?.foreground === true) return
@@ -1021,8 +1024,6 @@ export function install(rt) {
     }
   }
 
-  // Activity is tracked per Session; a Bot's mascot shows its own chat's, else a group's.
-  // Background tasks keep their own status in bot.tasks and never overwrite the foreground mascot.
   const activityView = () => {
     const merged = {}
     for (const [id, value] of Object.entries(activity)) {
@@ -1038,8 +1039,6 @@ export function install(rt) {
       const botId = owner?.botId ?? rt.chatOwners.get(id)
       if (botId !== undefined) merged[botId] ??= 'working'
     }
-    // A Bot writing its handoff note is thinking; a group's own Session that moves
-    // shows on the group's key.
     for (const job of rt.switchJobs()) {
       if (job.roomId === undefined) merged[job.botId] = 'thinking'
       else merged[job.botId ?? job.roomId] ??= 'thinking'
@@ -1051,13 +1050,10 @@ export function install(rt) {
         merged[approval.botId] = 'alert'
       }
     }
-    // Waiting for work it handed on shows only while no turn of the Bot runs.
     for (const botId of Object.keys(rt.waitingView?.() ?? {})) merged[botId] ??= 'waiting'
     return merged
   }
 
-  // What the newest running call does, in its own words: what the Bot said in the step
-  // that made it, the call's description, or the file, search or site it works on.
   const doingOf = (entry) => {
     const call = [...(entry.calls?.values() ?? [])].at(-1)
     if (call === undefined) return entry.localDoing ?? {}
@@ -1074,8 +1070,6 @@ export function install(rt) {
     return { tool: call.name, ...(said ? { said } : {}), ...(note ? { note: note.slice(0, 120) } : {}), ...(target ? { target: target.slice(0, 80) } : {}) }
   }
 
-  // Per Bot, the turn it is running and what it is doing; its own chat wins over a
-  // group. A Bot writing its handoff note shows that.
   const workView = () => {
     const bots = {}
     for (const [id, entry] of live) {
@@ -1094,8 +1088,6 @@ export function install(rt) {
       bots[botId] = { ...sub, ...(owner ? { roomId: owner.roomId } : {}) }
     }
     for (const job of rt.switchJobs()) {
-      // `folder` marks the switch the chat must name: the working folder changed. A
-      // group's own Session belongs to no Bot; the group's row shows it instead.
       if (job.botId === undefined) continue
       const work = { since: job.since, switching: true, ...(job.folder === true ? { folder: true } : {}), ...(job.roomId ? { roomId: job.roomId } : {}) }
       if (job.roomId === undefined) bots[job.botId] = work
@@ -1104,19 +1096,14 @@ export function install(rt) {
     return bots
   }
 
-  // Per Session, when its running turn began.
   const turnsView = () => Object.fromEntries([...live]
     .filter(([, entry]) => entry.turn !== undefined && entry.since !== undefined)
     .map(([id, entry]) => [id, entry.since]))
 
-  // Per Session, when the user last steered its running turn: the input the
-  // activity row's phrase and clock restart from.
   const steeredView = () => Object.fromEntries([...live]
     .filter(([, entry]) => entry.turn !== undefined && entry.steeredAt !== undefined)
     .map(([id, entry]) => [id, entry.steeredAt]))
 
-  // Per group, the members whose turn there is running or who move on to a fresh part;
-  // the members answering in a round are marked, since the round shows them.
   const roomWorkView = () => {
     const speaking = new Set([...roomProgress.values()].flatMap(round => round.slots
       .filter(slot => slot.status === 'speaking').map(slot => `${round.roomId}:${slot.id}`)))
@@ -1138,14 +1125,11 @@ export function install(rt) {
       add(item.roomId, item.botId, { since: item.task.startedAt, tool: 'task', ...(item.task.title ? { note: item.task.title.slice(0, 120) } : {}) })
     }
     for (const job of rt.switchJobs()) {
-      // `self`: the group's own Session moves; the group's activity row names it.
       if (job.roomId !== undefined) add(job.roomId, job.botId, { since: job.since, switching: true, ...(job.folder === true ? { folder: true } : {}), ...(job.botId === undefined ? { self: true } : {}) })
     }
     return rooms
   }
 
-  // What a running tool call is about, for an approval card: its own description and
-  // the command, path or address it acts on.
   const callDetail = (sessionId, callId) => {
     let args
     try { args = JSON.parse(live.get(sessionId)?.calls?.get(callId)?.args ?? '{}') } catch { args = {} }
@@ -1155,7 +1139,6 @@ export function install(rt) {
     return { ...(text ? { text: text.trim().slice(0, 300) } : {}), ...(code ? { code: code.trim().slice(0, 400) } : {}) }
   }
 
-  // Where a Session speaks, for the diagnostics log.
   const placeOf = (id) => {
     const room = rt.roomOf(rt.groupOwners.get(id)?.roomId ?? rt.taskOwners?.get(id)?.roomId) ?? rt.roomOf(id)
     return room ? `group "${room.name}"` : 'own chat'
@@ -1192,10 +1175,6 @@ export function install(rt) {
     })
   }
 
-  // The repair card reads DSH's own failure row, which can carry a code DS Bot has
-  // corrected (a 403 content audit arrives as AUTH). Keep the corrected failure with
-  // the part and turn it belongs to; the view sends it to the card, and the next
-  // completed turn in that part drops it.
   const rememberFailure = (id, turn, failure, session) => {
     const bot = rt.botOf(rt.selfOf(id))
     if (bot === undefined || turn === undefined) return
@@ -1217,11 +1196,6 @@ export function install(rt) {
     void rt.save().catch(() => {})
   }
 
-  // A turn cut off at the output limit is not a finish, but no failure either. The
-  // record names the route and the size of the input, so a route whose declared
-  // window is larger than the service really serves can be found from it. A cut-off
-  // far below the model's output limit also records what came out: that is the shape
-  // of a route stopping the request at its real window (#1104, #1461).
   const noteCutOffTurn = (id, { session, wroteNothing, outputTokens }) => {
     const route = session.requestHeader?.()?.config
     const ref = route?.provider && route?.model ? `${route.provider}/${route.model}` : undefined
@@ -1244,11 +1218,6 @@ export function install(rt) {
     })
   }
 
-  // The facts of a blocking failure stay on its Bot, from any of its Sessions, until a
-  // turn of it completes, a change that can fix it (unblockBots), or its model changes
-  // (roster.js). Never the message: a provider may echo part of the key. The provider
-  // is the failing route's, which is the Session's last request, else the model the
-  // Bot runs on.
   const blockBot = (id, session, failure) => {
     const bot = rt.botOf(rt.selfOf(id))
     if (bot === undefined || !BLOCKING_CODES.has(failure.code)) return false
@@ -1403,7 +1372,6 @@ export function install(rt) {
       ?? ctx.get?.('agents')?.get?.(childId)?.session?.header?.parentSession
       ?? [...live.entries()].find(([, entry]) => [...(entry.calls?.values() ?? [])].some(call => call.name === 'subagent'))?.[0]
     if (parentId === undefined) return
-    // A child can run again after it settled; its next ending gets its own row.
     notedSubagentFailures.delete(childId)
     noteSubagentStart(parentId, childId, undefined)
   })
@@ -1422,6 +1390,8 @@ export function install(rt) {
     void rt.settleRoomReports?.(owner.roomId).catch(error => rt.warn('ds-bot: group report settle failed: %s', error))
   })
 
+  // Track non-coordDb legacy Bot messages claimed out of an Agent's inbox during preStep
+  // before `user/message` is appended so preStep failures still settle cleanly.
   const laterTarget = (id) => {
     if (rt.chatOwners.has(id)) return id
     const group = rt.groupOwners.get(id)
@@ -1435,14 +1405,11 @@ export function install(rt) {
     return undefined
   }
 
-  // Track Bot messages claimed out of an Agent's inbox during preStep before `user/message`
-  // is appended: if preStep or prepareRequest throws (e.g. missing CLI or model), `turn/end`
-  // fires with `entry.info === undefined` and uses this list to settle the claimed work.
   ctx.on('agent/inbox/claimed', ({ agent, message } = {}) => {
     const id = agent?.id ?? agent?.session?.id
     if (id === undefined || !rt.isBotSession(id)) return
     const source = message?.source
-    if (source?.kind !== SOURCE_KIND) return
+    if (source?.kind !== SOURCE_KIND || source.coordWorkId !== undefined) return
     const entry = liveOf(id)
     const list = entry.claimed ??= []
     if (source.exchangeId !== undefined && list.some(item => item.exchangeId === source.exchangeId)) return
@@ -1453,6 +1420,7 @@ export function install(rt) {
     const id = session?.id
     // Only the source machine owns this turn. Its copy must not hide or settle it again.
     if (id === undefined || isReplicaPage(session)) return
+    const ownerComposer = event.type === 'user/message' && rt.takeOwnerComposerPrompt?.(id, event.data?.source?.rpcId) === true
     const switchedEnd = event.type === 'turn/end' && live.get(id)?.switched === true && rt.pastOwners?.has(id)
     // A DSH Agent's plain Session is only watched for its running turn, for the phone's Stop.
     if (rt.agentOf?.(id) !== undefined && !rt.isBotSession(id)) {
@@ -1461,7 +1429,6 @@ export function install(rt) {
       return
     }
     if (!rt.isBotSession(id) && !rt.roomOf(id) && !switchedEnd) {
-      // A deleted Bot's Session can still be ending its turn; nothing of it stays.
       if (live.delete(id)) setActivity(id, undefined)
       return
     }
@@ -1576,7 +1543,7 @@ export function install(rt) {
         }
         break
       }
-      case 'turn/start':
+      case 'turn/start': {
         // A model that could not be applied before is tried again now that a turn has
         // proved its Session can be reached; the first try may have come too early (#1937).
         if (rt.readOnly?.() === undefined) void rt.retryModel?.(rt.selfOf?.(id))
@@ -1597,30 +1564,25 @@ export function install(rt) {
         entry.localDoing = undefined
         entry.usage = undefined
         entry.suppressedSubagent = false
-        // A turn turned away before its first step may end without a turn/end.
         entry.switched = false
         entry.lastSwitched = false
         entry.askedBackWork = undefined
         entry.lastAskedBackWork = undefined
         entry.claimed = []
+        entry.joined = []
+        entry.later = []
         entry.retrying = false
         entry.answers = false
         entry.opened = false
         entry.userInput = false
-        entry.joined = []
-        entry.later = []
         entry.steeredAt = undefined
         entry.carried = false
         entry.rootWork = undefined
-        let claimedPending
-        let claimedPendingText
-        let claimedPendingImages
-        let claimedPendingFiles
-        if (entry.pending !== undefined) {
-          claimedPending = entry.pending
-          claimedPendingText = entry.pendingText
-          claimedPendingImages = entry.pendingImages
-          claimedPendingFiles = entry.pendingFiles
+        const claimedPending = entry.pending
+        const claimedPendingText = entry.pendingText
+        const claimedPendingImages = entry.pendingImages
+        const claimedPendingFiles = entry.pendingFiles
+        if (claimedPending !== undefined) {
           claimTrigger(id, entry, claimedPending)
           entry.pending = undefined
           entry.pendingText = undefined
@@ -1633,8 +1595,8 @@ export function install(rt) {
           entry.texts = carry.texts
           entry.shown = carry.shown
           entry.answers = carry.answers
-          entry.joined = carry.joined
-          entry.later = carry.later
+          entry.joined = carry.joined ?? []
+          entry.later = carry.later ?? []
           entry.toolCount = carry.toolCount ?? 0
           if (carry.rootWork !== undefined) entry.rootWork = carry.rootWork
           // The messages the cut turn had taken (a hub exchange among them) are still owed this turn's answer.
@@ -1647,23 +1609,39 @@ export function install(rt) {
           entry.carried = true
           entry.userInput = Boolean(entry.userInput || carry.userInput)
           if (carry.info !== undefined) claimTrigger(id, entry, carry.info)
-          entry.joined = carry.joined
-          // A request the carry displaced as this turn's trigger keeps its deferred
-          // place, the same as a request that joins a running turn.
           if (carry.info !== undefined && claimedPending !== undefined
             && claimedPending.exchangeId !== carry.info.exchangeId
             && (expectsReply(claimedPending) || claimedPending.role === 'room') && !answersUser(claimedPending)) {
-            entry.joined = [...carry.joined, {
+            entry.joined = [...entry.joined, {
               info: claimedPending,
-              text: claimedPendingText,
+              text: claimedPendingText ?? '',
               ...(claimedPendingImages?.length ? { images: claimedPendingImages } : {}),
               ...(claimedPendingFiles?.length ? { files: claimedPendingFiles } : {}),
             }]
           }
         }
+        rt.notifyTurnLifecycle?.({
+          type: 'turn/started',
+          sessionId: id,
+          turn: entry.turn,
+          time: entry.since,
+        })
         break
+      }
       case 'user/message': {
         const source = event.data?.source
+        // Forward every user/message (including silent notes with coordNoteSeq) to dsh-adapter
+        // before filtering pure context notices so SQLite inbox acks happen at durable commit time.
+        rt.notifyTurnLifecycle?.({
+          type: 'turn/user-message',
+          sessionId: id,
+          turn: entry.turn,
+          source,
+          time: event.time ?? Date.now(),
+        })
+        if (source?.kind === SOURCE_KIND && typeof source.exchangeId === 'string' && source.exchangeId !== '') {
+          if (source.coordWorkId !== undefined) rt.forgetDelivery?.(source.exchangeId)
+        }
         if (source?.kind === SOURCE_KIND && source.role === 'answer' && source.work !== undefined && source.work === entry.askedBackWork) {
           entry.askedBackWork = undefined
         }
@@ -1681,8 +1659,6 @@ export function install(rt) {
         if (source?.kind === SOURCE_KIND && (source.role === 'task-handoff' || source.silent === true || source.role === 'note' || source.role === 'cancelled')) break
         if (source?.kind === 'subagent-settled' || source?.kind === 'agent-message') {
           const childId = typeof source.senderSessionId === 'string' ? source.senderSessionId : undefined
-          // Only settlement ends a child's turn; an intermediate `agent-message` keeps the
-          // child active and preserves its label until it actually settles.
           if (source.kind === 'subagent-settled' && childId !== undefined) {
             noteSubagentEnd(childId)
             if (rt.groupOwners.has(id)) {
@@ -1696,8 +1672,6 @@ export function install(rt) {
             void rt.resolveAgent(id).then(agent => agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })).catch(() => {})
             break
           }
-          // An ending the lifecycle event never brought here (a reload lost it) still
-          // says why the child stopped: the notice names it, so the group's row appears.
           if (source.kind === 'subagent-settled' && childId !== undefined) {
             const stopReason = noticeStopReason(source, event.data?.content)
             const label = endedSubagentLabels.get(childId)
@@ -1726,17 +1700,13 @@ export function install(rt) {
           const files = blocks.filter(block => block?.type === 'file' && block.attachment !== undefined).map(block => block.attachment)
           return { text, ...(images.length > 0 ? { images } : {}), ...(files.length > 0 ? { files } : {}) }
         }
-        // A message that shares a step with a bare handoff package is what the turn
-        // answers, so the turn is not a hidden acknowledgement.
         const bare = info => info?.handoff === true && info.resume !== true
-        // Whether the turn was already opened by an earlier message decides what a
-        // Bot relay that lands inside it may claim: the first message of a turn
-        // still claims it as today, a later one only joins it.
         const opened = entry.opened === true
         if (entry.turn !== undefined && !bare(source)
           && (source?.kind === 'user' || source?.kind === REPLY_KIND || source?.kind === 'schedule' || source?.kind === SOURCE_KIND)) {
           entry.opened = true
         }
+        if (entry.turn !== undefined) entry.hadUserMessage = true
         if (entry.turn !== undefined && (source?.kind === 'user' || source?.kind === REPLY_KIND || source?.kind === SOURCE_KIND)) {
           if (bare(source)) {
             if (entry.answers) break
@@ -1750,7 +1720,6 @@ export function install(rt) {
         }
         if (source?.kind === SOURCE_KIND && source.role === 'post' && rt.roomOf(id)) {
           const roomId = rt.roomOf(id).id
-          // A long post comes as a file (attachLong), which stays with its line.
           const files = (Array.isArray(event.data.content) ? event.data.content : []).filter(block => block?.type === 'file' && block.attachment !== undefined).map(block => block.attachment)
           const presented = presentedFiles(source.presented)
           queueRoomMessage(roomId, {
@@ -1760,15 +1729,13 @@ export function install(rt) {
             botId: source.senderSessionId,
             name: source.senderName,
             reportBack: source.reportBack === true,
+            ...(source.externalPost === true ? { externalPost: true } : {}),
             ...(source.exchangeId ? { exchangeId: source.exchangeId } : {}),
             ...(source.reportId ? { reportId: source.reportId } : {}),
             ...(source.fromTaskId ? { fromTaskId: source.fromTaskId } : {}),
             ...(source.claims === undefined ? {} : { claims: source.claims }),
-            // The turn's change line travels with its post; without it a completion
-            // notice that arrives after the round closed has nothing to show.
             ...(source.changes === undefined ? {} : { changes: source.changes }),
             ...(source.member ? { member: true } : {}),
-            // Who the whole post called. `text` may be only its opening (attachLong).
             ...(source.mentions ? { mentions: source.mentions } : {}),
             ...(source.route ? { route: source.route } : {}),
             ...(source.sub ? { sub: source.sub } : {}),
@@ -1779,6 +1746,15 @@ export function install(rt) {
             ...(source.failed ? { failed: source.failed } : {}),
             ...(source.resumed ? { resumed: true } : {}),
             ...(source.resumedPause ? { resumedPause: true } : {}),
+            ...(Array.isArray(source.resumedWorkIds) ? { resumedWorkIds: source.resumedWorkIds } : {}),
+            ...(source.resumeWorkId ? { resumeWorkId: source.resumeWorkId } : {}),
+            ...(source.resumeBy ? { resumeBy: source.resumeBy } : {}),
+            ...(source.parentWorkId ? { parentWorkId: source.parentWorkId } : {}),
+            ...(source.returnAddress ? { returnAddress: source.returnAddress } : {}),
+            ...(source.wakeSnapshot !== undefined ? { wakeSnapshot: source.wakeSnapshot } : {}),
+            ...(Number.isInteger(source.throughSeq) ? { throughSeq: source.throughSeq } : {}),
+            ...(source.via !== undefined ? { via: source.via } : {}),
+            ...(source.resultOnly ? { resultOnly: true } : {}),
             ...(source.again ? { again: true } : {}),
             ...(source.stopped ? { stopped: true } : {}),
             ...(source.done ? { done: true } : {}),
@@ -1791,8 +1767,6 @@ export function install(rt) {
             ...(source.parentBatchKey ? { parentBatchKey: source.parentBatchKey } : {}),
             ...(source.fromRoomId ? { fromRoomId: source.fromRoomId } : {}),
             ...(source.fromPart ? { fromPart: source.fromPart } : {}),
-            // A post written into a running round already carries its log seq, or true
-            // when its event needed none; the relay must not write it again.
             ...(source.logged !== undefined ? { logged: source.logged } : {}),
             ...(source.called ? { called: true } : {}),
           })
@@ -1801,8 +1775,6 @@ export function install(rt) {
           queueRoomMessage(rt.roomOf(id).id, { text: '', kickoff: true })
         } else if (source?.kind === SOURCE_KIND && source.role === 'goal' && rt.roomOf(id)) {
           const roomId = rt.roomOf(id).id
-          // A goal message — the user's draft ask, an idle goal check, a resume —
-          // opens a round of its own; the draft ask is the user's line.
           queueRoomMessage(roomId, {
             text: textOf(event.data.content).replace(/^\[(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, ''),
             ...(source.exchangeId ? { exchangeId: source.exchangeId } : {}),
@@ -1812,6 +1784,11 @@ export function install(rt) {
           })
           rt.roomRelayTaken?.(roomId, source.exchangeId)
         } else if (source?.kind === SOURCE_KIND) {
+          if (Array.isArray(source.joined) && source.joined.length > 0) {
+            const existingIds = new Set((entry.joined ?? []).map(item => item?.info?.exchangeId).filter(Boolean))
+            const restored = source.joined.filter(item => item?.info?.exchangeId !== undefined && !existingIds.has(item.info.exchangeId))
+            if (restored.length > 0) entry.joined = [...(entry.joined ?? []), ...restored]
+          }
           const markTaken = () => {
             if (source.work !== undefined && source.replyTo !== undefined) rt.takenWork?.(source.work, source.replyTo)
           }
@@ -1825,7 +1802,8 @@ export function install(rt) {
           } else if (!opened) {
             markTaken()
             claimTrigger(id, entry, source)
-          } else if (source.work !== undefined && source.work !== rt.workOf?.(entry.info) && source.work !== entry.rootWork && !expectsReply(source)) {
+          } else if (source.role !== 'room' && source.work !== undefined && source.work !== rt.workOf?.(entry.info) && source.work !== entry.rootWork
+            && !expectsReply(source) && !(entry.later ?? []).some(item => item.info.exchangeId === source.exchangeId)) {
             // A result for other work than this turn's informs it, and comes back in a
             // turn of its own once this one ends, which goes on with that work. It is not
             // taken here: the turn of the work it belongs to has not read it yet.
@@ -1833,45 +1811,28 @@ export function install(rt) {
           } else if ((expectsReply(source) || source.role === 'room') && !answersUser(source)
             && source.exchangeId !== entry.info?.exchangeId
             && !(entry.joined ?? []).some(joined => joined.info.exchangeId === source.exchangeId)) {
-            // A request that lands inside a running turn steers that work but is
-            // answered in a hidden turn of its own once the work is done, so the
-            // sender never gets the turn's text. A failed-switch resume message
-            // re-sends the trigger's own source; the same exchangeId must not join twice.
+            // A request that lands inside a running turn is answered in its own hidden turn
+            // once the running turn finishes so the sender never receives the wrong turn's text.
             entry.joined = [...(entry.joined ?? []), { info: source, ...extractRelayPayload(event.data.content) }]
           } else {
-            // Consumed inside the owning turn (e.g. a reply for the turn's own work).
             markTaken()
           }
-          // A mid-turn relay that owes no reply only informs the turn: it neither
-          // claims the running turn nor queues as the next one's trigger.
         } else if (source?.kind === 'schedule' && rt.roomOf(id)) {
-          // A group's scheduled task reaches the group as the user's message.
           queueRoomMessage(rt.roomOf(id).id, { text: reminderText(textOf(event.data.content)) })
         } else if (source?.kind === REFERENCE_KIND && rt.roomOf(id)) {
           attachReference(roomInbox.get(rt.roomOf(id).id), source, textOf(event.data.content))
         } else if (source?.kind === 'subagent-settled') {
-          // A settled sub-run's notice: the work it hung under goes on once a turn
-          // reads it, like a reply that came back. The notice names only the child;
-          // its run is the earliest of the child's not read yet. One read while a
-          // turn does other work comes back in a turn of its own, like any
-          // handed-back result.
-          const alreadyLater = new Set((entry.later ?? []).map(item => item.info?.replyTo).filter(Boolean))
-          const run = rt.subWorkRun?.(source.senderSessionId, alreadyLater)
+          const run = rt.subWorkRun?.(source.senderSessionId, new Set())
           if (run !== undefined) {
             const info = { kind: SOURCE_KIND, role: 'reply', work: run.parent, replyTo: run.id, exchangeId: run.id, senderSessionId: source.senderSessionId }
             if (entry.turn === undefined) {
               rt.takenWork?.(run.parent, run.id)
               entry.pending = info
             } else if (entry.info === undefined && !opened) {
-              // DSH opens the turn before it records the message that filled its
-              // inbox: a notice that opened the turn claims it, like the first
-              // relay of a turn.
               rt.takenWork?.(run.parent, run.id)
               entry.opened = true
               entry.answers = true
               claimTrigger(id, entry, info)
-            } else if (rt.workOf?.(entry.info) !== run.parent) {
-              entry.later = [...(entry.later ?? []), { info, text: textOf(event.data.content) }]
             } else {
               rt.takenWork?.(run.parent, run.id)
             }
@@ -1881,22 +1842,33 @@ export function install(rt) {
             const content = Array.isArray(event.data.content) ? event.data.content : []
             const images = content.filter(block => block?.type === 'image' && !block.offloaded).map(block => block.attachment)
             const files = content.filter(block => block?.type === 'file' && block.attachment !== undefined).map(block => block.attachment)
-            queueRoomMessage(rt.roomOf(id).id, { text: textOf(event.data.content), ...(images.length > 0 ? { images } : {}), ...(files.length > 0 ? { files } : {}), ...(viaOf(source) ? { via: viaOf(source) } : {}) })
+            queueRoomMessage(rt.roomOf(id).id, {
+              text: textOf(event.data.content),
+              ...(images.length > 0 ? { images } : {}),
+              ...(files.length > 0 ? { files } : {}),
+              ...(viaOf(source) ? { via: viaOf(source) } : {}),
+              // The host identity of the original user message, as the event
+              // and the inbox entry share it: the approval review binds
+              // ledger lines to their source with it.
+              ...(typeof event.data?.id === 'string' ? { messageId: event.data.id } : {}),
+              ...(Number.isInteger(event.seq) ? { eventSeq: event.seq, eventSession: id } : {}),
+            })
           }
           const own = rt.chatOwners.get(id)
           if (own !== undefined && !rt.taskOwners?.has(id)) {
             entry.userInput = true
             rt.userWrote(own)
           }
-          // Any user message answers or supersedes the open question card and view card.
           let dropped = false
-          if (state.questions[id] !== undefined) {
-            rt.closeCard(id, state.questions[id], 'replied')
+          const question = state.questions[id]
+          if (question !== undefined) {
+            rt.closeCard(id, question, 'replied', { session, source, ownerComposer })
             delete state.questions[id]
             dropped = true
           }
-          if (state.views?.[id] !== undefined) {
-            rt.closeCard(id, state.views[id], 'replied')
+          const view = state.views?.[id]
+          if (view !== undefined) {
+            rt.closeCard(id, view, 'replied', { session, source, ownerComposer })
             delete state.views[id]
             dropped = true
           }
@@ -1905,7 +1877,6 @@ export function install(rt) {
         break
       }
       case 'agent/inbox/spliced':
-        // A message the user sends to a group while its round runs joins that round.
         if (rt.roomOf(id)) rt.nudgeRoom?.(rt.roomOf(id).id)
         if (stoppedSubagentParents.has(id)) {
           for (const inserted of event.data?.inserted ?? []) {
@@ -1914,8 +1885,6 @@ export function install(rt) {
             }
           }
         }
-        // A message the user steered into the running turn is fresh input, like
-        // a send that never queued.
         if (event.data?.target === 'next-step' && entry.turn !== undefined
           && (event.data.inserted ?? []).some(message => message?.source?.kind === 'user')) {
           entry.steeredAt = event.time ?? Date.now()
@@ -1928,7 +1897,6 @@ export function install(rt) {
         const messageUsage = event.data?.usage ?? usageChunk(event.data?.stream)
         if (messageUsage !== undefined) entry.usage = messageUsage
         if (text !== '' && text !== HANDOFF_ACK) {
-          // What a turn says goes on to the group or the sender, read from other folders.
           entry.texts.push(absoluteLinks(text, rt.sessionFolder?.(session)))
           if (entry.turn !== undefined) showSteps(id, entry, called ? entry.texts.length : entry.texts.length - 1)
         }
@@ -1945,8 +1913,6 @@ export function install(rt) {
       }
       case 'turn/end': {
         setActivity(id, undefined)
-        // A steer cut leaves the turn's routing state for the fresh turn that
-        // claims the steer: nothing is answered or delivered for the cut one.
         const cut = entry.cut
         entry.cut = undefined
         const steerCut = cut !== undefined && event.data?.reason?.kind === 'aborted'
@@ -1956,11 +1922,10 @@ export function install(rt) {
         }
         const info = entry.info
         const joined = entry.joined ?? []
+        const later = entry.later ?? []
         const claimed = entry.claimed ?? []
         const askedBackWork = entry.askedBackWork
-        // What the group already saw of the turn is not posted again.
         const texts = entry.texts.slice(entry.shown)
-        // Whether the turn wrote any text, also text the group already saw.
         const wroteText = entry.texts.length > 0
         const shown = entry.shown > 0 || (info?.retried === true && promisedOpenings.delete(info.exchangeId))
         const { lastText, lastCalled } = entry
@@ -1969,11 +1934,9 @@ export function install(rt) {
         const workToolCount = entry.workToolCount ?? 0
         const uiToolCount = entry.uiToolCount ?? 0
         const suppressedSubagent = entry.suppressedSubagent === true
-        // A turn stopped for a switch goes on in the next part, which answers instead.
+        const hadUserMessage = entry.hadUserMessage === true
         const switched = entry.switched === true
         const overflowFailure = entry.overflowFailure === true
-        // A turn the plugin watched start. A turn/end replayed after a restart, whose
-        // turn is settled from the Session's log, is not one (resume.js does that).
         const watched = entry.turn !== undefined
         const turn = entry.turn
         const presented = entry.presented
@@ -1988,6 +1951,7 @@ export function install(rt) {
         entry.workToolCount = 0
         entry.uiToolCount = 0
         entry.suppressedSubagent = false
+        entry.hadUserMessage = false
         entry.switched = false
         entry.overflowFailure = false
         entry.lastSwitched = switched
@@ -1995,6 +1959,7 @@ export function install(rt) {
         entry.lastAskedBackWork = askedBackWork
         entry.claimed = []
         entry.joined = []
+        entry.later = []
         entry.since = undefined
         entry.steeredAt = undefined
         entry.tool = undefined
@@ -2005,8 +1970,6 @@ export function install(rt) {
         entry.usage = undefined
         const rootWork = entry.rootWork
         entry.rootWork = undefined
-        const later = entry.later ?? []
-        entry.later = []
         if (steerCut || suppressedSubagent) {
           rt.dropRoomStepEcho?.(id)
           rt.clearGroupPresented?.(id)
@@ -2014,33 +1977,6 @@ export function install(rt) {
             void rt.settleRoomReports?.(rt.groupOwners.get(id).roomId).catch(error => rt.warn('ds-bot: group report settle in %s failed: %s', id, error))
           }
           break
-        }
-        // Flush any silent notes buffered while this Session was busy, once idle.
-        queueMicrotask(() => void rt.flushSilentNotes?.(id))
-        for (const result of later) {
-          const targetSessionId = laterTarget(id)
-          if (targetSessionId === undefined && (rt.groupOwners.has(id) || rt.pastOwners?.has(id))) continue
-          void rt.deliver({
-            fromId: result.info.senderSessionId,
-            ...(result.info.senderName ? { fromName: result.info.senderName } : {}),
-            toId: rt.selfOf(id),
-            // A result handed back to the turn's own part, or to the successor part after a switch.
-            ...(targetSessionId !== undefined ? { sessionId: targetSessionId } : {}),
-            text: result.text,
-            ...(result.images?.length ? { images: result.images } : {}),
-            ...(result.files?.length ? { files: result.files } : {}),
-            role: result.info.role,
-            exchangeId: result.info.exchangeId,
-            replyTo: result.info.replyTo,
-            ...(result.info.work ? { work: result.info.work } : {}),
-            ...(result.info.senderRoomId ? { fromRoomId: result.info.senderRoomId } : {}),
-            ...(result.info.senderPart ? { fromPart: result.info.senderPart } : {}),
-            ...(result.info.roomId ? { roomId: result.info.roomId } : {}),
-            ...(result.info.taskId ? { taskId: result.info.taskId } : {}),
-            ...(result.info.imOrigin ? { imOrigin: result.info.imOrigin } : {}),
-            ...(result.info.role === 'results' ? { note: result.info.note, results: result.info.results, resultFrom: result.info.resultFrom, workArtifacts: result.info.workArtifacts } : {}),
-            deferred: true,
-          }).catch(error => rt.warn('ds-bot: handing back a result failed: %s', error))
         }
         const reason = event.data?.reason
         // Keep the code DSH raised before the card's mapping: a managed Bot maps
@@ -2063,8 +1999,6 @@ export function install(rt) {
         if ((failure?.code === 'NO_ADAPTER' || failure?.code === 'UNKNOWN_MODEL') && rt.readOnly?.() === undefined) {
           const bot = rt.botOf(rt.selfOf(id))
           if (bot !== undefined) {
-            // The turned-away Session is the one whose own selection is wrong; only it
-            // is rewritten, not every part and group of the Bot (#2002 review).
             void Promise.resolve(rt.reapplyModel?.(bot, id))
               .catch(error => rt.warn('ds-bot: model for %s still not applied: %s', bot.name, error))
           } else {
@@ -2084,10 +2018,6 @@ export function install(rt) {
         }
         const owner = rt.chatOwners.get(id)
         const groupOwner = rt.groupOwners.get(id)
-        // A turn cut off at the output limit is not a finish: whoever reads its answer
-        // is told, and the diagnostics record it. Nothing written at all, twice in a
-        // row, is what a route over the window it really has leaves behind, and the
-        // context check then moves the part on instead of sending the same size again.
         const cutOff = watched && failure === undefined && reason?.kind === 'max-tokens'
         const route = session.requestHeader?.()?.config
         const outputTokens = Number(usage?.outputTokens)
@@ -2127,19 +2057,16 @@ export function install(rt) {
           if (groupOwner !== undefined) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'failed', code: failure.code, ...(failure.status ? { status: failure.status } : {}) })
           // P3: notify any Bot waiting on this Bot's delegated work so it doesn't wait forever.
           if (blockBot(id, session, failure)) rt.notifyBlockedDelegators?.(rt.selfOf(id), failure.code ?? failure.kind)
-        } else if (reason?.kind === 'completed') {
+        } else if (reason?.kind === 'completed' || reason?.kind === 'yielded') {
           clearRunawayGuard(id)
           rt.clearAutoSwitchChain?.(id)
           forgetFailure(id)
           nextRequestAttempt(attemptStore, id, { success: true })
           unblockBot(rt.selfOf(id))
-          // A turn picked up after a restart that did not touch its tasks leaves them in doubt,
-          // and an explicit [PASS] with no work tools does not clear an existing task block.
           const rawReply = texts.join('\n\n').trim()
           const explicitPassOnly = workToolCount === 0 && rawReply !== '' && (/^\s*[[【(（]\s*pass\s*[\]】)）]|^\s*pass\s*[.。!！]?\s*$/i.test(rawReply))
           if (groupOwner !== undefined && info?.resumed === true) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'restarted' }, since)
           else if (groupOwner !== undefined && !explicitPassOnly) rt.unblockTasks?.(groupOwner.roomId, groupOwner.botId)
-          // A turn the user opened, or the Retry that answers the user.
           if (owner !== undefined && !rt.taskOwners?.has(id) && (info === undefined || info.role === 'continue')) rt.userAnswered(owner)
         } else {
           const guard = runawayGuards.get(id)
@@ -2152,10 +2079,6 @@ export function install(rt) {
           }
         }
         if (owner !== undefined && info?.role === 'kickoff') rt.clearSentKickoff?.(owner)
-        // A model that writes its tool call as text ends the turn as if it were done,
-        // though nothing ran. It gets one more turn on the same trigger, so a waiting
-        // round or sender gets the real answer; a second time, the text goes on without
-        // the call.
         const wroteCall = failure === undefined && reason?.kind === 'completed' && lastCalled !== true && writesToolCall(lastText)
         const promisedOnly = !wroteCall && failure === undefined && reason?.kind === 'completed'
           && toolCount === 0 && lastCalled !== true && info?.role === 'room' && !info.resultRef
@@ -2193,25 +2116,13 @@ export function install(rt) {
           echoed = true
           return rt.withRoomSteps?.(id, held, replyText()) ?? replyText()
         }
-        // Whoever the turn answers gets the same three-way rule: a failure notice,
-        // the turn's text (or a stopped-before-answer line), or nothing.
         const name = rt.botOf(rt.selfOf(id))?.name ?? 'The other Bot'
-        const turnEndToken = ++turnEndSeq
-        const turnDedupKey = failure !== undefined
-          ? `${turnEndToken}:error:${failure.requestId ?? failure.code}`
-          : reason?.kind === 'aborted'
-            ? `${turnEndToken}:aborted`
-            : undefined
         const answer = (source, reply) => {
           if (!expectsReply(source) || answersUser(source)) return
           if (failure !== undefined) {
-            // The sender was told a reply comes later; without this it would wait forever.
-            tellSender(id, source, `${name} could not answer your message: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`, undefined, { failure, dedupKey: turnDedupKey })
+            tellSender(id, source, `${name} could not answer your message: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`, undefined, { failure })
           } else if (reply !== '' || reason?.kind === 'aborted') {
-            // A turn stopped before it could answer still owes the sender a line,
-            // or it would wait forever for a reply that never comes.
             tellSender(id, source, reply !== '' ? reply : `${name} was stopped before it could answer your message.`, undefined, {
-              ...(reply === '' && turnDedupKey !== undefined ? { dedupKey: turnDedupKey } : {}),
               ...(reason?.kind === 'aborted' ? { aborted: true } : { worked: workToolCount > 0 }),
             })
           }
@@ -2270,7 +2181,7 @@ export function install(rt) {
         // UI card/view/file (`show_view`, `ask_user`, `request_secret`, etc.).
         if (!retry && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)
           && info?.kind === SOURCE_KIND && !answersUser(info)
-          && failure === undefined && reason?.kind === 'completed'
+          && failure === undefined && (reason?.kind === 'completed' || reason?.kind === 'yielded')
           && ['reply', 'report', 'task-report', 'ask_back'].includes(info.role)
           && uiToolCount === 0
           && state.questions?.[id] === undefined
@@ -2278,7 +2189,36 @@ export function install(rt) {
           && isSilentTurnText(replyText())) {
           markExchangeTurn(id, turn)
         }
-        // A retried turn answers the same waiter or sender, so this one passes nothing on.
+
+        // Notify SQLite coordination adapter (`dsh-adapter.js`) once per non-retried turn end.
+        if (!retry) {
+          const reasonKind = reason?.kind
+          const cancelCause = reason?.reason?.kind
+          const lifecycleType = failure !== undefined
+            ? 'turn/failed'
+            : reasonKind === 'yielded'
+              ? 'turn/yielded'
+              : reasonKind === 'aborted'
+                ? 'turn/aborted'
+                : 'turn/ended'
+          rt.notifyTurnLifecycle?.({
+            type: lifecycleType,
+            sessionId: id,
+            turn,
+            reasonKind,
+            ...(cancelCause !== undefined ? { cancelCause } : {}),
+            ...(failure !== undefined ? { failure } : {}),
+            text: replyText(),
+            toolCount,
+            workToolCount,
+            uiToolCount,
+            info,
+            isUserTurn: info === undefined,
+            hadUserMessage,
+          })
+        }
+
+        // Route live room waiters / non-coordDb legacy exchanges (never double-deliver coordWorkId turns).
         if (!retry && info?.role === 'room') {
           const waiter = roomWaiters.get(info.exchangeId)
           roomWaiters.delete(info.exchangeId)
@@ -2290,18 +2230,15 @@ export function install(rt) {
               waiter.resolve(reason?.kind === 'aborted' ? null : state.questions[id] !== undefined || state.views[id] !== undefined ? { answer: true, text: groupReply() } : groupReply())
             }
           } else if (!stopped && reason?.kind !== 'aborted') {
-            // The round moved on without this member; how its turn ends still reaches the group.
             if (failure !== undefined) void rt.lateRoomFailure?.(id, info, failure)
-            else void rt.lateRoomReply?.(id, info, groupReply(), { shown, toolCount: workToolCount, turn, joined: joined.map(item => item.info) })
+            else void rt.lateRoomReply?.(id, info, groupReply(), { shown, toolCount: workToolCount, turn })
           } else {
             rt.clearGroupPresented?.(id)
           }
         } else if (!retry && speaksInGroup(id, info)) {
-          // A turn that failed before it took any input (DSH can turn it down before its
-          // first step) never names its call, so the call waiting on this Session fails.
           const inRound = failure !== undefined && info === undefined && rt.failRoomTurn?.(id, failure) === true
           if (failure !== undefined) { if (!inRound) void rt.lateRoomFailure?.(id, info ?? {}, failure) }
-          else if (reason?.kind !== 'aborted') void rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount: workToolCount, turn, joined: joined.map(item => item.info) })
+          else if (reason?.kind !== 'aborted') void rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount: workToolCount, turn })
           else rt.clearGroupPresented?.(id)
         } else if (!retry && (info !== undefined || entry.userRpcId !== undefined)) {
           // Try to settle a joined-turn waiter (bot/turn from a remote hub).
@@ -2313,7 +2250,7 @@ export function install(rt) {
             ? `${name} could not answer your message: its model call failed (${failureLine(failure)}).`
             : replyText()
           const settled = settleJoinForTurns(rt, joinInfo, entry.userRpcIds, reply, failure)
-          if (!settled && info !== undefined) finish(info, replyText())
+          if (!settled && info !== undefined && info.coordWorkId === undefined) finish(info, replyText())
         }
         // A turn with no work of its own (the user's) that handed something on.
         if (rootWork !== undefined && rt.workOf?.(info) !== rootWork) endRootWork(rootWork, replyText())
@@ -2321,12 +2258,10 @@ export function install(rt) {
         // plus queued peer works stranded in a blocked Bot's inbox after a terminal blocking error
         // (DSH exits its turn loop on error without draining remaining inbox entries).
         if (!retry && !rt.groupOwners.has(id) && (failure !== undefined || reason?.kind === 'aborted')) {
-          const settledExchanges = new Set([
-            info?.exchangeId,
-            ...joined.map(request => request.info?.exchangeId),
-          ].filter(Boolean))
+          const settledExchanges = new Set([info?.exchangeId].filter(Boolean))
           const infoWork = rt.workOf?.(info)
           for (const source of claimed) {
+            if (source.coordWorkId !== undefined) continue
             if (source.exchangeId !== undefined && settledExchanges.has(source.exchangeId)) continue
             const sourceWork = rt.workOf?.(source)
             if (infoWork !== undefined && sourceWork !== undefined && sourceWork === infoWork) continue
@@ -2336,38 +2271,40 @@ export function install(rt) {
             }
             finish(source, '')
           }
-          if (failure !== undefined && BLOCKING_CODES.has(failure.code)) {
-            const agent = ctx.get?.('agents')?.get(id)
-            const self = rt.selfOf(id)
-            const toRemove = []
-            for (const message of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) {
-              const source = message?.source
-              if (source?.kind !== SOURCE_KIND) continue
-              const sourceWork = rt.workOf?.(source)
-              const isPeerWork = (expectsReply(source) && !answersUser(source))
-                || (sourceWork !== undefined && rt.ownsWork?.(self, sourceWork) === true)
-              if (!isPeerWork) continue
-              toRemove.push(message.id)
-              if (source.exchangeId !== undefined) rt.forgetDelivery?.(source.exchangeId)
-              if (source.exchangeId !== undefined && settledExchanges.has(source.exchangeId)) continue
-              if (infoWork !== undefined && sourceWork !== undefined && sourceWork === infoWork) continue
-              if (source.exchangeId !== undefined) settledExchanges.add(source.exchangeId)
-              finish(source, '')
-            }
-            if (toRemove.length > 0) {
-              queueMicrotask(() => {
-                for (const messageId of toRemove) agent?.inbox?.remove?.(messageId)
-              })
-            }
-          }
         }
-        // Drop stopped room turns up front, then coalesce superseded waiterless `role: 'room'`
-        // deliveries so a member that received several mentions during one busy turn is not
-        // woken back-to-back to answer the same group log over and over.
-        // Batch tracking (`state.roomBatches`) is keyed per `(roomId, botId, askedBy)`, so
-        // waiterless calls with `askedBy !== undefined` coalesce only within the same
-        // `(roomId, askedBy)` scope (preserving other callers' batches), while `askedBy === undefined`
-        // calls (which never open a batch) coalesce whenever any live or newer call exists for the room.
+
+        // Hand back deferred replies/answers/ask_backs that landed inside another work's turn.
+        queueMicrotask(() => void rt.flushSilentNotes?.(id))
+        for (const item of later) {
+          const targetSessionId = laterTarget(id)
+          if (targetSessionId === undefined && (rt.groupOwners.has(id) || rt.pastOwners?.has(id))) continue
+          void trackHandback(id, rt.deliver({
+            fromId: item.info.senderSessionId,
+            fromName: item.info.senderName,
+            toId: rt.selfOf(id),
+            ...(targetSessionId !== undefined ? { sessionId: targetSessionId } : {}),
+            text: item.text,
+            ...(item.images?.length ? { images: item.images } : {}),
+            ...(item.files?.length ? { files: item.files } : {}),
+            role: item.info.role,
+            exchangeId: item.info.exchangeId,
+            ...(item.info.replyTo ? { replyTo: item.info.replyTo } : {}),
+            ...(item.info.work ? { work: item.info.work } : {}),
+            ...(item.info.workRef ? { workRef: item.info.workRef } : {}),
+            ...(item.info.askWork ? { askWork: item.info.askWork } : {}),
+            ...(item.info.roomId ? { roomId: item.info.roomId } : {}),
+            ...(item.info.taskId ? { taskId: item.info.taskId } : {}),
+            ...(item.info.imOrigin ? { imOrigin: item.info.imOrigin } : {}),
+            ...(item.info.role === 'results' ? { note: item.info.note, results: item.info.results, resultFrom: item.info.resultFrom, workArtifacts: item.info.workArtifacts } : {}),
+            ...(item.info.senderRoomId ? { fromRoomId: item.info.senderRoomId } : {}),
+            ...(item.info.senderPart ? { fromPart: item.info.senderPart } : {}),
+            ...(item.info.coordWorkId ? { coordWorkId: item.info.coordWorkId } : {}),
+            ...(Number.isInteger(item.info.coordThroughSeq) ? { coordThroughSeq: item.info.coordThroughSeq } : {}),
+            deferred: true,
+          })).catch(error => rt.warn('ds-bot: deferred later delivery failed: %s', error))
+        }
+
+        // Hand back requests/room calls that joined a running turn (and settle live roomWaiters on abort/fail).
         const activeJoined = []
         for (const request of joined) {
           const { role, exchangeId } = request.info
@@ -2380,40 +2317,27 @@ export function install(rt) {
           }
           activeJoined.push(request)
         }
+        const roomScopeOf = (info) => (info.askedBy !== undefined
+          ? `${info.roomId}\0${info.askedBy}\0${info.workId ?? info.work ?? info.batchKey ?? ''}`
+          : undefined)
         const liveWaiterRooms = new Set()
         const liveWaiterScopes = new Set()
-        const liveWaiterBatchScopes = new Set()
         const latestWaiterlessRoom = new Map()
         const latestWaiterlessScope = new Map()
-        const latestWaiterlessBatchScope = new Map()
-        const selfId = rt.selfOf(id)
-        const liveBatchScopeOf = (info) => {
-          if (info.batchKey === undefined || selfId === undefined) return undefined
-          const batch = rt.state?.roomBatches?.[info.batchKey]
-          if (batch === undefined || batch.roomId !== info.roomId || !Array.isArray(batch.pending) || !batch.pending.includes(selfId)) return undefined
-          return `${info.roomId}\0${info.askedBy ?? ''}\0${info.batchKey}`
-        }
         for (const request of activeJoined) {
           if (request.info.role !== 'room' || request.info.roomId === undefined) continue
-          const scope = request.info.askedBy !== undefined ? `${request.info.roomId}\0${request.info.askedBy}` : undefined
-          const batchScope = liveBatchScopeOf(request.info)
+          const scope = roomScopeOf(request.info)
           if (roomWaiters.has(request.info.exchangeId)) {
             if (failure === undefined && reason?.kind !== 'aborted') {
               liveWaiterRooms.add(request.info.roomId)
               if (scope !== undefined) liveWaiterScopes.add(scope)
-              if (batchScope !== undefined) liveWaiterBatchScopes.add(batchScope)
             }
           } else {
             latestWaiterlessRoom.set(request.info.roomId, request.info.exchangeId)
             if (scope !== undefined) latestWaiterlessScope.set(scope, request.info.exchangeId)
-            if (batchScope !== undefined) latestWaiterlessBatchScope.set(batchScope, request.info.exchangeId)
           }
         }
         for (const request of activeJoined) {
-          // A failed turn closes joined requests like any other. On abort, non-room requests
-          // answer with stopped, live round waiters settle immediately so rounds never hang,
-          // and non-stopped waiterless joined group calls (whose unrelated primary turn was
-          // aborted, not host disposal) are still handed back to run in their own turn.
           if (failure !== undefined || reason?.kind === 'aborted') {
             if (request.info.role === 'room') {
               const waiter = roomWaiters.get(request.info.exchangeId)
@@ -2435,17 +2359,15 @@ export function install(rt) {
             }
           }
           if (request.info.role === 'room' && request.info.roomId !== undefined && !roomWaiters.has(request.info.exchangeId)) {
-            const batchScope = liveBatchScopeOf(request.info)
-            if (batchScope !== undefined) {
-              if (liveWaiterBatchScopes.has(batchScope) || latestWaiterlessBatchScope.get(batchScope) !== request.info.exchangeId) continue
-            } else if (request.info.askedBy !== undefined) {
-              const scope = `${request.info.roomId}\0${request.info.askedBy}`
+            if (request.info.askedBy !== undefined) {
+              const scope = roomScopeOf(request.info)
               if (liveWaiterScopes.has(scope) || latestWaiterlessScope.get(scope) !== request.info.exchangeId) continue
             } else if (liveWaiterRooms.has(request.info.roomId) || latestWaiterlessRoom.get(request.info.roomId) !== request.info.exchangeId) {
               continue
             }
           }
-          void rt.deliver({
+          const roomWorkId = request.info.workId ?? request.info.work
+          void trackHandback(id, rt.deliver({
             fromId: request.info.senderSessionId,
             toId: rt.selfOf(id),
             ...(request.info.foregroundWork === true
@@ -2457,13 +2379,23 @@ export function install(rt) {
             role: request.info.role,
             exchangeId: request.info.exchangeId,
             ...(request.info.workRef ? { workRef: request.info.workRef } : {}),
-            ...(request.info.role === 'room' ? { roomId: request.info.roomId, askedBy: request.info.askedBy, resultRef: request.info.resultRef, ...(request.info.batchKey ? { batchKey: request.info.batchKey } : {}), ...(request.info.resumedUpstream ? { resumedUpstream: true } : {}), note: 'you read this call during your last task; answer it now' } : {}),
+            ...(request.info.role === 'room' ? {
+              roomId: request.info.roomId,
+              askedBy: request.info.askedBy,
+              resultRef: request.info.resultRef,
+              ...(roomWorkId ? { work: roomWorkId } : {}),
+              ...(request.info.batchKey ? { batchKey: request.info.batchKey } : {}),
+              ...(request.info.resumedUpstream ? { resumedUpstream: true } : {}),
+              note: 'you read this call during your last task; answer it now',
+            } : {}),
             ...(request.info.senderRoomId ? { fromRoomId: request.info.senderRoomId } : {}),
             ...(request.info.senderPart ? { fromPart: request.info.senderPart } : {}),
+            ...(request.info.coordWorkId ? { coordWorkId: request.info.coordWorkId } : {}),
+            ...(Number.isInteger(request.info.coordThroughSeq) ? { coordThroughSeq: request.info.coordThroughSeq } : {}),
             deferred: true,
-          }).catch(error => rt.warn('ds-bot: deferred request delivery failed: %s', error))
+          })).catch(error => rt.warn('ds-bot: deferred request delivery failed: %s', error))
         }
-        // A retry keeps the line it just showed, so its own final can still fold into it.
+
         if (!echoed && !retry) rt.dropRoomStepEcho?.(id)
         if (rt.groupOwners.has(id)) {
           const roomId = rt.groupOwners.get(id).roomId
@@ -2475,13 +2407,6 @@ export function install(rt) {
     }
   })
 
-  // A subagent a Bot's turn delegates to is work handed on, like message_bot: each
-  // run of the child hangs under the work the turn answers until its settlement
-  // notice comes back, and its closing message joins that work's results. A child
-  // can be sent more to do once it settled, and that is a fresh run on the same
-  // child id, so the run — not the child — is the sub-work. These are Cordis
-  // events, not Session events: the dispatch keys `this` by the delegating parent
-  // Agent, which `carrierKeyOf` hands back.
   ctx.on('subagent/start', function (info) {
     const id = carrierKeyOf(this)?.session?.id
     const entry = id === undefined ? undefined : live.get(id)
@@ -2490,8 +2415,6 @@ export function install(rt) {
     if (work === undefined || self === undefined || !rt.chatOwners.has(id) || typeof info?.id !== 'string' || typeof info?.runId !== 'string' || !rt.ownsWork?.(self, work)) return
     rt.openWork?.(info.runId, { from: self, parent: work, name: 'subagent', child: info.id })
   })
-  // A settled run closes its sub-work: its closing text joins the results of
-  // the work it hung under.
   ctx.on('subagent/end', (info) => {
     if (typeof info?.id !== 'string') return
     rt.settleSubWork?.(typeof info.runId === 'string' ? info.runId : info.id, subEndText(info), info.id)
@@ -2595,7 +2518,7 @@ export function install(rt) {
 
   const callSeq = (sessionId, callId) => live.get(sessionId)?.calls?.get(callId)?.seq
 
-  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, stopWorkTurns, clearActivity: id => setActivity(id, undefined), hasSubagents, stopSubagents, adoptLiveWork, rootWorkOf, busyWithWork, workTurnSessionOf, resumeTargetOf: laterTarget, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
+  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, stopWorkTurns, clearActivity: id => setActivity(id, undefined), hasSubagents, stopSubagents, adoptLiveTurnMaps, rootWorkOf, busyWithWork, workTurnSessionOf, resumeTargetOf: laterTarget, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
 
   // ── Worker Bot 路由（Phase4 融合）────────────────────────────────────────
   // 拦截发往 remote-worker 类型 Bot 的 deliver 调用，转交 worker-bridge 处理。

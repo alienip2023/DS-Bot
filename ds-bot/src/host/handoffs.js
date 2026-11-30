@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { isAckLikeText, LATE_ANSWER, MESSAGE_INLINE_MAX, PAIR_LOOP_TTL_MS, TEXT_KEPT, WORK_ASK_BACK_LIMIT } from './constants.js'
 import { normalizeImOrigin, sameImOrigin } from './im/origin.js'
 import { headOf } from './text.js'
-import { addressedSession, isActiveTask, ownChatSessions, returnAddress, sessionRoomId, threadCurrentOfPart, threadOfPart } from './threads.js'
+import { addressedSession, isActiveTask, legacyReturnAddress, ownChatSessions, sessionRoomId, threadCurrentOfPart, threadOfPart } from './threads.js'
 import { mergeWorkArtifacts } from './work-artifacts.js'
 
 const own = (obj, key) => (obj != null && typeof key === 'string' && Object.hasOwn(obj, key) ? obj[key] : undefined)
@@ -35,7 +35,27 @@ const forHowLong = since => {
 // A resume that did not get through is tried again once, this soon, before the next start sends it again.
 const RESUME_RETRY_MS = 1_000
 
+import { install as installSchedulerHandoffs } from './handoffs-scheduler.js'
+
 export function install(rt) {
+  const legacyResultFolder = rt.coordinationPaths?.legacyResults ?? 'handoff-results'
+  const sharedResults = legacyResultFolder === (rt.coordinationPaths?.schedulerResults ?? 'handoff-results')
+  const { pruneSchedulerResultFiles, legacyResultFileReferences } = installSchedulerHandoffs(rt, {
+    sharedLegacyResultFiles: sharedResults
+      ? () => new Set([...referencedInWorks(works()), ...createdBeforeStartupSweep])
+      : undefined,
+  })
+  const scheduler = Object.fromEntries([
+    'workOf', 'openWork', 'resolveWork', 'closedWorkOf', 'resumeWork', 'cancelWork',
+    'askBackWork', 'answerWork', 'workRefOf', 'workStateOf', 'markWorkWorked',
+    'setWorkTargetSession', 'closeWork', 'dropWork', 'takenWork', 'lateWork',
+    'answerMissed', 'waitsWork', 'workAsker', 'workImOrigin', 'mergeWorkImOrigin',
+    'rememberImReplyOrigin', 'imReplyOrigin', 'answerText', 'sameWork', 'settleSubWork',
+    'ownsWork', 'holdWork', 'hasHeldWork', 'abandonWork', 'abandonedWork', 'subWorkRun', 'nameSubWork', 'upstreamOf',
+    'needInputWorksFor', 'openWorksBetween', 'waitingView', 'pausedWorksView', 'statusOf',
+    'reconcileLostWorks',
+  ].map(key => [key, rt[key]]))
+
   const { ctx, state } = rt
   const works = () => (state.works ??= {})
   // What came back, whole; state.json keeps the start of each.
@@ -94,7 +114,7 @@ export function install(rt) {
   // The whole result of a work, in a file of its own: state.json is written whole on
   // every save, so it keeps only the start of a long result, and a restart would cut
   // that result short before it reached the Bot that asked for it.
-  const resultsDir = join(rt.home, 'handoff-results')
+  const resultsDir = join(rt.home, legacyResultFolder)
   const resultPath = name => join(resultsDir, name)
   // A work id is a UUID, but a saved team could carry any name: it stays inside the
   // folder, and one that is not plain falls back to a hash of the id.
@@ -103,7 +123,8 @@ export function install(rt) {
     return `${/^[A-Za-z0-9_-]{1,80}$/.test(text) ? text : createHash('sha256').update(text).digest('hex')}.txt`
   }
   const keptName = file => (typeof file === 'string' && /^[A-Za-z0-9_-]+\.txt$/.test(file) ? file : undefined)
-  const writes = () => rt.readOnly?.() === undefined
+  let disposed = false
+  const writes = () => !disposed && rt.readOnly?.() === undefined
   let savedWrites = 0
   let startupSweepDone = typeof ctx?.effect !== 'function'
   // Files written by this process before the one-shot startup orphan sweep finishes
@@ -179,7 +200,7 @@ export function install(rt) {
   // Startup async sweep for orphan `handoff-results/*.txt` files left behind by a crash.
   async function pruneOrphanResultFiles() {
     try {
-      if (!writes()) return
+      if (sharedResults || !writes()) return
       let entries
       try {
         entries = await readdir(resultsDir)
@@ -187,10 +208,14 @@ export function install(rt) {
         return
       }
       const referenced = referencedInWorks(works())
+      if (entries.length === 0 || !writes()) return
+      const migrated = legacyResultFileReferences()
+      if (migrated === undefined) return
       for (const file of entries) {
+        if (!writes()) return
         const name = keptName(file)
-        if (name === undefined || referenced.has(name) || createdBeforeStartupSweep.has(name)) continue
-        await rm(resultPath(name), { force: true }).catch(() => {})
+        if (name === undefined || referenced.has(name) || migrated.has(name) || createdBeforeStartupSweep.has(name)) continue
+        try { rmSync(resultPath(name), { force: true }) } catch {}
       }
     } finally {
       finishStartupSweep()
@@ -644,7 +669,7 @@ export function install(rt) {
     return unread.every(result => result.resume === true) ? unread : []
   }
   const sameResultIds = (a, b) => Array.isArray(a) && a.length === b.length && a.every((other, i) => other === b[i])
-  const resumeAddress = (bot, part) => returnAddress(bot, part, sessionRoomId(state, bot.id, part))
+  const resumeAddress = (bot, part) => legacyReturnAddress(bot, part, sessionRoomId(state, bot.id, part))
   const resumeId = (id, ids) => `work-resume:${createHash('sha256').update(JSON.stringify([id, ids])).digest('hex')}`
 
   // All a work handed on is back: the Bot goes on with it in ONE message, in the conversation the work is done in,
@@ -815,9 +840,12 @@ export function install(rt) {
   const nameSubWork = (id, name) => {
     const work = Object.entries(works()).find(([key, work]) => (work.child ?? key) === id)?.[1]
       ?? Object.values(works()).flatMap(work => work.results ?? []).find(result => (result.child ?? result.id) === id)
-    if (work === undefined || work.name === name) return
-    work.name = name
-    save()
+    if (work === undefined) return false
+    if (work.name !== name) {
+      work.name = name
+      save()
+    }
+    return true
   }
 
   function apiWorkSettlement(work, settlement) {
@@ -1123,10 +1151,20 @@ export function install(rt) {
     let parent = work.parent === undefined ? undefined : own(works(), work.parent)
     if (parent === undefined && work.parent === undefined) {
       const waiting = activeTaskThreadOf(work)
-      if (waiting === undefined) return false
-      // A standalone task can already be waiting on a dispatch with no parent.
-      // Record the abandonment as a normal durable result for its own conversation.
-      work.parent = openRootWork({ to: waiting.callerBot.id, part: waiting.targetSession })
+      let to = waiting?.callerBot.id
+      let part = waiting?.targetSession
+      if (waiting === undefined) {
+        const canResume = reason === 'gone' || (reason === 'restart' && typeof work.ref === 'string')
+        if (!canResume || work.fromRoom !== undefined || work.remote !== undefined || work.link !== undefined) return false
+        const caller = rt.botOf(work.from)
+        if (caller === undefined || caller.origin === 'peer' || caller.origin === 'joined' || caller.type === 'remote-worker') return false
+        const address = resumeAddress(caller, work.fromPart)
+        if (address.foreground !== true || (work.fromPart !== undefined && threadOfPart(caller, work.fromPart)?.thread !== 'current')) return false
+        to = caller.id
+        part = work.fromPart
+      }
+      // Route a missing handoff back to the conversation that made it through the normal result path.
+      work.parent = openRootWork({ to, part })
       parent = works()[work.parent]
       parent.open.push(id)
     }
@@ -1161,12 +1199,21 @@ export function install(rt) {
   // running child must not be given up on a guess.
   function reconcileLostWorks() {
     if (rt.readOnly?.() !== undefined) return
-    for (const [id, work] of Object.entries(works())) {
-      const gone = work.room !== undefined ? rt.roomOf(work.room) === undefined
-        : work.to !== undefined ? rt.botOf(work.to) === undefined
-          : false
-      if (gone) abandonWork(id, 'gone')
+    const gone = Object.entries(works()).filter(([id, work]) => rt.isDispatchingWork?.(id) !== true
+      && (work.room !== undefined ? rt.roomOf(work.room) === undefined
+        : work.to !== undefined && rt.botOf(work.to) === undefined))
+    // Register all lost children before closing any, so the same task receives one wake.
+    const roots = new Map()
+    for (const [id, work] of gone) {
+      if (work.parent !== undefined) continue
+      const waiting = activeTaskThreadOf(work)
+      if (waiting === undefined) continue
+      const key = waiting.targetSession
+      if (!roots.has(key)) roots.set(key, openRootWork({ to: waiting.callerBot.id, part: key }))
+      work.parent = roots.get(key)
+      works()[work.parent].open.push(id)
     }
+    for (const [id] of gone) abandonWork(id, 'gone')
   }
   // A resume marked as sent whose message never reached the conversation (fork.126: DSH refused the write, and the
   // work waited forever): sent again at start. One that is in the conversation, read or not, is left alone.
@@ -1217,17 +1264,22 @@ export function install(rt) {
   // is installed before the ones that load it.
   ctx?.effect?.(() => {
     const timer = setTimeout(() => {
-      void (typeof rt.adoptLiveWork === 'function' ? rt.adoptLiveWork() : rt.load())
-        .then(() => {
-          reconcileLostWorks()
+      const recovery = typeof rt.adoptLiveWork === 'function'
+        ? rt.adoptLiveWork({ lazy: true })
+        : rt.load().then(() => { if (!disposed) rt.reconcileLostWorks() })
+      void recovery
+        .then(async () => {
+          if (disposed) return
           rt.pruneOrphanRequests?.()
-          return pruneOrphanResultFiles()
+          await pruneSchedulerResultFiles()
+          await pruneOrphanResultFiles()
         })
         .catch(error => rt.warn('ds-bot: lost waits not settled: %s', error))
-        .then(() => reconcileLostResumes())
+        .then(() => { if (!disposed) return reconcileLostResumes() })
         .finally(finishStartupSweep)
     }, 0)
     return () => {
+      disposed = true
       clearTimeout(timer)
       finishStartupSweep()
       offAdopted?.()
@@ -1337,5 +1389,88 @@ export function install(rt) {
     setWorkTargetSession, resolveWork, closedWorkOf, workRefOf, workStateOf, markWorkWorked,
     askBackWork, answerWork, cancelWork, notifyParentCancelled, needInputWorksFor, openWorksBetween,
     noteWorkCompleted, checkPairLoop, resetPairLoop, resetBotLoops,
+  })
+
+  const forWork = (legacy, modern) => (id, ...args) => {
+    if (resolveWork(id) !== undefined || closedWorkOf(id) !== undefined) return legacy(id, ...args)
+    return modern(id, ...args)
+  }
+  const mergedWaitingView = () => {
+    const merged = scheduler.waitingView()
+    for (const [botId, entry] of Object.entries(waitingView())) {
+      const current = merged[botId]
+      if (current === undefined) {
+        merged[botId] = entry
+        continue
+      }
+      for (const key of ['bots', 'rooms', 'for']) current[key] = [...new Set([...current[key], ...entry[key]])]
+      current.waits.push(...entry.waits)
+    }
+    return merged
+  }
+  Object.assign(rt, {
+    workOf: info => info?.coordWorkId === undefined && info?.workId === undefined ? workOf(info) : scheduler.workOf(info),
+    openWork: (id, options) => {
+      const legacyOnly = options?.link !== undefined || options?.remote !== undefined || options?.chain !== undefined
+      const db = rt.existingCoordDb?.()
+      const sqliteParent = options?.parent !== undefined && db?.getWork(options.parent) !== undefined
+      if (!legacyOnly && (sqliteParent || (rt.coordination === undefined
+        && (typeof rt.existingCoordDb === 'function' || Object.hasOwn(rt, 'coordDb'))))) {
+        return scheduler.openWork(id, options)
+      }
+      return openWork(id, options)
+    },
+    resolveWork: id => resolveWork(id) ?? scheduler.resolveWork(id),
+    closedWorkOf: id => closedWorkOf(id) ?? scheduler.closedWorkOf(id),
+    resumeWork: forWork(resumeWork, scheduler.resumeWork),
+    cancelWork: forWork(cancelWork, scheduler.cancelWork),
+    askBackWork: forWork(askBackWork, scheduler.askBackWork),
+    answerWork: forWork(
+      (id, answerOrOptions, options) => answerWork(id, typeof answerOrOptions === 'string' ? options : answerOrOptions),
+      scheduler.answerWork,
+    ),
+    workRefOf: forWork(workRefOf, scheduler.workRefOf),
+    workStateOf: forWork(workStateOf, scheduler.workStateOf),
+    markWorkWorked: forWork(markWorkWorked, scheduler.markWorkWorked),
+    setWorkTargetSession: forWork(setWorkTargetSession, scheduler.setWorkTargetSession),
+    closeWork: forWork(closeWork, scheduler.closeWork),
+    dropWork: forWork(dropWork, scheduler.dropWork),
+    takenWork: forWork(taken, scheduler.takenWork),
+    lateWork: forWork(lateWork, scheduler.lateWork),
+    answerMissed: forWork(answerMissed, scheduler.answerMissed),
+    waitsWork: forWork(waits, scheduler.waitsWork),
+    holdWork: forWork(hold, scheduler.holdWork),
+    hasHeldWork: forWork(id => Boolean(own(works(), id)?.held), scheduler.hasHeldWork),
+    workAsker: forWork(askedBy, scheduler.workAsker),
+    workImOrigin: forWork(workImOrigin, scheduler.workImOrigin),
+    mergeWorkImOrigin: forWork(mergeWorkImOrigin, scheduler.mergeWorkImOrigin),
+    rememberImReplyOrigin: forWork(rememberImReplyOrigin, scheduler.rememberImReplyOrigin),
+    imReplyOrigin: id => imReplyOrigin(id) ?? scheduler.imReplyOrigin(id),
+    answerText: forWork(answerText, scheduler.answerText),
+    sameWork: forWork(sameWork, scheduler.sameWork),
+    settleSubWork: (id, text, child) => {
+      if (own(works(), id) || own(works(), child) || own(state.abandonedWorks, id) || own(state.abandonedWorks, child)) {
+        return settleSubWork(id, text, child)
+      }
+      return scheduler.settleSubWork(id, text, child)
+    },
+    ownsWork: (botId, id) => owns(botId, id) || scheduler.ownsWork(botId, id),
+    abandonWork: forWork(abandonWork, scheduler.abandonWork),
+    abandonedWork: id => takeAbandoned(id) ?? scheduler.abandonedWork(id),
+    subWorkRun: (id, child) => subWorkRun(id, child) ?? scheduler.subWorkRun(id, child),
+    nameSubWork: (childId, name) => {
+      if (!nameSubWork(childId, name)) scheduler.nameSubWork(childId, name)
+    },
+    upstreamOf: ids => new Set([...upstreamOf(ids ?? []), ...scheduler.upstreamOf(ids ?? [])]),
+    needInputWorksFor: botId => [...needInputWorksFor(botId), ...scheduler.needInputWorksFor(botId)],
+    openWorksBetween: (fromId, toId) => [...openWorksBetween(fromId, toId), ...scheduler.openWorksBetween(fromId, toId)],
+    waitingView: mergedWaitingView,
+    pausedWorksView: () => [...pausedWorksView(), ...scheduler.pausedWorksView()],
+    statusOf: botId => Object.values(works()).some(work => work.to === botId || work.from === botId)
+      ? statusOf(botId) : scheduler.statusOf(botId),
+    reconcileLostWorks: () => {
+      reconcileLostWorks()
+      scheduler.reconcileLostWorks()
+    },
   })
 }

@@ -15,7 +15,7 @@ import assert from 'node:assert/strict'
 import { teamActions } from '../src/client/team-actions.js'
 import { sessionProbes, hostHasSession } from '../src/client/host-session.js'
 import { hostRoster, joinedRuntime } from './bot-home-fixtures.js'
-import { installLocale } from '../src/client/i18n.js'
+import { ensureLocale, installLocale } from '../src/client/i18n.js'
 
 const MIRROR = 'sess-mirror'
 class RemoteFailure extends Error { constructor(m) { super(m); this.isRemoteFailure = true } }
@@ -173,6 +173,7 @@ describe('S42: openJoinedHome with the core\'s list-failure semantics', () => {
       getLocale: () => ({ active: 'zh' }),
     })
     try {
+      await ensureLocale('zh')
       const failed = homeActions({ w: world({ hostItems: [MIRROR], remoteMode: () => 'result-error' }) })
       await failed.actions.openJoinedHome('bot-j1')
       assert.match(failed.toast(), /会话列表刷新失败/)

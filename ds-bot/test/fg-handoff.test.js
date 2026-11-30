@@ -1055,6 +1055,78 @@ test('canMoveForeground blocks open interactive cards and supports local CLI bac
   assert.notEqual(moved.sessionId, 'dm-a')
 })
 
+test('hidden peer-Bot turn moved to background gets bot-handoff origin, never leaks to user chat, and settles work if stopped', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmB = env.agentMap.get('dm-b')
+  dmB.status = 'running'
+
+  // Helper (b) is currently answering Chief (a) in its foreground chat.
+  env.rt.openWork('w-peer-1', { from: 'a', to: 'b' })
+  await env.emit('dm-b', 'turn/start', { turn: 1 })
+  env.rt.live.get('dm-b').info = { kind: SOURCE_KIND, role: 'request', exchangeId: 'w-peer-1', senderSessionId: 'a', senderName: 'Chief' }
+  await env.emit('dm-b', 'tool/call', { callId: 'tc1', name: 'bash', arguments: '{}' })
+
+  // Human sends a message to Helper -> Helper's peer work moves to background as bot-handoff.
+  await env.rt.sendUser({ sessionId: 'dm-b', content: [{ type: 'text', text: 'Hi Helper' }] })
+  const botB = env.rt.botOf('b')
+  assert.equal(botB.sessionId, 'fork-1')
+  assert.equal(botB.tasks[0].origin, 'bot-handoff')
+  assert.equal(botB.tasks[0].exchangeId, 'w-peer-1')
+  assert.equal(env.agentMap.get('fork-1').injected.length, 0, 'hidden bot-handoff must NOT inject notice into user chat')
+
+  // Stopping the moved bot-handoff task while idle notifies Chief and never posts task-report to user foreground.
+  dmB.status = 'idle'
+  env.rt.live.get('dm-b').turn = undefined
+  await env.rt.stopTask('b', botB.tasks[0].id)
+  assert.equal(env.deliveries.filter(d => d.role === 'task-report').length, 0)
+  const replyToChief = env.deliveries.find(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === 'w-peer-1')
+  assert.ok(replyToChief !== undefined, 'stopping idle bot-handoff task must reply to asking Bot so handoff tree does not deadlock')
+})
+
+test('peer Bot delegate_work to a busy Bot queues on Main without switching user foreground', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+  const dmB = env.agentMap.get('dm-b')
+  dmB.status = 'running'
+
+  // Helper (b) is busy with user's foreground tool work.
+  await env.emit('dm-b', 'turn/start', { turn: 1 })
+  await env.emit('dm-b', 'user/message', { content: [{ type: 'text', text: 'Review the current patch.' }], source: { kind: 'user' } })
+  await env.emit('dm-b', 'tool/call', { callId: 'tc-fg', name: 'bash', arguments: '{}' })
+
+  // Chief (a) calls delegate_work to Helper (b).
+  const res = await env.tool('delegate_work').execute({ to: 'Helper', goal: 'Check API contract' }, execOf(dmA))
+  assert.match(res, /Delegated work #W\d+ to Helper/)
+  assert.equal(env.rt.botOf('b').sessionId, 'dm-b', 'user foreground sessionId must NOT switch when another Bot messages')
+  assert.equal(env.rt.botOf('b').tasks?.length ?? 0, 0)
+  assert.equal(dmB.inbox.nextStep.length, 0)
+
+  const deliveredReq = dmB.followups.find(m => m.source?.role === 'request')
+  assert.ok(deliveredReq !== undefined)
+  const workId = deliveredReq.source.coordWorkId
+  assert.equal(env.rt.coordDb.getWork(workId).sessionId, 'dm-b')
+  dmB.status = 'idle'
+  await env.emit('dm-b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  assert.equal(dmA.followups.filter(m => m.source?.replyTo === workId).length, 0)
+  await env.emit('dm-b', 'turn/start', { turn: 2 })
+  await env.emit('dm-b', 'user/message', {
+    content: deliveredReq.content,
+    source: deliveredReq.source,
+  })
+  await env.emit('dm-b', 'assistant/message', { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'API contract verified.' }] } })
+  await env.emit('dm-b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  const matching = () => dmA.followups.filter(m => m.source?.role === 'reply' && m.source?.replyTo === workId)
+  await waitFor(() => env.rt.coordDb.getWork(workId).status === 'done' && matching().length > 0)
+
+  assert.equal(matching().length, 1)
+  assert.equal(env.deliveries.filter(d => d.role === 'task-report').length, 0)
+  assert.equal(env.rt.botOf('b').tasks?.length ?? 0, 0)
+  const [reply] = matching()
+  assert.match(reply.content.map(b => b.text ?? '').join('\n'), /API contract verified\./)
+})
+
 test('rapid double Desktop messages during explicit handoff restore cleanly if old turn finishes mid-fork, and hidden-work handoff settles finished task', async (t) => {
   // 1) Explicit move whose old turn finishes mid-fork discards candidate fork (no ghost task)
   //    and restores both intercepted messages onto dm-a in FIFO order.
@@ -1157,6 +1229,127 @@ test('P0 #6: post-handoff polling gap redirects stale Desktop message from backg
   assert.equal(dmA.inbox.nextStep.length, 0, 'message must be removed from background task inbox')
   assert.ok(env.agentMap.get('fork-1').followups.some(m => m.content?.[0]?.text === 'Sent during polling gap'))
 })
+
+test('P0 #7: stopping a running bot-handoff task sends exactly ONE reply to the asking Bot', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmB = env.agentMap.get('dm-b')
+  dmB.status = 'running'
+
+  // Simulate real DSH agent.cancel emitting turn/end (aborted).
+  const origCancel = dmB.cancel
+  dmB.cancel = (cause) => {
+    origCancel(cause)
+    dmB.status = 'idle'
+    void env.emit('dm-b', 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: cause } })
+  }
+
+  env.rt.openWork('w-run-1', { from: 'a', to: 'b' })
+  await env.emit('dm-b', 'turn/start', { turn: 1 })
+  await env.emit('dm-b', 'user/message', {
+    content: [{ type: 'text', text: 'Check logs' }],
+    source: { kind: SOURCE_KIND, role: 'request', exchangeId: 'w-run-1', senderSessionId: 'a', senderName: 'Chief' },
+  })
+  await env.emit('dm-b', 'tool/call', { callId: 'tc1', name: 'bash', arguments: '{}' })
+
+  // Move running peer turn to background.
+  await env.rt.sendUser({ sessionId: 'dm-b', content: [{ type: 'text', text: 'Hi Helper' }] })
+  const task = env.rt.botOf('b').tasks[0]
+  assert.equal(task.origin, 'bot-handoff')
+
+  // Stop the still-running bot-handoff task.
+  await env.rt.stopTask('b', task.id)
+  await waitFor(() => env.deliveries.some(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === 'w-run-1'))
+  await new Promise(r => setTimeout(r, 30))
+
+  const replies = env.deliveries.filter(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === 'w-run-1')
+  assert.equal(replies.length, 1, 'stopping a running bot-handoff task must send exactly one reply, never two')
+})
+
+test('P0 #8: spawnBotHandoffTask failure in openTaskPart or deliver leaks zero works and sends no duplicate reply', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+  const dmB = env.agentMap.get('dm-b')
+  dmB.status = 'running'
+
+  await env.emit('dm-b', 'turn/start', { turn: 1 })
+  await env.emit('dm-b', 'tool/call', { callId: 'tc1', name: 'bash', arguments: '{}' })
+
+  const activeNonFgWorks = () => env.rt.coordDb.listWorks({ activeOnly: true }).filter(w => w.kind !== 'foreground')
+  const spawn = (text, exchangeId) => env.rt.spawnBotHandoffTask(env.rt.botOf('b'), 'dm-b', {
+    fromBot: env.rt.botOf('a'), text, exchangeId,
+  })
+
+  // Case 1: openTaskPart fails -> zero leaked active works in coordDb.
+  const origOpenTaskPart = env.rt.openTaskPart
+  env.rt.openTaskPart = async () => { throw new Error('disk full during openTaskPart') }
+  await assert.rejects(
+    () => spawn('Work 1', 'ex-open-fail'),
+    /disk full during openTaskPart/,
+  )
+  assert.equal(activeNonFgWorks().length, 0, 'failed openTaskPart must not leak active works')
+
+  // Case 2a: direct spawnBotHandoffTask deliver fails -> forgetDelivery + dropWork + zero duplicate async reply.
+  env.rt.openTaskPart = origOpenTaskPart
+  const forgotten = []
+  const origForget = env.rt.forgetDelivery
+  env.rt.forgetDelivery = (id) => { forgotten.push(id); return origForget?.(id) }
+  const origDeliver = env.rt.deliver
+  env.rt.deliver = async () => { throw new Error('delivery exploded') }
+  await assert.rejects(
+    () => spawn('Work 2', 'ex-direct-fail'),
+    /delivery exploded/,
+  )
+  assert.equal(activeNonFgWorks().length, 0, 'failed deliver must drop active work')
+  assert.equal(forgotten.length, 1, 'failed deliver must call forgetDelivery to avoid ghost pending delivery')
+  assert.equal(env.deliveries.filter(d => d.toId === 'a' && d.role === 'reply').length, 0, 'failed deliver must not also send an async failure reply')
+  assert.equal(dmA.followups.filter(m => m.source?.role === 'reply').length, 0, 'failed deliver must not dispatch a duplicate async reply')
+
+  // Case 2b: delegate_work -> kickScheduler dispatch failure (`session/not-found`) settles work cleanly without leaking active works.
+  env.rt.deliver = origDeliver
+  const origResolve = env.rt.resolveAgent
+  env.rt.resolveAgent = async (sid) => {
+    if (sid === 'dm-b') throw Object.assign(new Error('Main session missing'), { code: 'session/not-found' })
+    return origResolve(sid)
+  }
+  await assert.rejects(
+    () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Work 3' }, execOf(dmA)),
+    /Main session missing/,
+  )
+  assert.equal(activeNonFgWorks().length, 0, 'failed scheduler dispatch with session/not-found must not leak active works')
+  env.rt.resolveAgent = origResolve
+})
+
+test('post-fork race inspects turn/end error reason and skips still-running notice', async (t) => {
+  let releaseFork
+  const env = await startEnv({
+    forkImpl: async (_opts, make) => new Promise((resolve) => {
+      releaseFork = () => resolve({ sessionId: make() })
+    }),
+  })
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+  dmA.status = 'running'
+
+  await env.emit('dm-a', 'turn/start', { turn: 1 })
+  await env.emit('dm-a', 'tool/call', { callId: 'tc1', name: 'bash', arguments: '{}' })
+
+  const p = env.rt.handoffForeground(env.rt.botOf('a'), 'dm-a', [])
+
+  // Old turn errors while fork is awaiting!
+  dmA.status = 'idle'
+  await env.emit('dm-a', 'turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'RATE_LIMIT', message: '429 busy' } } })
+
+  await waitFor(() => typeof releaseFork === 'function')
+  releaseFork()
+  await p
+  await waitFor(() => env.rt.botOf('a').tasks[0]?.status === 'failed')
+
+  assert.equal(env.rt.botOf('a').tasks[0].status, 'failed', 'failed mid-fork turn must settle as failed, not completed')
+  assert.equal(env.agentMap.get('fork-1').injected.length, 0, 'already-finished mid-fork turn must not inject a still-running notice')
+})
+
 
 test('double successive explicit foreground handoff reports task 1 to the latest foreground, migrates schedules, and keeps earlier bot.segments in partsOfThread', async (t) => {
   const env = await startEnv({

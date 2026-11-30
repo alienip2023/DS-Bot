@@ -3,14 +3,31 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import { setTimeout as realDelay } from 'node:timers/promises'
 import { format } from 'node:util'
+import { Context } from '@deepseek-ai/cordis'
+import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createRuntime } from '../index.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
+import { openCoordinationDb } from '../src/host/coordination-db.js'
 import { install as installLedger, bookFile, parseBook } from '../src/host/ledger.js'
 import weixin from '../src/host/im/platforms/weixin.js'
 import { fakeContext } from './fake-ctx.js'
+
+const tempHomes = []
+after(() => {
+  for (const dir of tempHomes) {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch {}
+  }
+})
+const tempHome = (prefix) => {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempHomes.push(dir)
+  return dir
+}
 
 const textOf = content => (Array.isArray(content) ? content.map(block => block?.text ?? '').join('\n') : String(content ?? ''))
 const textBlock = text => [{ type: 'text', text }]
@@ -150,7 +167,11 @@ async function startHost(t, { home: existingHome, team, logs = new Map(), flushI
       },
       resolveAgent: async sessionId => ({ agent: agents.get(sessionId) ?? makeAgent(sessionId) }),
       selectModel: async () => {},
-      page: async () => ({ records: [], hasMore: false }),
+      page: async ({ address }) => {
+        const sid = address?.sessionId ?? address?.childSessionId
+        const list = logs.get(sid) ?? agents.get(sid)?.session?.snapshotEvents?.() ?? []
+        return { records: list.map((event, idx) => ({ event: { seq: idx + 1, ...event } })), hasMore: false }
+      },
       inspect: async sessionId => ({ events: logs.get(sessionId) ?? agents.get(sessionId)?.session?.snapshotEvents?.() ?? [] }),
     },
     sessionTitle: { rename: async () => {} },
@@ -184,16 +205,118 @@ async function startHost(t, { home: existingHome, team, logs = new Map(), flushI
   return { home, workDir, ctx, rt, agents, makeAgent, emit, tool, call, routes, stop }
 }
 
-test('F4 (turns.js): deferred later/joined preserve attachments and defer takenWork until owning turn consumes reply', async (t) => {
-  const { rt, agents, emit } = await startHost(t, {
-    team: makeTeam({
-      works: {
-        w_parent: { from: 'a', to: 'b', open: ['w_child'], results: [], at: 1 },
-        w_child: { from: 'b', to: 'c', parent: 'w_parent', open: [], results: [], at: 2 },
-        w_joined: { from: 'a', to: 'b', open: [], results: [], at: 3 },
+async function createRealAgentRig(t, { streamHandler, team = makeTeam(), hasDshClock = false } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-durability-real-'))
+  const workDir = join(home, 'workspace')
+  mkdirSync(workDir, { recursive: true })
+  writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+
+  const root = new Context()
+  await mountAgentLoopTestDependencies(root)
+
+  class TestAdapter extends LlmAdapter {
+    async resolveModel(provider, id) {
+      return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } }
+    }
+    async *stream(options) {
+      yield* streamHandler(options)
+    }
+  }
+
+  root.llm.registerAdapter(['test'], new TestAdapter())
+  await mountAgentLoopTestHarness(root)
+
+  const agents = new Map()
+  let nextCreated = 0
+  const registerSession = async (sid) => {
+    const agent = await root.agentLoop.create(SessionId(sid), {
+      provider: 'test',
+      model: 'mock',
+      cwd: workDir,
+    })
+    agents.set(sid, agent)
+    return agent
+  }
+  for (const bot of Object.values(team.bots)) await registerSession(bot.sessionId ?? bot.id)
+
+  const ctx = fakeContext({
+    services: {
+      agents: root.agents,
+      llm: root.llm,
+      sessions: root.sessions,
+      tools: root.tools,
+      workspaceRegistry: {
+        get: () => ({ id: 'w1', path: workDir }),
+        list: () => [{ id: 'w1', path: workDir }],
+        resolveByPath: async () => ({ id: 'w1', path: workDir }),
+        create: async path => ({ id: 'w1', path }),
+        archiveSession: async () => {},
       },
-    }),
+      sessionController: {
+        create: async () => {
+          const sid = `created-${++nextCreated}`
+          await registerSession(sid)
+          return { sessionId: sid }
+        },
+        fork: async () => {
+          const sid = `fork-${++nextCreated}`
+          await registerSession(sid)
+          return { sessionId: sid }
+        },
+        resolveAgent: async sid => ({ agent: agents.get(sid) ?? root.agents.get(sid) ?? await registerSession(sid) }),
+        selectModel: async () => {},
+        page: async () => ({ records: [], hasMore: false }),
+        inspect: async sid => ({ events: (agents.get(sid) ?? root.agents.get(sid))?.session?.snapshotEvents?.() ?? [] }),
+      },
+      sessionTitle: { rename: async () => {} },
+      ...(hasDshClock ? { sessionProjections: { stateOf: (_session, key) => (key === 'timeContext' ? {} : undefined) } } : {}),
+    },
   })
+  Object.assign(ctx, {
+    agents: root.agents,
+    llm: root.llm,
+    sessions: root.sessions,
+    tools: root.tools,
+    workspaceRegistry: ctx.get('workspaceRegistry'),
+    sessionController: ctx.get('sessionController'),
+    sessionTitle: ctx.get('sessionTitle'),
+  })
+
+  root.on('session/event', (session, event) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener(session, event)
+    }
+  })
+  for (const evName of ['agent/inbox/inserted', 'agent/inbox/claimed', 'agent/inbox/discarded']) {
+    root.on(evName, (payload) => {
+      for (const listener of ctx.listeners.get(evName) ?? []) listener(payload)
+    })
+  }
+  root.on('agent/pre-step', async (payload, next) => {
+    const chain = ctx.listeners.get('agent/pre-step') ?? []
+    const run = index => (index < chain.length ? chain[index](payload, () => run(index + 1)) : next())
+    return run(0)
+  })
+
+  const rt = createRuntime(ctx, { home })
+  for (const def of rt.teamTools) root.tools.register(def)
+
+  t.after(async () => {
+    await ctx.dispose()
+    await root.fiber.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
+  await rt.load()
+
+  const tool = (name, args, sessionId) => rt.teamTools.find(d => d.name === name).execute(args, { agent: agents.get(sessionId) })
+  return { home, root, ctx, rt, agents, registerSession, tool }
+}
+
+test('F4 (turns.js): deferred later/joined preserve attachments and defer takenWork until owning turn consumes reply', async (t) => {
+  const { rt, agents, emit } = await startHost(t, { team: makeTeam() })
+  rt.openWork('w_parent', { from: 'a', to: 'b', toSession: 'dm-b' })
+  rt.openWork('w_child', { from: 'b', to: 'c', parent: 'w_parent', toSession: 'dm-c' })
+  rt.openWork('w_joined', { from: 'a', to: 'b', toSession: 'dm-b' })
   const img = { attachmentId: 'att-img-1', mediaType: 'image/png', name: 'chart.png' }
   const file = { attachmentId: 'att-file-1', mediaType: 'text/plain', name: 'report.txt' }
 
@@ -210,8 +333,8 @@ test('F4 (turns.js): deferred later/joined preserve attachments and defer takenW
     ],
     source: { kind: SOURCE_KIND, role: 'reply', exchangeId: 'ex-reply-1', senderSessionId: 'c', senderName: 'Reviewer', work: 'w_parent', replyTo: 'w_child' },
   })
-  // takenWork MUST NOT have cleared w_parent.open while deferred inside an unrelated busy turn!
-  assert.deepEqual(rt.state.works.w_parent.open, ['w_child'], 'takenWork must stay deferred while reply sits in entry.later')
+  // w_parent wait MUST NOT be prematurely cleared while reply sits deferred inside an unrelated busy turn!
+  assert.equal(rt.waitsWork('w_parent'), true, 'w_parent must stay waiting while reply sits in entry.later')
 
   // A peer request w_joined also steers into the same unrelated turn with an attachment -> pushed to entry.joined.
   emit('dm-b', 'user/message', {
@@ -236,10 +359,82 @@ test('F4 (turns.js): deferred later/joined preserve attachments and defer takenW
   assert.ok(deferredReq, 'deferred joined request must be delivered')
   assert.deepEqual(deferredReq.content.filter(b => b.type === 'file').map(b => b.attachment), [file], 'deferred joined must preserve files')
 
-  // Only when the deferred reply opens its own turn does takenWork clear w_parent.open.
+  // Legacy work retains its wait until the owning turn consumes the settled reply.
+  rt.closeWork('w_child', 'Reviewer', 'Review details', { deliverDirect: true })
+  assert.equal(rt.waitsWork('w_parent'), true, 'w_parent must still wait on the delivered but unread result')
   emit('dm-b', 'turn/start', { turn: 2 })
   emit('dm-b', 'user/message', { content: deferredReply.content, source: deferredReply.source })
-  assert.deepEqual(rt.state.works.w_parent.open, [], 'takenWork must clear open once owning turn consumes deferred reply')
+  assert.equal(rt.waitsWork('w_parent'), false, 'consuming the deferred reply clears w_parent wait')
+})
+
+test('F4 (resume.js): legacy inflight migration and D2 recovery preserve user turns and guard paused, waiting and interrupted tools', async (t) => {
+  const home = tempHome('ds-bot-f4-resume-')
+
+  const team = makeTeam({
+    works: {
+      w_ask: { from: 'b', to: 'c', toSession: 'dm-c', state: 'need_input', question: 'Which env?', open: [], results: [], at: 2 },
+      w_paused: { from: 'a', to: 'b', toSession: 'dm-b', state: 'paused', paused: { reason: 'no_progress', kind: 'delegate', text: 'paused' }, open: [], results: [], at: 4 },
+    },
+  })
+  writeFileSync(join(home, 'inflight.json'), JSON.stringify({
+    turns: {
+      'dm-b': { botId: 'b', turn: 1, since: 10 },
+      'dm-c': { botId: 'c', turn: 1, since: 10, trigger: { role: 'request', exchangeId: 'w_cut_tool', senderSessionId: 'a' } },
+    },
+    queued: {
+      'dm-b': [
+        { at: Date.now(), args: { fromId: 'c', toId: 'b', text: 'queued follow-up after restart', role: 'request', exchangeId: 'ex-requeue-1' } },
+      ],
+    },
+  }))
+  const db = openCoordinationDb({ path: join(home, 'coordination.sqlite') })
+  try {
+    db.ensureForegroundWork({ botId: 'c', sessionId: 'dm-c' })
+    db.recordDirectDeliveryAttempt({ workId: 'fg:c', idempotencyKey: 'cut-tool', sessionId: 'dm-c' })
+  } finally {
+    db.close()
+  }
+
+  const logs = new Map([
+    ['dm-b', [
+      { type: 'turn/start', seq: 1, data: { turn: 1 } },
+      { type: 'user/message', seq: 2, data: { source: { kind: 'user' }, content: textBlock('ordinary user chat') } },
+      { type: 'assistant/message', seq: 3, data: { message: { content: textBlock('Done answering user.') } } },
+      { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]],
+    ['dm-c', [
+      { type: 'turn/start', seq: 1, data: { turn: 1 } },
+      { type: 'user/message', seq: 2, data: { source: { kind: SOURCE_KIND, role: 'request', exchangeId: 'w_cut_tool', idempotencyKey: 'cut-tool', senderSessionId: 'a', senderName: 'Chief' }, content: textBlock('[Work from Chief]\nRun deploy') } },
+      { type: 'tool/call', seq: 3, data: { callId: 'tc-deploy', name: 'bash', arguments: '{"cmd":"deploy"}' } },
+    ]],
+  ])
+
+  const host = await startHost(t, { home, team, logs })
+  await host.rt.adoptLiveWork()
+  await settle(() => (host.agents.get('dm-b')?.calls.length ?? 0) >= 1)
+
+  // Legacy inflight.json becomes a generation-stamped downgrade mirror of the v2 journal.
+  await settle(() => {
+    try { return JSON.parse(readFileSync(join(home, 'inflight.json'), 'utf8'))._coordGen > 0 } catch { return false }
+  })
+  assert.ok(host.rt.coordination.currentGen() > 0, 'legacy inflight recovery must be committed')
+
+  // Completed user turn on dm-b was NOT re-run as role: 'resume'; queued request WAS delivered once.
+  const bMsgs = host.agents.get('dm-b').calls.map(([, m]) => m)
+  assert.equal(bMsgs.some(m => m.source?.role === 'resume'), false, 'completed user turn must not re-run')
+  assert.ok(bMsgs.some(m => m.source?.exchangeId === 'ex-requeue-1' && textOf(m.content).includes('queued follow-up after restart')))
+
+  // Paused and need_input works stayed guarded (not dispatched).
+  assert.equal(host.rt.workStateOf('w_paused'), 'paused', 'paused work must remain paused')
+  assert.equal(host.rt.workStateOf('w_ask'), 'need_input', 'need_input work must remain waiting')
+  assert.equal(host.rt.state.works.w_ask.question, 'Which env?')
+
+  // Interrupted tool call on dm-c paused as needs_verification instead of blindly re-running side effects!
+  const fgC = host.rt.coordDb.getWork('fg:c')
+  assert.equal(fgC.status, 'needs_verification', 'interrupted turn with open tool call must pause as needs_verification')
+  assert.equal(fgC.pauseReason, 'interrupted_tools')
+  assert.deepEqual(fgC.pauseDetail?.interruptedTools, ['bash'])
+  assert.equal(host.agents.get('dm-c')?.calls.length ?? 0, 0, 'interrupted tool turn must not auto-replay')
 })
 
 async function checkDeferredRecovery(t, rejectedBeforeAccept) {
@@ -351,7 +546,7 @@ async function checkDeferredRecovery(t, rejectedBeforeAccept) {
   // Atomic inflight.json write leaves no leftover .tmp files once async persist settles.
   await host.stop()
   assert.equal(readdirSync(home).filter(name => name.startsWith('inflight.json.') && name.endsWith('.tmp')).length, 0, 'atomic inflight.json write must leave no leftover .tmp files')
-  assert.doesNotThrow(() => JSON.parse(readFileSync(join(home, 'inflight.json'), 'utf8')))
+  assert.ok(JSON.parse(readFileSync(join(home, 'inflight.json'), 'utf8'))._coordGen > 0, 'legacy inflight becomes a generation-stamped downgrade mirror')
 }
 
 test('F4 (resume.js): deferred deliveries recover and an explicitly rejected primary request resumes once', t => checkDeferredRecovery(t, true))
@@ -373,64 +568,86 @@ test('startup orphan recovery removes previous work but leaves a newly opened re
   assert.deepEqual(cancelled, [])
 })
 
-test('G-08 & G-09: unseen completed/failed group turns reconcile once, double-interrupt resets tasks, aborted turn keeps non-stopped joined room call', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const home = mkdtempSync(join(tmpdir(), 'ds-bot-g08-g09-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+test('G-08 & G-09: unseen completed/failed/interrupted group room_works reconcile via D2 without double-posting, aborted turn keeps non-stopped joined room call', async (t) => {
+  const home = tempHome('ds-bot-g08-g09-')
 
   const team = makeTeam({
     rooms: {
       r1: {
         id: 'r1', name: 'Ops', members: ['a', 'b', 'c'], mode: 'admin', admin: 'a', named: true,
         sessions: { a: 'ga', b: 'gb', c: 'gc' }, log: [], seq: 0, seen: {},
-        tasks: { gt1: { id: 'gt1', botId: 'c', goal: 'Check metrics', status: 'active', startedAt: 1, updatedAt: 5, progress: '' } },
-        goal: {
-          id: 'g1', title: 'Ship', status: 'active', current: 0, revision: 0,
-          stages: [{ id: 's1', title: 'Stage 1', status: 'active', tasks: [{ id: 'gtask1', botId: 'c', title: 'Verify', status: 'working' }] }],
-        },
       },
     },
   })
-  writeFileSync(join(home, 'inflight.json'), JSON.stringify({
-    turns: {
-      // gb finished with a reply while DS Bot was offline -> reconcileEndedGroupTurn -> lateRoomReply.
-      gb: { botId: 'b', roomId: 'r1', turn: 1, since: 10, trigger: { role: 'room', roomId: 'r1', askedBy: 'a', exchangeId: 'room-ex-1' } },
-      // ga failed with an error while DS Bot was offline -> reconcileEndedGroupTurn -> lateRoomFailure.
-      ga: { botId: 'a', roomId: 'r1', turn: 1, since: 10, trigger: { role: 'room', roomId: 'r1', exchangeId: 'room-ex-2' } },
-      // gc was already resumed once and interrupted again -> goalTaskReset + blockTasks!
-      gc: { botId: 'c', roomId: 'r1', turn: 2, since: 10, resumed: true, trigger: { role: 'room', roomId: 'r1', exchangeId: 'room-ex-3' } },
-    },
-    queued: {},
-  }))
+
+  // Seed 3 group `room_call` works in SQLite with durable D2 delivery keys:
+  //  - gb completed while offline -> settles `done` and posts reply to r1 ledger once.
+  //  - ga failed with RATE_LIMIT while offline -> settles `failed`.
+  //  - gc aborted mid-tool -> pauses as `needs_verification` (`interrupted_tools`).
+  const db = openCoordinationDb({ path: join(home, 'coordination.sqlite') })
+  try {
+    db.createWork({
+      workId: 'rc-gb', botId: 'b', kind: 'room_work', originKind: 'group', roomId: 'r1',
+      logicalAddress: 'room:r1:b', status: 'running', sessionId: 'gb',
+      meta: { kind: 'room_call' },
+    })
+    db.recordDirectDeliveryAttempt({ workId: 'rc-gb', idempotencyKey: 'room-ex-1', sessionId: 'gb' })
+
+    db.createWork({
+      workId: 'rc-ga', botId: 'a', kind: 'room_work', originKind: 'group', roomId: 'r1',
+      logicalAddress: 'room:r1:a', status: 'running', sessionId: 'ga',
+      meta: { kind: 'room_call' },
+    })
+    db.recordDirectDeliveryAttempt({ workId: 'rc-ga', idempotencyKey: 'room-ex-2', sessionId: 'ga' })
+
+    db.createWork({
+      workId: 'rc-gc', botId: 'c', kind: 'room_work', originKind: 'group', roomId: 'r1',
+      logicalAddress: 'room:r1:c', status: 'running', sessionId: 'gc',
+      meta: { kind: 'room_call' },
+    })
+    db.recordDirectDeliveryAttempt({ workId: 'rc-gc', idempotencyKey: 'room-ex-3', sessionId: 'gc' })
+  } finally {
+    db.close()
+  }
 
   const logs = new Map([
     ['gb', [
       { type: 'turn/start', seq: 1, data: { turn: 1 } },
-      { type: 'user/message', seq: 2, data: { source: { kind: SOURCE_KIND, role: 'room', roomId: 'r1', askedBy: 'a', exchangeId: 'room-ex-1' }, content: textBlock('[Group chat "Ops"]\nGive status') } },
+      { type: 'user/message', seq: 2, data: { source: { kind: SOURCE_KIND, role: 'room', roomId: 'r1', askedBy: 'a', exchangeId: 'room-ex-1', idempotencyKey: 'room-ex-1' }, content: textBlock('[Group chat "Ops"]\nGive status') } },
       { type: 'tool/call', seq: 3, data: { callId: 't1', name: 'bash', arguments: '{}' } },
-      { type: 'assistant/message', seq: 4, data: { message: { content: textBlock('Deployment verified green.') } } },
-      { type: 'turn/end', seq: 5, data: { turn: 1, reason: { kind: 'completed' } } },
+      { type: 'tool/result', seq: 4, data: { callId: 't1', name: 'bash', message: { source: { callId: 't1', toolName: 'bash' } } } },
+      { type: 'assistant/message', seq: 5, data: { message: { content: textBlock('Writer: Deployment verified green.') } } },
+      { type: 'turn/end', seq: 6, data: { turn: 1, reason: { kind: 'completed' } } },
     ]],
     ['ga', [
       { type: 'turn/start', seq: 1, data: { turn: 1 } },
-      { type: 'user/message', seq: 2, data: { source: { kind: SOURCE_KIND, role: 'room', roomId: 'r1', exchangeId: 'room-ex-2' }, content: textBlock('[Group chat "Ops"]\nCoordinate') } },
+      { type: 'user/message', seq: 2, data: { source: { kind: SOURCE_KIND, role: 'room', roomId: 'r1', exchangeId: 'room-ex-2', idempotencyKey: 'room-ex-2' }, content: textBlock('[Group chat "Ops"]\nCoordinate') } },
       { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'error', error: { code: 'RATE_LIMIT', message: '429 throttled' } } } },
     ]],
-    ['gc', []],
+    ['gc', [
+      { type: 'turn/start', seq: 1, data: { turn: 1 } },
+      { type: 'user/message', seq: 2, data: { source: { kind: SOURCE_KIND, role: 'room', roomId: 'r1', exchangeId: 'room-ex-3', idempotencyKey: 'room-ex-3' }, content: textBlock('[Group chat "Ops"]\nCheck metrics') } },
+      { type: 'tool/call', seq: 3, data: { callId: 't2', name: 'bash', arguments: '{}' } },
+    ]],
   ])
 
   const host = await startHost(t, { home, team, logs })
-  t.mock.timers.tick(3000)
-  await settle(() => (host.agents.get('r1')?.calls.length ?? 0) >= 3, 2000, 'all three group turns must post to r1')
+  await host.rt.adoptLiveWork()
 
-  const roomPosts = host.agents.get('r1').calls.map(([, m]) => m)
-  assert.ok(roomPosts.some(m => m.source?.senderSessionId === 'b' && textOf(m.content).includes('Deployment verified green.')), 'G-08: unseen completed group turn must post via lateRoomReply')
-  assert.ok(roomPosts.some(m => m.source?.senderSessionId === 'a' && m.source?.failed?.code === 'RATE_LIMIT'), 'G-08: unseen failed group turn must post via lateRoomFailure')
-  assert.ok(roomPosts.some(m => m.source?.senderSessionId === 'c' && m.source?.resumed === true && m.source?.again === true))
-  // Double-interrupt reset gc's goal task to pending and blocked its group task!
-  assert.equal(host.rt.state.rooms.r1.goal.stages[0].tasks[0].status, 'pending', 'G-08: double-interrupt must call goalTaskReset')
-  assert.equal(host.rt.state.rooms.r1.tasks.gt1.status, 'blocked', 'G-08: double-interrupt must call blockTasks')
-  assert.equal(host.rt.state.rooms.r1.tasks.gt1.blocked?.cause, 'restarted')
+  assert.equal(host.rt.coordDb.getWork('rc-gb').status, 'done', 'G-08: unseen completed group turn settles done')
+  assert.equal(host.rt.coordDb.getWork('rc-ga').status, 'failed', 'G-08: unseen failed group turn settles failed')
+  assert.equal(host.rt.coordDb.getWork('rc-gc').status, 'needs_verification', 'G-08: interrupted group turn with open tool pauses as needs_verification')
+  assert.equal(host.rt.coordDb.getWork('rc-gc').pauseReason, 'interrupted_tools')
+
+  const rows = host.rt.groupRows('r1', 0, host.rt.roomOf('r1').seq)
+  assert.equal(rows.filter(r => r.botId === 'b' && r.text === 'Deployment verified green.').length, 1, 'G-08: own-name-stripped reply posted once to room ledger')
+
+  // Concurrent startup paths share a pass, and replay cannot double-post already settled work.
+  const repeat = host.rt.settleRoomBatches()
+  assert.equal(host.rt.settleRoomBatches(), repeat, 'concurrent group recovery shares the same settlement pass')
+  await repeat
+  const rowsAfter = host.rt.groupRows('r1', 0, host.rt.roomOf('r1').seq)
+  assert.equal(rowsAfter.filter(r => r.botId === 'b' && r.text === 'Deployment verified green.').length, 1, 'G-08: re-running settleRoomBatches must not double-post')
 
   // G-09: On an aborted unrelated primary turn, a non-stopped joined `role: 'room'` call is redelivered (not dropped),
   // while a disposed abort does NOT redeliver.
@@ -451,60 +668,230 @@ test('G-08 & G-09: unseen completed/failed group turns reconcile once, double-in
   host.emit('gb', 'turn/end', { turn: 11, reason: { kind: 'aborted', reason: { kind: 'disposed' } } })
   await realDelay(30)
   assert.equal(host.agents.get('gb').calls.length, gbBeforeDisposed, 'G-09: disposed abort must not redeliver during shutdown')
+})
 
-  // P1-4 & P2-2: reconcileEndedGroupTurn dedups against real groups.js:noteFailure ledger rows
-  // (`{ kind: 'notice', reason: 'failed', about: member.id }`) AND own-name-prefixed replies (`Writer: ...`)!
-  const homeDedup = mkdtempSync(join(tmpdir(), 'ds-bot-g08-dedup-'))
-  t.after(() => rmSync(homeDedup, { recursive: true, force: true, maxRetries: 5 }))
-  mkdirSync(join(homeDedup, 'ledger'), { recursive: true })
-  writeFileSync(join(homeDedup, 'ledger', bookFile('group-r1')), [
-    JSON.stringify({ seq: 1, who: 'DS Bot', kind: 'notice', reason: 'failed', names: ['Chief'], about: 'a', code: 'RATE_LIMIT', message: '429', time: 20 }),
-    JSON.stringify({ seq: 2, botId: 'b', name: 'Writer', text: 'Deployment verified green.', time: 20 }),
-  ].join('\n') + '\n', 'utf8')
-  writeFileSync(join(homeDedup, 'inflight.json'), JSON.stringify({
-    turns: {
-      ga: { botId: 'a', roomId: 'r1', turn: 1, since: 10, trigger: { role: 'room', roomId: 'r1', exchangeId: 'room-dedup-err' } },
-      gb: { botId: 'b', roomId: 'r1', turn: 1, since: 10, trigger: { role: 'room', roomId: 'r1', askedBy: 'a', exchangeId: 'room-dedup-ok' } },
-    },
-    queued: {},
-  }))
-  const dedupTeam = makeTeam({
-    rooms: {
-      r1: {
-        id: 'r1', name: 'Ops', members: ['a', 'b', 'c'], mode: 'admin', admin: 'a', named: true,
-        sessions: { a: 'ga', b: 'gb', c: 'gc' }, log: [], seq: 2, seen: {},
-        goal: {
-          id: 'g1', title: 'Ship', status: 'active', current: 0, revision: 0,
-          stages: [{ id: 's1', title: 'Stage 1', status: 'active', tasks: [{ id: 'gtask1', botId: 'a', title: 'Check', status: 'working' }] }],
-        },
-      },
+test('F6 (real ReactLoopAgent + durability): pre-step orders silent notes before queued delegate_work, >50 notes kept, restart flush without waking, ledger mark after flush, handoff & cancel session targeting', async (t) => {
+  // 1) Real ReactLoopAgent causal ordering: note_bot buffered during Turn 1 + delegate_work queued for Turn 2
+  //    -> agent/pre-step prepends silent note BEFORE delegate_work on Turn 2 step 1!
+  let releaseTurn1
+  const turn1Entered = new Promise(resolve => { releaseTurn1 = resolve })
+  let finishTurn1
+  const holdTurn1 = new Promise(resolve => { finishTurn1 = resolve })
+  let turn2Messages
+  let writerStep = 0
+
+  const rig = await createRealAgentRig(t, {
+    async *streamHandler(options) {
+      if (options.sessionId === 'dm-b') {
+        writerStep += 1
+        if (writerStep === 1) {
+          releaseTurn1()
+          await holdTurn1
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: 'Turn 1 done.' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Turn 1 done.' } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+          return
+        }
+        turn2Messages = options.messages.map(m => textOf(m.content))
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'Turn 2 saw note first.' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Turn 2 saw note first.' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: '[PASS]' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: '[PASS]' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
     },
   })
-  const dedupLogs = new Map([
-    ['ga', [
-      { type: 'turn/start', seq: 1, data: { turn: 1 } },
-      { type: 'user/message', seq: 2, data: { source: { kind: SOURCE_KIND, role: 'room', roomId: 'r1', exchangeId: 'room-dedup-err' }, content: textBlock('[Group chat "Ops"]\nCoordinate') } },
-      { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'error', error: { code: 'RATE_LIMIT', message: '429' } } } },
-    ]],
-    ['gb', [
-      { type: 'turn/start', seq: 1, data: { turn: 1 } },
-      { type: 'user/message', seq: 2, data: { source: { kind: SOURCE_KIND, role: 'room', roomId: 'r1', askedBy: 'a', exchangeId: 'room-dedup-ok' }, content: textBlock('[Group chat "Ops"]\nGive status') } },
-      { type: 'assistant/message', seq: 3, data: { message: { content: textBlock('Writer: Deployment verified green.') } } },
-      { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } },
-    ]],
-  ])
-  const hostDedup = await startHost(t, { home: homeDedup, team: dedupTeam, logs: dedupLogs })
-  t.mock.timers.tick(3000)
-  await realDelay(40)
-  assert.equal(hostDedup.agents.get('r1')?.calls.length ?? 0, 0, 'real noteFailure ledger row and own-name-prefixed reply must dedup cleanly without double posting')
-  assert.equal(hostDedup.rt.state.rooms.r1.goal.stages[0].tasks[0].status, 'working', 'deduped failure must not re-run goalTaskReset')
+
+  // Start Turn 1 on Writer.
+  const writer = rig.agents.get('dm-b')
+  writer.followup({ id: 'u1', role: 'user', content: textBlock('start turn 1'), source: { kind: 'user' } })
+  await turn1Entered
+  // While Writer is busy in Turn 1: Chief leaves a silent note, then immediately queues delegate_work.
+  await rig.tool('note_bot', { to: 'Writer', note: 'CRITICAL_NOTE_FIRST' }, 'dm-a')
+  // Silent note persists unread in SQLite inbox(kind='note') without waking Turn 1!
+  assert.equal(rig.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).some(m => m.kind === 'note' && (m.payload?.text ?? '').includes('CRITICAL_NOTE_FIRST')), true, 'silent note must persist unread in SQLite before Turn 2')
+  await rig.tool('delegate_work', { to: 'Writer', goal: 'QUEUED_WORK_SECOND', when: 'queue' }, 'dm-a')
+  finishTurn1()
+
+  await settle(() => turn2Messages !== undefined, 4000, 'Turn 2 must run and receive both messages')
+  const noteIdx = turn2Messages.findIndex(text => text.includes('CRITICAL_NOTE_FIRST'))
+  const workIdx = turn2Messages.findIndex(text => text.includes('QUEUED_WORK_SECOND'))
+  assert.ok(noteIdx !== -1 && workIdx !== -1, `Turn 2 must see both messages: ${JSON.stringify(turn2Messages)}`)
+  assert.ok(noteIdx < workIdx, `silent note (${noteIdx}) must causally precede queued delegate_work (${workIdx})`)
+  await settle(() => rig.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).filter(m => m.kind === 'note').length === 0, 2000, 'SQLite note must be acknowledged after user/message commits')
+  await writer.whenIdle()
+
+  // 1b) Real ReactLoopAgent P1-2 zero-wake on empty wake boundary:
+  //     Empty pre-step batch (`messages: []` / hook-emptied `decision.messages: []`) with unread SQLite silent notes
+  //     MUST NOT wake an LLM stream call and MUST leave silent notes unread in SQLite intact!
+  let reviewerStreamCalls = 0
+  const rig2 = await createRealAgentRig(t, {
+    hasDshClock: true,
+    async *streamHandler(options) {
+      if (options.sessionId === 'dm-c') {
+        reviewerStreamCalls += 1
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'unexpected wake' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'unexpected wake' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: '[PASS]' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: '[PASS]' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  })
+  const reviewer2 = rig2.agents.get('dm-c')
+  reviewer2.followup({ id: 'warmup-c', role: 'user', content: textBlock('warmup'), source: { kind: 'user' } })
+  await reviewer2.whenIdle()
+  reviewerStreamCalls = 0
+  await rig2.tool('note_bot', { to: 'Reviewer', note: 'ZERO_WAKE_EMPTY_PRESTEP' }, 'dm-a')
+  assert.equal(reviewerStreamCalls, 0, 'note_bot must be zero-wake')
+  const emptyWakeMsg = { id: 'tmp-removed-before-claim', role: 'user', content: textBlock('cancelled before claim'), source: { kind: 'user' } }
+  await reviewer2.runMaintenance(async () => {
+    reviewer2.followup(emptyWakeMsg)
+    assert.equal(reviewer2.inbox.remove(emptyWakeMsg.id), true, 'queued message removed during maintenance leaves an empty wake boundary')
+  })
+  await reviewer2.whenIdle()
+  assert.equal(reviewerStreamCalls, 0, 'real ReactLoopAgent empty wake boundary must never wake LLM on buffered silent note')
+  const preStepListeners = rig2.ctx.listeners.get('agent/pre-step') ?? []
+  const runPreStep = (payload, baseDecision) => {
+    const run = idx => (idx < preStepListeners.length ? preStepListeners[idx](payload, () => run(idx + 1)) : Promise.resolve(baseDecision))
+    return run(0)
+  }
+  const emptyClaimDecision = await runPreStep(
+    { agent: reviewer2, step: 1, messages: [], signal: new AbortController().signal },
+    { kind: 'enter', messages: [{ id: 'rc-1', role: 'user', content: textBlock('runtime'), source: { kind: 'runtime-context' } }] },
+  )
+  assert.equal(emptyClaimDecision.messages.some(m => textOf(m.content).includes('ZERO_WAKE_EMPTY_PRESTEP')), false, 'empty claimed batch must never prepend silent notes')
+  const emptiedDecision = await runPreStep(
+    { agent: reviewer2, step: 1, messages: [{ id: 'w-1', role: 'user', content: textBlock('hi'), source: { kind: 'user' } }], signal: new AbortController().signal },
+    { kind: 'enter', messages: [] },
+  )
+  assert.equal(emptiedDecision.messages.some(m => textOf(m.content).includes('ZERO_WAKE_EMPTY_PRESTEP')), false, 'hook-emptied decision.messages must never prepend silent notes')
+  assert.equal(reviewerStreamCalls, 0, 'empty pre-step must never trigger LLM stream call')
+  assert.equal(rig2.rt.coordDb.listInbox('fg:c', { unreadOnly: true }).some(m => m.kind === 'note' && (m.payload?.text ?? '').includes('ZERO_WAKE_EMPTY_PRESTEP')), true, 'silent note stays unread in SQLite after skipped empty pre-step')
+
+  // 2) >50 silent notes buffered while busy (no silent 50-item cap!), persisted in SQLite coordination.sqlite
+  //    (zero inflight.json), and survive restart WITHOUT waking!
+  const home2 = tempHome('ds-bot-f6-persist-')
+  const host1 = await startHost(t, { home: home2, team: makeTeam() })
+  host1.emit('dm-b', 'turn/start', { turn: 1 })
+  host1.emit('dm-b', 'user/message', { content: textBlock('busy'), source: { kind: 'user' } })
+  for (let i = 1; i <= 55; i += 1) {
+    await host1.tool('note_bot', { to: 'Writer', note: `Silent note #${i}` }, 'dm-a')
+  }
+  const unreadBefore = host1.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).filter(m => m.kind === 'note')
+  assert.equal(unreadBefore.length, 55, 'all 55 silent notes must persist in SQLite without 50-item drop cap')
+  assert.equal(existsSync(join(home2, 'inflight.json')), false, 'v2 must not write inflight.json')
+  await host1.stop()
+
+  // Restart: all 55 silent notes survive in SQLite in order with ZERO wakeups!
+  const host2 = await startHost(t, { home: home2 })
+  await host2.rt.adoptLiveWork()
+  assert.equal(host2.agents.get('dm-b')?.calls.length ?? 0, 0, 'restored silent notes must never wake dm-b on restart')
+  const unreadAfter = host2.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).filter(m => m.kind === 'note')
+  assert.equal(unreadAfter.length, 55, 'all 55 silent notes survive restart intact')
+  assert.match(unreadAfter[0].payload?.renderedText ?? '', /Silent note #1$/)
+  assert.match(unreadAfter[54].payload?.renderedText ?? '', /Silent note #55$/)
+
+  // 3) Handoff preserves unread foreground notes. Cancelling a queued assignment
+  //    in another Bot's Main withdraws only its own request without waking that Bot.
+  const host3 = await startHost(t, { team: makeTeam() })
+  host3.emit('dm-b', 'turn/start', { turn: 1 })
+  host3.emit('dm-b', 'tool/call', { callId: 'c1', name: 'bash', arguments: '{}' })
+  await host3.tool('note_bot', { to: 'Writer', note: 'Keep across handoff' }, 'dm-a')
+  const newFgSid = await host3.rt.handoffForeground(host3.rt.botOf('b'), 'dm-b', [])
+  const reboundFg = host3.rt.coordDb.getWorkBySessionId(newFgSid)
+  assert.ok(reboundFg !== undefined, 'handoffForeground must rebind fg work to new foreground session')
+  assert.ok(host3.rt.coordDb.listInbox(reboundFg.workId, { unreadOnly: true }).some(m => m.kind === 'note' && (m.payload?.text ?? '').includes('Keep across handoff')), 'unread silent note must survive handoffForeground on new foreground')
+
+  host3.emit('dm-c', 'turn/start', { turn: 1 })
+  const reviewerMain = host3.agents.get('dm-c')
+  reviewerMain.status = 'running'
+  host3.emit('dm-c', 'tool/call', { callId: 'c2', name: 'bash', arguments: '{}' })
+  await host3.tool('delegate_work', { to: 'Reviewer', goal: 'Main work to cancel' }, 'dm-a')
+  const [assignment] = host3.rt.openWorksBetween('a', 'c')
+  assert.ok(assignment, 'the assignment is open')
+  assert.equal(assignment.work.toSession, 'dm-c')
+  assert.equal(host3.rt.botOf('c').tasks?.length ?? 0, 0)
+  const mainNotes = []
+  reviewerMain.appendNote = msg => { mainNotes.push(msg) }
+  const fgCallsBeforeCancel = reviewerMain.calls.length
+  await host3.tool('cancel_work', { target: 'Reviewer', reason: 'no longer needed' }, 'dm-a')
+  assert.equal(host3.rt.coordDb.getWork(assignment.id).status, 'stopped', 'cancel_work must settle the original work')
+  assert.equal(mainNotes.some(m => m.source?.role === 'cancelled'), true, 'the cancellation notice belongs to the assigned Main')
+  assert.equal(reviewerMain.calls.length, fgCallsBeforeCancel, 'the busy Main turn must not be stopped or woken by the cancellation')
+
+  // 4) moveSilentNotes rebinds unread zero-wake notes in SQLite across part switches without waking
+  //    or duplicating, and a transient dispatch failure keeps both silent notes and waking requests
+  //    queued in SQLite until retry succeeds.
+  const host4 = await startHost(t, {
+    team: makeTeam({
+      bots: {
+        a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'dm-a', createdAt: 1 },
+        b: { id: 'b', name: 'Writer', role: 'Dev', sessionId: 'dm-b-old', createdAt: 2 },
+        c: { id: 'c', name: 'Reviewer', role: 'QA', sessionId: 'dm-c', createdAt: 3 },
+      },
+    }),
+  })
+  host4.emit('dm-b-old', 'turn/start', { turn: 1 })
+  host4.emit('dm-b-old', 'user/message', { content: textBlock('busy before switch'), source: { kind: 'user' } })
+  await host4.tool('note_bot', { to: 'Writer', note: 'Held across part switch' }, 'dm-a')
+  const fgB4Before = host4.rt.coordDb.getWorkBySessionId('dm-b-old')
+  assert.ok(fgB4Before !== undefined, 'fg work starts bound to old part')
+  assert.equal(host4.rt.coordDb.listInbox(fgB4Before.workId, { unreadOnly: true }).length, 1, 'unread note starts bound to old part')
+
+  const writerBot = host4.rt.botOf('b')
+  writerBot.segments = [{ sessionId: 'dm-b-old', endedAt: 1 }]
+  writerBot.sessionId = 'dm-b-new'
+  host4.rt.chatOwners.set('dm-b-new', 'b')
+  await host4.rt.moveSilentNotes('dm-b-old', 'dm-b-new')
+
+  assert.equal(host4.rt.coordDb.getWorkBySessionId('dm-b-old'), undefined, 'old part no longer owns moved silent note')
+  const fgB4After = host4.rt.coordDb.getWorkBySessionId('dm-b-new')
+  assert.equal(fgB4After?.workId, fgB4Before.workId, 'moveSilentNotes rebinds foreground work to new part')
+  assert.equal(host4.rt.coordDb.listInbox(fgB4After.workId, { unreadOnly: true }).length, 1, 'new part owns moved silent note in SQLite')
+  assert.equal(host4.agents.get('dm-b-new')?.calls?.length ?? 0, 0, 'moving silent note must not wake new part')
+
+  // When a waking request arrives on the new part, a transient dispatch failure keeps both the
+  // silent note and waking request safely queued in SQLite; once healthy, kickScheduler coalesces
+  // them into a single waking delivery with zero duplication.
+  let failNewPart = true
+  const origResolve = host4.ctx.sessionController.resolveAgent
+  host4.ctx.sessionController.resolveAgent = async (sid) => {
+    if (failNewPart && sid === 'dm-b-new') throw Object.assign(new Error('transient part offline'), { code: 'EIO' })
+    return origResolve(sid)
+  }
+  const fgB4 = host4.rt.ensureForegroundWorkForBot('b')
+  host4.rt.coordDb.receiveMessage({
+    workId: fgB4.workId, kind: 'request', dedupKey: 'wake-after-switch',
+    bodyPreview: 'Proceed on new part', payload: { text: 'Proceed on new part', role: 'request', exchangeId: 'wake-after-switch' },
+    wake: true,
+  })
+  await host4.rt.kickScheduler({ botId: 'b' })
+  assert.equal(host4.rt.coordDb.getWork(fgB4.workId).status, 'queued', 'transient dispatch failure keeps fg work queued')
+  assert.equal(host4.rt.coordDb.listInbox(fgB4.workId, { unreadOnly: true }).length, 2, 'both silent note and waking request stay unread in SQLite')
+
+  failNewPart = false
+  await host4.rt.kickScheduler({ botId: 'b' })
+  await settle(() => (host4.agents.get('dm-b-new')?.calls?.length ?? 0) === 1, 2000, 'retry dispatches waking request once')
+  const dispatchedText = textOf(host4.agents.get('dm-b-new').calls[0][1].content)
+  assert.match(dispatchedText, /Proceed on new part/)
+  const remainingNotes = host4.rt.coordDb.listInbox(fgB4.workId, { unreadOnly: true })
+  assert.equal(remainingNotes.some(m => m.kind === 'note' && (m.payload?.renderedText ?? '').includes('Held across part switch')), true, 'silent note remains preserved on new part for beforeModelRequest injection')
 })
 
 test('F9 (ledger.js, delivery.js, handoffs.js): torn newline & prepend race fixes, drop clears lastWrite, incremental pairCache, disposed resolveAgent, async dropResults + orphan sweep', async (t) => {
   // 1) ledger.js: failed append sets entry.torn = true -> next queued append prepends `\n`,
   //    prepend queued behind a failed append does NOT resurrect the rolled-back record, and drop() clears lastWrite!
-  const ledgerHome = mkdtempSync(join(tmpdir(), 'ds-bot-f9-ledger-'))
-  t.after(() => rmSync(ledgerHome, { recursive: true, force: true, maxRetries: 5 }))
+  const ledgerHome = tempHome('ds-bot-f9-ledger-')
   const lrt = { home: ledgerHome, readOnly: () => undefined, warn() {} }
   installLedger(lrt)
   const bookPath = join(ledgerHome, 'ledger', bookFile('pair-a-b'))
@@ -559,20 +946,19 @@ test('F9 (ledger.js, delivery.js, handoffs.js): torn newline & prepend race fixe
   host.ctx.fiber = { uid: null }
   await assert.rejects(() => host.rt.resolveAgent('dm-a'), error => error.code === 'plugin/disposed')
 
-  // 3) handoffs.js startup orphan handoff-results/*.txt sweep keeps referenced files and removes orphans.
-  const orphanHome = mkdtempSync(join(tmpdir(), 'ds-bot-f9-orphans-'))
-  t.after(() => rmSync(orphanHome, { recursive: true, force: true, maxRetries: 5 }))
+  // 3) handoffs.js startup orphan handoff-results/*.txt sweep keeps referenced coordDb files and removes orphans.
+  const orphanHome = tempHome('ds-bot-f9-orphans-')
   mkdirSync(join(orphanHome, 'handoff-results'), { recursive: true })
   writeFileSync(join(orphanHome, 'handoff-results', 'kept-1.txt'), 'x'.repeat(2500), 'utf8')
   writeFileSync(join(orphanHome, 'handoff-results', 'orphan-old.txt'), 'stale orphan', 'utf8')
-  await startHost(t, {
-    home: orphanHome,
-    team: makeTeam({
-      works: {
-        w1: { from: 'a', to: 'b', open: [], results: [{ id: 'kept-1', name: 'Reviewer', text: 'x'.repeat(2000), length: 2500, file: 'kept-1.txt' }], at: 1 },
-      },
-    }),
-  })
+  const orphanDb = openCoordinationDb({ path: join(orphanHome, 'coordination.sqlite') })
+  try {
+    orphanDb.createWork({ workId: 'w1', botId: 'b', kind: 'task', logicalAddress: 'task:w1', status: 'idle', sessionId: 'dm-b' })
+    orphanDb.settleWork({ workId: 'w1', outcome: 'done', force: true, summary: 'x'.repeat(200), resultRef: 'kept-1.txt' })
+  } finally {
+    orphanDb.close()
+  }
+  await startHost(t, { home: orphanHome, team: makeTeam() })
   await settle(() => !existsSync(join(orphanHome, 'handoff-results', 'orphan-old.txt')), 2000, 'startup sweep must remove orphaned result files')
   assert.equal(existsSync(join(orphanHome, 'handoff-results', 'kept-1.txt')), true, 'referenced result file must be kept')
 })
@@ -786,4 +1172,88 @@ test('P1 merge regression (turns.js): aborted turn settles live roomWaiter witho
   const added2 = host.agents.get('gb').calls.slice(callsBefore2).map(([, msg]) => msg)
   assert.deepEqual(added2.map(m => m.source?.exchangeId), ['joined-waiterless-room'])
   assert.equal(added2[0].source?.deferred, true)
+})
+
+test('P1 merge regression (resume.js): SQLite restart recovery delivers pending child replies and reports targeting task:<id> with attachments isolated per Bot', async (t) => {
+  const home = tempHome('ds-bot-task-work-recover-')
+
+  const attachment = { attachmentId: 'att-task-sub-1', mediaType: 'text/plain', name: 'build.log' }
+  const team = makeTeam({
+    rooms: {
+      r1: { id: 'r1', name: 'Ops', members: ['a', 'b', 'c'], mode: 'admin', admin: 'a', named: true, sessions: { a: 'ga', b: 'gb', c: 'gc' }, log: [], seq: 0, seen: {} },
+    },
+  })
+  team.bots.b.tasks = [{
+    id: 'k_1', title: 'Build', brief: 'run build', from: 'dm-b', sessionId: 'task-b-1',
+    segments: [], origin: 'task-start', workId: 'task:k_1', parentWorkId: 'w_parent',
+    status: 'running', startedAt: 1, updatedAt: 1,
+  }]
+  team.bots.a.tasks = [{
+    id: 'k_other', title: 'Other', brief: 'other work', from: 'dm-a', sessionId: 'task-a-1',
+    segments: [], origin: 'task-start', workId: 'task:k_other',
+    status: 'running', startedAt: 1, updatedAt: 1,
+  }]
+
+  const db = openCoordinationDb({ path: join(home, 'coordination.sqlite') })
+  try {
+    db.createWork({ workId: 'task:k_1', botId: 'b', kind: 'task', logicalAddress: 'task:k_1', status: 'idle', sessionId: 'task-b-1' })
+    db.receiveMessage({
+      workId: 'task:k_1',
+      kind: 'result',
+      dedupKey: 'ex-task-reply-1',
+      senderBotId: 'c',
+      bodyPreview: 'Build log ready',
+      payload: {
+        role: 'reply',
+        exchangeId: 'ex-task-reply-1',
+        replyTo: 'w_sub_1',
+        work: 'task:k_1',
+        renderedText: '[Work completed by Reviewer]\nBuild log ready',
+        files: [attachment],
+        source: { replyTo: 'w_sub_1', work: 'task:k_1', senderName: 'Reviewer' },
+      },
+      wake: true,
+    })
+    db.receiveMessage({
+      workId: 'task:k_1',
+      kind: 'result',
+      dedupKey: 'ex-task-report-1',
+      senderBotId: 'c',
+      bodyPreview: 'Ops confirmed green',
+      payload: {
+        role: 'report',
+        exchangeId: 'ex-task-report-1',
+        roomId: 'r1',
+        work: 'task:k_1',
+        renderedText: '[Group chat "Ops" · replies to your post]\nOps confirmed green',
+        source: { roomId: 'r1', work: 'task:k_1' },
+      },
+      wake: true,
+    })
+    db.createWork({ workId: 'task:k_other', botId: 'a', kind: 'task', logicalAddress: 'task:k_other', status: 'paused', sessionId: 'task-a-1' })
+    db.receiveMessage({
+      workId: 'task:k_other',
+      kind: 'result',
+      dedupKey: 'ex-foreign-task-reply',
+      senderBotId: 'c',
+      bodyPreview: 'Belongs to Chief task, not Writer',
+      payload: { role: 'reply', exchangeId: 'ex-foreign-task-reply', renderedText: 'Belongs to Chief task, not Writer' },
+      wake: false,
+    })
+  } finally {
+    db.close()
+  }
+
+  const host = await startHost(t, { home, team })
+  await host.rt.adoptLiveWork()
+
+  await settle(() => (host.agents.get('task-b-1')?.calls.length ?? 0) >= 1, 2000, 'pending reply and report for task:k_1 must recover on restart')
+
+  const delivered = host.agents.get('task-b-1').calls.map(([, msg]) => msg)
+  const combined = delivered.map(m => textOf(m.content)).join('\n')
+  assert.match(combined, /Build log ready/, 'deferred child reply targeting task:<id> work node must be recovered')
+  assert.match(combined, /Ops confirmed green/, 'deferred group report targeting task:<id> work node must be recovered')
+  assert.deepEqual(delivered.flatMap(m => m.content.filter(b => b.type === 'file').map(b => b.attachment)), [attachment], 'recovered task child reply must preserve file attachments')
+  assert.doesNotMatch(combined, /Belongs to Chief task, not Writer/, 'task:<id> owned by another Bot must not leak here')
+  assert.equal(host.rt.botOf('b').tasks.find(item => item.id === 'k_1')?.status, 'running', 'task with recovered replies must stay active, not be marked interrupted')
 })

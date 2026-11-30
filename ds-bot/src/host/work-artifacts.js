@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 
 const LIMIT = 16
 const MAX_FILES_PER_RUN = 64
 const MAX_BYTES = 16 * 1024 * 1024
 const CHUNK_BYTES = 512 * 1024
+const RECONNECT_WAIT_MS = 12_000
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_RECEIPTS = 4096
 const ID = /^[a-f0-9]{48}$/
@@ -107,13 +109,22 @@ export async function downloadWorkArtifact(rt, file, isCurrent) {
   const chunks = []
   let offset = 0
   const digest = createHash('sha256')
+  const reconnectDeadline = performance.now() + RECONNECT_WAIT_MS
+  let retryDelay = 100
   do {
-    if (isCurrent?.() === false) throw unavailable()
     let chunk
-    try {
-      chunk = await registry.fsRequest(file.nodeId, 'botWorkArtifactRead', { artifactId: file.artifactId, offset })
-    } catch {
-      throw unavailable()
+    for (;;) {
+      if (isCurrent?.() === false) throw unavailable()
+      try {
+        chunk = await registry.fsRequest(file.nodeId, 'botWorkArtifactRead', { artifactId: file.artifactId, offset })
+        break
+      } catch (error) {
+        // The recorded file can be visible before its node finishes reconnecting.
+        const remaining = reconnectDeadline - performance.now()
+        if ((error?.code !== 'task-unknown' && error?.code !== 'e2e-required') || remaining <= 0) throw unavailable()
+        await delay(Math.min(retryDelay, remaining))
+        retryDelay = Math.min(retryDelay * 2, 1000)
+      }
     }
     if (typeof chunk?.bytes !== 'string' || chunk.bytes.length > 4 * Math.ceil(CHUNK_BYTES / 3)) throw unavailable()
     const bytes = Buffer.from(chunk.bytes, 'base64')

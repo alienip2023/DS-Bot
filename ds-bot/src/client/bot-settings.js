@@ -29,17 +29,18 @@ const capitalize = word => word[0].toUpperCase() + word.slice(1)
 // saved value back. A required field never saves empty. Where the field sits in a page
 // other than Settings, `className` styles it, `autoFocus` puts the caret at the end of
 // the text on mount, and `onDone` runs when the edit ends, saved or not.
-export function InlineText({ label, value, placeholder, required = false, maxLength, multiline = false, className, autoFocus = false, onSave, onDone }) {
+export function InlineText({ label, value, placeholder, required = false, maxLength, multiline = false, className, autoFocus = false, disabled = false, onSave, onDone }) {
   const [draft, setDraft] = useState(null)
   const reverting = useRef(false)
   const field = useRef(null)
   useEffect(() => {
     const node = field.current
-    if (!autoFocus || !node) return
+    if (!autoFocus || disabled || !node) return
     node.focus()
     node.setSelectionRange(node.value.length, node.value.length)
   }, [])
   const commit = () => {
+    if (disabled) return
     const next = draft?.trim()
     if (reverting.current) { reverting.current = false; setDraft(null); onDone?.(); return }
     if (next === undefined || next === (value ?? '') || (required && next === '')) {
@@ -60,8 +61,8 @@ export function InlineText({ label, value, placeholder, required = false, maxLen
     }
   }
   return h(multiline ? 'textarea' : 'input', {
-    ref: field, className: className ?? (multiline ? 'bt-bs-input bt-bs-area' : 'bt-bs-input'), value: draft ?? value ?? '', placeholder, maxLength, required, 'aria-label': label, spellCheck: false,
-    onChange: event => setDraft(event.target.value),
+    ref: field, className: className ?? (multiline ? 'bt-bs-input bt-bs-area' : 'bt-bs-input'), value: draft ?? value ?? '', placeholder, maxLength, required, disabled, 'aria-label': label, spellCheck: false,
+    onChange: event => { if (!disabled) setDraft(event.target.value) },
     onBlur: commit,
     onKeyDown: (event) => {
       if (event.key === 'Escape' && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
@@ -218,8 +219,9 @@ function MemoryCard({ bot, actions }) {
 // (model), what it does (instructions), its memory and tasks, its Main Bot role, its
 // sidebar place, and copies.
 export function BotSettingsForm({ bot, roster, actions, run }) {
+  const readOnly = Boolean(roster?.readOnly)
   const [editing, setEditing] = useState(false)
-  const [editorShown, editorLeaving] = useLinger(editing, 120)
+  const [editorShown, editorLeaving] = useLinger(editing && !readOnly, 120)
   const [confirming, setConfirming] = useState(false)
   const joined = isJoinedRemote(bot)
   const presetAvailable = !bot.engine && (joined || bot.type !== 'remote-worker')
@@ -238,7 +240,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
   const inGroup = (roster.rooms ?? []).some(room => room.members?.includes(bot.id))
   const privateHint = t('Other Bots cannot read its folder, memory or chats, and you approve what it shares with them.')
   const privacyHint = bot.private === true ? privateHint : isMainBot ? t('A Main Bot cannot be private.') : inGroup ? t('Leave its group chats before making it private.') : !bot.workDir ? t('Choose a working folder of its own first.') : bot.extraDirs?.length ? t('Remove its extra folders first.') : privateHint
-  const save = patch => run(actions.updateBot(bot.id, patch))
+  const save = patch => (readOnly ? undefined : run(actions.updateBot(bot.id, patch)))
   // A joined Bot's node may be too old to federate. The create targets carry that, and
   // the panel says so instead of offering a backend the node would silently drop.
   const [nodeCaps, setNodeCaps] = useState(null)
@@ -256,6 +258,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
   // The Agent preset saves on its own, and the picker waits for it: two preset
   // saves in a row could land out of order.
   const savePreset = (id) => {
+    if (readOnly) return
     const next = presetUpdate(id, selectedPreset)
     if (next === undefined || savingPreset) return
     setSavingPreset(true)
@@ -263,15 +266,15 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
       try { if (joined) await refreshPresets() } finally { setSavingPreset(false) }
     })
   }
-  const duplicate = () => run(actions.duplicateBot(bot.id).then(copy => actions.openSession(copy.id)))
-  const remove = () => { if (confirming) void run(actions.deleteBot(bot.id)); else setConfirming(true) }
+  const duplicate = () => (readOnly ? undefined : run(actions.duplicateBot(bot.id).then(copy => actions.openSession(copy.id))))
+  const remove = () => { if (readOnly) return; if (confirming) void run(actions.deleteBot(bot.id)); else setConfirming(true) }
   const modelNote = modelHint(bot, roster)
   // DSH settings can change the model list at any time; the hint should match it.
   useEffect(() => { void actions.refreshModels?.() }, [bot.id])
   return h('div', { className: 'bt-bs' },
     h('div', { className: 'bt-bs-hero' },
       h('div', { className: 'bt-avatar-anchor' },
-        h('button', { type: 'button', className: 'bt-avatar-trigger', 'aria-label': t('Edit Bot avatar'), 'aria-expanded': editing, onClick: () => setEditing(value => !value) },
+        h('button', { type: 'button', className: 'bt-avatar-trigger', disabled: readOnly, 'aria-label': t('Edit Bot avatar'), 'aria-expanded': editing && !readOnly, onClick: () => { if (!readOnly) setEditing(value => !value) } },
           h(BotMark, { bot, size: 64, live: true }),
           h('span', { className: 'bt-avatar-pencil', 'aria-hidden': true }, h(PencilIcon))),
         editorShown ? h(AvatarEditor, { bot, actions, run, onClose: closeEditor, leaving: editorLeaving }) : null),
@@ -279,37 +282,37 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
         h('span', { className: 'bt-bs-name' }, bot.name),
         h('span', { className: 'bt-bs-sub' }, [bot.role, isMainBot ? t('Main Bot') : ''].filter(Boolean).join(' · ') || t('Bot')))),
     h(Card, { title: t('Profile') },
-      h(Row, { label: t('Name') }, h(InlineText, { label: t('Name'), value: bot.name, placeholder: 'Bob', required: true, maxLength: 40, onSave: name => save({ name }) })),
-      h(Row, { label: t('Label'), hint: t('Optional. Shown under the name.') }, h(InlineText, { label: t('Label'), value: bot.role, placeholder: t('Research, admin…'), maxLength: 24, onSave: role => save({ role }) }))),
+      h(Row, { label: t('Name') }, h(InlineText, { label: t('Name'), value: bot.name, placeholder: 'Bob', required: true, maxLength: 40, disabled: readOnly, onSave: name => save({ name }) })),
+      h(Row, { label: t('Label'), hint: t('Optional. Shown under the name.') }, h(InlineText, { label: t('Label'), value: bot.role, placeholder: t('Research, admin…'), maxLength: 24, disabled: readOnly, onSave: role => save({ role }) }))),
     // "Runs on" switches the Bot between a model and a CLI agent ON THIS MACHINE; a remote Bot runs on its node.
     joined ? h(Card, { title: t('Model') },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Model')), modelNote ? h('span', { className: 'bt-set-hint' }, modelNote) : null),
-        h(BotModelMenu, { bot, roster, actions, run }))) : h(RunModeCard, { bot, roster, actions, run, Card },
+        h(BotModelMenu, { bot, roster, actions, run, disabled: readOnly }))) : h(RunModeCard, { bot, roster, actions, run, Card, disabled: readOnly },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Model')), modelNote ? h('span', { className: 'bt-set-hint' }, modelNote) : null),
-        h(BotModelMenu, { bot, roster, actions, run }))),
+        h(BotModelMenu, { bot, roster, actions, run, disabled: readOnly }))),
     presetAvailable ? h(Card, { title: t('Agent preset') },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Agent preset')), h('span', { className: 'bt-set-hint' }, presetHint({ ...bot, agentPreset: selectedPreset }, presets, presetError))),
         h(AgentPresetMenu, {
           value: selectedPreset, presets, error: presetError, onRefresh: refreshPresets,
-          disabled: savingPreset, onPick: savePreset,
+          disabled: readOnly || savingPreset, onPick: savePreset,
         }))) : null,
     h(Card, { title: t('Working folder') },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
-        h(FolderMenu, { value: bot.workDir, node: joined, actions, run, onPick: workDir => save({ workDir }) })),
+        h(FolderMenu, { value: bot.workDir, node: joined, actions, run, disabled: readOnly, onPick: workDir => save({ workDir }) })),
       // A private Bot works in its own folder only; a local agent keeps its own file permissions.
       // A node Bot's folders are on its node, which this machine cannot browse.
-      bot.private === true || bot.engine !== undefined || joined ? null : h(ExtraFolders, { value: bot.extraDirs, actions, run, onSave: extraDirs => save({ extraDirs }) })),
+      bot.private === true || bot.engine !== undefined || joined ? null : h(ExtraFolders, { value: bot.extraDirs, actions, run, disabled: readOnly, onSave: extraDirs => save({ extraDirs }) })),
     bot.type === 'remote-worker' || bot.type === undefined
       ? h(Card, { title: joined ? t('Memory Backend') : t('Bot Type') },
           // A node Bot is what its node says it is: its type, hub URL and token are not this machine's to edit.
           joined ? null : h('div', { className: 'bt-set-row bt-bs-row' },
             h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Type'))),
             h('select', {
-              className: 'bt-input',
+              className: 'bt-input', disabled: readOnly,
               value: bot.type ?? 'normal',
               onChange: e => save({ type: e.target.value === 'normal' ? null : e.target.value }),
               'aria-label': t('Bot type'),
@@ -319,11 +322,11 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
           bot.type === 'remote-worker' && !joined
             ? h('div', null,
                 h(Row, { label: t('Hub URL') },
-                  h(InlineText, { label: t('Hub URL'), value: bot.worker?.hubUrl ?? '', placeholder: 'https://hub.example.com', onSave: v => save({ worker: { ...bot.worker, hubUrl: v } }) })),
+                  h(InlineText, { label: t('Hub URL'), value: bot.worker?.hubUrl ?? '', placeholder: 'https://hub.example.com', disabled: readOnly, onSave: v => save({ worker: { ...bot.worker, hubUrl: v } }) })),
                 h(Row, { label: t('Remote Port') },
-                  h(InlineText, { label: t('Remote Port'), value: String(bot.worker?.remotePort ?? ''), placeholder: '19387', onSave: v => save({ worker: { ...bot.worker, remotePort: Number(v) || undefined } }) })),
+                  h(InlineText, { label: t('Remote Port'), value: String(bot.worker?.remotePort ?? ''), placeholder: '19387', disabled: readOnly, onSave: v => save({ worker: { ...bot.worker, remotePort: Number(v) || undefined } }) })),
                 h(Row, { label: t('Token') },
-                  h(InlineText, { label: t('Enrollment token'), value: bot.worker?.token ?? '', placeholder: t('Enrollment token'), onSave: v => save({ worker: { ...bot.worker, token: v } }) })))
+                  h(InlineText, { label: t('Enrollment token'), value: bot.worker?.token ?? '', placeholder: t('Enrollment token'), disabled: readOnly, onSave: v => save({ worker: { ...bot.worker, token: v } }) })))
             : null,
           h('div', { className: 'bt-set-row bt-bs-row' },
             h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Memory Backend'))),
@@ -331,7 +334,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
               ? h('span', { className: 'bt-bs-hint' }, t('This node\'s remote-agent is too old for federated memory.'))
               : null,
             h('select', {
-              className: 'bt-input',
+              className: 'bt-input', disabled: readOnly,
               value: bot.memoryConfig?.backend ?? 'auto',
               onChange: e => {
                 // 四个值都照原样存，'auto' 也存：设置页读回的就是用户选的那个。
@@ -347,14 +350,14 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
         label: t('Private'),
         hint: joined ? nodeOnlyReason() : privacyHint,
         on: bot.private === true,
-        disabled: joined || (bot.private !== true && (isMainBot || inGroup || !bot.workDir || bot.extraDirs?.length > 0)),
+        disabled: readOnly || joined || (bot.private !== true && (isMainBot || inGroup || !bot.workDir || bot.extraDirs?.length > 0)),
         onChange: value => save({ private: value }),
       })),
     h(Card, { title: t('Instructions') },
       h(Row, { label: t('What this Bot does'), hint: t('Its job on the team. Part of the Bot\'s system prompt.'), stack: true },
-        h(InlineText, { label: t('Instructions'), value: bot.instructions, multiline: true, placeholder: t('What this Bot is responsible for…'), onSave: instructions => save({ instructions }) }))),
-    joined ? nodeOnlyCard(t('Capabilities')) : h(BotCapabilitiesCard, { bot, roster, actions, run, Card }),
-    joined ? nodeOnlyCard(t('Control')) : h(BotComputerCard, { bot, roster, actions, run, Card, Row }),
+        h(InlineText, { label: t('Instructions'), value: bot.instructions, multiline: true, disabled: readOnly, placeholder: t('What this Bot is responsible for…'), onSave: instructions => save({ instructions }) }))),
+    joined ? nodeOnlyCard(t('Capabilities')) : h(BotCapabilitiesCard, { bot, roster, actions, run, Card, disabled: readOnly }),
+    joined ? nodeOnlyCard(t('Control')) : h(BotComputerCard, { bot, roster, actions, run, Card, Row, disabled: readOnly }),
     roster.memory === false ? null : h(MemoryCard, { bot, actions }),
     h(BotSchedules, { bot, roster, actions }),
     h(Card, null,
@@ -368,21 +371,21 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
           label: t('Main Bot'),
           hint: bot.private === true ? t('A private Bot cannot be a Main Bot.') : t('Can create and change Bots, and runs every group chat.'),
           on: isMainBot,
-          disabled: bot.private === true,
+          disabled: readOnly || bot.private === true,
           onChange: on => run(actions.setMain(bot.id, on)),
         })),
     // The Main Bot tile is always first and always shown, like in the context menu.
-    h(ChatBackgroundSection, { owner: bot, ownerKind: 'bot', actions, run, Section: Card }),
+    h(ChatBackgroundSection, { owner: bot, ownerKind: 'bot', actions, run, Section: Card, disabled: readOnly }),
     isTile ? null : h(Card, { title: t('Sidebar') },
-      h(SwitchRow, { label: t('Pin'), hint: t('Kept above the other chats.'), on: bot.pinned === true, onChange: pinned => run(actions.setFlags(bot.id, { pinned })) }),
-      isMainBot ? null : h(SwitchRow, { label: t('Hide from sidebar'), hint: t('Search still finds it.'), on: bot.hidden === true, onChange: hidden => run(actions.setFlags(bot.id, { hidden })) })),
+      h(SwitchRow, { label: t('Pin'), hint: t('Kept above the other chats.'), on: bot.pinned === true, disabled: readOnly, onChange: pinned => run(actions.setFlags(bot.id, { pinned })) }),
+      isMainBot ? null : h(SwitchRow, { label: t('Hide from sidebar'), hint: t('Search still finds it.'), on: bot.hidden === true, disabled: readOnly, onChange: hidden => run(actions.setFlags(bot.id, { hidden })) })),
     h(Card, { title: t('Manage') },
       joined ? h('div', { className: 'bt-set-row bt-bs-row', 'aria-disabled': true },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Duplicate')), h('span', { className: 'bt-set-hint' }, t('A node Bot cannot be copied here: create a new Bot on the node instead'))))
-      : bot.private === true ? null : h('button', { type: 'button', className: 'bt-set-row bt-bs-row', onClick: duplicate },
+      : bot.private === true ? null : h('button', { type: 'button', className: 'bt-set-row bt-bs-row', disabled: readOnly, onClick: duplicate },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Duplicate')), h('span', { className: 'bt-set-hint' }, t('A copy with the same job and model, and fresh memory.'))),
         h('span', { className: 'bt-chevron' }, h(ChevronRightIcon))),
-      isMainBot ? null : h('button', { type: 'button', className: 'bt-set-row bt-bs-row bt-bs-danger', 'data-confirm': confirming || undefined, onClick: remove },
+      isMainBot ? null : h('button', { type: 'button', className: 'bt-set-row bt-bs-row bt-bs-danger', disabled: readOnly, 'data-confirm': confirming || undefined, onClick: remove },
         h('span', { className: 'bt-set-copy' },
           h('span', { className: 'bt-bs-label' }, confirming ? t('Delete {name}?', { name: bot.name }) : t('Delete Bot')),
           h('span', { className: 'bt-set-hint' }, confirming ? t('Click again to delete. Its chats are archived.') : t('Removes the Bot from the team.'))),
@@ -440,4 +443,26 @@ label.bt-bs-row{cursor:text}
   .bt-bs-row>:is(.bt-model-trigger,.bt-sel,.bt-select){flex:none;width:100%;min-width:0;max-width:100%;box-sizing:border-box;justify-content:space-between}
 }
 @media (prefers-reduced-motion:reduce){.bt-switch,.bt-switch-knob{transition:none}.bt-avedit :is(.bt-shapes,.bt-colors,.bt-dropzone){animation:none}}
+/* ChatBackgroundSection / BackgroundEditor (shared with Bot/Group details drawers). */
+.bt-look-color{display:flex;align-items:center;gap:8px;font-size:12px;line-height:16px;color:var(--bt-ink);cursor:pointer;flex-wrap:wrap}
+.bt-look-color input{width:28px;height:28px;padding:0;border:.5px solid var(--bt-line-2);border-radius:6px;background:none;cursor:pointer}
+.bt-look-color input::-webkit-color-swatch-wrapper{padding:0}
+.bt-look-color input::-webkit-color-swatch{border:0;border-radius:6px}
+.bt-look-warn{flex-basis:100%;padding-left:32px;color:var(--bt-warn);font-size:11px}
+.bt-look-pair{display:flex;gap:16px}
+.bt-look-cin{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.bt-look-cin .bt-look-warn{flex-basis:auto;padding:0}
+.bt-look-hex{width:92px;height:28px;padding:0 8px;font-family:var(--bt-mono,ui-monospace,Menlo,Consolas,monospace);font-size:12px;text-transform:uppercase}
+.bt-look-well{width:28px;height:28px;padding:0;border:.5px solid var(--bt-line-2);border-radius:8px;background:none;cursor:pointer}
+.bt-look-well::-webkit-color-swatch-wrapper{padding:0}
+.bt-look-well::-webkit-color-swatch{border:0;border-radius:8px}
+.bt-look-kinds{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:12px 16px}
+@container (max-width:360px){.bt-look-kinds{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.bt-look-kind{display:flex;align-items:flex-end;height:54px;padding:6px 8px;border:.5px solid var(--bt-line-2);border-radius:10px;background:var(--bt-card);color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer;box-sizing:border-box}
+.bt-look-kind[data-kind=color]{background:var(--bt-bubble)}
+.bt-look-kind[data-kind=gradient]{background:linear-gradient(135deg,var(--bt-accent),var(--bt-bubble))}
+.bt-look-kind[data-kind=image]{background:linear-gradient(160deg,var(--bt-ink-3),var(--bt-active))}
+.bt-look-kind[data-kind=gradient] span,.bt-look-kind[data-kind=image] span{padding:1px 6px;border-radius:999px;background:var(--bt-card);color:var(--bt-ink)}
+.bt-look-kind[data-on]{border-color:var(--bt-accent);box-shadow:0 0 0 1px var(--bt-accent)}
+.bt-look-note{padding:10px 16px 0;font-size:12px;line-height:16px;color:var(--bt-ink-2)}
 `

@@ -581,6 +581,38 @@ test('W3 admits one remote assignment for a named request, including concurrent 
   assert.equal(delivered(n10.w).filter(delivery => delivery.message.source.role === 'request').length, 1)
 })
 
+test('remote children of a SQLite task wake its original session once, after both results arrive', { skip }, async t => {
+  const { hub, n10, n11 } = await cluster(t)
+  const db = hub.rt.coordDb
+  const parentId = 'sqlite-parent'
+  db.createWork({ workId: parentId, botId: 'chief', kind: 'task', sessionId: 'chief', status: 'running' })
+  const chief = userTurn(hub, 'chief', 'check a build')
+  hub.rt.live.get('chief').info = { kind: 'bot', role: 'request', coordWorkId: parentId, work: parentId }
+  assert.match(String(await messageBot(hub.rt, 'chief', 'Exec10', 'compile the app')), /^Handed to Exec10/)
+  assert.match(String(await messageBot(hub.rt, 'chief', 'Exec11', 'check the tests')), /^Handed to Exec11/)
+  const calls = db.listCalls({ parentWorkId: parentId, status: 'open' })
+  assert.equal(calls.length, 2)
+  chief.end('Waiting for both checks.')
+  db.parkWaiting(parentId)
+  await until(() => delivered(n10.w).some(d => d.sessionId === 'e10'), 'first node got the child')
+  await until(() => delivered(n11.w).some(d => d.sessionId === 'e11'), 'second node got the child')
+  const request10 = delivered(n10.w).find(d => d.sessionId === 'e10').message
+  const request11 = delivered(n11.w).find(d => d.sessionId === 'e11').message
+  runTurn(n10.w, 'e10', request10, 'the build is green')
+  await until(() => db.getCall(calls.find(call => call.childWorkId === request10.source.exchangeId).callId)?.status === 'done', 'first result settled')
+  assert.equal(db.getWork(parentId).status, 'waiting')
+  assert.equal(delivered(hub).length, 0)
+
+  runTurn(n11.w, 'e11', request11, 'the tests pass')
+  await until(() => delivered(hub).some(item => item.message.source?.coordWorkId === parentId), 'the original parent was woken')
+  const [answer] = delivered(hub)
+  assert.equal(answer.sessionId, 'chief')
+  assert.match(textOf(answer.message), /the build is green/)
+  assert.match(textOf(answer.message), /the tests pass/)
+  await hub.rt.kickScheduler({ workId: parentId })
+  assert.equal(delivered(hub).length, 1)
+})
+
 test('W3-E2E-1 a hub Bot hands work to a node Bot: it runs in the receiving Bot\'s own chat, and the hub Bot is resumed once with the result', { skip }, async t => {
   const { hub, n10 } = await cluster(t)
   const chief = userTurn(hub, 'chief', 'have Exec10 check the build')

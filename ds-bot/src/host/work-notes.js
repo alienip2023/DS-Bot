@@ -5,11 +5,14 @@
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SOURCE_KIND } from './constants.js'
+import { joinedShadow } from './roster-join.js'
 
-export function workNotes(rt) {
+export function workNotes(rt, { markLedgerDelivered }) {
   const MAX_OBSERVED = 500
   const observedIds = new Set()
   const confirmingIds = new Set()
+  const stillOpen = (current, previous) => current !== undefined
+    && (current === previous || (current.workId !== undefined && current.workId === previous.workId))
   const rememberObserved = (id) => {
     observedIds.add(id)
     if (observedIds.size > MAX_OBSERVED) observedIds.delete(observedIds.values().next().value)
@@ -32,6 +35,7 @@ export function workNotes(rt) {
 
   async function enqueue(ref, sender, target, long, room) {
     if (rt.readOnly?.() !== undefined) throw new Error('This window cannot save a work update.')
+    if (joinedShadow(target)) throw new Error('Work updates to a joined Bot must be sent on its node.')
     if (room && (!room.members.includes(sender.id) || !room.members.includes(target.id))) {
       throw new Error('Both Bots must be members of this group.')
     }
@@ -66,11 +70,14 @@ export function workNotes(rt) {
         }
       }
       await rt.recordGroupNote?.(room, sender, target, long)
-      if (!work || current() !== work) {
+      if (!work || !stillOpen(current(), work)) {
         return 'Posted as a group note. No open assignment received it; nobody was woken.'
       }
     } else {
-      current = () => rt.resolveWork?.(ref)?.work
+      current = () => {
+        const resolved = rt.resolveWork?.(ref)
+        return resolved?.work.from === sender.id && resolved.work.to === target.id ? resolved.work : undefined
+      }
       work = current()
       if (!work || work.from !== sender.id || work.to !== target.id) {
         throw new Error('No open work with that reference from you to this Bot. Nothing was sent.')
@@ -107,11 +114,15 @@ export function workNotes(rt) {
         ...(long.length ? { length: long.length, files: long.files } : {}),
       })
       await rt.ledger.written(book)
-      if (current() !== work) throw new Error('That work closed before the update was queued.')
+      const liveWork = current()
+      if (!stillOpen(liveWork, work)) {
+        throw new Error('That work closed before the update was queued.')
+      }
     }
     const entry = { message, ...(room ? {} : { ledger: { book, id: exchangeId } }) }
     const saved = rt.coordination?.addWorkNote?.(id, entry) === true
     if (!saved) {
+      if (work.workId !== undefined) throw new Error('The work update could not be saved.')
       ;(work.pendingNotes ??= []).push(entry)
       try {
         await rt.save({ required: true })
@@ -144,6 +155,7 @@ export function workNotes(rt) {
       }
     }
     const id = group?.key
+      ?? primary?.coordWorkId
       ?? rt.workOf?.(primary)
       ?? (task?.origin === 'bot-handoff' && primary?.kind !== 'user' ? task.exchangeId : undefined)
     if (id === undefined) return decision
@@ -173,7 +185,9 @@ export function workNotes(rt) {
   function taken(session, source) {
     if (source?.kind !== SOURCE_KIND || source.role !== 'note' || !source.workNote) return
     const workId = source.workNote
-    const current = () => source.roomId ? rt.state.roomBatches?.[workId] : rt.resolveWork?.(workId)?.work
+    const current = () => source.roomId
+      ? rt.resolveGroupBatch?.(source.roomId, source.noteFor, workId)
+      : rt.resolveWork?.(workId)?.work
     const work = current()
     if (!work || rt.selfOf(session.id) !== (source.noteFor ?? work.to)) return
     if (source.roomId && rt.groupOwners.get(session.id)?.roomId !== source.roomId) return
@@ -189,7 +203,7 @@ export function workNotes(rt) {
     queueMicrotask(async () => {
       try {
         if (await rt.ctx.sessions.flush(session) !== true) return
-        if (found.ledger) await rt.markSilentDelivered?.([found], session.id)
+        if (found.ledger) await markLedgerDelivered(found.ledger, session.id)
         rt.coordination?.removeWorkNote?.(workId, exId)
         if (current() === work && Array.isArray(work.pendingNotes)) {
           work.pendingNotes = work.pendingNotes.filter(entry => entry?.message?.source?.exchangeId !== exId)

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -7,11 +7,12 @@ import { request } from 'node:http'
 import { createRuntime } from '../index.js'
 import { isLoopbackHost } from '../src/host/api/auth.js'
 import { createRunCoordinator } from '../src/host/api/runs.js'
+import { openCoordinationDb } from '../src/host/coordination-db.js'
 import { install as installHandoffs } from '../src/host/handoffs.js'
 import { homeLock } from '../src/host/home-lock.js'
 import { fakeContext } from './fake-ctx.js'
 
-function startHost(home, state) {
+function startHost(home, state, { initialSeq = 0 } = {}) {
   if (state) writeFileSync(join(home, 'state.json'), JSON.stringify(state))
   const ctx = fakeContext()
   ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
@@ -20,13 +21,15 @@ function startHost(home, state) {
     resolveAgent: async sid => ({ agent: { id: sid, session: { id: sid, header: { cwd: home }, snapshotEvents: () => [] }, followup() {}, cancel() {} } }),
     page: async () => ({ records: [], hasMore: false }),
     prompt: async ({ requestId, sessionId, content }) => {
-      const ev = { type: 'user/message', seq: 1, time: Date.now(), data: { content, source: { kind: 'user', rpcId: requestId } } }
-      for (const listener of ctx.listeners.get('session/event') ?? []) listener({ id: sessionId }, ev)
+      const session = { id: sessionId }
+      for (const listener of ctx.listeners.get('session/event') ?? []) {
+        listener(session, { type: 'turn/start', seq: initialSeq + 1, time: Date.now(), data: { turn: 1 } })
+        listener(session, { type: 'user/message', seq: initialSeq + 2, time: Date.now(), data: { content, source: { kind: 'user', rpcId: requestId } } })
+      }
       setTimeout(() => {
         for (const listener of ctx.listeners.get('session/event') ?? []) {
-          listener({ id: sessionId }, { type: 'turn/start', seq: 2, time: Date.now(), data: { turn: 1 } })
-          listener({ id: sessionId }, { type: 'assistant/message', seq: 3, time: Date.now(), data: { message: { content: [{ type: 'text', text: 'SENSITIVE_REPLY_BODY' }] } } })
-          listener({ id: sessionId }, { type: 'turn/end', seq: 4, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+          listener(session, { type: 'assistant/message', seq: initialSeq + 3, time: Date.now(), data: { message: { content: [{ type: 'text', text: 'SENSITIVE_REPLY_BODY' }] } } })
+          listener(session, { type: 'turn/end', seq: initialSeq + 4, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
         }
       }, 10)
     },
@@ -338,20 +341,21 @@ test('API turns do not leak to IM outbound and tag apiVia instead of imVia', asy
   assert.equal(res.status, 200)
   // apiVia records the token name for chat badge rendering; imVia stays empty.
   assert.deepEqual(rt.imViaView(), {})
-  assert.equal(rt.apiViaView().b1?.[1], 'Claude Code')
+  assert.equal(rt.apiViaView().b1?.[2], 'Claude Code')
 })
 
 test('apiVia keeps a bounded recent window on a long-lived session', async t => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-apivia-'))
+  const initialSeq = 300
   const { ctx, rt } = startHost(home, {
     version: 1, mainBotIds: ['b1'], bots: { b1: { id: 'b1', name: 'Chief', createdAt: 1 } },
     rooms: {}, exchanges: [], exchangeTurns: {}, revision: 1,
-  })
+  }, { initialSeq })
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
   await rt.load()
   const prompt = ctx.sessionController.prompt
   ctx.sessionController.prompt = async args => {
-    for (let seq = 1; seq <= 300; seq += 1) {
+    for (let seq = 1; seq <= initialSeq; seq += 1) {
       const event = { type: 'user/message', seq, time: Date.now(), data: { source: { kind: 'user', rpcId: args.requestId }, content: args.content } }
       for (const listener of ctx.listeners.get('session/event') ?? []) listener({ id: args.sessionId }, event)
     }
@@ -367,7 +371,8 @@ test('apiVia keeps a bounded recent window on a long-lived session', async t => 
   const badges = rt.apiViaView().b1
   assert.equal(Object.keys(badges).length, 256)
   assert.equal(badges[2], undefined)
-  assert.equal(badges[300], 'Test API')
+  assert.equal(badges[initialSeq], 'Test API')
+  assert.equal(badges[initialSeq + 2], 'Test API')
 })
 
 test('API group runs queue behind existing IM work without clearing its origin', async t => {
@@ -453,9 +458,11 @@ test('persisted in-flight Runs settle cleanly as stopped on host restart', async
 
 test('a Run and its idempotency key are stored before submission, including across an uncertain reply', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsb-api-admission-'))
+  const databases = []
   const coordinators = []
   t.after(() => {
     for (const coordinator of coordinators) coordinator.dispose()
+    for (const db of databases) if (!db.isClosed()) db.close()
     rmSync(root, { recursive: true, force: true, maxRetries: 5 })
   })
   const principal = { keyId: 'k1', name: 'API' }
@@ -463,20 +470,22 @@ test('a Run and its idempotency key are stored before submission, including acro
   const request = { principal, bot, text: 'Run once', idempotencyKey: 'one' }
   const sent = []
   let savedRunId
-  const liveHome = join(root, 'live')
-  const restartedHome = join(root, 'restarted')
-  mkdirSync(restartedHome)
   const auth = { acquireRunSlot: () => ({ ok: true, release() {} }) }
+  const db = openCoordinationDb({ home: root })
+  databases.push(db)
   const rt = {
-    home: liveHome, ctx: {}, state: {}, chatOf: () => 'main-session',
+    home: root, ctx: {}, state: {}, chatOf: () => 'main-session', coordDb: db,
     async sendUser({ requestId }) {
       sent.push(requestId)
-      const snapshot = readFileSync(join(liveHome, 'api-runs.json'), 'utf8')
-      const { runs, idempotency } = JSON.parse(snapshot)
-      savedRunId = runs[0].runId
-      assert.equal(idempotency[0][1].runId, savedRunId)
-      assert.equal(requestId, `api:k1:${savedRunId}`)
-      writeFileSync(join(restartedHome, 'api-runs.json'), snapshot)
+      const reader = openCoordinationDb({ path: db.path, readonly: true })
+      try {
+        const work = reader.getWorkByApiIdempotencyKey(['k1', 'bot', 'b1', 'one'].join('\0'))
+        savedRunId = work?.apiRunId
+        assert.ok(savedRunId, 'the SQLite commit is visible before dispatch')
+        assert.equal(requestId, `api:k1:${savedRunId}`)
+      } finally {
+        reader.close()
+      }
       throw new Error('submit reply lost')
     },
   }
@@ -486,7 +495,11 @@ test('a Run and its idempotency key are stored before submission, including acro
   const sameHost = await original.startBotRun(request)
   assert.equal(sameHost.replayed, true)
   assert.equal(sameHost.run.runId, savedRunId)
-  const restarted = createRunCoordinator({ ...rt, home: restartedHome }, auth)
+  original.dispose()
+  db.close()
+  const restartedDb = openCoordinationDb({ home: root })
+  databases.push(restartedDb)
+  const restarted = createRunCoordinator({ ...rt, coordDb: restartedDb }, auth)
   coordinators.push(restarted)
   const afterRestart = await restarted.startBotRun(request)
   assert.equal(afterRestart.replayed, true)
@@ -496,20 +509,20 @@ test('a Run and its idempotency key are stored before submission, including acro
 
 test('a Run storage failure blocks dispatch and returns the slot', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsb-api-admission-fail-'))
-  const destination = join(root, 'api-runs.json')
-  mkdirSync(destination)
+  const db = openCoordinationDb({ home: root })
   let sent = 0
   let slots = 0
   const runs = createRunCoordinator({
-    home: root, ctx: {}, state: {}, chatOf: () => 'main-session',
+    home: root, ctx: {}, state: {}, chatOf: () => 'main-session', coordDb: db,
     async sendUser() { sent += 1 },
   }, { acquireRunSlot() { slots += 1; return { ok: true, release() { slots -= 1 } } } })
-  t.after(() => { runs.dispose(); rmSync(root, { recursive: true, force: true, maxRetries: 5 }) })
+  t.after(() => { runs.dispose(); db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 5 }) })
   const request = { principal: { keyId: 'k1', name: 'API' }, bot: { id: 'b1', name: 'Bot' }, text: 'Run once', idempotencyKey: 'one' }
+  const transaction = t.mock.method(db, 'transaction', () => { throw new Error('SQLite write failed') })
   await assert.rejects(runs.startBotRun(request), { code: 'api/run-storage-unavailable', status: 503 })
   assert.equal(sent, 0)
   assert.equal(slots, 0)
-  rmdirSync(destination)
+  transaction.mock.restore()
   assert.equal((await runs.startBotRun(request)).replayed, false)
   assert.equal(sent, 1)
 })
@@ -527,7 +540,7 @@ test('an API Run starts collecting output when its own input enters the turn', a
   let seq = 0
   let queuedRequest
   const rt = {
-    home: root, ctx, state: {}, groupOwners: new Map(),
+    home: root, ctx, state: {}, groupOwners: new Map(), live: new Map(),
     chatOf: () => session.id, roomOf: () => undefined, botOf: () => undefined,
     own: (table, key) => table?.[key],
     async sendUser(request) { queuedRequest = request },
@@ -563,8 +576,7 @@ test('an API Run starts collecting output when its own input enters the turn', a
 
 test('a terminal Run stays pending until its result can be checkpointed', { timeout: 5_000 }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsb-api-terminal-save-'))
-  const destination = join(root, 'api-runs.json')
-  const backup = join(root, 'previous-runs.json')
+  const db = openCoordinationDb({ home: root })
   const session = { id: 'main-session' }
   const listeners = new Map()
   const ctx = { on(name, callback) {
@@ -573,15 +585,16 @@ test('a terminal Run stays pending until its result can be checkpointed', { time
   } }
   let input
   let sent = 0
+  let slots = 0
   const rt = {
-    home: root, ctx, state: {}, groupOwners: new Map(),
+    home: root, ctx, state: {}, groupOwners: new Map(), live: new Map(), coordDb: db,
     chatOf: () => session.id, roomOf: () => undefined, botOf: () => undefined,
     own: (table, key) => table?.[key],
     async sendUser(request) { sent += 1; input = request },
   }
-  const auth = { acquireRunSlot: () => ({ ok: true, release() {} }) }
+  const auth = { acquireRunSlot() { slots += 1; return { ok: true, release() { slots -= 1 } } } }
   const runs = createRunCoordinator(rt, auth)
-  t.after(() => { runs.dispose(); rmSync(root, { recursive: true, force: true, maxRetries: 5 }) })
+  t.after(() => { runs.dispose(); db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 5 }) })
   runs.attachListeners()
   const principal = { keyId: 'k1', name: 'API', assertBotAccess: () => ({ ok: true }) }
   const request = { principal, bot: { id: 'b1', name: 'Bot' }, text: 'Run once', idempotencyKey: 'one' }
@@ -592,29 +605,64 @@ test('a terminal Run stays pending until its result can be checkpointed', { time
   emit('user/message', { content: input.content, source: { kind: 'user', rpcId: input.requestId } })
   emit('assistant/message', { message: { content: [{ type: 'text', text: 'Final answer' }] } })
 
-  renameSync(destination, backup)
-  mkdirSync(destination)
+  const transaction = t.mock.method(db, 'transaction', () => { throw new Error('SQLite write failed') })
   const events = []
   runs.subscribeRun(run.runId, event => events.push(event.event))
   const waiting = runs.waitForRun(run.runId, 3)
   emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
   assert.equal(runs.getRunForPrincipal(run.runId, principal).run.status, 'running')
+  assert.equal(slots, 1)
   assert.deepEqual(events, ['run.started'])
   const replay = await runs.startBotRun(request)
   assert.equal(replay.run.status, 'running')
   assert.equal(replay.run.runId, run.runId)
   assert.equal(sent, 1)
 
-  rmdirSync(destination)
-  renameSync(backup, destination)
+  transaction.mock.restore()
   const keepAlive = setTimeout(() => {}, 3_250)
   t.after(() => clearTimeout(keepAlive))
   const result = await waiting
   assert.equal(result.status, 'completed')
+  assert.equal(slots, 0)
   assert.deepEqual(events, ['run.started', 'run.completed'])
-  const checkpoint = JSON.parse(readFileSync(destination, 'utf8')).runs.find(item => item.runId === run.runId)
-  assert.equal(checkpoint.status, 'completed')
-  assert.equal(checkpoint.output.text, 'Final answer')
+  const reader = openCoordinationDb({ path: db.path, readonly: true })
+  try {
+    const checkpoint = reader.getWorkByApiRunId(run.runId)
+    assert.equal(checkpoint.status, 'done')
+    assert.equal(checkpoint.apiMeta.runStatus, 'completed')
+    assert.equal(checkpoint.apiMeta.output.text, 'Final answer')
+  } finally {
+    reader.close()
+  }
+})
+
+test('legacy Run migration retries the result and file locator together after a failed commit', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-api-migrate-'))
+  const db = openCoordinationDb({ home: root })
+  const runId = 'run_0123456789ab'
+  const fileRef = 'file_0123456789abcdef'
+  const legacyPath = join(root, 'api-runs.json')
+  writeFileSync(legacyPath, JSON.stringify({
+    runs: [{
+      runId, tokenId: 'k1', target: { kind: 'bot', id: 'b1', name: 'Bot' },
+      status: 'completed', output: { text: 'Final answer', deliverables: [{ fileRef }] },
+    }],
+    runFiles: [[fileRef, { kind: 'presented', runId, sessionId: 'main-session', seq: 2, index: 0 }]],
+  }))
+  const settle = t.mock.method(db, 'settleWork', () => { throw new Error('SQLite write failed') })
+  const runs = createRunCoordinator({ home: root, state: {}, ctx: {}, coordDb: db }, {})
+  t.after(() => { runs.dispose(); db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 5 }) })
+
+  assert.ok(existsSync(legacyPath))
+  assert.equal(db.getWorkByApiRunId(runId), undefined)
+  settle.mock.restore()
+  runs.restoreRuns()
+
+  const checkpoint = db.getWorkByApiRunId(runId)
+  assert.equal(checkpoint.status, 'done')
+  assert.equal(checkpoint.apiMeta.output.text, 'Final answer')
+  assert.equal(runs.getFileDescriptor(fileRef)?.sessionId, 'main-session')
+  assert.ok(existsSync(`${legacyPath}.migrated`))
 })
 
 async function checkDelegatedRun(t, crashDuringSettlement) {
@@ -628,14 +676,16 @@ async function checkDelegatedRun(t, crashDuringSettlement) {
   let persistedState
   const markers = new Map()
   const launch = (state = {}) => {
+    const db = openCoordinationDb({ home: root })
+    const session = { id: 'main-session' }
     const events = new Map()
     const ctx = { on(name, callback) {
       events.set(name, callback)
       return () => events.delete(name)
     } }
     const rt = {
-      home: root, ctx, state, botOf: () => bot, chatOf: () => 'main-session',
-      groupOwners: new Map(), roomOf: () => undefined,
+      home: root, ctx, state, botOf: () => bot, chatOf: () => session.id, coordDb: db,
+      groupOwners: new Map(), live: new Map(), roomOf: () => undefined,
       coordination: {
         writeTerminalMarker(kind, ownerId, snapshot) {
           markers.set(ownerId, { kind, ownerId, snapshot: structuredClone(snapshot) })
@@ -651,13 +701,14 @@ async function checkDelegatedRun(t, crashDuringSettlement) {
     installHandoffs(rt)
     const runs = createRunCoordinator(rt, { acquireRunSlot: () => ({ ok: true, release() {} }) })
     runs.attachListeners()
-    hosts.push(runs)
+    const dispose = () => { runs.dispose(); db.close() }
+    hosts.push(dispose)
     let seq = 0
-    const emit = (type, data) => events.get('session/event')({ id: 'main-session' }, { type, data, seq: ++seq })
-    return { rt, runs, emit, say: text => emit('assistant/message', { message: { content: [{ type: 'text', text }] } }) }
+    const emit = (type, data) => events.get('session/event')(session, { type, data, seq: ++seq })
+    return { db, rt, runs, dispose, emit, say: text => emit('assistant/message', { message: { content: [{ type: 'text', text }] } }) }
   }
   t.after(() => {
-    for (const host of hosts.reverse()) host.dispose()
+    for (const dispose of hosts.reverse()) dispose()
     rmSync(root, { recursive: true, force: true, maxRetries: 5 })
   })
   const initial = launch()
@@ -666,6 +717,7 @@ async function checkDelegatedRun(t, crashDuringSettlement) {
   initial.emit('turn/start', { turn: 1 })
   initial.emit('user/message', { source: { kind: 'user', rpcId: input.requestId } })
   const workId = initial.rt.openRootWork({ to: bot.id, part: 'main-session', userRpcIds: [input.requestId] })
+  assert.equal(initial.db.getWorkByApiRunId(run.runId)?.apiMeta.rootWorkId, workId)
   initial.rt.openWork('child-one', { from: bot.id, to: 'node-one', parent: workId })
   initial.rt.openWork('child-two', { from: bot.id, to: 'node-two', parent: workId })
   initial.say('Initial acknowledgement')
@@ -675,7 +727,7 @@ async function checkDelegatedRun(t, crashDuringSettlement) {
   assert.equal(view(initial).status, 'running')
   initial.rt.closeWork('child-one', 'Node One', 'One result', { resume: true })
   await initial.rt.save()
-  initial.runs.dispose()
+  initial.dispose()
   hosts.pop()
 
   const restored = launch(persistedState)
@@ -701,7 +753,7 @@ async function checkDelegatedRun(t, crashDuringSettlement) {
     assert.ok(persistedState.works[workId], 'the team file still has the unsettled root Work')
     assert.equal(persistedState.apiWorkSettlements?.[run.runId], undefined)
     assert.equal(view(restored).status, 'running', 'persisting the team must complete before notifying active listeners')
-    restored.runs.dispose()
+    restored.dispose()
     hosts.pop()
     const restarted = launch(persistedState)
     const reused = await restarted.runs.startBotRun(request)
@@ -711,7 +763,7 @@ async function checkDelegatedRun(t, crashDuringSettlement) {
     assert.equal(sent, 1)
     return
   }
-  restored.rt.dropWork(workId, outcome)
+  await restored.rt.dropWork(workId, outcome)
   restored.emit('turn/end', { turn: 3, reason: completed })
   const final = await restored.runs.waitForRun(run.runId, 1)
   assert.equal(final.status, 'completed')

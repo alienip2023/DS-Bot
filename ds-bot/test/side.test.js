@@ -281,7 +281,7 @@ test('a side question answers from a snapshot and writes nothing into the sessio
   const file = chatsFile(env.home)
   assert.equal(file.length, 1)
   assert.equal(file[0].entries[0].status, 'done')
-  const meter = env.ctx.listeners.get('llm/stream').at(-1)
+  const meter = env.ctx.listeners.get('llm/stream').find(listener => /tags\.get/.test(String(listener)))
   for (const options of requests) {
     for await (const chunk of meter(options, async function* () {
       yield { type: 'usage', usage: { inputTokens: 12, outputTokens: 3 } }

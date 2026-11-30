@@ -10,7 +10,9 @@ import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
+import { openCoordinationDb } from '../src/host/coordination-db.js'
 import { install as installHandoffs } from '../src/host/handoffs.js'
+import { coordinationPaths } from '../src/host/coordination-paths.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 
 let rt
@@ -35,7 +37,7 @@ const seed = () => ({
 
 // A host over the plugin's own folder. Starting the same folder again is a restart:
 // the first host is closed before the second one starts.
-async function startHost(home, team) {
+async function startHost(home, team, configure) {
   if (team !== undefined) writeFileSync(join(home, 'state.json'), JSON.stringify(team))
   const ctx = fakeContext()
   const agents = new Map()
@@ -98,8 +100,11 @@ async function startHost(home, team) {
     return register(options)
   }
   rt = createRuntime(ctx, { home })
+  configure?.(rt)
   let seq = 0
   const emit = (id, type, data) => {
+    if (type === 'turn/start') agentOf(id).status = 'running'
+    if (type === 'turn/end') agentOf(id).status = 'idle'
     for (const listener of ctx.listeners.get('session/event') ?? []) {
       if (listener.length >= 2) listener({ id }, { type, seq: ++seq, data })
     }
@@ -122,7 +127,7 @@ async function startHost(home, team) {
   }))).json()
   // Loading once fills the Session-owner indexes turns.js filters events by.
   await tool('list_bots', {}, 'a')
-  return { ctx, agents, agentOf, emit, emitScoped, tool, call, home, stop: () => ctx.dispose() }
+  return { rt, ctx, agents, agentOf, emit, emitScoped, tool, call, home, stop: () => ctx.dispose() }
 }
 
 // The plugin folder of a test, and the hosts over it. A second host over the same
@@ -134,7 +139,7 @@ function bench(t) {
     for (const host of hosts.reverse()) await host.stop()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   })
-  return { home, start: async team => { const host = await startHost(home, team); hosts.push(host); return host } }
+  return { home, start: async (team, configure) => { const host = await startHost(home, team, configure); hosts.push(host); return host } }
 }
 
 const textBlock = content => [{ type: 'text', text: content }]
@@ -179,7 +184,11 @@ const stateIn = async ({ call, home }) => {
   return JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
 }
 const worksIn = async host => (await stateIn(host)).works ?? {}
-const keptIn = home => (existsSync(join(home, 'handoff-results')) ? readdirSync(join(home, 'handoff-results')) : [])
+const legacyResultsDir = home => join(home, coordinationPaths(home).legacyResults)
+const keptIn = (home, kind = 'legacyResults') => {
+  const dir = join(home, coordinationPaths(home)[kind])
+  return existsSync(dir) ? readdirSync(dir) : []
+}
 
 // Chief asks Writer, which hands part of it on to Tester, which answers.
 async function handedOn({ start }, review) {
@@ -211,7 +220,7 @@ test('a result longer than 2,000 characters survives a restart before the Bot th
   assert.equal(work.results[0].text.length, 2000)
   assert.equal(work.results[0].length, LONG.length)
   assert.deepEqual(keptIn(home), [`${work.results[0].id}.txt`])
-  assert.equal(readFileSync(join(home, 'handoff-results', `${work.results[0].id}.txt`), 'utf8'), LONG)
+  assert.equal(readFileSync(join(legacyResultsDir(home), `${work.results[0].id}.txt`), 'utf8'), LONG)
 
   // The host restarts before the Writer answers.
   await first.stop()
@@ -262,7 +271,16 @@ test('a result inside a result survives a restart too', async (t) => {
 
   // The host restarts before the Tester answers.
   await first.stop()
-  const second = await start()
+  // Both work settlements can finish while the startup sweep is still pending.
+  const startupSweep = Promise.withResolvers()
+  t.after(() => startupSweep.resolve())
+  const second = await start(undefined, (runtime) => {
+    const adoptLiveWork = runtime.adoptLiveWork
+    runtime.adoptLiveWork = async options => {
+      await adoptLiveWork(options)
+      await startupSweep.promise
+    }
+  })
   const again = turnTaker(second.agents, second.emit)
   again.open('c', fromEditor)
   again.end('c', 'the review is done')
@@ -270,7 +288,7 @@ test('a result inside a result survives a restart too', async (t) => {
   const toWriter = callsOf(second.agents, 'b')[0][1]
   assert.ok(textOf(toWriter.content).includes(LONG), 'the result inside the result goes up')
   // The old copy goes only after the replacement state has been saved.
-  await settled(() => keptIn(home).length === 1 && keptIn(home)[0] === `${testerId}.txt`)
+  await settled(() => !keptIn(home).includes(`${tester.results[0].id}.txt`))
   assert.deepEqual(keptIn(home), [`${testerId}.txt`])
 
   // The Writer picks that up and answers the Chief.
@@ -291,7 +309,7 @@ test('a result inside a result survives a restart too', async (t) => {
 test('a result whose file is gone is reported, not passed on as if it were whole', async (t) => {
   const { home, start } = bench(t)
   const { first, result } = await handedOn({ start }, LONG)
-  rmSync(join(home, 'handoff-results'), { recursive: true, force: true })
+  rmSync(join(legacyResultsDir(home), result.source.results[0] + '.txt'), { force: true })
   await first.stop()
   const second = await start()
   const again = turnTaker(second.agents, second.emit)
@@ -310,7 +328,7 @@ test('a result file that was cut short is reported as well', async (t) => {
   const works = await worksIn(first)
   // Writer's work (Chief's own turn hangs it under a root work of Chief's).
   const work = Object.values(works).find(entry => entry.to === 'b')
-  writeFileSync(join(home, 'handoff-results', `${work.results[0].id}.txt`), LONG.slice(0, 100), 'utf8')
+  writeFileSync(join(legacyResultsDir(home), `${work.results[0].id}.txt`), LONG.slice(0, 100), 'utf8')
   await first.stop()
   const second = await start()
   const again = turnTaker(second.agents, second.emit)
@@ -325,7 +343,7 @@ test('a result file that was cut short is reported as well', async (t) => {
 test('a result that could not be written is not claimed, and is reported after a restart', async (t) => {
   const { home, start } = bench(t)
   // A file where the folder of the results should be: the write cannot succeed.
-  writeFileSync(join(home, 'handoff-results'), 'not a folder', 'utf8')
+  writeFileSync(join(home, 'legacy-handoff-results'), 'not a folder', 'utf8')
   const { first, result } = await handedOn({ start }, LONG)
   const works = await worksIn(first)
   // Writer's work (Chief's own turn hangs it under a root work of Chief's).
@@ -343,53 +361,52 @@ test('a result that could not be written is not claimed, and is reported after a
   assert.match(answer, /\[cut; 5000 characters in all, the rest was not kept\]/)
 })
 
-test('closing or dropping work retains result files until its state save succeeds', async (t) => {
+test('closing or dropping work keeps durable result files in coordination.sqlite across restart', async (t) => {
   const { home } = bench(t)
-  const rt = { home, state: { works: {} }, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
+  const db1 = openCoordinationDb({ home })
+  t.after(() => { try { db1.close() } catch {} })
+  const rt = { home, coordDb: db1, state: {}, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
   installHandoffs(rt)
   rt.openWork('parent', { from: 'a', to: 'b' })
   rt.openWork('child', { from: 'b', to: 'c', parent: 'parent' })
   rt.closeWork('child', 'Tester', LONG)
-  await delay(0)
-  const saved = JSON.parse(JSON.stringify(rt.state))
-  writeFileSync(join(home, 'state.json'), JSON.stringify(saved))
-  assert.deepEqual(keptIn(home), ['child.txt'])
-  let rejectSave
-  rt.save = () => new Promise((resolve, reject) => { rejectSave = reject })
-  rt.closeWork('parent', 'Writer', LONG)
-  assert.deepEqual(keptIn(home), ['child.txt'])
-  rejectSave(new Error('disk full'))
-  await delay(0)
-  assert.deepEqual(keptIn(home), ['child.txt'])
-  const restarted = { ...rt, state: saved, save: async () => {} }
-  installHandoffs(restarted)
-  assert.ok(restarted.answerText('parent', 'done', 'Writer').includes(LONG))
-  let finishSave
-  restarted.save = () => new Promise(resolve => { finishSave = resolve })
-  restarted.dropWork('parent')
-  assert.deepEqual(keptIn(home), ['child.txt'])
-  writeFileSync(join(home, 'state.json'), JSON.stringify(restarted.state))
-  finishSave()
-  await delay(0)
-  assert.deepEqual(keptIn(home), [])
+  assert.deepEqual(keptIn(home, 'schedulerResults'), ['child.txt'])
+  db1.close()
+
+  const db2 = openCoordinationDb({ home })
+  const restarted = { home, coordDb: db2, state: {}, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
+  try {
+    installHandoffs(restarted)
+    assert.ok(restarted.answerText('parent', 'done', 'Writer').includes(LONG))
+    restarted.dropWork('parent')
+    assert.deepEqual(keptIn(home, 'schedulerResults'), ['child.txt'])
+  } finally {
+    db2.close()
+  }
 })
 
-test('a save that resolves without writing during shutdown keeps the durable result', async (t) => {
+test('a durable result written on closeWork survives process restart in handoff-results', async (t) => {
   const { home } = bench(t)
-  const rt = { home, state: { works: {} }, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
-  installHandoffs(rt)
-  rt.openWork('parent', { from: 'a', to: 'b' })
-  rt.openWork('child', { from: 'b', to: 'c', parent: 'parent' })
-  rt.closeWork('child', 'Tester', LONG)
-  await delay(0)
-  const saved = JSON.parse(JSON.stringify(rt.state))
-  writeFileSync(join(home, 'state.json'), JSON.stringify(saved))
-  rt.closeWork('parent', 'Writer', LONG)
-  await delay(0)
-  assert.deepEqual(keptIn(home), ['child.txt'])
-  const restarted = { ...rt, state: saved }
-  installHandoffs(restarted)
-  assert.ok(restarted.answerText('parent', 'done', 'Writer').includes(LONG))
+  const db1 = openCoordinationDb({ home })
+  try {
+    const rt = { home, coordDb: db1, state: {}, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
+    installHandoffs(rt)
+    rt.openWork('parent', { from: 'a', to: 'b' })
+    rt.openWork('child', { from: 'b', to: 'c', parent: 'parent' })
+    rt.closeWork('child', 'Tester', LONG)
+    assert.deepEqual(keptIn(home, 'schedulerResults'), ['child.txt'])
+  } finally {
+    db1.close()
+  }
+
+  const db2 = openCoordinationDb({ home })
+  try {
+    const restarted = { home, coordDb: db2, state: {}, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
+    installHandoffs(restarted)
+    assert.ok(restarted.answerText('parent', 'done', 'Writer').includes(LONG))
+  } finally {
+    db2.close()
+  }
 })
 
 test('a team saved before the result was kept whole still answers, and says what is missing', async (t) => {

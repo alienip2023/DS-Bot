@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { DICTIONARY } from '../src/client/i18n.js'
+import '../src/client/locales/all.js'
 
 const ROOT = join(import.meta.dirname, '..')
 const OLD_NAME = 'dsh-remote-agent'

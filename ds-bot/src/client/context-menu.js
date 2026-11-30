@@ -2,7 +2,7 @@ import { createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useR
 import { isMuted, toggleMuted } from './notifications.js'
 import { inkFill } from './inks.js'
 import { isMainOf } from './sources.js'
-import { currentPart } from './text.js'
+import { HEADER, currentPart, stripHeader } from './text.js'
 import { isJoinedRemote } from './joined-errors.js'
 import { botRowClick } from './row-actions.js'
 import { sortThreads } from './thread-target.js'
@@ -39,7 +39,7 @@ const NO_THREADS = Object.freeze({ status: 'idle', threads: [] })
 export function historyItems(bot, slot, actions) {
   if (!bot || bot.origin === 'peer') return []
   const joined = isJoinedRemote(bot)
-  const threads = joined ? [] : sortThreads(slot.threads.filter(thread => !thread.isMain && !thread.archived && thread.sessionId))
+  const threads = joined || typeof actions.openThread !== 'function' ? [] : sortThreads(slot.threads.filter(thread => !thread.isMain && !thread.archived && thread.sessionId))
   const tasks = (Array.isArray(bot.tasks) ? bot.tasks : []).filter(task => task?.origin === 'bot-work' && (task.remote !== true || task.viewable === true))
     .sort((a, b) => (b.updatedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0))
   return [
@@ -47,11 +47,24 @@ export function historyItems(bot, slot, actions) {
     ...tasks.map(task => [task.title, CheckIcon, async () => {
       if (await botRowClick(joined, bot.id, actions) !== false) actions.openTask?.(currentPart(bot), bot.id, task.id)
     }, false, false, false, `task:${task.id}`]),
-    !joined && slot.status === 'error' ? [t('Could not load threads. Retry'), CopyIcon, () => actions.loadThreads(bot.id, true), false, false, false, 'thread:retry', true] : null,
+    !joined && typeof actions.loadThreads === 'function' && slot.status === 'error' ? [t('Could not load threads. Retry'), CopyIcon, () => actions.loadThreads(bot.id, true), false, false, false, 'thread:retry', true] : null,
   ].filter(Boolean)
 }
+const useNullSessions = () => null
 
-export function ContextMenu({ menu, roster, actions, useWork, leaving = false }) {
+function transcriptOf(list, id, name, hiddenTurns = []) {
+  const outline = list?.projectionsBySession?.[id]?.values?.turnOutline ?? list?.byId?.[id]?.projectionValues?.turnOutline
+  if (!Array.isArray(outline)) return ''
+  const lines = []
+  for (const entry of outline) {
+    if (hiddenTurns.includes(entry.turn)) continue
+    if (entry.prompt && !HEADER.test(entry.prompt)) lines.push(`**${t('You')}:** ${entry.prompt.trim()}`)
+    if (entry.response) lines.push(`**${name}:** ${stripHeader(entry.response).trim()}`)
+  }
+  return lines.join('\n\n')
+}
+
+export function ContextMenu({ menu, roster, actions, useWork, useSessions, leaving = false }) {
   useEscape(() => actions.closeMenu(), !leaving, { priority: ESCAPE_PRIORITY.MENU })
   const ref = useRef(null)
   const trigger = useRef(typeof document === 'undefined' ? null : document.activeElement)
@@ -82,6 +95,9 @@ export function ContextMenu({ menu, roster, actions, useWork, leaving = false })
   const useReadWork = useWork ?? useNullWork
   const waitsRaw = useReadWork(work => JSON.stringify(bot ? (work.waiting?.[bot.id] ?? null) : null))
   const waits = useMemo(() => JSON.parse(waitsRaw), [waitsRaw])
+  const sessionsRef = useRef(null)
+  const useReadSessions = useSessions ?? useNullSessions
+  useReadSessions((list) => { sessionsRef.current = list; return null })
   if (menu.kind === 'agent' || menu.kind === 'agent-session') return h(AgentMenu, { menu, roster, actions, leaving })
   if (menu.kind === 'section' || menu.kind === 'section-add') return h(SectionMenu, { menu, roster, actions, leaving })
   const entry = bot ?? room
@@ -108,7 +124,14 @@ export function ContextMenu({ menu, roster, actions, useWork, leaving = false })
       bot && !isMainBot ? [t('Make Main Bot'), StarLineIcon, () => actions.setMain(bot.id, true)] : null,
       bot && isMainBot && mainCount > 1 ? [t('Remove Main Bot role'), StarLineIcon, () => actions.setMain(bot.id, false)] : null,
     ],
-    [[t('Copy conversation ID'), CopyIcon, () => navigator.clipboard?.writeText(bot ? currentPart(bot) : menu.id)]],
+    [
+      [t('Copy conversation as Markdown'), CopyIcon, () => {
+        const part = bot ? currentPart(bot) : menu.id
+        const transcript = transcriptOf(sessionsRef.current, part, bot?.name ?? room?.name ?? t('Bot'), roster.exchangeTurns?.[part])
+        if (transcript) return navigator.clipboard?.writeText(transcript)
+      }],
+      [t('Copy conversation ID'), CopyIcon, () => navigator.clipboard?.writeText(bot ? currentPart(bot) : menu.id)],
+    ],
     historyItems(bot, threadSlot, actions),
     bot ? [...new Map((waits?.batches ?? []).flatMap(batch => batch.returned ?? [])
       .filter(item => item.from && roster.byId[item.from]).map(item => [item.from, item])).values()]

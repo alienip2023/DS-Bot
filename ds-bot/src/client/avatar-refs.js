@@ -12,7 +12,7 @@ export function rosterBeforePhotos(value) {
   const withoutPhotoRef = entry => entry?.avatar?.imageRef
     ? { ...entry, avatar: stripRef(entry.avatar, entry.avatar.image) }
     : entry
-  return { ...value, bots: value.bots.map(withoutPhotoRef), rooms: value.rooms.map(withoutPhotoRef) }
+  return { ...value, bots: (value.bots ?? []).map(withoutPhotoRef), rooms: (value.rooms ?? []).map(withoutPhotoRef) }
 }
 
 /**
