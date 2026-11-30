@@ -1412,13 +1412,13 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
     try { rt.coordDb.updateApiMeta?.(work.workId, { name: label.trim() }) } catch {}
   }
 
-  const offWorkSettled = rt.onWorkSettled?.(({ work, outcome, settledCalls, summary, error } = {}) => {
+  const offWorkSettled = rt.onWorkSettled?.(({ work, outcome, settledCalls, summary, error, pairReplyRecorded } = {}) => {
     if (work) {
       const name = keptName(work.resultRef)
       if (name !== undefined) uncommittedResults.delete(name)
       void pruneOrphanResultFiles().catch(() => {})
     }
-    if (!work || !Array.isArray(settledCalls) || settledCalls.length === 0) return
+    if (pairReplyRecorded || !work || !Array.isArray(settledCalls) || settledCalls.length === 0) return
     const replyText = summary
       || work.resultSummary
       || (outcome === 'failed' ? (error?.message ?? work.error?.message ?? 'Work failed.') : outcome === 'stopped' ? (error?.message ?? 'Work stopped.') : '(no reply text)')

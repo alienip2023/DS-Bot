@@ -46,7 +46,7 @@ export function install(rt) {
     return !Array.isArray(log) || log.some(event => event?.type === 'system/message')
   }
 
-  const headerFor = (role, fromName, roomName, audience, note, deferred = false, { resumed = false, retried = false, resent = false, abandoned = false, abandonedReason, asker, workRef } = {}) => {
+  const headerFor = (role, fromName, roomName, audience, note, deferred = false, { resumed = false, retried = false, resent = false, abandoned = false, abandonedReason, asker, workRef, moreResultsPending } = {}) => {
     const label = note ?? 'new message'
     const reportLabel = note ?? 'replies to your post'
     const tag = workRef ? ` #${workRef}` : ''
@@ -54,8 +54,8 @@ export function install(rt) {
     if (role === 'cancelled') return `[Work${tag} cancelled by ${fromName} · no reply needed]`
     if (role === 'note') return `[Note from ${fromName} · FYI only, no reply needed]`
     if (role === 'stopped') return `[Stopped by ${fromName} · no reply needed]`
-    // Everything a Bot handed on for one work, back together: it goes on with that work now (work model, W1).
-    const allBack = asker === undefined ? ' · everything you handed on is back' : ` · everything you handed on for the work ${asker} asked you for is back; your answer goes to ${asker}`
+    const allBack = moreResultsPending ? ' · more results are pending'
+      : asker === undefined ? ' · everything you handed on is back' : ` · everything you handed on for the work ${asker} asked you for is back; your answer goes to ${asker}`
     if (role === 'results' && deferred) return `[Work handed back to you · from ${note} · you read it during your last task; go on with that work now${allBack}]`
     if (role === 'results') return `[Work handed back to you · from ${note}${allBack}]`
     // A wait the user gave up reads as its own thing: the other Bot never answered.
@@ -420,6 +420,7 @@ export function install(rt) {
     resultFrom,
     workArtifacts,
     stillWanted,
+    shouldEnqueue,
   }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
@@ -484,6 +485,8 @@ export function install(rt) {
     const fromName = senderName ?? from?.name ?? 'You'
     const room = rt.roomOf(roomId)
     const asker = work === undefined ? undefined : rt.botOf(rt.resolveWork?.(work)?.work?.from ?? state.works?.[work]?.from)?.name
+    const moreResultsPending = role === 'results' && state.works?.[work]?.progressiveReports === true
+      && state.works[work].open.some(id => !results?.includes(id))
     const idemKey = idempotencyKey ?? exchangeId
     const resolvedTransferId = transferId ?? (wake === false ? undefined : randomUUID())
     // Session events reject undefined members, so optional fields are omitted.
@@ -544,7 +547,7 @@ export function install(rt) {
       rt.isStoppedWork?.(exchangeId) !== true && rt.closedWorkOf?.(exchangeId)?.status !== 'cancelled'
     ))
     const fileHint = returningFiles ? WORK_FILE_HINT : ''
-    const renderedText = `${headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, abandonedReason, asker, workRef: resolvedWorkRef })}\n${text}${fileHint}`
+    const renderedText = `${headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, abandonedReason, asker, workRef: resolvedWorkRef, moreResultsPending })}\n${text}${fileHint}`
     const message = createUserMessage({
       content: [
         { type: 'text', text: renderedText },
@@ -616,6 +619,7 @@ export function install(rt) {
           if (visibleTurns.get(agent) === pending) visibleTurns.delete(agent)
         })
       } else {
+        if (shouldEnqueue?.() === false) return
         try {
           // Bot relays do not trigger the user-only interruption path.
           const task = role === 'request' && steer ? rt.taskBySession?.(targetSessionId)?.task : undefined

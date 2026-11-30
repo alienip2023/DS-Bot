@@ -664,6 +664,7 @@ export function install(rt) {
   const outstandingOf = work => work.open.filter(id => !(work.results ?? []).some(result => result.id === id))
   const unreadOf = work => (work.results ?? []).filter(result => work.open.includes(result.id))
   const readyResultsOf = (work) => {
+    if (work.progressiveReports === true) return unreadOf(work).slice(0, 1).filter(result => result.resume === true)
     if (outstandingOf(work).length > 0) return []
     const unread = unreadOf(work)
     return unread.every(result => result.resume === true) ? unread : []
@@ -672,8 +673,8 @@ export function install(rt) {
   const resumeAddress = (bot, part) => legacyReturnAddress(bot, part, sessionRoomId(state, bot.id, part))
   const resumeId = (id, ids) => `work-resume:${createHash('sha256').update(JSON.stringify([id, ids])).digest('hex')}`
 
-  // All a work handed on is back: the Bot goes on with it in ONE message, in the conversation the work is done in,
-  // with every result that came back (OpenMausBot's resume). Never queued as the user's input. When the turn doing
+  // Resume in the same conversation, one result at a time for progressive work or as a batch otherwise.
+  // Never queued as the user's input. When the turn doing
   // that work is still running (the Bot went on with other things after handing it on), the message is steered into
   // that turn, so the Bot reads it at its next step instead of minutes later (maintainer, 2026-11-25); otherwise it
   // waits for that conversation to be idle (the serial gate in deliver). Either way it is read once: `work.resume`
@@ -710,7 +711,9 @@ export function install(rt) {
     log('resume', id, { results: ids })
     save()
     const body = parts.join('\n\n')
-    const workArtifacts = mergeWorkArtifacts(work.artifacts)
+    const workArtifacts = work.progressiveReports === true
+      ? mergeWorkArtifacts(...unread.map(result => result.artifacts))
+      : mergeWorkArtifacts(work.artifacts)
     // Only a definite rejection can retry in this process. Ambiguous admission stays in the journal for recovery.
     const send = (args, attempt) => rt.deliver(args).catch((error) => {
       rt.warn('ds-bot: work handed back to %s did not reach it: %s', bot.name, error)
@@ -773,11 +776,12 @@ export function install(rt) {
     const above = works()[work.parent]
     if (above !== undefined) {
       if (worked) above.worked = true
-      if (work.artifacts?.length || extra.artifacts?.length) above.artifacts = mergeWorkArtifacts(above.artifacts, work.artifacts, extra.artifacts)
+      const artifacts = mergeWorkArtifacts(work.artifacts, extra.artifacts)
+      if (artifacts.length) above.artifacts = mergeWorkArtifacts(above.artifacts, artifacts)
       // The whole result goes into a file of its own before the team file names it.
       const file = keepResult(id, text)
       const { artifacts: _artifacts, ...result } = extra
-      above.results.push({ id, name, ...(work.to ? { from: work.to } : {}), text: headOf(text, TEXT_KEPT), ...(work.child ? { child: work.child } : {}), ...(text.length > TEXT_KEPT ? { length: text.length } : {}), ...(file ? { file } : {}), at: Date.now(), ...result })
+      above.results.push({ id, name, ...(work.to ? { from: work.to } : {}), text: headOf(text, TEXT_KEPT), ...(work.child ? { child: work.child } : {}), ...(text.length > TEXT_KEPT ? { length: text.length } : {}), ...(file ? { file } : {}), ...(above.progressiveReports && artifacts.length ? { artifacts } : {}), at: Date.now(), ...result })
       whole.set(id, text)
     }
     for (const result of work.results ?? []) whole.delete(result.id)
@@ -953,6 +957,10 @@ export function install(rt) {
       count += stopHandedOn(id)
       dropWork(id)
     }
+    for (const [id, work] of Object.entries(works())) {
+      if (work.remote?.foregroundReport?.sessionId !== sessionId || work.remote.coordParentId === undefined) continue
+      if (cancelWork(id, { by: 'user', reason: 'Stopped from the conversation.' })) count++
+    }
     return count
   }
 
@@ -985,7 +993,10 @@ export function install(rt) {
     if (work === undefined || !work.open.includes(id)) return
     work.open = work.open.filter(other => other !== id)
     // The resume message is read once every result it carried is.
-    if (Array.isArray(work.resume) && work.resume.every(other => !work.open.includes(other))) delete work.resume
+    if (Array.isArray(work.resume) && work.resume.every(other => !work.open.includes(other))) {
+      delete work.resume
+      if (work.progressiveReports === true) queueMicrotask(() => resumeWork(workId))
+    }
     save()
   }
 

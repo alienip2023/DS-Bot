@@ -421,7 +421,8 @@ function decide(body) {
     const number = /^\[Handoff · part (\d+)\]/.exec(userText)[1]
     return [text(/in the group chat "/.test(userText) ? `${me}：第 ${number} 段接着群里的话说完。` : `第 ${number} 段接着做完了。`)]
   }
-  if (userText.startsWith('[Bot team setup]')) {
+  if (userText.startsWith('[Bot team setup]')
+    || (process.env.MOCK_DESKTOP_CHECK === '1' && /^\[Bot team setup\]$/m.test(userText))) {
     if (isMain) {
       return [
         text(`嘿，我是 ${me}。从今天起我来管你的 Bot 团队，需要拍板的事找我就行。`),

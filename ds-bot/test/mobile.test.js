@@ -1054,6 +1054,10 @@ test('a result file download is bound to a receipt, preserves the bytes, and ref
   assert.equal(saved.ok, true)
   assert.equal(saved.value.name, 'result.txt')
   assert.deepEqual(Buffer.from(saved.value.bytes, 'base64'), data)
+  history[chief][0].data.source.role = 'reply'
+  const progressive = await call('file-download', target)
+  assert.equal(progressive.ok, true)
+  assert.deepEqual(Buffer.from(progressive.value.bytes, 'base64'), data)
   current = Buffer.from('fake result')
   assert.equal((await call('file-download', target)).ok, false)
 })

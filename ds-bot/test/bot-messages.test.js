@@ -1841,7 +1841,7 @@ test('a message between Bots that the book cannot keep is not sent', { skip: pro
 // it goes on ONCE, in its own conversation, with everything that came back. Every case runs real turns
 // (turn/start → user/message → assistant/message → turn/end); nothing closes a work by hand.
 
-test('W1-1 a user turn that hands work to two Bots is resumed once, with both results, after the second is back', async (t) => {
+test('W1-1 a user turn resumes once per child result in completion order', async (t) => {
   const team = await start(threeBots())
   t.after(team.stop)
   const { agents, emit, tool } = team
@@ -1852,23 +1852,31 @@ test('W1-1 a user turn that hands work to two Bots is resumed once, with both re
   turns.end('a', 'Writer and Tester are on it.')
   turns.take('b')
   turns.end('b', 'the plan is written')
-  await delay(30)
-  assert.deepEqual(callsOf(agents, 'a'), [], 'Tester is still out: Chief is not woken for one of two')
-  turns.take('c')
-  turns.end('c', 'the tests are ready')
   await settled(() => callsOf(agents, 'a').length === 1)
-  await delay(30)
-  assert.equal(callsOf(agents, 'a').length, 1, 'one resume, not one wake per result')
   const [kind, resume] = callsOf(agents, 'a')[0]
-  assert.equal(kind, 'followup', 'never steered')
+  assert.equal(kind, 'followup')
   assert.equal(resume.source.kind, SOURCE_KIND, 'a Bot message, never the user\'s input')
   assert.equal(resume.source.role, 'results')
-  assert.deepEqual([...resume.source.resultFrom].sort(), ['b', 'c'])
-  assert.equal(textOf(resume.content), '[Work handed back to you · from Writer, Tester · everything you handed on is back]\nWriter:\nthe plan is written\n\nTester:\nthe tests are ready')
-  // Chief goes on with it; the work is done, and nothing is left open.
+  assert.deepEqual(resume.source.resultFrom, ['b'])
+  assert.match(textOf(resume.content), /more results are pending/)
+  assert.match(textOf(resume.content), /Writer:\nthe plan is written/)
+  assert.doesNotMatch(textOf(resume.content), /everything you handed on is back/)
+  assert.ok(Object.values(await worksIn(team)).some(work => work.to === 'c'), 'Tester is still open')
+  turns.take('a')
+  turns.end('a', 'Plan received; tests are still pending.')
+  turns.take('c')
+  turns.end('c', 'the tests are ready')
+  await settled(() => callsOf(agents, 'a').length === 2)
+  const [nextKind, next] = callsOf(agents, 'a')[1]
+  assert.equal(nextKind, 'followup')
+  assert.equal(next.source.role, 'results')
+  assert.deepEqual(next.source.resultFrom, ['c'])
+  assert.match(textOf(next.content), /Tester:\nthe tests are ready/)
+  assert.doesNotMatch(textOf(next.content), /the plan is written/)
   turns.take('a')
   turns.end('a', 'Plan and tests are ready.')
   assert.deepEqual(await worksIn(team), {})
+  assert.equal(callsOf(agents, 'a').length, 2)
   assert.deepEqual((await exchanges()).map(entry => [entry.role, entry.text]), [['request', 'write the plan'], ['reply', 'the plan is written']], 'the pair keeps the answer')
 
   async function exchanges() { return (await team.call('exchange', { a: 'a', b: 'b' })).value ?? [] }

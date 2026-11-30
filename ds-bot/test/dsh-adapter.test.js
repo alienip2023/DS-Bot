@@ -544,6 +544,41 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     ctx.dispose()
   })
 
+  it('a Main report reaches only its owning live turn and is acknowledged exactly once', async () => {
+    const sessionId = 'progressive-main'
+    const agent = makeFakeAgent(sessionId, { status: 'running' })
+    const ctx = makeFakeCtx({ agentsMap: new Map([[sessionId, agent]]) })
+    const live = new Map([[sessionId, { turn: 8 }]])
+    const rt = {
+      ctx, live, home: makeHome(), readOnly: () => undefined, warn() {},
+      chatOwners: new Map([[sessionId, 'main']]), chatOf: () => sessionId, resolveAgent: async () => agent,
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+    try {
+      const { work: parent } = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId })
+      const { work: child } = rt.coordDb.createWork({ botId: 'worker', kind: 'task' })
+      rt.coordDb.createCall({
+        parentWorkId: parent.workId, childWorkId: child.workId, callerBotId: 'main', calleeBotId: 'worker',
+        meta: { foregroundReport: { sessionId, turn: 7 } },
+      })
+      rt.coordDb.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Only mine' })
+      await rt.kickScheduler({ workId: parent.workId })
+      assert.equal(agent.followups.length, 0)
+      const step = () => ctx.runHook('agent/pre-step', { agent, step: 2, messages: [] }, async () => ({ kind: 'enter', messages: [] }))
+      assert.deepEqual((await step()).messages, [])
+      live.set(sessionId, { turn: 7 })
+      const [report] = (await step()).messages
+      assert.match(report.content[0].text, /Only mine/)
+      assert.equal(rt.coordDb.listInbox(parent.workId, { unreadOnly: true }).length, 1)
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId, turn: 7, source: report.source })
+      assert.deepEqual((await step()).messages, [])
+      live.clear()
+      await rt.kickScheduler({ workId: parent.workId })
+      assert.equal(agent.followups.length, 0)
+    } finally { ctx.dispose() }
+  })
+
   it('kickScheduler avoids CLI livelock and merges concurrent workId kicks without dropping later targets', async () => {
     const home = makeHome()
     const cliAgent1 = makeFakeAgent('sess-cli-1')

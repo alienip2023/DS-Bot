@@ -692,6 +692,18 @@ export function openCoordinationDb({
     }
   }
 
+  const cancelStaleRequiredCallWaits = scope => db.prepare(`
+    UPDATE waits
+    SET status = 'cancelled',
+        resolution_json = json_object('reason', 'target_work_unavailable', 'targetWorkId', target_work_id),
+        updated_at = ?, resolved_at = ?
+    WHERE ${scope}
+      AND status = 'open' AND required = 1 AND kind = 'call' AND target_work_id IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM works AS child
+        WHERE child.work_id = waits.target_work_id AND child.status NOT IN ('done', 'failed', 'stopped')
+      )
+  `)
   const stmt = {
     getWork: db.prepare('SELECT * FROM works WHERE work_id = ?'),
     getWorkByRef: db.prepare('SELECT * FROM works WHERE work_ref = ?'),
@@ -752,7 +764,7 @@ export function openCoordinationDb({
       "SELECT seq FROM inbox WHERE work_id = ? AND seq > ? AND read_at IS NULL AND kind IN ('request', 'revise', 'ask') ORDER BY seq ASC LIMIT 1",
     ),
     hasUnreadForegroundInterruptingAfter: db.prepare(
-      "SELECT seq FROM inbox WHERE work_id = ? AND seq > ? AND read_at IS NULL AND (kind IN ('request', 'revise', 'ask') OR (kind = 'result' AND sender_address LIKE 'room-report:%')) ORDER BY seq ASC LIMIT 1",
+      "SELECT seq FROM inbox WHERE work_id = ? AND seq > ? AND read_at IS NULL AND (kind IN ('request', 'revise', 'ask') OR (kind = 'result' AND (sender_address LIKE 'room-report:%' OR json_type(payload_json, '$.callMeta.foregroundReport') = 'object'))) ORDER BY seq ASC LIMIT 1",
     ),
     insertInbox: db.prepare(`
       INSERT INTO inbox (
@@ -791,6 +803,9 @@ export function openCoordinationDb({
       LIMIT 1
     `),
     countOpenRequiredWaits: db.prepare("SELECT COUNT(*) AS n FROM waits WHERE work_id = ? AND status = 'open' AND required = 1"),
+    cancelStaleRequiredCallWaits: cancelStaleRequiredCallWaits('work_id = ?'),
+    cancelOtherStaleRequiredCallWaits: cancelStaleRequiredCallWaits('work_id = ? AND target_work_id <> ?'),
+    cancelWaitingWorksStaleRequiredCallWaits: cancelStaleRequiredCallWaits("work_id IN (SELECT work_id FROM works WHERE status = 'waiting')"),
     openWorkWaitTargets: db.prepare(
       "SELECT target_work_id, kind FROM waits WHERE work_id = ? AND status = 'open' AND target_work_id IS NOT NULL",
     ),
@@ -1240,6 +1255,7 @@ export function openCoordinationDb({
       let readyEnqueued = false
       const refreshed = stmt.getWork.get(workId)
       const isNote = kind === 'note'
+      if (kind === 'result' && wake === true) stmt.cancelStaleRequiredCallWaits.run(ts, ts, workId)
       const openReqWaits = stmt.countOpenRequiredWaits.get(workId).n
 
       let shouldWake = false
@@ -1643,8 +1659,14 @@ export function openCoordinationDb({
 
         const ts = now()
         const claimToken = `clm_${idGenerator()}`
-        const maxSeq = stmt.maxInboxSeq.get(work.work_id).max_seq
-        const unreadRows = stmt.unreadInbox.all(work.work_id)
+        const allUnread = stmt.unreadInbox.all(work.work_id).map(mapInbox)
+        const firstReport = work.kind === 'foreground'
+          ? allUnread.find(row => row.kind === 'result' && row.payload?.callMeta?.foregroundReport !== undefined)
+          : undefined
+        // A completed child gets its own report, even when two results arrive before the pump runs.
+        const earlierInput = firstReport && allUnread.some(row => row.kind !== 'note' && row.seq < firstReport.seq)
+        const maxSeq = firstReport ? firstReport.seq - Number(Boolean(earlierInput)) : stmt.maxInboxSeq.get(work.work_id).max_seq
+        const unread = allUnread.filter(row => row.seq <= maxSeq)
 
         stmt.deleteReady.run(work.work_id)
         db.prepare(`
@@ -1660,7 +1682,6 @@ export function openCoordinationDb({
           WHERE work_id = ?
         `).run(claimToken, toSql(owner), ts, maxSeq, ts, ts, work.work_id)
 
-        const unread = unreadRows.map(mapInbox)
         return {
           work: mapWork(stmt.getWork.get(work.work_id)),
           claimToken,
@@ -2483,12 +2504,14 @@ export function openCoordinationDb({
               ts,
               waitRow.wait_id,
             )
+            if (shouldNotifyParent) stmt.cancelOtherStaleRequiredCallWaits.run(ts, ts, parent.work_id, workId)
             const afterReq = stmt.countOpenRequiredWaits.get(parent.work_id).n
             const latestParent = stmt.getWork.get(parent.work_id)
             const lastRequiredWait = beforeReq > 0 && afterReq === 0
             const otherResultReady = wakeParentsWithUnread && parentLive && lastRequiredWait
               && stmt.hasUnreadWakingAfter.get(parent.work_id, latestParent.last_consumed_seq)
-            if (otherResultReady || (shouldNotifyParent && (lastRequiredWait || (latestParent.kind === 'foreground' && work.origin_kind === 'group_report')))) {
+            const progressive = latestParent.kind === 'foreground' && fromJson(call.meta_json)?.foregroundReport !== undefined
+            if (otherResultReady || (shouldNotifyParent && (lastRequiredWait || progressive || (latestParent.kind === 'foreground' && work.origin_kind === 'group_report')))) {
               if (latestParent.status === 'waiting' || latestParent.status === 'idle') {
                 satisfiedParents.push(parent.work_id)
                 db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, parent.work_id)
@@ -2548,6 +2571,28 @@ export function openCoordinationDb({
         error: { code: 'work/stopped', message: reason, ...(by ? { by } : {}) },
       })
       return { ...res, stoppedChildren }
+    })
+  }
+
+  function sweepStarvedWaitingWorks() {
+    return transaction(() => {
+      const ts = now()
+      stmt.cancelWaitingWorksStaleRequiredCallWaits.run(ts, ts)
+      const candidates = db.prepare(`
+        SELECT w.* FROM works w
+        WHERE w.status = 'waiting'
+          AND NOT EXISTS (SELECT 1 FROM waits WHERE work_id = w.work_id AND status = 'open' AND required = 1)
+      `).all()
+      const queued = []
+      for (const work of candidates) {
+        if (!stmt.hasUnreadWakingAfter.get(work.work_id, work.last_consumed_seq)) continue
+        // Group work is dispatched by its room observer, not by the general scheduler.
+        if (work.origin_kind === 'group') continue
+        db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, work.work_id)
+        enqueueReadyInternal(work, work.kind === 'foreground' ? 'foreground' : work.priority, 'waits_satisfied', ts)
+        queued.push(work.work_id)
+      }
+      return queued
     })
   }
 
@@ -3400,6 +3445,14 @@ export function openCoordinationDb({
     args.push(limit)
     return db.prepare(sql).all(...args).map(mapInbox)
   }
+  function nextForegroundReport(workId) {
+    ensureOpen()
+    return mapInbox(db.prepare(`
+      SELECT * FROM inbox WHERE work_id = ? AND read_at IS NULL AND kind = 'result'
+        AND json_type(payload_json, '$.callMeta.foregroundReport') = 'object'
+      ORDER BY seq LIMIT 1
+    `).get(workId))
+  }
   function listWaits({ workId, kind, status, targetId, targetWorkId, limit = 200 } = {}) {
     ensureOpen()
     const where = []
@@ -3412,6 +3465,13 @@ export function openCoordinationDb({
     const sql = `SELECT * FROM waits${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC LIMIT ?`
     args.push(limit)
     return db.prepare(sql).all(...args).map(mapWait)
+  }
+  function replaceInboxDeliveryKey(workId, seq, previousKey, idempotencyKey) {
+    ensureOpen()
+    return db.prepare(`
+      UPDATE inbox SET dsh_idempotency_key = ?
+      WHERE work_id = ? AND seq = ? AND dsh_idempotency_key IS ?
+    `).run(idempotencyKey, workId, seq, previousKey ?? null).changes === 1
   }
   function getSnapshot({ botId, roomId } = {}) {
     ensureOpen()
@@ -3473,6 +3533,7 @@ export function openCoordinationDb({
     recordProgressCheck,
     setCallDeliveryStatus,
     requeueInterruptedWork,
+    sweepStarvedWaitingWorks,
     importLegacyState,
     getWork,
     getWorkByRef,
@@ -3488,6 +3549,8 @@ export function openCoordinationDb({
     getCall,
     listCalls,
     listInbox,
+    nextForegroundReport,
+    replaceInboxDeliveryKey,
     listWaits,
     getSnapshot,
   }

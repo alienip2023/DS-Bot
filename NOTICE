@@ -3,6 +3,10 @@ Copyright 2026 Fei2411 and the DS Bot contributors
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
+This fork incorporates DS Bot fixes and regression tests from
+https://github.com/Fei-Craft/DS-Bot (PRs #2604, #2620, #2677, #2721, #2722,
+#2724, #2725, and #2727), under the same license.
+
 ==============================================================================
 Third-party code in this repository
 ==============================================================================

@@ -553,6 +553,25 @@ test('a message line opens the exchange of the chat\'s Bot, from any part', () =
   assert.deepEqual(JSON.parse(JSON.stringify(opened)), [['chief', 'writer'], ['chief', 'writer']])
 })
 
+test('a completed delegation renders a link to the Bot exchange', () => {
+  const opened = []
+  const out = show(call('delegate_work', 'delegate:1', {
+    args: { to: 'Writer', goal: 'Check the outline' },
+    content: 'Delegated work #W1 to Writer.',
+  }), { actions: { openExchange: (...ids) => opened.push(ids) } })
+  const link = find(out, node => node.type === 'button')
+  assert.ok(link)
+  link.props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(opened)), [['chief', 'writer']])
+})
+
+test('a refused or paused delegation is not labelled as sent', () => {
+  for (const content of ['Not sent: Writer is already waiting.', 'Paused work #W1.']) {
+    const out = show(call('delegate_work', 'delegate:1', { args: { to: 'Writer' }, content }))
+    assert.equal(find(out, node => node.type === 'button'), undefined)
+  }
+})
+
 // The activity row reads one note per chat node.
 const notes = (root, options = {}) => {
   const log = []

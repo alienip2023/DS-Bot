@@ -69,6 +69,14 @@ test('the hand-back adds the node file to the receipt using its session and even
   assert.deepEqual(JSON.parse(JSON.stringify(files)), [{
     path: 'node-file-id', name: 'report.txt', description: 'worker', sessionId: 'part-1', seq: 9, index: 0, workArtifactId: 'node-file-id',
   }])
+  const roster = { byId: {}, roomsById: {}, exchangeTurns: {} }
+  const trigger = TriggerCell({
+    node: { data: { source: { ...source, role: 'reply', senderName: 'Writer' }, seq: 9, turn: 1 } }, sessionId: 'part-1',
+    useRoster: select => select(roster), useSessions: select => select({ byId: {} }),
+    useTurnClock: select => select({}), useUi: select => select({}), actions: {},
+  })
+  assert.equal(trigger.type, ResultsLine)
+  assert.equal(trigger.props.source.workArtifacts[0].artifactId, 'node-file-id')
 })
 
 test('silent peer notices neither render in Main nor join a visible relay run', () => {

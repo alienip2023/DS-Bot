@@ -15,6 +15,7 @@ import { fakeContext } from './fake-ctx.js'
 const textOf = content => (Array.isArray(content) ? content.map(block => block?.text ?? '').join('\n') : String(content ?? ''))
 const textBlock = text => [{ type: 'text', text }]
 const assistantText = text => ({ message: { role: 'assistant', content: [{ type: 'text', text }] } })
+const nodeFile = { artifactId: 'a'.repeat(48), sha256: 'b'.repeat(64), size: 12, mime: 'text/plain', name: 'outline.txt' }
 
 const settle = async (check, ms = 4000, label = 'condition not reached') => {
   const until = Date.now() + ms
@@ -45,7 +46,7 @@ function makeTeam(over = {}) {
   }
 }
 
-async function startHost(t, { team = makeTeam(), forkImpl, pageEvents = {} } = {}) {
+async function startHost(t, { team = makeTeam(), forkImpl, pageEvents = {}, network } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-work-tree-'))
   const workDir = join(home, 'team')
   mkdirSync(workDir, { recursive: true })
@@ -189,7 +190,7 @@ async function startHost(t, { team = makeTeam(), forkImpl, pageEvents = {} } = {
       get: id => (agents.get(id) ?? makeAgent(id)).session,
     },
   })
-  ctx.get = key => (key === 'agents' ? agents : undefined)
+  ctx.get = key => (key === 'agents' ? agents : key === 'remote-agent:bot-network' ? network : undefined)
 
   const rt = createRuntime(ctx, { home })
   t.after(async () => {
@@ -218,11 +219,76 @@ async function startHost(t, { team = makeTeam(), forkImpl, pageEvents = {} } = {
   return { rt, ctx, agents, makeAgent, emit, tool, home, workDir }
 }
 
-async function createRealAgentRig(t, { bots, prefs = {}, streamHandler, preStepHook } = {}) {
+test('a remote result and its replay produce one receipt and one delivery with its file', async (t) => {
+  const handlers = new Map()
+  const frames = []
+  const network = {
+    nodeId: 'hub',
+    onReliable(type, fn) { handlers.set(type, fn); return () => handlers.delete(type) },
+    post(nodeId, type, data) { frames.push({ nodeId, type, data }); return true },
+  }
+  const workerId = 'joined:node-b:worker'
+  const team = makeTeam({ bots: {
+    [workerId]: { id: workerId, name: 'Remote Worker', sessionId: 'mirror-worker', origin: 'joined', type: 'remote-worker',
+      worker: { nodeId: 'node-b', remoteBotId: 'worker', home: 'remote', online: true }, createdAt: 4 },
+  } })
+  const { rt, agents, emit, tool } = await startHost(t, { team, network })
+  emit('dm-a', 'turn/start', { turn: 1 })
+  emit('dm-a', 'user/message', { source: { kind: 'user' }, content: textBlock('Check the remote outline') })
+  await tool('delegate_work', { to: 'Remote Worker', goal: 'Review the outline' }, 'dm-a')
+  emit('dm-a', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const sent = frames.find(frame => frame.type === 'work/handoff')
+  assert.ok(sent)
+  const id = sent.data.id
+  assert.equal(rt.coordDb.getWork(id)?.originKind, 'remote_handoff')
+  const result = { from: 'node-b', data: { id, outcome: 'done', text: 'Outline approved', artifacts: [nodeFile] } }
+  await handlers.get('work/result')(result)
+  const replies = () => agents.get('dm-a').calls.filter(([, message]) => message.source?.replyTo === id)
+  await settle(() => replies().length === 1)
+  const [, message] = replies()[0]
+  assert.match(textOf(message.content), /Outline approved/)
+  assert.deepEqual(message.source.workArtifacts, [{ ...nodeFile, nodeId: 'node-b' }])
+  emit('dm-a', 'turn/start', { turn: 2 })
+  emit('dm-a', 'user/message', { content: message.content, source: message.source })
+  emit('dm-a', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await handlers.get('work/result')(result)
+  assert.equal(replies().length, 1)
+  assert.deepEqual(rt.exchangesOf('a', workerId).filter(x => x.role === 'reply').map(x => x.id), [`work-result:${id}`])
+})
+
+for (const toolName of ['message_bot', 'delegate_work']) {
+test(`stopping an idle Main cancels the outstanding remote ${toolName} handoff`, async (t) => {
+  const frames = []
+  const network = {
+    nodeId: 'hub',
+    onReliable() { return () => {} },
+    post(nodeId, type, data) { frames.push({ nodeId, type, data }); return true },
+  }
+  const workerId = 'joined:node-b:worker'
+  const team = makeTeam({ bots: {
+    [workerId]: { id: workerId, name: 'Remote Worker', sessionId: 'mirror-worker', origin: 'joined', type: 'remote-worker',
+      worker: { nodeId: 'node-b', remoteBotId: 'worker', home: 'remote', online: true }, createdAt: 4 },
+  } })
+  const { rt, emit, tool } = await startHost(t, { team, network })
+  emit('dm-a', 'turn/start', { turn: 1 })
+  emit('dm-a', 'user/message', { source: { kind: 'user' }, content: textBlock('Check the remote outline') })
+  const field = toolName === 'message_bot' ? 'message' : 'goal'
+  await tool(toolName, { to: 'Remote Worker', [field]: 'Review the outline' }, 'dm-a')
+  const id = frames.find(frame => frame.type === 'work/handoff')?.data.id
+  assert.ok(id)
+  emit('dm-a', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  assert.equal(await rt.stopChat('a'), true)
+  await settle(() => frames.some(frame => frame.type === 'work/cancel' && frame.data.id === id))
+  assert.ok(rt.isStoppedWork(id) || rt.state.closedWorks?.[id]?.status === 'cancelled')
+  if (toolName === 'delegate_work') assert.equal(rt.coordDb.getWork(id)?.status, 'stopped')
+})
+}
+
+async function createRealAgentRig(t, { bots, rooms, prefs = {}, streamHandler, preStepHook } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-real-loop-'))
   const workDir = join(home, 'team')
   mkdirSync(workDir, { recursive: true })
-  const team = makeTeam({ bots, prefs })
+  const team = makeTeam({ bots, rooms, prefs })
   writeFileSync(join(home, 'state.json'), JSON.stringify(team))
 
   const root = new Context()
@@ -257,6 +323,9 @@ async function createRealAgentRig(t, { bots, prefs = {}, streamHandler, preStepH
 
   for (const bot of Object.values(team.bots)) {
     await registerSession(bot.sessionId)
+  }
+  for (const room of Object.values(team.rooms)) {
+    for (const sid of Object.values(room.sessions)) await registerSession(sid)
   }
 
   const ctx = fakeContext({
@@ -353,6 +422,64 @@ async function createRealAgentRig(t, { bots, prefs = {}, streamHandler, preStepH
   return { rt: rigRt, ctx, root, agents, repliesBySession, tool, registerSession }
 }
 
+test('real Harness reads a completed child on the owning Main turn before a sibling completes', async (t) => {
+  const atSecondStep = Promise.withResolvers()
+  const proceed = Promise.withResolvers()
+  let mainCalls = 0
+  let resultWasInPrompt = false
+  const rig = await createRealAgentRig(t, {
+    async preStepHook({ agent, step }) {
+      if (agent.id === 'dm-a' && step === 2) {
+        atSecondStep.resolve()
+        await proceed.promise
+      }
+    },
+    async *streamHandler({ messages, sessionId }) {
+      if (sessionId === 'dm-a' && ++mainCalls === 1) {
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: 'list-first', name: 'list_bots', argumentsDelta: '{}' }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'list-first', name: 'list_bots', arguments: '{}' } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      resultWasInPrompt ||= messages.some(m => textOf(m.content).includes('CHILD_FIRST_RESULT'))
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'Progress received.' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Progress received.' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  })
+  const main = rig.agents.get('dm-a')
+  main.followup(createUserMessage({ content: textBlock('Check two jobs.'), source: { kind: 'user' } }))
+  try {
+    await atSecondStep.promise
+    const db = rig.rt.coordDb
+    const parent = db.ensureForegroundWork({ botId: 'a', sessionId: main.id }).work
+    const turn = rig.rt.live.get(main.id).turn
+    const children = ['b', 'c'].map(botId => {
+      const { work } = db.createWork({ botId, kind: 'task' })
+      db.createCall({
+        parentWorkId: parent.workId, childWorkId: work.workId, callerBotId: 'a', calleeBotId: botId,
+        meta: { foregroundReport: { sessionId: main.id, turn } },
+      })
+      return work
+    })
+    const workArtifacts = [{ ...nodeFile, nodeId: 'node-b' }]
+    db.settleWork({ workId: children[0].workId, force: true, outcome: 'done', summary: 'CHILD_FIRST_RESULT', resultMeta: { workArtifacts } })
+    await rig.rt.kickScheduler({ workId: parent.workId })
+    proceed.resolve()
+    await main.whenIdle()
+    const journal = main.session.snapshotEvents()
+    assert.equal(journal.filter(e => e.type === 'turn/start').length, 1)
+    const receipts = journal.filter(e => e.type === 'user/message' && e.data.source?.foregroundReport)
+    assert.equal(receipts.length, 1)
+    assert.deepEqual(receipts[0].data.source.workArtifacts, workArtifacts)
+    assert.equal(resultWasInPrompt, true)
+    assert.equal(db.listInbox(parent.workId, { unreadOnly: true }).length, 0)
+    assert.equal(db.listWaits({ workId: parent.workId, status: 'open' }).length, 1)
+  } finally { proceed.resolve() }
+})
+
 test('F1 (real ReactLoopAgent): a steer queues behind peer work and both turns run in Main', async (t) => {
   const peerModelEntered = Promise.withResolvers()
   const peerModelRelease = Promise.withResolvers()
@@ -429,6 +556,32 @@ test('F1 (real ReactLoopAgent): a steer queues behind peer work and both turns r
     'user foreground reply must NEVER leak to Chief as #W1 answer',
   )
 })
+
+for (const [model, engineKind, agentPreset] of [
+  ['local-codex-cli/default', 'codex'],
+  ['local-codex-cli/gpt-6.2-sol', 'codex', 'cordis'],
+  ['local-claude-code/opus', 'claude'],
+  ['local-antigravity/default', 'acp'],
+  ['local-codex-cli@work/default', 'codex'],
+]) {
+  test(`delegate_work delivers to a Bot on ${model}`, async (t) => {
+    const team = makeTeam()
+    team.bots.b.model = model
+    if (agentPreset !== undefined) team.bots.b.agentPreset = agentPreset
+    const { rt, agents, tool } = await startHost(t, { team })
+
+    await tool('delegate_work', { to: 'Writer', goal: 'Review the outline' }, 'dm-a')
+
+    await settle(() => agents.get('dm-b').calls.some(([, message]) =>
+      message?.source?.role === 'request' && textOf(message.content).includes('Review the outline'),
+    ))
+    assert.equal(rt.localAgentCapability('b').engineKind, engineKind)
+    await tool('message_bot', { to: 'Writer', message: 'Also check the conclusion' }, 'dm-a')
+    await settle(() => agents.get('dm-b').calls.some(([, message]) =>
+      message?.source?.role === 'request' && textOf(message.content).includes('Also check the conclusion'),
+    ))
+  })
+}
 
 test('F1 (non-movable runtime): user next-step steer during legacy hidden peer-Bot turn demotes to next-turn and steer.js refuses STEER_CUT', async (t) => {
   const { rt, agents, emit, tool } = await startHost(t, {
@@ -876,6 +1029,95 @@ test('F3 (real ReactLoopAgent): fast answer_work before ask_back turn/end does N
   assert.equal(replyEvents.length, 1, 'Chief must receive exactly ONE closing reply, never a premature Turn 1 reply')
   assert.match(textOf(replyEvents[0].data.content), /Deployed to staging successfully\./)
 })
+
+async function readSettledGroupTaskReports(t, holdReportDelivery) {
+  const sessionId = 'grp-r1-a'
+  const entered = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const releaseDelivery = Promise.withResolvers()
+  const rig = await createRealAgentRig(t, {
+    rooms: {
+      r1: {
+        id: 'r1', name: 'Task Reports', sessionId: 'room-r1', members: ['a', 'b'], admin: 'a',
+        mode: 'admin', sessions: { a: sessionId }, log: [], seen: {}, seq: 0,
+      },
+    },
+    async *streamHandler(options) {
+      let text = options.messages.some(m => textOf(m.content).includes('Check Alpha')) ? 'ALPHA_OK' : 'BETA_OK'
+      if (options.sessionId === sessionId) {
+        const report = options.messages.some(m => m.source?.role === 'task-report')
+        if (!report) {
+          entered.resolve()
+          await finish.promise
+        }
+        text = report ? '[PASS]' : 'Both checks completed.'
+      }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  })
+  const parent = rig.agents.get(sessionId)
+  let deliveriesWaiting = 0
+  let deliveriesFinished = 0
+  parent.followup(createUserMessage({ content: textBlock('Run two checks and read both reports.'), source: { kind: 'user' } }))
+  try {
+    let parentEntered = false
+    void entered.promise.then(() => { parentEntered = true })
+    await settle(() => parentEntered && rig.rt.live.get(sessionId)?.turn !== undefined)
+    if (holdReportDelivery) {
+      const ensureCapabilities = rig.rt.ensureCapabilities
+      rig.rt.ensureCapabilities = async (sid, ...args) => {
+        if (sid === sessionId) {
+          deliveriesWaiting++
+          await releaseDelivery.promise
+        }
+        return ensureCapabilities(sid, ...args)
+      }
+      const deliver = rig.rt.deliver
+      rig.rt.deliver = async opts => {
+        try {
+          return await deliver(opts)
+        } finally {
+          if (opts.role === 'task-report') deliveriesFinished++
+        }
+      }
+    }
+    for (const title of ['Check Alpha', 'Check Beta']) {
+      assert.match(await rig.tool('task_start', { title, brief: title }, sessionId), /Started background task/)
+    }
+    const tasks = rig.rt.botOf('a').tasks
+    const queuedReports = () => parent.inbox.nextTurn.filter(message => message.source?.role === 'task-report')
+    if (holdReportDelivery) {
+      await settle(() => deliveriesWaiting === 2, 4000, 'both reports should be waiting to enqueue')
+      assert.equal(queuedReports().length, 0)
+    } else {
+      await settle(() => queuedReports().length === 2, 4000, 'both reports should queue during the parent turn')
+    }
+    assert.deepEqual(tasks.map(task => task.status), ['completed', 'completed'])
+    assert.match(await rig.tool('task_read', { task: tasks[0].id }, sessionId), /ALPHA_OK/)
+    assert.match(await rig.tool('task_read', { task: tasks[1].id }, sessionId), /BETA_OK/)
+    if (holdReportDelivery) {
+      releaseDelivery.resolve()
+      await settle(() => deliveriesFinished === 2, 4000, 'both report deliveries should finish')
+    }
+    assert.deepEqual(rig.rt.unreadOf(sessionId).filter(item => item.role === 'task-report'), [])
+  } finally {
+    releaseDelivery.resolve()
+    finish.resolve()
+    await parent.whenIdle()
+  }
+  const turns = parent.session.snapshotEvents().filter(event => event.type === 'turn/start')
+  assert.equal(turns.length, 1, 'reading both reports must prevent two redundant [PASS] turns')
+  assert.deepEqual(rig.repliesBySession.get(sessionId), ['Both checks completed.'])
+}
+
+test('reading both settled group task reports during the parent turn prevents two extra wakes', t =>
+  readSettledGroupTaskReports(t, false))
+
+test('reading settled group task reports while delivery is in flight prevents a late wake', t =>
+  readSettledGroupTaskReports(t, true))
 
 test('F5: handleTurnEnd does not prematurely settle task_start when inbox follow-up or deferred joined request is pending', async (t) => {
   const { rt, agents, emit, tool } = await startHost(t)

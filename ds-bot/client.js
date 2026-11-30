@@ -53391,7 +53391,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     null,
     relays.map((relay) => {
       const source = relay.source;
-      if (source.role === "results") return (0, import_react40.createElement)(ResultsLine, { key: relay.seq, source, roster, selfId, actions, sessionId, seq: relay.seq });
+      if (showsWorkResult(source)) return (0, import_react40.createElement)(ResultsLine, { key: relay.seq, source, roster, selfId, actions, sessionId, seq: relay.seq });
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t("a Bot"), color: "gray" };
       if (source.role === "request" && source.foregroundWork === true) {
         return (0, import_react40.createElement)(ReceivedMessage, { key: relay.seq, bot: sender, text: stripHeader(workMessageText(contentText(relay.content))), sessionId, selfId, roster, actions, time: relay.time });
@@ -53450,9 +53450,11 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     })() : null
   );
 }
+var showsWorkResult = (source) => source.role === "results" || source.role === "reply" && source.workArtifacts?.length > 0;
 function ResultsLine({ source, roster, selfId, actions, sessionId, seq }) {
   const bots = Object.values(roster.byId);
   let from = (Array.isArray(source.resultFrom) ? source.resultFrom : []).map((id) => roster.byId[id]).filter(Boolean);
+  if (from.length === 0 && roster.byId[source.senderSessionId]) from = [roster.byId[source.senderSessionId]];
   if (from.length === 0) {
     from = String(source.note ?? source.senderName ?? "").split(", ").filter(Boolean).map((name) => bots.find((bot) => bot?.name === name) ?? { id: void 0, name, color: "gray" });
   }
@@ -54302,7 +54304,7 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
       if (source.role === "report") {
         return (0, import_react40.createElement)(GroupEvent, { prefix: t("Replies from"), room: roster.roomsById[source.roomId], name: t("a group chat"), roster, actions });
       }
-      if (source.role === "results") return (0, import_react40.createElement)(ResultsLine, { source, roster, selfId, actions, sessionId, seq: data.seq });
+      if (showsWorkResult(source)) return (0, import_react40.createElement)(ResultsLine, { source, roster, selfId, actions, sessionId, seq: data.seq });
       if (source.role === "resume" || source.resumed === true) return (0, import_react40.createElement)("div", { className: "bt-event" }, t("Picked up its work after a restart"));
       if (source.role === "retry" || source.retried === true) return (0, import_react40.createElement)("div", { className: "bt-event" }, t("Asked to make the tool call it wrote as text"));
       if (source.role === "continue") return (0, import_react40.createElement)("div", { className: "bt-event" }, t("Went on after the failed turn"));
@@ -54880,9 +54882,15 @@ function renderCall(call2, { sessionId, roster, actions, useRoster, useUi, useWo
   const { text: arg, value: argValue } = toolArgs(call2);
   const self = roster.byId[sessionId];
   switch (tool) {
+    case "delegate_work":
     case "message_bot": {
       const target = findBot(arg("to")) ?? { name: arg("to") ?? "…", color: "gray" };
       if (done && call2.isError) return (0, import_react40.createElement)("div", { className: "bt-event" }, t("Couldn't message {name}", { name: target.name }));
+      if (tool === "delegate_work") {
+        if (!done) return (0, import_react40.createElement)(CellEmpty);
+        const result = contentText(call2.content).trim();
+        if (/^(?:Not sent:|Paused\b)/.test(result)) return (0, import_react40.createElement)("div", { className: "bt-event" }, result);
+      }
       return (0, import_react40.createElement)(EventLine, { prefix: t("Messaged"), bots: [target], onOpen: (bot) => bot.id && actions.openExchange(self?.id ?? sessionId, bot.id), whole: true });
     }
     case "stop_bot": {

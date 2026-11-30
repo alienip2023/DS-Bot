@@ -2238,8 +2238,14 @@ export function install(rt) {
         } else if (!retry && speaksInGroup(id, info)) {
           const inRound = failure !== undefined && info === undefined && rt.failRoomTurn?.(id, failure) === true
           if (failure !== undefined) { if (!inRound) void rt.lateRoomFailure?.(id, info ?? {}, failure) }
-          else if (reason?.kind !== 'aborted') void rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount: workToolCount, turn })
-          else rt.clearGroupPresented?.(id)
+          else if (reason?.kind !== 'aborted') void Promise.resolve(rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount: workToolCount, turn }))
+            .catch(error => rt.warn('ds-bot: a late reply in %s was lost: %s', id, error))
+          else {
+            rt.clearGroupPresented?.(id)
+            if (reason?.reason?.kind !== 'disposed' && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
+              void rt.abortRoomClarification?.(id, info).catch(error => rt.warn('ds-bot: settling aborted group clarification failed: %s', error))
+            }
+          }
         } else if (!retry && (info !== undefined || entry.userRpcId !== undefined)) {
           // Try to settle a joined-turn waiter (bot/turn from a remote hub).
           // sendUser({requestId}) lands as source.rpcId; deliver({exchangeId}) lands as source.exchangeId.

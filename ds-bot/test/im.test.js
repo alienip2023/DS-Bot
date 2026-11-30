@@ -5029,8 +5029,16 @@ test('separate Web and IM delegations preserve distinct result routing (#1836)',
   assert.notEqual(webId, dispatchId)
   assert.equal(s.rt.workImOrigin(webId), undefined)
 
-  // Reply to the isolated Web assignment; fg:a waits until both open child calls settle,
-  // then receives the batched return whose latest replyTo is webId (no IM origin).
+  // The IM result reaches Chief while the independent Web assignment is still open.
+  await waitFor(() => s.agentOf('a').lastFollowup?.source?.replyTo === dispatchId)
+  const imReply = s.agentOf('a').lastFollowup
+  assert.ok(s.rt.imReplyOrigin(dispatchId)?.connId)
+  assert.match(JSON.stringify(imReply.content), /IM 状态正常/)
+  s.emitEvent('a', 'turn/start', { turn: 3 })
+  s.emitEvent('a', 'user/message', { source: imReply.source, content: imReply.content })
+  s.emitEvent('a', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
+
+  // The next result must carry only the Web assignment, without the prior IM origin.
   s.emitEvent('b', 'turn/start', { turn: 2 })
   s.emitEvent('b', 'user/message', { source: webSent.source, content: webSent.content })
   s.emitEvent('b', 'assistant/message', { message: { content: [{ type: 'text', text: '包含 Web 私密内容的答复' }] } })
@@ -5043,11 +5051,11 @@ test('separate Web and IM delegations preserve distinct result routing (#1836)',
   s.fake.sent.length = 0
   await dm(s, 'u1', '顺便问一下别的')
   const req2 = s.prompts.at(-1).requestId
-  s.emitEvent('a', 'turn/start', { turn: 3 })
+  s.emitEvent('a', 'turn/start', { turn: 4 })
   s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: req2 }, content: [{ type: 'text', text: '顺便问一下别的' }] })
   s.emitEvent('a', 'user/message', { source: webReply.source, content: webReply.content })
   s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: '合并后的含私密回复' }] } })
-  s.emitEvent('a', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
+  s.emitEvent('a', 'turn/end', { turn: 4, reason: { kind: 'completed' } })
   await s.flush()
   assert.deepEqual(s.fake.sent, [], 'Web/mixed-origin dispatch reply coalesced into an IM turn must drop origin and withhold IM send')
 })
@@ -5275,6 +5283,60 @@ test('IM dispatch return or task-report coalesced into a non-IM Web/Bot turn nev
   s.emitEvent('a', 'turn/end', { turn: 4, reason: { kind: 'completed' } })
   await s.flush()
   assert.deepEqual(s.fake.sent.map(e => [e.chat.key, e.text]), [['dm-u1', '纯净的 IM 回报汇总']])
+})
+
+test('a desktop task_read preserves completion replies to the IM chat for legacy and SQLite origins', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats['dm-u1'] = { kind: 'direct', title: 'U1', at: 1 }
+  const origin = { connId: one.id, chatKey: 'dm-u1', senderId: 'u1', binding: 'bot:a' }
+  await s.rt.save()
+  s.fake.sent.length = 0
+  const agent = s.agentOf('a')
+  agent.followup = message => { agent.inbox.nextTurn.push(message) }
+  agent.inbox.remove = id => {
+    const index = agent.inbox.nextTurn.findIndex(message => message.id === id)
+    if (index === -1) return false
+    agent.inbox.nextTurn.splice(index, 1)
+    return true
+  }
+  const read = s.rt.teamTools.find(tool => tool.name === 'task_read')
+  for (const [index, store] of ['legacy', 'sqlite'].entries()) {
+    const taskId = `im-report-${store}`
+    const taskSid = `task-session-${store}`
+    const text = `Completed ${store} IM task`
+    const task = {
+      id: taskId, title: store, from: 'a', sessionId: taskSid, segments: [],
+      status: 'completed', startedAt: 1, updatedAt: 2, summary: text,
+      ...(store === 'legacy' ? { imOrigin: origin } : {}),
+    }
+    s.rt.botOf('a').tasks = [task]
+    s.agentOf(taskSid).session.snapshotEvents = () => [
+      { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } },
+    ]
+    if (store === 'sqlite') {
+      s.rt.coordDb.createWork({
+        workId: `task:${taskId}`, botId: 'a', kind: 'task', logicalAddress: `task:${taskId}`,
+        title: store, status: 'done', sessionId: taskSid, imOrigin: origin,
+      })
+    }
+    const turn = index * 2 + 1
+    agent.status = 'running'
+    s.emitEvent('a', 'turn/start', { turn })
+    s.emitEvent('a', 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'Read the task on Desktop.' }] })
+    await s.rt.deliver({ toId: 'a', sessionId: 'a', role: 'task-report', exchangeId: `task-report:${taskId}`, taskId, text, recordExchange: false })
+    assert.ok((await read.execute({ task: taskId }, { agent })).includes(text))
+    s.emitEvent('a', 'turn/end', { turn, reason: { kind: 'completed' } })
+
+    const report = agent.inbox.nextTurn.shift()
+    assert.equal(report?.source?.taskId, taskId, 'the original IM chat still needs its completion wake')
+    s.emitEvent('a', 'turn/start', { turn: turn + 1 })
+    s.emitEvent('a', 'user/message', { source: report.source, content: report.content })
+    s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text }] } })
+    s.emitEvent('a', 'turn/end', { turn: turn + 1, reason: { kind: 'completed' } })
+    await waitFor(() => s.fake.sent.some(entry => entry.chat.key === 'dm-u1' && entry.text === text))
+  }
 })
 
 test('group IM dispatch return blocks live late Web work, keeps multi-user IM group alive, and respects member non-IM turns (#1836, #1894)', async (t) => {

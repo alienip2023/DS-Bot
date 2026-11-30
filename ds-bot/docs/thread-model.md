@@ -106,7 +106,7 @@ Checked by `test/thread-model-anchors.test.js`: each row's line must contain its
 | `src/host/channel.js:1388` | `thread-create` |
 | `src/host/channel.js:1546` | `approval-answer` |
 | `src/host/channel.js:1929` | `sendThreadTurn` |
-| `src/host/delivery.js:646` | `thread-model §4.5` |
+| `src/host/delivery.js:650` | `thread-model §4.5` |
 | `src/host/thread-queue.js:5` | `maxParallelThreads` |
 | `src/host/thread-queue.js:35` | `slots` |
 | `src/host/thread-queue.js:37` | `slotOf` |

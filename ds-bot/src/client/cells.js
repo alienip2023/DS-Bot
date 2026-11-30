@@ -501,7 +501,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   return h(Fragment, null,
     relays.map(relay => {
       const source = relay.source
-      if (source.role === 'results') return h(ResultsLine, { key: relay.seq, source, roster, selfId, actions, sessionId, seq: relay.seq })
+      if (showsWorkResult(source)) return h(ResultsLine, { key: relay.seq, source, roster, selfId, actions, sessionId, seq: relay.seq })
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
       if (source.role === 'request' && source.foregroundWork === true) {
         return h(ReceivedMessage, { key: relay.seq, bot: sender, text: stripHeader(workMessageText(contentText(relay.content))), sessionId, selfId, roster, actions, time: relay.time })
@@ -557,11 +557,13 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
     })() : null)
 }
 
-// Everything handed back for one work, in the one message that resumes it (work model): who handed back, each
-// opening the pair's conversation, where what came back is read.
+const showsWorkResult = source => source.role === 'results' || (source.role === 'reply' && source.workArtifacts?.length > 0)
+
+// Show who handed work back and link to the pair's conversation.
 export function ResultsLine({ source, roster, selfId, actions, sessionId, seq }) {
   const bots = Object.values(roster.byId)
   let from = (Array.isArray(source.resultFrom) ? source.resultFrom : []).map(id => roster.byId[id]).filter(Boolean)
+  if (from.length === 0 && roster.byId[source.senderSessionId]) from = [roster.byId[source.senderSessionId]]
   if (from.length === 0) {
     from = String(source.note ?? source.senderName ?? '').split(', ').filter(Boolean)
       .map(name => bots.find(bot => bot?.name === name) ?? { id: undefined, name, color: 'gray' })
@@ -1425,7 +1427,7 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
       }
       // Everything handed back for one work, in the one message that resumes it: who handed back, each opening the
       // pair's conversation (work model, docs/plans/2026-11-24-work-model.md).
-      if (source.role === 'results') return h(ResultsLine, { source, roster, selfId, actions, sessionId, seq: data.seq })
+      if (showsWorkResult(source)) return h(ResultsLine, { source, roster, selfId, actions, sessionId, seq: data.seq })
       // A request carried on keeps its role, but its message line was shown already.
       if (source.role === 'resume' || source.resumed === true) return h('div', { className: 'bt-event' }, t('Picked up its work after a restart'))
       if (source.role === 'retry' || source.retried === true) return h('div', { className: 'bt-event' }, t('Asked to make the tool call it wrote as text'))
@@ -1995,9 +1997,15 @@ function renderCall(call, { sessionId, roster, actions, useRoster, useUi, useWor
   const { text: arg, value: argValue } = toolArgs(call)
   const self = roster.byId[sessionId]
   switch (tool) {
+    case 'delegate_work':
     case 'message_bot': {
       const target = findBot(arg('to')) ?? { name: arg('to') ?? '…', color: 'gray' }
       if (done && call.isError) return h('div', { className: 'bt-event' }, t("Couldn't message {name}", { name: target.name }))
+      if (tool === 'delegate_work') {
+        if (!done) return h(CellEmpty)
+        const result = contentText(call.content).trim()
+        if (/^(?:Not sent:|Paused\b)/.test(result)) return h('div', { className: 'bt-event' }, result)
+      }
       return h(EventLine, { prefix: t('Messaged'), bots: [target], onOpen: bot => bot.id && actions.openExchange(self?.id ?? sessionId, bot.id), whole: true })
     }
     case 'stop_bot': {

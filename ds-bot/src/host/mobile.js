@@ -786,7 +786,7 @@ export function install(rt) {
     }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
     const event = page.records.find(record => record.event?.seq === seq)?.event
     const source = event?.data?.source
-    if (event?.type !== 'user/message' || source?.kind !== SOURCE_KIND || source.role !== 'results') throw unavailable()
+    if (event?.type !== 'user/message' || source?.kind !== SOURCE_KIND || !['results', 'reply'].includes(source.role)) throw unavailable()
     const file = mergeWorkArtifacts(source.workArtifacts)[body.index]
     if (file === undefined || file.artifactId !== body.workArtifactId || offset > file.size
       || (body.version !== undefined && body.version !== file.sha256)) throw unavailable()

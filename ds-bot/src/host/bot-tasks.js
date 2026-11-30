@@ -34,6 +34,7 @@ const MAX_SETTLED_TASKS = 50
 const MAX_REPLACED_IDS = 1000
 const PEER_BUSY_WAIT_MS = 5000
 const TASK_FORK_MAX_RATIO = 0.6
+const INTERRUPTED_TASK_NOTE = 'DeepSeek Harness restarted while this background task was waiting on an in-memory background command or pending step, so it did not finish. Tell the user or start a new task if needed.'
 
 const oneLine = (text, max) => String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
 // Keep only session anchors for read_own_chat history lookups; omit multi-KB segment.note
@@ -81,6 +82,7 @@ export function install(rt) {
   const taskWorkIdOf = task => task?.workId ?? (task?.origin === 'bot-handoff' && task?.exchangeId ? task.exchangeId : (task?.id ? taskAddress(task.id) : undefined))
   const reportsDir = join(rt.home, 'task-reports')
   const settling = new Set()
+  const reportsReadWhileSettling = new Map()
   const delivering = new Set()
   // Message IDs currently being restored to an old foreground Agent (pre-commit failure)
   // or forwarded onto a newly forked foreground Agent, so `interceptForegroundUserMessage`
@@ -858,7 +860,7 @@ export function install(rt) {
     })
   }
 
-  const lastReplyOf = (session, workDir) => {
+  const lastReplyOf = (session, workDir, { includeCutoff = false } = {}) => {
     const all = session?.snapshotEvents?.() ?? []
     const inherited = Number.isInteger(session?.inheritedEventCount) && session.inheritedEventCount > 0 ? session.inheritedEventCount : 0
     const events = inherited > 0 ? all.slice(inherited) : all
@@ -871,7 +873,9 @@ export function install(rt) {
       const text = textOf(event.data?.message?.content ?? []).trim()
       if (text !== '') replies.push(folder ? absoluteLinks(text, folder) : text)
     }
-    return replies.join('\n\n').trim()
+    const reply = replies.join('\n\n').trim()
+    const end = includeCutoff ? slice.findLast(event => event.type === 'turn/end') : undefined
+    return end?.data?.reason?.kind === 'max-tokens' ? cutOffText(reply) : reply
   }
 
   const statusOf = (task) => {
@@ -989,7 +993,7 @@ export function install(rt) {
             body = `This background task failed: ${task.error ?? 'unknown error'}.${fullText ? `\n\nLast output:\n${fullText.slice(0, REPORT_MAX)}` : ''}`
           } else if (outcome === 'interrupted') {
             note = `"${task.title}" (${task.id}) interrupted by restart`
-            body = 'DeepSeek Harness restarted while this background task was waiting on an in-memory background command or pending step, so it did not finish. Tell the user or start a new task if needed.'
+            body = INTERRUPTED_TASK_NOTE
           } else {
             note = `"${task.title}" (${task.id}) stopped`
             body = task.error ? `Stopped: ${task.error}` : 'This background task was stopped.'
@@ -1117,10 +1121,13 @@ export function install(rt) {
       }
 
       try {
+        let readers = reportsReadWhileSettling.get(task.id)
+        if (readers === undefined) reportsReadWhileSettling.set(task.id, readers = new Set())
         await rt.deliver({
           ...reportPayload,
           sessionId: targetSession,
           logicalAddress: task.roomId !== undefined ? roomMemberAddress(task.roomId, bot.id) : foregroundAddress(bot.id),
+          shouldEnqueue: () => !readers.has(targetSession),
         })
       } catch (error) {
         if (task.roomId !== undefined) {
@@ -1139,6 +1146,7 @@ export function install(rt) {
         rt.forgetSessionTurn?.(sid)
       }
       settling.delete(task.id)
+      reportsReadWhileSettling.delete(task.id)
       if (settled && (hasExcessSettledTasks(bot) || hasUnarchivedSettledHandoff(bot) || retiredTasks().length > 0)) await retireTasks([bot])
     }
   }
@@ -4172,6 +4180,34 @@ export function install(rt) {
     },
   }))
 
+  async function consumeTaskReport(task, agent) {
+    if (agent.status !== 'running' || rt.taskReportHasImOrigin?.(task.id)) return
+    const isSettling = settling.has(task.id)
+    if (isSettling) {
+      let readers = reportsReadWhileSettling.get(task.id)
+      if (readers === undefined) reportsReadWhileSettling.set(task.id, readers = new Set())
+      readers.add(agent.id)
+      rt.forgetDelivery(`task-report:${task.id}`)
+    }
+
+    const inbox = agent.inbox
+    if (inbox === undefined) return
+    let removed = false
+    for (const message of [...inbox.nextStep, ...inbox.nextTurn]) {
+      const source = message.source
+      if (source?.kind !== SOURCE_KIND || source.role !== 'task-report' || source.taskId !== task.id) continue
+      if (inbox.remove(message.id)) removed = true
+    }
+    if (removed) {
+      rt.forgetDelivery(`task-report:${task.id}`)
+      try {
+        await ctx.sessions.flush(agent.session)
+      } catch (error) {
+        rt.warn('ds-bot: flushing consumed task-report %s failed: %s', task.id, error)
+      }
+    }
+  }
+
   rt.teamTools.push(defineTool({
     name: 'task_read',
     description: 'Read the full report or latest reply of one of your background tasks in this chat.',
@@ -4186,12 +4222,22 @@ export function install(rt) {
       const scope = callerScopeOf(exec)
       const task = scope === undefined ? undefined : findTask(scope.bot, ref, scope.roomId)
       if (task === undefined) return 'No such task of yours. See task_list.'
-      const header = `${task.id} · ${task.title} · ${statusOf(task)}`
+      const settled = !isActiveTask(task)
+      const status = statusOf(task)
+      const header = `${task.id} · ${task.title} · ${status}`
       const saved = readReportFile(task.reportFile)
-      if (saved !== undefined) return `${header}\n\n${saved}`
-      const agent = ctx.get('agents')?.get(task.sessionId) ?? await rt.resolveAgent(task.sessionId).catch(() => undefined)
-      const latest = agent !== undefined ? lastReplyOf(agent.session, task.workDir) : ''
-      if (latest !== '') return `${header}\n\n${latest}`
+      let report = saved
+      if (report === undefined) {
+        const agent = ctx.get('agents')?.get(task.sessionId) ?? await rt.resolveAgent(task.sessionId).catch(() => undefined)
+        if (agent !== undefined) report = lastReplyOf(agent.session, task.workDir, { includeCutoff: status === 'completed' }) || undefined
+      }
+      if (settled && (report !== undefined || !task.summary)) await consumeTaskReport(task, exec.agent)
+      const diagnostic = status === 'failed' ? `Error: ${task.error ?? 'unknown error'}`
+        : status === 'interrupted' ? INTERRUPTED_TASK_NOTE
+        : status === 'stopped' ? (task.error ? `Stopped: ${task.error}` : 'This background task was stopped.')
+        : undefined
+      if (diagnostic !== undefined) return [header, diagnostic, report || task.summary].filter(Boolean).join('\n\n')
+      if (report !== undefined) return `${header}\n\n${report}`
       if (task.summary) return `${header}\n\n${task.summary}`
       if (task.error) return `${header}\n\nError: ${task.error}`
       return `${header}\n\n(No output recorded yet.)`

@@ -535,8 +535,9 @@ export function install(rt) {
         // take it up. Once the node has it (a failed dispatch answers `{ ok: false }` and stays
         // noted, so the next start sends it again), it is done with here.
         const remote = rt.botOf(noted.toId)
-        if (remote !== undefined && (joinedShadow(remote) || (remote.type === 'remote-worker' && remote.origin !== 'joined'))
-          && !(result !== null && typeof result === 'object' && result.ok === false)) forgetQueued(noted.exchangeId)
+        if (noted.shouldEnqueue?.() === false
+          || (remote !== undefined && (joinedShadow(remote) || (remote.type === 'remote-worker' && remote.origin !== 'joined'))
+          && !(result !== null && typeof result === 'object' && result.ok === false))) forgetQueued(noted.exchangeId)
         return result
       } catch (error) {
         // Drop deliveries whose Bot is gone or whose target task/group closed permanently.
@@ -2331,6 +2332,7 @@ export function install(rt) {
       await recoverObligations(keepTaskSessions).catch(error => rt.warn('ds-bot: replaying pending obligations failed: %s', error))
       await rt.reconcileTasksAfterRestart?.(keepTaskSessions).catch(error => rt.warn('ds-bot: reconciling background tasks failed: %s', error))
       // What a group's members were asked for and will not pick up is settled now.
+      recoverWaitingResults()
       await rt.settleRoomBatches?.({ startup: true })
       await rt.settleRoomReports?.(undefined, { startup: true })
       await reconcileStartupOrphanWorks(keptWorks).catch(error => rt.warn('ds-bot: reconciling orphan works failed: %s', error))
@@ -2339,6 +2341,12 @@ export function install(rt) {
     }
   }
 
+
+  function recoverWaitingResults() {
+    if (rt.readOnly() !== undefined) return
+    const queued = rt.existingCoordDb?.()?.sweepStarvedWaitingWorks()
+    if (queued?.length) void rt.kickScheduler?.().catch(error => rt.warn('ds-bot: delivering recovered results failed: %s', error))
+  }
 
   ctx.effect(() => {
     const pending = Object.keys(interrupted.turns).length > 0
@@ -2368,6 +2376,7 @@ export function install(rt) {
               ? reconcileTerminalMarkers().then(() => recoverObligations()).then(() => rt.reconcileTasksAfterRestart?.(new Set()))
               : rt.reconcileTasksAfterRestart?.(new Set())
           })
+          .then(() => recoverWaitingResults())
           .then(() => rt.settleRoomBatches?.({ startup: true }))
           .then(() => rt.settleRoomReports?.(undefined, { startup: true }))
           .catch(error => rt.warn('ds-bot: settling group batches failed: %s', error))

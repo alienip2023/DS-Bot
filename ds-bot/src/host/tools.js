@@ -325,6 +325,11 @@ export function install(rt) {
   const calledInPosts = new Map()
   const keptUp = new Map()
   const turnOf = exec => rt.live.get(exec.agent?.id)?.turn
+  const reportToMain = (sender, sessionId) => {
+    if (!sessionId || !rt.isMain(sender.id) || rt.chatOf(sender.id) !== sessionId || rt.hasApiChatTurn?.(sessionId)) return undefined
+    const turn = rt.live.get(sessionId)?.turn
+    return { sessionId, ...(Number.isInteger(turn) ? { turn } : {}) }
+  }
 
   const upstreamRefusal = (exec, sender, target, said, args) => {
     const plain = `Not sent: ${target.name} is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back.`
@@ -551,7 +556,11 @@ export function install(rt) {
               exchangeId,
             },
           },
-          meta: { ...(fromPart ? { fromPart } : {}), when },
+          meta: {
+            ...(fromPart ? { fromPart } : {}),
+            when,
+            ...(reportToMain(sender, fromSessionId) ? { foregroundReport: reportToMain(sender, fromSessionId) } : {}),
+          },
         })
       } catch (error) {
         if (error?.code === 'coordination/wait_cycle') {
@@ -874,6 +883,7 @@ export function install(rt) {
   }
 
   const BACK = 'What it hands back reaches you in one message once everything you handed on is back; do not wait for it, end your turn when you have handed on all you need.'
+  const REPORT_BACK = 'Each result returns as soon as its Bot finishes. Report progress without treating outstanding work as complete; do not poll.'
   // A Bot request still in the inbox: no step or turn has taken it out yet.
   const unreadRequest = (agent, senderId, toUser) => {
     for (const [message, steered] of [...(agent.inbox?.nextStep ?? []).map(message => [message, true]), ...(agent.inbox?.nextTurn ?? []).map(message => [message, false])]) {
@@ -986,21 +996,25 @@ export function install(rt) {
           const apiTurn = foregroundOnly && rt.hasApiChatTurn?.(sessionId) === true
           // The foreground row lives across turns. An API chat Run needs the root
           // for this turn so its remote results settle the same Run after restart.
-          const work = apiTurn
+          const foregroundReport = reportToMain(sender, sessionId)
+          const work = apiTurn || (!explicit && foregroundReport && (works[0] === undefined || foregroundOnly))
             ? (rt.rootWorkOf?.(sessionId) ?? works[0])
-            : (works[0] ?? rt.rootWorkOf?.(sessionId))
+            : (works[0] ?? (explicit && foregroundReport ? rt.resolveWorkForSession?.(sessionId)?.workId : undefined) ?? rt.rootWorkOf?.(sessionId))
           const deep = depthRefusal(work)
           if (deep !== undefined) return deep
           const { fromPart } = callerPart(exec)
           const imOrigin = callerImOrigin(exec)
+          const legacyParent = work === undefined ? undefined : state.works?.[work]
+          if (foregroundReport && legacyParent?.origin === 'person' && !imOrigin) legacyParent.progressiveReports = true
+          const reportsProgress = legacyParent?.progressiveReports === true || (work?.startsWith('fg:') && foregroundReport)
           const send = async () => {
-            const result = await rt.link.handoff({ sender, target, text, parent: work, fromPart, when, imOrigin })
+            const result = await rt.link.handoff({ sender, target, text, parent: work, fromPart, when, imOrigin, foregroundReport })
             if (result?.ok !== true) refuse(`Not sent to ${target.name}: ${result?.error ?? 'not delivered'}.`)
             const machine = target.worker?.hostname || target.homeNodeId || target.worker?.nodeId
             const asker = rt.ownsWork(sender.id, work) ? rt.botOf(rt.resolveWork?.(work)?.work?.from ?? state.works?.[work]?.from)?.name : undefined
             const sent = result.away === true
-              ? `${target.name}'s machine (${machine}) is not connected right now. The work waits and reaches it when it is back; no time limit runs meanwhile. ${BACK}`
-              : `Handed to ${target.name} on ${machine}. ${BACK}`
+              ? `${target.name}'s machine (${machine}) is not connected right now. The work waits and reaches it when it is back; no time limit runs meanwhile. ${reportsProgress ? REPORT_BACK : BACK}`
+              : `Handed to ${target.name} on ${machine}. ${reportsProgress ? REPORT_BACK : BACK}`
             return asker ? `${sent} Your answer goes to ${asker} after that.` : sent
           }
           return request === undefined ? await send() : answer(await rt.admitRequest(request, send))
@@ -1068,7 +1082,12 @@ export function install(rt) {
         const imOrigin = toUser ? undefined : callerImOrigin(exec)
         const callerWorked = (rt.live.get(exec.agent?.id)?.workToolCount ?? 0) > 0
         // A turn the user started hands on under a root work of its own (work model): what comes back resumes it once.
-        const work = toUser ? undefined : (works[0] ?? rt.rootWorkOf?.(exec.agent?.id))
+        const foregroundReport = toUser ? undefined : reportToMain(sender, exec.agent?.id)
+        const work = toUser ? undefined
+          : (foregroundReport && (works[0] === undefined || works[0].startsWith('fg:'))
+              ? (rt.rootWorkOf?.(exec.agent?.id) ?? works[0]) : (works[0] ?? rt.rootWorkOf?.(exec.agent?.id)))
+        const legacyParent = work === undefined ? undefined : state.works?.[work]
+        if (foregroundReport && legacyParent?.origin === 'person' && !imOrigin) legacyParent.progressiveReports = true
         if (explicit && !isRemoteBot(target)) {
           const loop = rt.checkPairLoop?.(sender.id, target.id, { callerWorked, text, followUp: Boolean(followUp) })
           if (loop?.blocked === 'already_paused') {
@@ -1162,8 +1181,8 @@ export function install(rt) {
         const sent = toUser
           ? `Delivered to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
           : working && when === 'queue'
-              ? `Queued for ${target.name}: it reads your message after its current work. ${BACK}`
-              : `Delivered to ${target.name}. ${BACK}`
+              ? `Queued for ${target.name}: it reads your message after its current work. ${legacyParent?.progressiveReports ? REPORT_BACK : BACK}`
+              : `Delivered to ${target.name}. ${legacyParent?.progressiveReports ? REPORT_BACK : BACK}`
         const asker = rt.ownsWork(sender.id, work) ? rt.botOf(rt.resolveWork?.(work)?.work?.from ?? state.works?.[work]?.from)?.name : undefined
         const notes = [
           joins ? `${target.name} had not read your earlier message yet, so this one was added to it, and it answers both at once.` : '',
@@ -1296,7 +1315,7 @@ export function install(rt) {
         files: long.files,
         work: resolved.id,
       })
-      if (typeof rt.kickScheduler === 'function') {
+      if (!(await rt.wakeRoomClarification?.(outcome?.targetWorkId, 'ask', outcome?.message)) && typeof rt.kickScheduler === 'function') {
         await rt.kickScheduler({ botId: caller.id, workId: outcome.targetWorkId })
       }
       yieldTurn(exec, 'waiting_ask_back')
@@ -1391,7 +1410,7 @@ export function install(rt) {
         files: long.files,
         work: resolved.id,
       })
-      if (typeof rt.kickScheduler === 'function') {
+      if (!(await rt.wakeRoomClarification?.(resolved.id, 'answer')) && typeof rt.kickScheduler === 'function') {
         await rt.kickScheduler({ botId: worker.id, workId: resolved.id })
       }
       const ref = resolved.work.ref ? `#${resolved.work.ref}` : resolved.id

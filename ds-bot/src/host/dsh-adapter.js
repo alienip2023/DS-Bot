@@ -9,6 +9,7 @@ import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
 import { isMissingSessionError } from './threads.js'
 import { answerSender, BLOCKING_CODES } from './turns.js'
+import { mergeWorkArtifacts } from './work-artifacts.js'
 
 const isWakingPreStepMessage = (msg) => {
   const src = msg?.source
@@ -398,7 +399,7 @@ export function install(rt) {
     }
     const raw = await next()
     if (raw?.kind === 'reject' || signal?.aborted || !Array.isArray(raw?.messages) || id === undefined) return raw
-    const decision = rt.workNotesAtStep?.(agent, step, raw) ?? raw
+    const decision = attachForegroundReport(id, step, rt.workNotesAtStep?.(agent, step, raw) ?? raw)
     if (step !== 1 || id === undefined) return decision
     if (!decision.messages.some(isWakingPreStepMessage) || (Array.isArray(messages) && !messages.some(isWakingPreStepMessage))) {
       return decision
@@ -734,6 +735,50 @@ export function install(rt) {
     return parts.filter(Boolean).join('\n\n')
   }
 
+  function attachForegroundReport(sessionId, step, decision) {
+    if (step <= 1 || decision.kind !== 'enter' || rt.readOnly?.() !== undefined) return decision
+    const live = rt.live?.get(sessionId)
+    if (!Number.isInteger(live?.turn)) return decision
+    const botId = rt.chatOwners?.get(sessionId)
+    if (!botId || rt.chatOf?.(botId) !== sessionId) return decision
+    const db = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (isStopped(db)) return decision
+    const work = db.getForegroundWork(botId)
+    if (!work || !['idle', 'waiting', 'queued', 'running'].includes(work.status)) return decision
+    const active = activeClaims.get(sessionId)
+    if (active && (active.workId !== work.workId || active.consumedTurn !== live.turn)) return decision
+    if (live.info?.coordWorkId && live.info.coordWorkId !== work.workId) return decision
+    const report = db.nextForegroundReport(work.workId)
+    const origin = report?.payload?.callMeta?.foregroundReport
+    if (origin?.sessionId !== sessionId) return decision
+    if (origin.turn !== live.turn && (origin.turn === undefined || live.info?.foregroundReport?.turn !== origin.turn
+      || live.info.foregroundReport.sessionId !== origin.sessionId || live.info.coordWorkId !== work.workId)) return decision
+    const payload = report.payload
+    // IM delivery follows the existing queued path, including its original reply binding.
+    if (work.imOrigin || payload.imOrigin || payload.callMeta?.imOrigin || payload.workMeta?.imOrigin) return decision
+    const key = `coord-foreground-report:${work.workId}:${report.seq}`
+    if (decision.messages.some(message => matchesIdempotency(message?.source, key))) return decision
+    const senderName = payload.senderName ?? rt.botOf?.(report.senderBotId)?.name
+    const replyTo = payload.replyTo ?? payload.source?.replyTo
+    const workArtifacts = mergeWorkArtifacts(payload.workArtifacts)
+    const reportMessage = createUserMessage({
+      content: [
+        { type: 'text', text: formatInboxBatch(work, [report]) },
+        ...(payload.files ?? payload.workMeta?.files ?? []).map(attachment => ({ type: 'file', attachment })),
+      ],
+      source: {
+        kind: SOURCE_KIND, form: 'relay', role: 'reply',
+        exchangeId: key, idempotencyKey: key,
+        coordWorkId: work.workId, coordExactSeq: report.seq, foregroundReport: origin,
+        ...(report.senderBotId ? { senderSessionId: report.senderBotId } : {}),
+        ...(senderName ? { senderName } : {}),
+        ...(replyTo ? { replyTo } : {}),
+        ...(workArtifacts.length ? { workArtifacts } : {}),
+      },
+    })
+    return { ...decision, messages: [...decision.messages, reportMessage] }
+  }
+
   // Single coordination scheduler pump with merged filter state & anti-livelock deferral.
   let disposed = false
   let pumping = null
@@ -815,7 +860,12 @@ export function install(rt) {
 
     // Enforce strict 1:1 active claim mutual exclusion on every session (DSH & local CLI alike),
     // never stealing a session already running a user turn, plus exclusive workspace boundary for local CLI engines.
+    const foregroundReport = unreadMessages.find(msg => msg.kind === 'result')?.payload?.callMeta?.foregroundReport
     const cliCap = rt.localAgentCapability?.(work.botId)
+    if (foregroundReport && Number.isInteger(rt.live?.get(sessionId)?.turn)) {
+      coordDb.requeueInterruptedWork(work.workId, { reason: 'session_busy' })
+      return 'deferred'
+    }
     if (pruneStaleActiveClaim(sessionId) !== undefined) {
       coordDb.requeueInterruptedWork(work.workId, { reason: cliCap?.serialPerSession ? 'cli_session_busy' : 'session_busy' })
       return 'deferred'
@@ -912,6 +962,7 @@ export function install(rt) {
       const resolvedImOrigin = msgPayload.imOrigin ?? msgPayload.workMeta?.imOrigin ?? work.imOrigin
       const resolvedWorkRef = msgPayload.workRef ?? msgPayload.source?.workRef ?? work.workRef
       const resultMessages = unreadMessages.filter(msg => msg.kind === 'result')
+      const workArtifacts = mergeWorkArtifacts(...resultMessages.map(msg => msg.payload?.workArtifacts))
       const coordResultRoutes = resultMessages.map(msg => {
         const replyTo = msg.payload?.replyTo ?? msg.payload?.source?.replyTo
         const groupReport = msg.payload?.role === 'report'
@@ -950,7 +1001,9 @@ export function install(rt) {
           coordWorkId: work.workId,
           coordThroughSeq: throughSeq,
           coordRevision: claimedRevision,
+          ...(foregroundReport ? { foregroundReport } : {}),
           ...(resultMessages.length > 0 ? { coordResultRoutes, coordResultOriginUnknown } : {}),
+          ...(workArtifacts.length ? { workArtifacts } : {}),
           ...(resolvedWorkField ? { work: resolvedWorkField } : {}),
           ...(resolvedRoomId ? { roomId: resolvedRoomId } : {}),
           ...(resolvedWorkRef ? { workRef: resolvedWorkRef } : {}),

@@ -132,7 +132,7 @@ const notePair = async (rt, { from, to, id, role, text, replyTo }) => {
  * Hand work to a Bot of another machine. Opens the child work under `parent` and sends `work/handoff`.
  * Returns `{ ok: true, id, away }`, or `{ ok: false, error }` when it cannot be addressed or there is no link.
  */
-export async function handoff(rt, { sender, target, text, parent, fromPart, when = 'now', imOrigin }) {
+export async function handoff(rt, { sender, target, text, parent, fromPart, when = 'now', imOrigin, foregroundReport }) {
   const fromRef = refOf(rt, sender)
   const toRef = refOf(rt, target)
   const machine = machineOf(target)
@@ -149,7 +149,7 @@ export async function handoff(rt, { sender, target, text, parent, fromPart, when
   }
   const returnFiles = fromRef.nodeId === HUB && machine !== HUB && (rt.state.works?.[parent] !== undefined || coordParent !== undefined)
   const remote = { nodeId: machine, ...(returnFiles ? { returnFiles: true } : {}),
-    ...(coordParent ? { coordParentId: coordParent.workId } : {}),
+    ...(coordParent ? { coordParentId: coordParent.workId, ...(foregroundReport ? { foregroundReport } : {}) } : {}),
     pendingHandoff: { rid: id, frame: { id, from: fromRef, to: toRef, part, text: body, chain,
       when: when === 'queue' ? 'queue' : 'now', ...(returnFiles ? { returnFiles: true } : {}) } } }
   const work = rt.openWork(id, { from: sender.id, to: target.id, parent, fromPart, remote, imOrigin }) ?? rt.state.works[id]
@@ -186,7 +186,10 @@ function registerCoordinatedChild(rt, id, work) {
     })
     db.createCall({
       callId: 'remote:' + id, parentWorkId: parentId, childWorkId: id, callerBotId: work.from, calleeBotId: work.to,
-      returnAddress: parent.logicalAddress, meta: { imOrigin: work.imOrigin },
+      returnAddress: parent.logicalAddress, meta: {
+        imOrigin: work.imOrigin,
+        ...(work.remote.foregroundReport ? { foregroundReport: work.remote.foregroundReport } : {}),
+      },
     })
     return true
   })
@@ -623,7 +626,7 @@ async function onResult(rt, msg) {
           ...(artifacts.length ? { workArtifacts: artifacts } : {}),
         },
       })
-      if (result.settled) rt.emitWorkSettled?.({ outcome: failed ? data.outcome : 'done', summary, ...result })
+      if (result.settled) rt.emitWorkSettled?.({ outcome: failed ? data.outcome : 'done', summary, ...result, pairReplyRecorded: true })
     }
     rt.closeWork(data.id, name, text)
     await saveClosedResult(rt, data.id, { nodeId: msg.from, coordParentId: work.remote.coordParentId })
@@ -631,7 +634,7 @@ async function onResult(rt, msg) {
   }
   const parent = work.parent !== undefined && rt.state.works[work.parent] !== undefined ? work.parent : undefined
   if (parent !== undefined) {
-    // One result among what its work waits for (W1): written into it; the asker goes on once all is back.
+    // Let the parent decide whether this result can wake the asker (W1).
     const artifacts = failed || !work.remote.returnFiles ? []
       : checkedWorkArtifacts(data.artifacts).map(file => ({ ...file, nodeId: msg.from }))
     rt.closeWork(data.id, name, text, { resume: true, ...(failed ? { outcome: data.outcome } : {}),
