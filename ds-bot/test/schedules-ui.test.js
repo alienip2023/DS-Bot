@@ -128,6 +128,32 @@ const ROSTER = {
   roomsById: {},
 }
 
+test('existing Bot routines render in the team list, Bot settings and details while Automation tasks are off', async (t) => {
+  const code = await loadSchedulesModule()
+  const harness = makeReact()
+  t.after(() => harness.unmount())
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+    id === 'react-dom' ? { createPortal: el => el } : harness.React
+  ))
+  const bot = ROSTER.bots[0]
+  const view = {
+    available: false, reason: 'disabled', tasks: [{
+      id: 'routine-1', title: 'Existing routine', botId: bot.id, target: { kind: 'bot', botId: bot.id },
+      kind: 'every', everySeconds: 1800, status: 'active', scheduledAt: new Date(Date.now() + 1800_000).toISOString(),
+    }],
+  }
+  const actions = { schedules: async () => view, async scheduleDelete() {}, openSettings() {} }
+  const render = name => harness.render(harness.React.createElement(mod.exports[name], { roster: ROSTER, bot, actions }))
+  render('SchedulesPage')
+  await tick()
+  for (const name of ['SchedulesPage', 'BotSchedules', 'ScheduleSummary']) {
+    const tree = render(name)
+    assert.match(textOf(tree), /Existing routine/, name)
+    assert.doesNotMatch(textOf(tree), /New task/, name)
+  }
+})
+
 test('SchedulesPage surfaces load errors with Retry instead of hanging on Loading…', async (t) => {
   const code = await loadSchedulesModule()
   const harness = makeReact()

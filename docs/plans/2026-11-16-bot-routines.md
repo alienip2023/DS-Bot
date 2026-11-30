@@ -8,6 +8,7 @@ Routine 的归属是 Bot，执行位置由触发时 Bot 的当前主聊天决定
 - 原字符串目标、DSH 保存的 Session 任务、群任务和换 part 的迁移逻辑保持原有路径。
 - API 列表合并两类记录；routine 带明确的 Bot target、`botId`、当前 `sessionId`、`lastRun` 和最近 20 次 `runs`。
 - 任务界面仍沿用 Scheduled tasks，无需新增导航或设置入口。创建入口继续要求启用 DSH Automation tasks。
+- 已保存的 routine 在 DS Bot「设置 → 团队 → 定时任务」中展示，可按 Bot 查找或删除，即使 DSH 调度服务未连接。DSH 原生「自动化任务」与 `schedule_list` 仍只列宿主任务，不读取这些 routine。
 
 ## 为什么放在插件里
 

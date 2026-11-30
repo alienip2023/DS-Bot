@@ -374,22 +374,23 @@ export function SchedulesPage({ roster, actions, start }) {
     }
     return h('div', { className: 'bt-set-hint' }, t('Loading…'))
   }
-  if (!view.available) {
-    if (view.pending === true) return h('div', { className: 'bt-set-hint' }, t('Starting scheduled tasks…'))
-    return h(AutomationOff, { view, actions, readOnly, onEnabled: publish, onRetry: retry })
-  }
   const shown = next => { publish(next); setAdding(false) }
+  const unavailable = !view.available && (view.pending === true
+    ? h('div', { key: 'schedule-pending', className: 'bt-set-hint' }, t('Starting scheduled tasks…'))
+    : h(AutomationOff, { key: 'schedule-off', view, actions, readOnly, onEnabled: publish, onRetry: retry }))
+  if (unavailable && view.tasks.length === 0) return unavailable
+  const showForm = view.available && adding && !readOnly
   const byChat = [
     ...roster.bots.map(bot => [bot.id, h(BotAvatar, { bot, size: 18, badge: false, live: false }), bot.name, view.tasks.filter(task => task.botId === bot.id)]),
     ...roster.rooms.map(room => [room.id, h(RoomAvatar, { room, roster, size: 18 }), room.name, view.tasks.filter(task => task.botId === undefined && task.roomId === room.id)]),
   ].filter(([id, , , tasks]) => tasks.length > 0 && (owner === null || id === owner))
-  const addBar = adding ? null : h('div', { className: 'bt-actions' },
-    h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'data-tour': 'new-task', disabled: readOnly, onClick: () => { if (!readOnly) setAdding(true) } }, h(PlusIcon), t('New task')),
+  const addBar = showForm || (!view.available && owner === null) ? null : h('div', { className: 'bt-actions' },
+    view.available ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'data-tour': 'new-task', disabled: readOnly, onClick: () => { if (!readOnly) setAdding(true) } }, h(PlusIcon), t('New task')) : null,
     owner !== null ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => setOwner(null) }, t('Show all')) : null)
   return [
-    adding && !readOnly ? h(TaskForm, { key: 'form', roster, actions, start: owner ?? (filter ? undefined : start), onDone: shown, onCancel: () => setAdding(false) }) : null,
+    showForm ? h(TaskForm, { key: 'form', roster, actions, start: owner ?? (filter ? undefined : start), onDone: shown, onCancel: () => setAdding(false) }) : null,
     byChat.length === 0
-      ? (!adding ? h('section', { key: 'none', className: 'bt-set-section' },
+      ? (!showForm ? h('section', { key: 'none', className: 'bt-set-section' },
           h('div', { className: 'bt-la-sec-head' }, h('h3', null, t('Scheduled tasks · {count}', { count: 0 })), addBar),
           h('div', { className: 'bt-set-card' }, h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No scheduled tasks yet.'))))) : null)
       : byChat.map(([id, avatar, name, tasks], index) => h('section', { key: id, className: 'bt-set-section' },
@@ -397,6 +398,7 @@ export function SchedulesPage({ roster, actions, start }) {
             ? h('div', { className: 'bt-la-sec-head' }, h('h3', { className: 'bt-task-head' }, avatar, name), addBar)
             : h('h3', { className: 'bt-task-head' }, avatar, name),
           h('div', { className: 'bt-set-card' }, tasks.map(task => h(TaskRow, { key: task.id, task, actions, roster, canPause: view.canPause === true, onView: publish }))))),
+    unavailable || null,
   ]
 }
 
@@ -406,7 +408,7 @@ export function BotSchedules({ bot, roster, actions }) {
   const [enabling, setEnabling] = useState(false)
   const [enableError, setEnableError] = useState('')
   if (view === null) return null
-  const tasks = view.available ? view.tasks.filter(task => task.botId === bot.id) : []
+  const tasks = view.tasks.filter(task => task.botId === bot.id)
   const readOnly = Boolean(roster?.readOnly)
   const restartRequired = !view.available && view.restartRequired === true
   const pending = !view.available && view.pending === true
@@ -429,6 +431,7 @@ export function BotSchedules({ bot, roster, actions }) {
   return h('section', { className: 'bt-set-section' },
     h('h3', null, t('Scheduled tasks')),
     h('div', { className: 'bt-set-card' },
+      tasks.map(task => h(TaskRow, { key: task.id, task, actions, roster, canPause: view.canPause === true, onView: publish })),
       !view.available
         ? [
             h('div', { key: 'off', className: 'bt-set-row bt-bs-row' },
@@ -447,16 +450,13 @@ export function BotSchedules({ bot, roster, actions }) {
                     : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => actions.openSettings('dsh', 'plugins') }, t('Open Plugins'))),
             enableError ? h('div', { key: 'err', className: 'bt-set-row bt-task-failed', role: 'alert' }, h('span', { className: 'bt-danger bt-set-hint' }, enableError)) : null,
           ]
-        : [
-            ...tasks.map(task => h(TaskRow, { key: task.id, task, actions, roster, canPause: view.canPause === true, onView: publish })),
-            h('button', { key: 'new', type: 'button', className: 'bt-set-row bt-bs-row bt-gs-add', disabled: readOnly, onClick: () => { if (!readOnly) actions.openSettings('schedules', bot.id) } }, h(PlusIcon), t('New task')),
-          ]))
+        : h('button', { key: 'new', type: 'button', className: 'bt-set-row bt-bs-row bt-gs-add', disabled: readOnly, onClick: () => { if (!readOnly) actions.openSettings('schedules', bot.id) } }, h(PlusIcon), t('New task'))))
 }
 
 // The details panel's line: the Bot's next tasks, or how to add one.
 export function ScheduleSummary({ bot, actions }) {
   const view = useSchedules(actions)
-  const tasks = view?.available ? view.tasks.filter(task => task.botId === bot.id && task.status === 'active') : []
+  const tasks = (view?.tasks ?? []).filter(task => task.botId === bot.id && task.status === 'active')
   const offLabel = view?.pending ? t('Starting scheduled tasks…')
     : view?.restartRequired ? t('Restart DS Bot for scheduled tasks to take effect.')
       : view?.canEnable || view?.reason === 'disabled' ? t('Scheduled tasks are off')

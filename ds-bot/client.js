@@ -47227,29 +47227,28 @@ function SchedulesPage({ roster, actions, start }) {
     }
     return (0, import_react27.createElement)("div", { className: "bt-set-hint" }, t("Loading…"));
   }
-  if (!view.available) {
-    if (view.pending === true) return (0, import_react27.createElement)("div", { className: "bt-set-hint" }, t("Starting scheduled tasks…"));
-    return (0, import_react27.createElement)(AutomationOff, { view, actions, readOnly, onEnabled: publish, onRetry: retry });
-  }
   const shown = (next) => {
     publish(next);
     setAdding(false);
   };
+  const unavailable = !view.available && (view.pending === true ? (0, import_react27.createElement)("div", { key: "schedule-pending", className: "bt-set-hint" }, t("Starting scheduled tasks…")) : (0, import_react27.createElement)(AutomationOff, { key: "schedule-off", view, actions, readOnly, onEnabled: publish, onRetry: retry }));
+  if (unavailable && view.tasks.length === 0) return unavailable;
+  const showForm = view.available && adding && !readOnly;
   const byChat = [
     ...roster.bots.map((bot) => [bot.id, (0, import_react27.createElement)(BotAvatar, { bot, size: 18, badge: false, live: false }), bot.name, view.tasks.filter((task) => task.botId === bot.id)]),
     ...roster.rooms.map((room2) => [room2.id, (0, import_react27.createElement)(RoomAvatar, { room: room2, roster, size: 18 }), room2.name, view.tasks.filter((task) => task.botId === void 0 && task.roomId === room2.id)])
   ].filter(([id, , , tasks]) => tasks.length > 0 && (owner === null || id === owner));
-  const addBar = adding ? null : (0, import_react27.createElement)(
+  const addBar = showForm || !view.available && owner === null ? null : (0, import_react27.createElement)(
     "div",
     { className: "bt-actions" },
-    (0, import_react27.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-with-icon", "data-tour": "new-task", disabled: readOnly, onClick: () => {
+    view.available ? (0, import_react27.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-with-icon", "data-tour": "new-task", disabled: readOnly, onClick: () => {
       if (!readOnly) setAdding(true);
-    } }, (0, import_react27.createElement)(PlusIcon), t("New task")),
+    } }, (0, import_react27.createElement)(PlusIcon), t("New task")) : null,
     owner !== null ? (0, import_react27.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => setOwner(null) }, t("Show all")) : null
   );
   return [
-    adding && !readOnly ? (0, import_react27.createElement)(TaskForm, { key: "form", roster, actions, start: owner ?? (filter ? void 0 : start), onDone: shown, onCancel: () => setAdding(false) }) : null,
-    byChat.length === 0 ? !adding ? (0, import_react27.createElement)(
+    showForm ? (0, import_react27.createElement)(TaskForm, { key: "form", roster, actions, start: owner ?? (filter ? void 0 : start), onDone: shown, onCancel: () => setAdding(false) }) : null,
+    byChat.length === 0 ? !showForm ? (0, import_react27.createElement)(
       "section",
       { key: "none", className: "bt-set-section" },
       (0, import_react27.createElement)("div", { className: "bt-la-sec-head" }, (0, import_react27.createElement)("h3", null, t("Scheduled tasks · {count}", { count: 0 })), addBar),
@@ -47259,7 +47258,8 @@ function SchedulesPage({ roster, actions, start }) {
       { key: id, className: "bt-set-section" },
       index === 0 ? (0, import_react27.createElement)("div", { className: "bt-la-sec-head" }, (0, import_react27.createElement)("h3", { className: "bt-task-head" }, avatar, name), addBar) : (0, import_react27.createElement)("h3", { className: "bt-task-head" }, avatar, name),
       (0, import_react27.createElement)("div", { className: "bt-set-card" }, tasks.map((task) => (0, import_react27.createElement)(TaskRow2, { key: task.id, task, actions, roster, canPause: view.canPause === true, onView: publish })))
-    ))
+    )),
+    unavailable || null
   ];
 }
 function BotSchedules({ bot, roster, actions }) {
@@ -47267,7 +47267,7 @@ function BotSchedules({ bot, roster, actions }) {
   const [enabling, setEnabling] = (0, import_react27.useState)(false);
   const [enableError, setEnableError] = (0, import_react27.useState)("");
   if (view === null) return null;
-  const tasks = view.available ? view.tasks.filter((task) => task.botId === bot.id) : [];
+  const tasks = view.tasks.filter((task) => task.botId === bot.id);
   const readOnly = Boolean(roster?.readOnly);
   const restartRequired = !view.available && view.restartRequired === true;
   const pending = !view.available && view.pending === true;
@@ -47293,6 +47293,7 @@ function BotSchedules({ bot, roster, actions }) {
     (0, import_react27.createElement)(
       "div",
       { className: "bt-set-card" },
+      tasks.map((task) => (0, import_react27.createElement)(TaskRow2, { key: task.id, task, actions, roster, canPause: view.canPause === true, onView: publish })),
       !view.available ? [
         (0, import_react27.createElement)(
           "div",
@@ -47305,18 +47306,15 @@ function BotSchedules({ bot, roster, actions }) {
           pending || restartRequired || lockedDisabled ? null : canEnable ? (0, import_react27.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: enabling || readOnly, onClick: enable }, enabling ? t("Turning on…") : t("Turn on scheduled tasks")) : view.reason === "error" ? (0, import_react27.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => actions.openSettings("schedules", bot.id) }, t("Scheduled tasks")) : (0, import_react27.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => actions.openSettings("dsh", "plugins") }, t("Open Plugins"))
         ),
         enableError ? (0, import_react27.createElement)("div", { key: "err", className: "bt-set-row bt-task-failed", role: "alert" }, (0, import_react27.createElement)("span", { className: "bt-danger bt-set-hint" }, enableError)) : null
-      ] : [
-        ...tasks.map((task) => (0, import_react27.createElement)(TaskRow2, { key: task.id, task, actions, roster, canPause: view.canPause === true, onView: publish })),
-        (0, import_react27.createElement)("button", { key: "new", type: "button", className: "bt-set-row bt-bs-row bt-gs-add", disabled: readOnly, onClick: () => {
-          if (!readOnly) actions.openSettings("schedules", bot.id);
-        } }, (0, import_react27.createElement)(PlusIcon), t("New task"))
-      ]
+      ] : (0, import_react27.createElement)("button", { key: "new", type: "button", className: "bt-set-row bt-bs-row bt-gs-add", disabled: readOnly, onClick: () => {
+        if (!readOnly) actions.openSettings("schedules", bot.id);
+      } }, (0, import_react27.createElement)(PlusIcon), t("New task"))
     )
   );
 }
 function ScheduleSummary({ bot, actions }) {
   const view = useSchedules(actions);
-  const tasks = view?.available ? view.tasks.filter((task) => task.botId === bot.id && task.status === "active") : [];
+  const tasks = (view?.tasks ?? []).filter((task) => task.botId === bot.id && task.status === "active");
   const offLabel = view?.pending ? t("Starting scheduled tasks…") : view?.restartRequired ? t("Restart DS Bot for scheduled tasks to take effect.") : view?.canEnable || view?.reason === "disabled" ? t("Scheduled tasks are off") : view?.reason === "error" ? t("Scheduled tasks failed to start") : t("Switch on Automation tasks on the Plugins page in Settings.");
   return (0, import_react27.createElement)(
     "div",

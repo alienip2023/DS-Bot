@@ -2134,7 +2134,7 @@ export function install(rt) {
         : kind === 'weekly' ? `every ${when.weekly?.day} at ${when.weekly?.time}`
         : kind === 'every_seconds' ? `every ${when.every_seconds}s`
         : `once at ${when.at}`
-      return `Routine "${title}" created for ${bot.name}, running ${desc}. It will run in ${bot.name}'s own chat without the user needing to ask.`
+      return `Routine "${title}" created for ${bot.name}, running ${desc} in its own chat. Find it in DS Bot Settings → Team → Scheduled tasks, not in DSH Automation tasks or schedule_list.`
     },
   }))
 

@@ -243,7 +243,8 @@ export function install(rt) {
 
   async function schedulesView({ remote = false } = {}) {
     if (service === null) {
-      if (restartRequired) return { available: false, tasks: [], restartRequired: true }
+      const tasks = await routines.view()
+      if (restartRequired) return { available: false, tasks, restartRequired: true }
       const pm = pluginManagerOf()
       const target = await findScheduleTarget(pm)
       let canEnable = false
@@ -283,7 +284,7 @@ export function install(rt) {
       }
       return {
         available: false,
-        tasks: [],
+        tasks,
         ...(canEnable ? { canEnable: true } : {}),
         ...(reason !== undefined ? { reason } : {}),
         ...(error !== undefined ? { error } : {}),
@@ -381,11 +382,11 @@ export function install(rt) {
       return schedulesView()
     },
     async 'schedule-delete'(body) {
-      if (service === null) throw invalid('Automation tasks are off in DSH')
       if (body.target?.kind === 'bot') {
         await routines.remove(body)
         return schedulesView()
       }
+      if (service === null) throw invalid('Automation tasks are off in DSH')
       if (ownerOf(body.sessionId) === undefined) throw invalid('No such task')
       if (hostWide(service)) {
         // Ids are Host-wide here, so the task must still deliver to the team Session named.

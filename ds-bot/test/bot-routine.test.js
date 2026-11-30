@@ -13,7 +13,7 @@ import { threadWorld, makeBot } from './thread-t2-world.js'
 
 const drain = async () => { for (let i = 0; i < 12; i += 1) await new Promise(resolve => setImmediate(resolve)) }
 
-function world(t, { offline = false, reject = false, state } = {}) {
+function world(t, { offline = false, reject = false, state, hostSchedule = true } = {}) {
   const local = { id: 'writer', name: 'Writer', sessionId: 'part-1' }
   const joined = { id: 'joined:n1:remote', name: 'Node writer', sessionId: 'mirror', origin: 'joined', type: 'remote-worker', worker: { nodeId: 'n1', remoteBotId: 'remote', home: 'remote' } }
   const registry = new EventEmitter()
@@ -23,7 +23,7 @@ function world(t, { offline = false, reject = false, state } = {}) {
   const persisted = []
   const legacy = []
   const schedule = { edit() {}, catalog: async () => [], create: async (...args) => legacy.push(args) }
-  const ctx = fakeContext({ services: { schedule, 'remote-agent:registry': registry } })
+  const ctx = fakeContext({ services: { ...(hostSchedule ? { schedule } : {}), 'remote-agent:registry': registry } })
   const sessions = new Map([['mirror', new Session('mirror')]])
   const rt = {
     ctx, state: state ?? { bots: { writer: local, [joined.id]: joined }, threads: {} },
@@ -86,6 +86,24 @@ test('a Bot target is stored and listed by stable Bot identity', async t => {
   assert.equal(view.tasks[0].botId, 'writer')
   assert.equal(w.legacy.length, 0, 'unsupported targets must never be passed to DSH schedule')
   assert.equal(w.persisted.at(-1).routines[view.tasks[0].id].target.botId, 'writer')
+})
+
+test('existing Bot routines stay listed and manageable without the host schedule service', async t => {
+  const original = world(t)
+  await original.create('writer', { kind: 'every', minutes: 30 })
+  const created = await original.create(original.joined.id, { kind: 'every', minutes: 60 })
+  const w = world(t, { state: structuredClone(original.persisted.at(-1)), hostSchedule: false })
+  const view = await w.call('schedules')
+  assert.equal(view.available, false)
+  assert.deepEqual(view.tasks.map(task => [task.id, task.botId, task.scheduledAt]),
+    created.tasks.map(task => [task.id, task.botId, task.scheduledAt]))
+  const [local, joined] = view.tasks
+  await assert.rejects(w.call('schedule-delete', { id: joined.id, target: local.target }), /No such task/)
+  const after = await w.call('schedule-delete', { id: joined.id, target: joined.target })
+  assert.deepEqual(after.tasks.map(task => task.id), [local.id])
+  assert.deepEqual(Object.keys(w.persisted.at(-1).routines), [local.id])
+  assert.equal(w.legacy.length, 0)
+  assert.equal(w.prompts.length + w.frames.length, 0)
 })
 
 test('a local routine resolves the current main chat and records actual completion', async t => {
