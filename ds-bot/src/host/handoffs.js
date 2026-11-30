@@ -1170,12 +1170,14 @@ export function install(rt) {
     }
     if (parent === undefined || !parent.open.includes(id)) return false
     const target = labelOfWork(work)
+    const ref = typeof work.ref === 'string' && work.ref !== '' ? ` #${work.ref}` : ''
+    const workMention = ref ? ` for work${ref}` : ' for the work'
     const name = rt.botOf(work.to)?.name ?? work.name ?? (work.room !== undefined ? rt.roomOf(work.room)?.name : undefined) ?? 'the other Bot'
     const text = reason === 'gone'
-      ? cap(target) + ' is no longer on the team, so no reply can come back for the work handed to it. The user gave up waiting for that answer: this counts as its result. Go on with the work you were given, and say plainly that this answer is missing.'
+      ? cap(target) + ` is no longer on the team, so no reply can come back${workMention} handed to it. The user gave up waiting for that answer: this counts as its result. Go on with the work you were given, and say plainly that this answer is missing.`
       : reason === 'restart'
         ? `The work handed to ${target} did not complete before DeepSeek Harness restarted and has no active turn remaining. This counts as its result: go on with the work you were given, and say plainly that this answer is missing.`
-        : 'No reply came back from ' + target + ', and the user gave up waiting for it. This counts as its result: go on with the work you were given, and say plainly that this answer is missing.'
+        : `No reply came back from ${target}, and the user gave up waiting${ref ? workMention : ' for it'}. This counts as its result: go on with the work you were given, and say plainly that this answer is missing.`
     const origin = workImOrigin(id)
     if (origin !== undefined) rememberImReplyOrigin(id, origin)
     if (reason === 'gone') rt.dropRoomReport?.(id)

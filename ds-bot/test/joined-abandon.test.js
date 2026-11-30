@@ -97,6 +97,22 @@ describe('S50-abandon: abandon-work with a joined shadow', () => {
     assert.equal(w.delivered[0].args.role, 'results')
   })
 
+  it('J-ref: the missing-reply text names the original work in the waiting conversation', async () => {
+    const w = world()
+    w.rt.deliver = async args => { w.delivered.push({ args, outcome: 'captured' }); return 'captured' }
+    openWait(w, { waiter: LOCAL_A })
+    w.rt.state.works['sub-1'].ref = 'W27'
+    w.rt.state.works['sub-1'].remote = { nodeId: 'n1' }
+
+    assert.equal((await w.call('abandon-work', { id: 'sub-1' })).ok, true)
+    await settle()
+    assert.ok(w.delivered.length > 0)
+    assert.ok(w.delivered.every(entry => entry.args.toId === LOCAL_A))
+    assert.ok(w.delivered.some(entry => /gave up waiting for work #W27\b/.test(entry.args.text)))
+    assert.match(w.rt.state.works['parent-1'].results[0].text, /#W27\b/)
+    assert.equal((await w.call('abandon-work', { id: 'sub-1' })).ok, false)
+  })
+
   it('J-refused: when the Bot that waited is a joined shadow, the delivery is refused — no local turn, nothing written to the mirror Session, nothing sent to the node', async () => {
     const w = world()
     openWait(w, { waiter: JOINED })
