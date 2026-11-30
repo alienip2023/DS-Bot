@@ -2241,6 +2241,7 @@ export function openCoordinationDb({
     explicitPublish = false,
     archiveLate = true,
     notifyParents = true,
+    wakeParentsWithUnread = false,
     suppressParentBotId,
   }) {
     nonEmptyString(workId, 'workId')
@@ -2484,7 +2485,10 @@ export function openCoordinationDb({
             )
             const afterReq = stmt.countOpenRequiredWaits.get(parent.work_id).n
             const latestParent = stmt.getWork.get(parent.work_id)
-            if (shouldNotifyParent && ((latestParent.kind === 'foreground' && work.origin_kind === 'group_report') || (beforeReq > 0 && afterReq === 0))) {
+            const lastRequiredWait = beforeReq > 0 && afterReq === 0
+            const otherResultReady = wakeParentsWithUnread && parentLive && lastRequiredWait
+              && stmt.hasUnreadWakingAfter.get(parent.work_id, latestParent.last_consumed_seq)
+            if (otherResultReady || (shouldNotifyParent && (lastRequiredWait || (latestParent.kind === 'foreground' && work.origin_kind === 'group_report')))) {
               if (latestParent.status === 'waiting' || latestParent.status === 'idle') {
                 satisfiedParents.push(parent.work_id)
                 db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, parent.work_id)
@@ -2494,6 +2498,8 @@ export function openCoordinationDb({
               } else if (latestParent.status === 'running') {
                 satisfiedParents.push(parent.work_id)
               }
+            } else if (wakeParentsWithUnread && lastRequiredWait && latestParent.status === 'waiting') {
+              db.prepare("UPDATE works SET status = 'idle', updated_at = ? WHERE work_id = ?").run(ts, parent.work_id)
             }
           }
         }
@@ -2514,7 +2520,7 @@ export function openCoordinationDb({
     })
   }
 
-  function stopWork(workId, { reason = 'Stopped', by, cascadeChildren = false, summary, resultMeta, notifyParents = true, suppressParentBotId } = {}) {
+  function stopWork(workId, { reason = 'Stopped', by, cascadeChildren = false, summary, resultMeta, notifyParents = true, wakeParentsWithUnread = false, suppressParentBotId } = {}) {
     nonEmptyString(workId, 'workId')
     return transaction(() => {
       const work = stmt.getWork.get(workId)
@@ -2537,6 +2543,7 @@ export function openCoordinationDb({
         summary: summary ?? reason,
         ...(resultMeta !== undefined ? { resultMeta } : {}),
         notifyParents,
+        wakeParentsWithUnread,
         ...(suppressParentBotId !== undefined ? { suppressParentBotId } : {}),
         error: { code: 'work/stopped', message: reason, ...(by ? { by } : {}) },
       })

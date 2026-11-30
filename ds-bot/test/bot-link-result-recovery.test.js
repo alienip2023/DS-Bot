@@ -170,6 +170,49 @@ test('W3 a replay cannot acknowledge a result closed in memory until its parent 
   }
 })
 
+test('a result already in flight cannot settle a coordinated work cancelled while journalling it', async () => {
+  const work = { from: 'chief', to: 'worker', remote: { nodeId: 'node-b', coordParentId: 'parent' } }
+  const state = { works: { child: work }, closedWorks: {} }
+  const handlers = new Map()
+  const network = { nodeId: 'hub', onReliable(type, fn) { handlers.set(type, fn); return () => {} } }
+  const atJournal = Promise.withResolvers()
+  const resumeJournal = Promise.withResolvers()
+  let dispose
+  let failSave = true
+  const rt = {
+    state,
+    ctx: { get: name => name === 'remote-agent:bot-network' ? network : undefined, effect: cb => { dispose = cb() } },
+    botOf: id => ({ id, name: id }),
+    async save(options) {
+      assert.equal(options?.required, true)
+      if (failSave) throw new Error('Cancellation not saved')
+    },
+    async markPairDelivered() { atJournal.resolve(); await resumeJournal.promise },
+    coordDb: {
+      getWork: () => ({ status: 'waiting' }),
+      settleWork: () => assert.fail('late result settled the cancelled work'),
+    },
+    kickScheduler: () => assert.fail('late result woke the parent'),
+    closeWork: () => assert.fail('late result replaced the cancellation'),
+  }
+  install(rt)
+  try {
+    const result = handlers.get('work/result')({ from: 'node-b', data: { id: 'child', text: 'late' } })
+    await atJournal.promise
+    delete state.works.child
+    state.closedWorks.child = { status: 'cancelled', from: work.from, to: work.to }
+    state.pendingWorkCancels = { child: { nodeId: 'node-b' } }
+    resumeJournal.resolve()
+    await assert.rejects(result, /Cancellation not saved/)
+    const replay = () => handlers.get('work/result')({ from: 'node-b', data: { id: 'child', text: 'late' } })
+    await assert.rejects(replay(), /Cancellation not saved/)
+    failSave = false
+    await replay()
+  } finally {
+    dispose()
+  }
+})
+
 test('W3 retries a parentless result that was journalled but not received', async () => {
   const state = {
     works: { child: { from: 'chief', to: 'worker', remote: { nodeId: 'node-b' } } },

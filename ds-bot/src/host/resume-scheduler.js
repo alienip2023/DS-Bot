@@ -1,6 +1,7 @@
 // Recovery of the SQLite work scheduler against durable Harness delivery receipts.
 import { existsSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
+import { reconcileCancelledRemoteWorks } from './bot-link.js'
 
 const readJsonSafe = (filePath) => {
   try {
@@ -104,6 +105,7 @@ export function install(rt) {
       if (disposed || !coordDb || coordDb.readonly || coordDb.isClosed()) return
 
       migrateLegacyToCoordDb()
+      reconcileCancelledRemoteWorks(rt, coordDb)
       rt.reconcileLostWorks?.()
       for (const work of coordDb.listStoppedDeliveries()) {
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return

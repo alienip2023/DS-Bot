@@ -283,12 +283,45 @@ function retryPendingCancel(rt, id, pending) {
   })
 }
 
+function settleCancelledRemoteWork(rt, id, closed, db) {
+  if (closed?.status !== 'cancelled' || !db || db.readonly || db.isClosed()) return undefined
+  const child = db.getWork(id)
+  if (child?.originKind !== 'remote_handoff' || child.botId !== closed.to || TERMINAL_WORK_STATUSES.has(child.status)) return undefined
+  const call = db.getCall('remote:' + id)
+  if (!call || call.callerBotId !== closed.from || call.childWorkId !== id) return undefined
+  const parent = db.getWork(call.parentWorkId)
+  const notifyParent = parent !== undefined && parent.kind !== 'foreground'
+  return db.stopWork(id, {
+    reason: closed.reason || 'Cancelled', by: closed.by,
+    notifyParents: notifyParent, wakeParentsWithUnread: !notifyParent,
+    ...(notifyParent ? { resultMeta: { role: 'reply', replyTo: id, senderName: rt.botOf(child.botId)?.name } } : {}),
+  })
+}
+
+// Older hosts saved the transport cancellation without closing its scheduler edge.
+// Only a matching persisted tombstone proves that an otherwise open edge was cancelled.
+export function reconcileCancelledRemoteWorks(rt, db) {
+  db.transaction(() => {
+    for (const [id, closed] of Object.entries(rt.state.closedWorks ?? {})) {
+      settleCancelledRemoteWork(rt, id, closed, db)
+    }
+  })
+}
+
 async function sendPendingCancel(rt, id, pending) {
   if (sendingCancels.has(pending)) return
   sendingCancels.add(pending)
   try {
     await rt.save({ required: true })
     if (rt.state.pendingWorkCancels?.[id] !== pending) return
+    const closed = rt.state.closedWorks?.[id]
+    if (closed?.status === 'cancelled') {
+      const db = rt.existingCoordDb?.()
+      const settled = settleCancelledRemoteWork(rt, id, closed, db)
+      if (settled?.wokenParents.length || settled?.wokenAskers.length) {
+        void rt.kickScheduler?.().catch(error => rt.warn?.('ds-bot: resuming after cancelling %s failed: %s', id, error))
+      }
+    }
     if (!post(rt, pending.nodeId, 'work/cancel', { id }, { rid: `${id}:cancel` })) return
     delete rt.state.pendingWorkCancels[id]
     await rt.save({ required: true })
@@ -540,7 +573,12 @@ async function onResult(rt, msg) {
     return
   }
   const work = rt.state.works?.[data.id]
+  const pendingCancel = () => rt.state.pendingWorkCancels?.[data.id]?.nodeId === msg.from
   if (work === undefined) {
+    if (pendingCancel()) {
+      await rt.save({ required: true })
+      if (rt.state.closedWorks?.[data.id]?.status === 'cancelled' || rt.isStoppedWork?.(data.id)) return
+    }
     // The wait was given up: the answer still reaches the Bot that waited, marked late, and settles nothing.
     const late = rt.abandonedWork?.(data.id)
     const waiting = late?.waiting ?? late?.from
@@ -552,10 +590,15 @@ async function onResult(rt, msg) {
     rt.warn?.('ds-bot: work/result for %s came from %s, not from where it was handed; dropped', data.id, msg.from)
     return
   }
+  const wanted = () => rt.state.works?.[data.id] === work && !rt.isStoppedWork?.(data.id)
   const name = rt.botOf(work.to)?.name ?? 'the other Bot'
   const replyId = `work-result:${data.id}`
   await notePair(rt, { from: work.to, to: work.from, id: replyId, role: 'reply', text, replyTo: data.id })
   await rt.markPairDelivered?.(work.to, work.from, replyId)
+  if (!wanted()) {
+    if (pendingCancel()) await rt.save({ required: true })
+    return
+  }
   const failed = data.outcome === 'failed' || data.outcome === 'stopped'
   const imOrigin = rt.workImOrigin?.(data.id)
   if (imOrigin !== undefined) rt.rememberImReplyOrigin?.(data.id, imOrigin)
@@ -565,6 +608,10 @@ async function onResult(rt, msg) {
     const child = db.getWork(data.id)
     if (child && !TERMINAL_WORK_STATUSES.has(child.status)) {
       const long = text.length > MESSAGE_INLINE_MAX ? await rt.attachLong?.(text, 'Work from ' + name + '.txt') : undefined
+      if (!wanted()) {
+        if (pendingCancel()) await rt.save({ required: true })
+        return
+      }
       const artifacts = failed || !work.remote.returnFiles ? []
         : checkedWorkArtifacts(data.artifacts).map(file => ({ ...file, nodeId: msg.from }))
       const summary = long?.text ?? text
@@ -578,9 +625,8 @@ async function onResult(rt, msg) {
       })
       if (result.settled) rt.emitWorkSettled?.({ outcome: failed ? data.outcome : 'done', summary, ...result })
     }
-    await rt.kickScheduler?.({ workId: work.remote.coordParentId })
     rt.closeWork(data.id, name, text)
-    await saveClosedResult(rt, data.id, { nodeId: msg.from })
+    await saveClosedResult(rt, data.id, { nodeId: msg.from, coordParentId: work.remote.coordParentId })
     return
   }
   const parent = work.parent !== undefined && rt.state.works[work.parent] !== undefined ? work.parent : undefined
@@ -597,7 +643,6 @@ async function onResult(rt, msg) {
   const asker = rt.botOf(work.from)
   if (asker !== undefined) {
     const sessionId = work.fromPart === undefined ? undefined : threadCurrentOfPart(asker, work.fromPart) ?? (rt.chatOwners?.has(work.fromPart) ? work.fromPart : undefined)
-    const wanted = () => rt.state.works?.[data.id] === work && !rt.isStoppedWork?.(data.id)
     const args = { fromId: work.to, toId: asker.id, ...(sessionId ? { sessionId } : {}), text, role: 'reply', replyTo: data.id, exchangeId: replyId, recordExchange: false, requireDurable: true, untilSent: true, stillWanted: wanted }
     const known = await rt.hasRecoverableDelivery?.(sessionId ?? rt.chatOf(asker.id), args, { requireAdmission: true })
     if (!wanted()) return
@@ -616,6 +661,8 @@ async function saveClosedResult(rt, id, closing) {
   const pending = closingResults.get(rt)
   pending.set(id, closing)
   await rt.save({ required: true })
+  if (pending.get(id) !== closing) return
+  if (closing.coordParentId !== undefined) await rt.kickScheduler?.({ workId: closing.coordParentId })
   if (pending.get(id) !== closing) return
   pending.delete(id)
   if (closing.parent !== undefined) rt.resumeWork(closing.parent)

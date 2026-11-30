@@ -581,6 +581,68 @@ test('W3 admits one remote assignment for a named request, including concurrent 
   assert.equal(delivered(n10.w).filter(delivery => delivery.message.source.role === 'request').length, 1)
 })
 
+test('cancelling a remote child releases a sibling result held by the SQLite foreground wait', { skip }, async t => {
+  const { hub, n10, n11 } = await cluster(t)
+  const db = hub.rt.coordDb
+  const parentId = db.ensureForegroundWork({ botId: 'chief', sessionId: 'chief' }).work.workId
+  const sender = hub.rt.botOf('chief')
+  const dispatch = to => hub.rt.link.handoff({
+    sender, target: hub.rt.botOf(to), text: 'Run this check', parent: parentId, fromPart: 'chief',
+  })
+  const cancelled = await dispatch('joined:node010:e10')
+  const kept = await dispatch('joined:node011:e11')
+  assert.equal(cancelled.ok && kept.ok, true)
+  await until(() => delivered(n10.w).length === 1 && delivered(n11.w).length === 1, 'both nodes received work')
+  runTurn(n11.w, 'e11', delivered(n11.w)[0].message, 'keep this result')
+  await until(() => db.getWork(kept.id)?.status === 'done', 'sibling result is durable')
+  assert.equal(delivered(hub).length, 0)
+
+  assert.equal((await hub.call('cancel-work', { id: cancelled.id })).value, true)
+  await until(() => n10.w.rt.state.works[cancelled.id] === undefined, 'node withdrew the assignment')
+  assert.equal(db.getWork(cancelled.id).status, 'stopped')
+  assert.equal(db.getCall('remote:' + cancelled.id).status, 'stopped')
+  assert.equal(db.listWaits({ workId: parentId, status: 'open' }).length, 0)
+  await until(() => delivered(hub).length === 1, 'the original foreground received its result')
+  assert.equal(delivered(hub)[0].sessionId, 'chief')
+  assert.match(textOf(delivered(hub)[0].message), /keep this result/)
+  await hub.rt.kickScheduler({ workId: parentId })
+  assert.equal(delivered(hub).length, 1)
+})
+
+test('scheduler recovery repairs an older remote cancellation and delivers only the saved sibling result', async t => {
+  const hub = threadWorld()
+  t.after(() => hub.ctx.dispose?.())
+  await hub.rt.load()
+  const chief = await hub.rt.createBot({ name: 'Chief', pickModel: true })
+  const workerA = await hub.rt.createBot({ name: 'WorkerA', pickModel: true })
+  const workerB = await hub.rt.createBot({ name: 'WorkerB', pickModel: true })
+  const sid = hub.rt.chatOf(chief.id)
+  const db = hub.rt.coordDb
+  const parentId = db.ensureForegroundWork({ botId: chief.id, sessionId: sid }).work.workId
+  function register(id, botId) {
+    db.createWork({ workId: id, parentWorkId: parentId, botId, status: 'waiting', originKind: 'remote_handoff' })
+    db.createCall({
+      callId: 'remote:' + id, parentWorkId: parentId, childWorkId: id, callerBotId: chief.id, calleeBotId: botId,
+      returnAddress: db.getWork(parentId).logicalAddress,
+    })
+  }
+  register('cancelled-child', workerA.id)
+  register('completed-child', workerB.id)
+  hub.rt.state.closedWorks = { 'cancelled-child': { status: 'cancelled', from: chief.id, to: workerA.id, at: Date.now() } }
+  await hub.rt.save({ required: true })
+  db.settleWork({ workId: 'completed-child', outcome: 'done', force: true, summary: 'saved result' })
+  assert.equal(delivered(hub).length, 0)
+
+  await hub.rt.adoptLiveWork()
+  assert.equal(db.getWork('cancelled-child').status, 'stopped')
+  assert.deepEqual(db.listInbox(parentId, { unreadOnly: true }).map(msg => msg.callId), ['remote:completed-child'])
+  await until(() => delivered(hub).length === 1, 'original session resumed from the scheduler inbox')
+  assert.equal(delivered(hub)[0].sessionId, sid)
+  assert.match(textOf(delivered(hub)[0].message), /saved result/)
+  await hub.rt.adoptLiveWork()
+  assert.equal(delivered(hub).length, 1)
+})
+
 test('remote children of a SQLite task wake its original session once, after both results arrive', { skip }, async t => {
   const { hub, n10, n11 } = await cluster(t)
   const db = hub.rt.coordDb
@@ -611,6 +673,25 @@ test('remote children of a SQLite task wake its original session once, after bot
   assert.match(textOf(answer.message), /the tests pass/)
   await hub.rt.kickScheduler({ workId: parentId })
   assert.equal(delivered(hub).length, 1)
+})
+
+test('a background task receives a cancellation receipt if its only remote child was cancelled', { skip }, async t => {
+  const { hub, n10 } = await cluster(t)
+  const db = hub.rt.coordDb
+  const parentId = 'background-parent'
+  db.createWork({ workId: parentId, botId: 'chief', kind: 'task', sessionId: 'chief', status: 'running' })
+  const dispatch = await hub.rt.link.handoff({
+    sender: hub.rt.botOf('chief'), target: hub.rt.botOf('joined:node010:e10'), text: 'Run this check',
+    parent: parentId, fromPart: 'chief',
+  })
+  assert.equal(dispatch.ok, true)
+  db.parkWaiting(parentId)
+  await until(() => delivered(n10.w).length === 1, 'the node received work')
+  assert.equal((await hub.call('cancel-work', { id: dispatch.id })).value, true)
+  await until(() => delivered(hub).length === 1, 'the task received the cancellation receipt')
+  assert.equal(delivered(hub)[0].message.source?.coordWorkId, parentId)
+  assert.equal(delivered(hub)[0].message.source?.replyTo, dispatch.id)
+  assert.match(textOf(delivered(hub)[0].message), /Cancelled/i)
 })
 
 test('W3-E2E-1 a hub Bot hands work to a node Bot: it runs in the receiving Bot\'s own chat, and the hub Bot is resumed once with the result', { skip }, async t => {
