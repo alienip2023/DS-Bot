@@ -474,7 +474,7 @@ export function install(rt) {
     return holdName('bot', cleanName, () => buildBot(cleanName, options))
   }
 
-  async function buildBot(cleanName, { role = '', instructions = '', color, brief = '', createdBy, main = false, avatar, model, effort, workDir, extraDirs, copyOf, pickModel = false, section, sectionId, type, worker, memoryConfig, agentPreset }) {
+  async function buildBot(cleanName, { role = '', instructions = '', color, brief = '', createdBy, main = false, avatar, model, effort, workDir, extraDirs, copyOf, copyRequestId, pickModel = false, section, sectionId, type, worker, memoryConfig, agentPreset }) {
     // A chosen preset is checked before the Session is made, so an unknown or broken
     // one leaves no half-made Bot behind.
     const presetId = cleanPreset(agentPreset) ?? undefined
@@ -519,6 +519,7 @@ export function install(rt) {
         ...(extras.length > 0 ? { extraDirs: extras } : {}),
         ...(resolvedSecId ? { sectionId: resolvedSecId } : {}),
         instructions: String(instructions).trim(),
+        ...(copyRequestId === undefined ? {} : { copyRequestId }),
         createdAt: Date.now(),
         createdBy: createdBy ?? null,
         capabilities: [],
@@ -764,12 +765,16 @@ export function install(rt) {
     void rt.save().catch(() => {})
   }
 
-  async function duplicateBot(id) {
+  async function duplicateBot(id, { requestId } = {}) {
     const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
     // A copy made here would be a hub Bot carrying the node's model and folder: not the same Bot.
     if (bot.origin === 'joined') throw codedError('bot/refused', 'A node Bot cannot be copied here: create a new Bot on the node instead')
     if (bot.private === true) throw new Error(`${bot.name} is private, so it cannot be copied`)
+    if (requestId !== undefined) {
+      const earlier = Object.values(state.bots).find(row => row.copyRequestId === requestId)
+      if (earlier !== undefined) return earlier
+    }
     const served = (await rt.catalog()).some(entry => entry.ref === bot.model)
     const model = served ? bot.model : undefined
     // A folder that went away since leaves the copy in the team workspace.
@@ -800,6 +805,7 @@ export function install(rt) {
       extraDirs,
       sectionId: bot.sectionId,
       copyOf: bot.id,
+      copyRequestId: requestId,
     })
   }
 

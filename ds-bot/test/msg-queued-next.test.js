@@ -3,7 +3,7 @@
 // The page is a copy of the node Bot's chat (W4): the hub writes nothing on it here.
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { makeWorld, types } from './joined-world.js'
+import { makeWorld, textRequest, types } from './joined-world.js'
 import { createSendUser } from '../src/host/channel.js'
 
 const MIRROR = 'mirror-1'
@@ -12,6 +12,54 @@ const outcome = (w, index) => { const entry = w.rt.turnTracker.get(w.frames[inde
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 describe('msg-s2: a second message queues behind the running joined turn', () => {
+  it('does not send a stopped prompt after its exchange save finishes', async () => {
+    const w = makeWorld()
+    const sendUser = createSendUser(w.rt)
+    await sendUser({ sessionId: w.bot.id, requestId: 'r1', content: 'first' })
+    await sendUser({ sessionId: w.bot.id, requestId: 'r2', content: 'waiting' })
+    let finishSave
+    w.rt.save = async () => {
+      if (finishSave === undefined) await new Promise(resolve => { finishSave = resolve })
+    }
+    w.reply(0)
+    for (let i = 0; i < 50 && finishSave === undefined; i += 1) await sleep(10)
+    assert.equal(typeof finishSave, 'function')
+    await w.cancel()
+    const stop = w.frames.find(frame => frame.type === 'bot/stop')
+    w.emitter.emit('botStopResult', { requestId: stop.payload.requestId, nodeId: stop.nodeId, ok: true, stopped: true })
+    finishSave()
+    await w.idle()
+    assert.deepEqual(w.frames.filter(frame => frame.type === 'bot/turn').map(frame => frame.payload.text), ['first'])
+    for (const dispose of w.disposers.toReversed()) dispose()
+  })
+
+  it('recovers the shared Hub queue in order and honors a durable cancellation', async () => {
+    const before = makeWorld()
+    const sendUser = createSendUser(before.rt)
+    await sendUser({ sessionId: before.bot.id, requestId: 'running', content: 'running' })
+    await before.prompt(textRequest('desktop', 'desktop'))
+    await sendUser({ sessionId: before.bot.id, requestId: 'api', content: 'api' })
+    await before.prompt(textRequest('cancel this', 'cancel'))
+    const queue = before.rt.joinedQueue
+    const list = queue?.list(before.bot.id)
+    assert.deepEqual(list?.map(row => row.preview), ['desktop', 'api', 'cancel this'])
+    assert.deepEqual(await queue.cancel(before.bot.id, list[2].queueId), { cancelled: true, remaining: 2 })
+    const saved = JSON.parse(JSON.stringify(before.rt.state.replicas))
+    for (const dispose of before.disposers.toReversed()) dispose()
+    const after = makeWorld({ replicas: saved })
+    for (let i = 0; i < 30 && after.frames.length < 1; i++) await sleep(10)
+    assert.deepEqual(after.frames.map(frame => frame.payload.text), ['desktop'])
+    const exchangeId = after.frames[0].payload.exchangeId
+    assert.deepEqual(await after.prompt(textRequest('desktop', 'desktop')), { accepted: true })
+    after.reply(0)
+    for (let i = 0; i < 30 && after.frames.length < 2; i++) await sleep(10)
+    assert.deepEqual(after.frames.map(frame => frame.payload.text), ['desktop', 'api'])
+    assert.notEqual(after.frames[1].payload.exchangeId, exchangeId)
+    after.reply(1)
+    await after.idle()
+    for (const dispose of after.disposers.toReversed()) dispose()
+  })
+
   it('is accepted within 5s, queued at once, and starts only after the first turn ends', async () => {
     const w = makeWorld({ tracker: true })
     const sendUser = createSendUser(w.rt)
@@ -25,7 +73,7 @@ describe('msg-s2: a second message queues behind the running joined turn', () =>
     assert.equal(ack.accepted, true)
     // The page is a copy of the node Bot's chat (W4): the second waits in the queue, nothing is written here.
     assert.equal(ack.queued, true)
-    assert.deepEqual(w.rt._joinedNextQueues.get(w.bot.id).items.map(item => item.requestId), ['r2'])
+    assert.deepEqual(w.rt.joinedQueue.list(w.bot.id).map(item => item.preview), ['second'])
     assert.deepEqual(types(w.sessionOf(MIRROR)), [])
 
     await sleep(200)
@@ -35,7 +83,7 @@ describe('msg-s2: a second message queues behind the running joined turn', () =>
     for (let i = 0; i < 40 && w.frames.length < 2; i++) await sleep(25)
     assert.equal(w.frames.length, 2, 'second starts once the first ends')
     assert.equal(w.frames[1].payload.text, 'second')
-    assert.equal(w.rt._joinedNextQueues.has(w.bot.id), false, 'the queue is empty: the second is in flight now')
+    assert.equal(w.rt.joinedQueue.list(w.bot.id).length, 0, 'the queue is empty: the second is in flight now')
     assert.equal(w.rt.joinedInFlight.get(w.bot.id).requestId, 'r2')
 
     w.reply(1)

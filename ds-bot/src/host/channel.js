@@ -12,7 +12,7 @@ export function mapNodeModel(m) {
 // Client channel: the team view the browser renders, and the POST /api/bot endpoints.
 import { homeBotOf } from './node-team.js'
 import { randomUUID } from 'node:crypto'
-import { collectPrompt, forgetAttachments, hasAttachments, holdAttachments, stageFileParts, stashAttachments } from './joined-attachments.js'
+import { collectPrompt, hasAttachments, stageFileParts, stashAttachments } from './joined-attachments.js'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { PUBLISH_ISSUE } from './issue-report.js'
 import { install as installBtw } from './btw.js'
@@ -124,59 +124,6 @@ export function trackerSweepMs(rt) {
   return (rt.joinedTurnTimeoutMs ?? JOINED_TURN_TIMEOUT_MS) + 60_000
 }
 
-// ── A message to a joined Bot whose turn is still running ──
-// It is accepted at once and written to the timeline at once, then started when the turn in
-// front of it ends. It is never folded into the running turn (that would need a frame the node
-// does not know) and never waits out JOINED_TURN_TIMEOUT_MS to be accepted.
-const QUEUE_POLL_MS = 50
-
-const joinedBusy = (rt, botId) => rt.joinedInFlight?.has(botId) === true || rt.joinedStopping?.has(botId) === true || mirrorTurnOpen(rt, botId)
-
-// Resolves when the Bot has no turn in flight. A turn that itself outlived the joined timeout
-// gets a visible timeout row and is released, so the queue cannot be held by it forever.
-function whenJoinedIdle(rt, bot, timeoutMs) {
-  return new Promise(resolve => {
-    const check = () => {
-      if (!joinedBusy(rt, bot.id)) { clearInterval(timer); resolve(); return }
-      const claim = rt.joinedInFlight?.get(bot.id)
-      if (claim !== undefined && Date.now() - claim.startedAt >= timeoutMs) claim.abort?.()
-    }
-    const timer = setInterval(check, QUEUE_POLL_MS)
-    timer.unref?.()
-    check()
-  })
-}
-
-function pumpJoinedQueue(rt, bot) {
-  const queues = rt._joinedNextQueues ??= new Map()
-  const queue = queues.get(bot.id) ?? { items: [], pumping: false }
-  queues.set(bot.id, queue)
-  if (queue.pumping) return
-  queue.pumping = true
-  void (async () => {
-    try {
-      while (queue.items.length > 0) {
-        const item = queue.items[0]
-        const timeoutMs = rt.joinedTurnTimeoutMs ?? JOINED_TURN_TIMEOUT_MS
-        await whenJoinedIdle(rt, bot, timeoutMs)
-        queue.items.shift()
-        try {
-          // The page is a copy of the node Bot's chat (conv-replica.js): the message shows once the node has it.
-          const started = startPageTurn({ rt, bot, text: item.text, requestId: item.requestId, tracker: rt.turnTracker, timeoutMs })
-          started.done.then(item.resolve, item.reject)
-        } catch (error) {
-          rt.warn?.('ds-bot: a queued message for %s did not start: %s', bot.id, error?.message ?? error)
-          forgetAttachments(item.requestId)
-          item.reject(error)
-        }
-      }
-    } finally {
-      queue.pumping = false
-      if (queue.items.length === 0) queues.delete(bot.id)
-    }
-  })()
-}
-
 /**
  * Create the sendUser function for a given rt.
  * Exported for testing; install() consumes it via Object.assign(rt, { sendUser }).
@@ -197,7 +144,7 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
       const session = await ensureMirrorSession(rt, joinedBot)
       // On its way to the node right now counts as taken too (the page shows it only once the node's copy comes back).
       const inFlight = rt.joinedInFlight?.get(joinedBot.id)?.requestId === requestId || [...(rt.joinedSide?.get(joinedBot.id) ?? [])].some(record => record.requestId === requestId)
-      if (inFlight || hasPromptRequest(session, requestId) || hasAttachments(requestId) || (rt._joinedNextQueues?.get(joinedBot.id)?.items ?? []).some(item => item.requestId === requestId)) return { accepted: true }
+      if (inFlight || hasPromptRequest(session, requestId) || hasAttachments(requestId) || rt.joinedQueue?.has(joinedBot.id, requestId)) return { accepted: true }
       const prompt = await collectPrompt(rt, joinedBot, content, { sessionId: joinedBot.sessionId, requestId })
       const text = prompt.text
       stashAttachments(requestId, prompt.collected)
@@ -212,19 +159,11 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
         }
       }
       // A turn is running: accept now, show the message now, start it when that turn ends.
-      const queuedBehind = joinedBusy(rt, joinedBot.id) || (rt._joinedNextQueues?.get(joinedBot.id)?.items.length ?? 0) > 0
+      const queuedBehind = joinedTurnRunning(rt, joinedBot.id) || rt.joinedStopping?.has(joinedBot.id) === true ||
+        mirrorTurnOpen(rt, joinedBot.id) || rt.joinedQueue?.hasWork(joinedBot.id) === true
       if (queuedBehind) {
-        // It waits here with its attachments until its turn comes (the bytes are not let go by the clock).
-        holdAttachments(requestId)
-        const item = { text, requestId }
-        const finished = new Promise((resolve, reject) => { item.resolve = resolve; item.reject = reject })
-        finished.catch(() => {})
-        const queues = rt._joinedNextQueues ??= new Map()
-        const queue = queues.get(joinedBot.id) ?? { items: [], pumping: false }
-        queues.set(joinedBot.id, queue)
-        queue.items.push(item)
-        pumpJoinedQueue(rt, joinedBot)
-        if (wait === true) return finished
+        const queued = await rt.joinedQueue.enqueue(joinedBot.id, { requestId, text, abortStale: true })
+        if (wait === true && queued !== undefined) return queued.done
         return { accepted: true, queued: true }
       }
       // One in-flight turn per Bot (the same table the page's prompt takeover uses); the
@@ -1086,9 +1025,22 @@ export function install(rt) {
           return ok(await rt.saveProvider(body))
         case 'provider-remove':
           return ok(await rt.removeProvider(String(body.provider ?? '')))
-        case 'duplicate-bot':
+        case 'joined-settings': {
+          if (remote) return fail('This setting is only available on the computer', 'bot/refused')
           await rt.load()
+          const bot = rt.botOf(body.id)
+          if (!joinedShadow(bot)) return fail('Not a joined Bot', 'bot/not-found')
+          return ok(await rt.joinedSettings(bot, 'read', {}))
+        }
+        case 'duplicate-bot': {
+          await rt.load()
+          const bot = rt.botOf(body.id)
+          if (joinedShadow(bot)) {
+            if (remote) return fail('This setting is only available on the computer', 'bot/refused')
+            return ok(await rt.joinedSettings(bot, 'duplicate', {}))
+          }
           return ok(await rt.duplicateBot(body.id))
+        }
         case 'set-prefs':
           await rt.load()
           await setPrefs(body, requests, { remote })
@@ -1264,6 +1216,13 @@ export function install(rt) {
           const updateTarget = rt.botOf?.(body.id)
           if (updateTarget && updateTarget.origin === 'peer') return fail('This Bot belongs to another machine and is read-only', 'bot/refused')
           if (updateTarget && updateTarget.origin === 'joined' && updateTarget.worker?.home === 'remote' && typeof rt.joinedUpdateBot === 'function') {
+            if (body.extraDirs !== undefined || body.private !== undefined) {
+              if (remote) return fail('This setting is only available on the computer', 'bot/refused')
+              const keys = Object.keys(body).filter(key => key !== 'id')
+              if (keys.length !== 1) return fail('Save this setting separately', 'bot/invalid')
+              if (body.private === true && (rt.isMain(body.id) || Object.values(state.rooms).some(room => room.members?.includes(body.id)))) return fail('Leave its group chats before making it private', 'bot/refused')
+              return ok(await rt.joinedSettings(updateTarget, body.extraDirs !== undefined ? 'extra-folders' : 'privacy', body))
+            }
             const updateResult = await rt.joinedUpdateBot(body.id, body)
             if (!updateResult.ok) return fail(updateResult.error, 'bot/refused')
             return ok(updateResult)
@@ -1422,6 +1381,7 @@ export function install(rt) {
           await rt.load()
           const bot = rt.botOf(String(body.botId ?? ''))
           if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
+          if (joinedShadow(bot)) return ok({ botId: bot.id, items: rt.joinedQueue.list(bot.id) })
           const live = rt.threadQueueLive?.(bot.id) ?? { running: null, queued: [] }
           return ok({ botId: bot.id, items: live.queued })
         }
@@ -1429,6 +1389,7 @@ export function install(rt) {
           await rt.load()
           const bot = rt.botOf(String(body.botId ?? ''))
           if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
+          if (joinedShadow(bot)) return ok(await rt.joinedQueue.cancel(bot.id, String(body.queueId ?? '')))
           const outcome = rt.threadQueueCancel?.(bot.id, String(body.queueId ?? '')) ?? { cancelled: false, remaining: 0 }
           return ok(outcome)
         }
@@ -1688,6 +1649,10 @@ export function install(rt) {
         case 'capability-approve':
         case 'bot-capability':
           await rt.load()
+          if (endpoint === 'bot-capability' && joinedShadow(rt.botOf(body.botId))) {
+            if (remote) return fail('This setting is only available on the computer', 'bot/refused')
+            return ok(await rt.joinedSettings(rt.botOf(body.botId), 'capability', body))
+          }
           return ok(await rt.capabilityEndpoint(endpoint, body))
         case 'schedules':
         case 'schedule-enable':
@@ -2309,6 +2274,11 @@ export function install(rt) {
           if (endpoint.startsWith('engine-')) return ok(await rt.engineEndpoint(endpoint.slice('engine-'.length), body, signal, meta))
           if (endpoint.startsWith('computer-')) {
             await rt.load()
+            const bot = rt.botOf(body.botId)
+            if (joinedShadow(bot)) {
+              if (remote) return fail('This setting is only available on the computer', 'bot/refused')
+              return ok(await rt.joinedSettings(bot, endpoint.slice('computer-'.length), body))
+            }
             return ok(await rt.computerEndpoint(endpoint.slice('computer-'.length), body, signal))
           }
           if (endpoint.startsWith('plugins-')) {

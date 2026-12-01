@@ -295,6 +295,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'provide remote-agent:bot-attach',
     'effect ds-bot: node team check',
     'effect ds-bot: joined late reply listeners',
+    'effect ds-bot: persistent joined queue',
     'on api-session/added',
     'on agent/created (prepend)',
     'on agent/inbox/inserted (prepend)',
@@ -313,6 +314,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: team act',
     'effect ds-bot: shared capabilities',
     'on llm/stream',
+    'effect ds-bot: joined Bot settings',
     'provide ds-bot:apply-model-sync',
     'provide ds-bot:answer-approval',
   ])

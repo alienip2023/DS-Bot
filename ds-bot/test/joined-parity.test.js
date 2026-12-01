@@ -20,11 +20,11 @@ async function world() {
   return { w, local, bot }
 }
 
-test('update-bot refuses permission, private, type and worker edits of a node Bot and changes nothing', async () => {
+test('update-bot refuses permission, type and worker edits of a node Bot and changes nothing', async () => {
   const { w, bot } = await world()
   const before = JSON.stringify(bot)
   w.rt.joinedUpdateBot = async () => { throw new Error('the node must not be asked') }
-  for (const patch of [{ permission: 'full-access' }, { private: true }, { type: null }, { worker: { hubUrl: 'x' } }, { browserGrants: {} }]) {
+  for (const patch of [{ permission: 'full-access' }, { type: null }, { worker: { hubUrl: 'x' } }, { browserGrants: {} }]) {
     const result = await w.call('update-bot', { id: JOINED, ...patch })
     assert.equal(result.ok, false, JSON.stringify(patch))
     assert.equal(result.error.code, 'bot/refused')
@@ -43,13 +43,22 @@ test('update-bot still sends what the node can take (name, model, folder) throug
   assert.equal(sent[0].patch.workDir, '/srv/x')
 })
 
-test('capability attach, browser control and computer control refuse for a node Bot, and work for a hub Bot', async () => {
+test('node management calls route to the node and browser control keeps its node-only guard', async () => {
   const { w, local } = await world()
+  const sent = []
+  w.rt.joinedSettings = async (bot, op) => { sent.push([bot.id, op]); return { op } }
   for (const [endpoint, body] of [
-    ['bot-capability', { botId: JOINED, name: 'anything', attached: true }],
     ['browser-takeover', { botId: JOINED }],
     ['browser-give-back', { botId: JOINED }],
     ['browser-stop', { botId: JOINED }],
+  ]) {
+    const result = await w.call(endpoint, body)
+    assert.equal(result.ok, false, endpoint)
+    assert.equal(result.error.message, NODE_ONLY_REASON, endpoint)
+  }
+  for (const [endpoint, body, op] of [
+    ['bot-capability', { botId: JOINED, name: 'anything', attached: true }, 'capability'],
+    ['update-bot', { id: JOINED, private: true }, 'privacy'],
     ['computer-set-level', { botId: JOINED, level: 'ask' }],
     ['computer-revoke-app', { botId: JOINED, appKey: 'x' }],
     ['computer-takeover', { botId: JOINED }],
@@ -57,24 +66,24 @@ test('capability attach, browser control and computer control refuse for a node 
     ['computer-allow-foreground', { botId: JOINED }],
   ]) {
     const result = await w.call(endpoint, body)
-    assert.equal(result.ok, false, endpoint)
-    assert.equal(result.error.code, 'bot/refused', endpoint)
-    assert.equal(result.error.message, NODE_ONLY_REASON, endpoint)
+    assert.equal(result.ok, true, endpoint)
+    assert.deepEqual(sent.at(-1), [JOINED, op ?? endpoint.slice('computer-'.length)])
   }
   // A hub Bot is not caught by the guard: it reaches the endpoint's own answer.
   const hub = await w.call('bot-capability', { botId: local.id, name: 'nothing-here', attached: true })
   assert.notEqual(hub.error?.message, NODE_ONLY_REASON)
 })
 
-test('duplicate-bot refuses a node Bot instead of making a hub Bot with the node\'s model and folder', async () => {
+test('duplicate-bot refuses an offline node and keeps hub duplication available', async () => {
   const { w, local } = await world()
   const before = Object.keys(w.rt.state.bots).sort()
   w.rt.state.bots[JOINED].model = 'node-only/model'
   w.rt.state.bots[JOINED].workDir = '/srv/node-only'
+  w.rt.state.bots[JOINED].worker.online = false
   const result = await w.call('duplicate-bot', { id: JOINED })
   assert.equal(result.ok, false)
   assert.equal(result.error.code, 'bot/refused')
-  assert.match(result.error.message, /node Bot cannot be copied/)
+  assert.match(result.error.message, /node is offline/)
   assert.deepEqual(Object.keys(w.rt.state.bots).sort(), before)
   const hub = await w.call('duplicate-bot', { id: local.id })
   assert.equal(hub.ok, true, 'a hub Bot still duplicates')

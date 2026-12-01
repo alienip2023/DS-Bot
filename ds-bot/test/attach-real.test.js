@@ -57,6 +57,57 @@ function nodeSendUser(real, { moveTo } = {}) {
 const receipt = id => ({ type: 'file', receiptId: id })   // the page sends images and files alike as { type: 'file', receiptId }
 
 describe('attach-real: the hub reads what the page uploaded', () => {
+  it('acknowledges a recovered exchange the node already admitted without re-uploading or running twice', async () => {
+    const exchangeId = 'already-taken'
+    let checks = 0
+    const rt = {
+      state: { bots: { node: { id: 'node' } } },
+      chatOf: () => 'node-session',
+      findAdmittedForSend: async ({ sessionId, requestId }) => {
+        checks += 1
+        assert.deepEqual([sessionId, requestId], ['node-session', exchangeId])
+        return { admitted: true }
+      },
+      readSessionEvidence: async () => ({ status: 'ok', events: [
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'user/message', data: { source: { kind: 'user', rpcId: exchangeId } } },
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'already answered' }] } } },
+        { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+      ] }),
+      assembleAttachmentParts() { assert.fail('a recovered exchange must not restage files') },
+      sendUser() { assert.fail('a recovered exchange must not prompt again') },
+    }
+    const receive = createBotTurnReceiver(rt)
+    const result = await receive({ remoteBotId: 'node', exchangeId, attachments: [{}] })
+    assert.equal(checks, 1)
+    assert.equal(result.ok, true)
+    assert.equal(result.text, 'already answered')
+    assert.equal(result.exchangeId, exchangeId)
+    rt.readSessionEvidence = async () => ({ status: 'ok', events: [] })
+    assert.equal((await receive({ remoteBotId: 'node', exchangeId })).error, 'bot-turn-admission-unavailable')
+  })
+
+  it('accepts the raw file bytes passed by stage-file/send and saves a downloadable Hub reference', async () => {
+    const w = await realUploadWorld()
+    try {
+      const rt = { ctx: w.ctx, warn() {} }
+      const file = Buffer.from([0x00, 0xff, 0x0a, 0x80, 0x30])
+      const { text, collected } = await collectPrompt(rt, bot, [
+        { type: 'text', text: 'check the file' },
+        { type: 'file', name: 'notes.bin', data: file },
+      ])
+      assert.equal(text, 'check the file')
+      assert.deepEqual(collected.items.map(item => [item.name, item.data, item.sha256]), [['notes.bin', file, sha(file)]])
+      assert.equal(collected.blocks[0].type, 'file')
+      assert.equal(collected.blocks[0].attachment.name, 'notes.bin')
+      const chunks = []
+      for await (const chunk of w.ctx.attachments.readFileStream(collected.blocks[0].attachment)) chunks.push(Buffer.from(chunk))
+      assert.deepEqual(Buffer.concat(chunks), file)
+    } finally {
+      await w.dispose()
+    }
+  })
+
   it('AR-1: receipts of an image, a re-encoded big image and a file resolve against the mirror Session\'s own Agent; bytes, hash and media type are what is sent; the user message retires the receipts', async () => {
     const w = await realUploadWorld()
     const agent = await w.agent('mirror-1')

@@ -6,7 +6,7 @@ import { createTurnTracker } from '../src/host/turn-tracker.js'
 
 const { Session } = await import('@deepseek-ai/dsh-session')
 
-export function makeWorld({ sessionId = 'mirror-1', bot: botOverrides = {}, sendResult = true, sendThrows = false, noRegistry = false, failAppendOn, timeoutMs, botHomeEnabled, tracker = false, cancelImpl, listItems: listItemsOpt, otherBots = [] } = {}) {
+export function makeWorld({ sessionId = 'mirror-1', bot: botOverrides = {}, sendResult = true, sendThrows = false, noRegistry = false, failAppendOn, timeoutMs, botHomeEnabled, tracker = false, cancelImpl, listItems: listItemsOpt, otherBots = [], replicas } = {}) {
   const emitter = new EventEmitter()
   const frames = []
   const sessions = new Map()
@@ -75,7 +75,7 @@ export function makeWorld({ sessionId = 'mirror-1', bot: botOverrides = {}, send
       on: (name, fn) => { listeners.push({ name, fn }); return () => {} },
       effect: (fn) => { const dispose = fn(); if (typeof dispose === 'function') disposers.push(dispose) },
     },
-    state: { revision: 1, bots: Object.fromEntries(bots.map(each => [each.id, each])) },
+    state: { revision: 1, bots: Object.fromEntries(bots.map(each => [each.id, each])), ...(replicas === undefined ? {} : { replicas }) },
     botOf: id => bots.find(each => each.id === id),
     bySessionId: sid => bySession.get(sid),
     updateBySessionId: (botId, oldSid, newSid) => { if (oldSid) bySession.delete(oldSid); if (newSid) bySession.set(newSid, bots.find(each => each.id === botId)) },

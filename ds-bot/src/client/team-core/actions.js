@@ -397,6 +397,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     createRoom: (members, options = {}) => after(call('create-room', { members, ...options })),
     // A remote Bot's node can refuse a change with its own reason code; the user reads a sentence.
     updateBot: (id, patch) => after(call('update-bot', { id, ...patch })).catch((error) => { throw joinedUpdateError(error, roster.getSnapshot().byId?.[id]) }),
+    joinedSettings: id => call('joined-settings', { id }),
     // Give up one wait the Bot has on a hand-off that will not come back.
     abandonWork: id => after(call('abandon-work', { id })),
     resumeWork: id => after(call('resume-work', { id })),

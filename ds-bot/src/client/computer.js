@@ -95,13 +95,13 @@ export function ComputerPage({ roster, actions, run, Section, Row, Switch }) {
 }
 
 // The Bot's own card in its settings: its level and the apps the user Always allows.
-export function BotComputerCard({ bot, roster, actions, run, Card, Row, disabled = false }) {
+export function BotComputerCard({ bot, roster, actions, run, Card, Row, disabled = false, node = false }) {
   const computer = roster.computer ?? { enabled: false }
   const apps = Object.entries(bot.computer?.apps ?? {})
   return h(Card, { title: t('Control') },
     !computer.enabled
       ? h(Row, { label: t('Computer use'), hint: t('Off') },
-          actions.openSettings
+          !node && actions.openSettings
             ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => actions.openSettings('computer') }, t('Turn on'))
             : null)
       : [

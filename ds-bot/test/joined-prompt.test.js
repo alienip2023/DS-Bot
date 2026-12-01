@@ -149,7 +149,7 @@ describe('S24: joined Bot page prompt takeover', () => {
       // and the Bot is usable again: the next message is tried at once (not held as busy)
       const again = await rejection(w.prompt(textRequest('again', 'req-2')))
       assert.equal(again.details.reason, 'JOINED_NODE_E_OFFLINE')
-      assert.equal(w.rt.joinedUserQueue?.get(w.bot.id)?.length ?? 0, 0)
+      assert.equal(w.rt.joinedQueue.list(w.bot.id).length, 0)
       await w.idle()
     }
   })
@@ -232,7 +232,7 @@ describe('S24: joined Bot page prompt takeover', () => {
     const ack = await w.prompt(textRequest('second', 'req-2'))
     assert.deepEqual(ack, { accepted: true }, 'accepted at once: the user is never blocked')
     assert.equal(w.frames.length, 1, 'queue means wait: the message is not sent while the first turn runs')
-    assert.deepEqual(w.rt.joinedUserQueue.get(w.bot.id), [{ text: 'second', requestId: 'req-2' }])
+    assert.deepEqual(w.rt.joinedQueue.list(w.bot.id).map(item => item.preview), ['second'])
     assert.equal(w.originalCalls.length, 0)
     w.reply(0)
     await w.idle()
@@ -240,7 +240,7 @@ describe('S24: joined Bot page prompt takeover', () => {
     assert.equal(w.frames[1].payload.text, 'second')
     assert.equal(w.frames[1].payload.mode, undefined, 'a plain turn carries no mode')
     assert.equal(w.rt.joinedInFlight.get(w.bot.id).requestId, 'req-2', 'the queued message holds the slot now')
-    assert.equal(w.rt.joinedUserQueue.has(w.bot.id), false)
+    assert.equal(w.rt.joinedQueue.list(w.bot.id).length, 0)
     w.reply(1)
     await w.idle()
     // The page is a copy of the node Bot's chat (W4): nothing is written here.
@@ -258,7 +258,7 @@ describe('S24: joined Bot page prompt takeover', () => {
     assert.equal(w.frames[1].payload.text, 'second')
     assert.equal(w.frames[1].payload.mode, 'steer')
     assert.equal(w.originalCalls.length, 0)
-    assert.equal(w.rt.joinedUserQueue?.get(w.bot.id)?.length ?? 0, 0, 'nothing waits on the hub')
+    assert.equal(w.rt.joinedQueue.list(w.bot.id).length, 0, 'nothing waits on the hub')
     assert.equal(w.rt.joinedSide.get(w.bot.id).size, 1, 'the steer runs next to the page message')
     w.reply(1)   // the steer answers first
     await ticks()
@@ -276,7 +276,7 @@ describe('S24: joined Bot page prompt takeover', () => {
     await w.prompt(textRequest('m0', 'req-0'))
     for (let i = 1; i <= 5; i += 1) await w.prompt(steerRequest(`m${i}`, `req-${i}`))
     assert.equal(w.frames.length, 5, 'one page turn and four side turns are out; the fifth message waits')
-    assert.equal(w.rt.joinedUserQueue.get(w.bot.id).length, 1)
+    assert.equal(w.rt.joinedQueue.list(w.bot.id).length, 1)
     await w.rt.ctx.sessionController.cancel({ sessionId: 'mirror-1' })
     await ticks()
     assert.equal(w.rt.joinedSide?.size ?? 0, 0, 'Stop released every side turn')
@@ -302,12 +302,12 @@ describe('S24: joined Bot page prompt takeover', () => {
     assert.equal(rpcId, 'req-dup')
     // In flight, before the node's copy of it came back: acknowledged, not queued, not sent again.
     assert.deepEqual(await w.prompt(textRequest('once', 'req-dup')), { accepted: true }, 'in flight: acknowledged, not busy')
-    assert.equal(w.rt.joinedUserQueue?.get(w.bot.id)?.length ?? 0, 0)
+    assert.equal(w.rt.joinedQueue.list(w.bot.id).length, 0)
     mirrorTurnStart(w.sessionOf('mirror-1'), { turn: 1, userText: 'once', rpcId })
     // A message waiting behind it is not queued twice either.
     await w.prompt(textRequest('next', 'req-next'))
     assert.deepEqual(await w.prompt(textRequest('next', 'req-next')), { accepted: true })
-    assert.equal(w.rt.joinedUserQueue.get(w.bot.id).length, 1)
+    assert.equal(w.rt.joinedQueue.list(w.bot.id).length, 1)
     w.reply(0)
     await w.idle()
     assert.deepEqual(await w.prompt(textRequest('once', 'req-dup')), { accepted: true }, 'finished: acknowledged')
@@ -444,7 +444,7 @@ describe('S30-stop: the page\'s Stop ends the wait and frees the Bot', () => {
     assert.equal(sent[1].payload.text, 'again')
     // The new message holds the slot (W4: the page itself is the node Bot's chat).
     assert.equal(w.rt.joinedInFlight.get(w.bot.id).requestId, 'req-2')
-    assert.equal(w.rt.joinedUserQueue?.get(w.bot.id)?.length ?? 0, 0)
+    assert.equal(w.rt.joinedQueue.list(w.bot.id).length, 0)
   })
 
   it('S30-stop-b2: released synchronously — stopPageTurn frees the in-flight table before it returns', async () => {
@@ -516,7 +516,7 @@ describe('queued messages and failed steers are never lost', () => {
     // The page is a copy of the node Bot's chat (W4): each message finished on the tracker, nothing is written here.
     assert.deepEqual(turnFrames(w).map(frame => w.rt.turnTracker.get(frame.payload.exchangeId).status), ['done', 'done', 'done'])
     assert.equal(w.rt.joinedInFlight.size, 0)
-    assert.equal(w.rt.joinedUserQueue?.has(w.bot.id) ?? false, false)
+    assert.equal(w.rt.joinedQueue.list(w.bot.id).length, 0)
     assert.deepEqual(types(w.sessionOf('mirror-1')), [])
   })
 

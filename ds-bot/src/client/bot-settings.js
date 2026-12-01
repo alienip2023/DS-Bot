@@ -218,12 +218,24 @@ function MemoryCard({ bot, actions }) {
 // A Bot's settings as grouped cards: who it is (avatar, name, label), what it runs on
 // (model), what it does (instructions), its memory and tasks, its Main Bot role, its
 // sidebar place, and copies.
-export function BotSettingsForm({ bot, roster, actions, run }) {
+export function BotSettingsForm({ bot: savedBot, roster, actions, run }) {
+  const joined = isJoinedRemote(savedBot)
+  const [remoteSettings, setRemoteSettings] = useState(null)
+  const settings = remoteSettings?.id === savedBot.id ? remoteSettings.value : undefined
+  const offline = savedBot.worker?.online === false
+  useEffect(() => {
+    if (!joined || offline || typeof actions.joinedSettings !== 'function') return undefined
+    let active = true
+    void actions.joinedSettings(savedBot.id).then(value => {
+      if (active) setRemoteSettings({ id: savedBot.id, value })
+    }, () => { if (active) setRemoteSettings(null) })
+    return () => { active = false }
+  }, [savedBot.id, joined, offline])
+  const bot = settings === undefined ? savedBot : { ...savedBot, ...settings, workDir: savedBot.workDir ?? settings.workDir }
   const readOnly = Boolean(roster?.readOnly)
   const [editing, setEditing] = useState(false)
   const [editorShown, editorLeaving] = useLinger(editing && !readOnly, 120)
   const [confirming, setConfirming] = useState(false)
-  const joined = isJoinedRemote(bot)
   const presetAvailable = !bot.engine && (joined || bot.type !== 'remote-worker')
   const { presets, agentPreset, error: presetError, refresh: refreshPresets } = useAgentPresets(presetAvailable ? actions : undefined, joined ? bot.id : undefined)
   const selectedPreset = joined && agentPreset !== undefined ? agentPreset : bot.agentPreset
@@ -240,7 +252,11 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
   const inGroup = (roster.rooms ?? []).some(room => room.members?.includes(bot.id))
   const privateHint = t('Other Bots cannot read its folder, memory or chats, and you approve what it shares with them.')
   const privacyHint = bot.private === true ? privateHint : isMainBot ? t('A Main Bot cannot be private.') : inGroup ? t('Leave its group chats before making it private.') : !bot.workDir ? t('Choose a working folder of its own first.') : bot.extraDirs?.length ? t('Remove its extra folders first.') : privateHint
-  const save = patch => (readOnly ? undefined : run(actions.updateBot(bot.id, patch)))
+  const rememberSettings = value => {
+    if (value?.library !== undefined) setRemoteSettings({ id: savedBot.id, value })
+    return value
+  }
+  const save = patch => (readOnly ? undefined : run(Promise.resolve(actions.updateBot(bot.id, patch)).then(rememberSettings)))
   // A joined Bot's node may be too old to federate. The create targets carry that, and
   // the panel says so instead of offering a backend the node would silently drop.
   const [nodeCaps, setNodeCaps] = useState(null)
@@ -255,6 +271,12 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
   const nodeTooOld = isJoinedRemote(bot) && nodeEntry !== undefined && nodeEntry.federates !== true
   // What only exists where the Bot runs is not edited here: the card says so instead of a switch that does nothing.
   const nodeOnlyCard = title => h(Card, { title }, h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, nodeOnlyReason())))
+  const controlActions = joined ? {
+    setBotCapability: (...args) => actions.setBotCapability(...args).then(rememberSettings),
+    computerSetLevel: (...args) => actions.computerSetLevel(...args).then(rememberSettings),
+    computerRevokeApp: (...args) => actions.computerRevokeApp(...args).then(rememberSettings),
+  } : actions
+  const controlRoster = settings === undefined ? roster : { ...roster, computer: settings.computer, capabilities: settings.library, capabilityStatuses: {} }
   // The Agent preset saves on its own, and the picker waits for it: two preset
   // saves in a row could land out of order.
   const savePreset = (id) => {
@@ -302,10 +324,10 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
     h(Card, { title: t('Working folder') },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
-        h(FolderMenu, { value: bot.workDir, node: joined, actions, run, disabled: readOnly, onPick: workDir => save({ workDir }) })),
+        h(FolderMenu, { value: savedBot.workDir ?? bot.workDir, node: joined, actions, run, disabled: readOnly, onPick: workDir => save({ workDir }) })),
       // A private Bot works in its own folder only; a local agent keeps its own file permissions.
       // A node Bot's folders are on its node, which this machine cannot browse.
-      bot.private === true || bot.engine !== undefined || joined ? null : h(ExtraFolders, { value: bot.extraDirs, actions, run, disabled: readOnly, onSave: extraDirs => save({ extraDirs }) })),
+      bot.private === true || bot.engine !== undefined || (joined && settings === undefined) ? null : h(ExtraFolders, { value: bot.extraDirs, node: joined, actions, run, disabled: readOnly || (joined && offline), onSave: extraDirs => save({ extraDirs }) })),
     bot.type === 'remote-worker' || bot.type === undefined
       ? h(Card, { title: joined ? t('Memory Backend') : t('Bot Type') },
           // A node Bot is what its node says it is: its type, hub URL and token are not this machine's to edit.
@@ -348,16 +370,16 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
     h(Card, { title: t('Privacy') },
       h(SwitchRow, {
         label: t('Private'),
-        hint: joined ? nodeOnlyReason() : privacyHint,
+        hint: joined && settings === undefined ? nodeOnlyReason() : privacyHint,
         on: bot.private === true,
-        disabled: readOnly || joined || (bot.private !== true && (isMainBot || inGroup || !bot.workDir || bot.extraDirs?.length > 0)),
+        disabled: readOnly || (joined && (offline || settings === undefined)) || (bot.private !== true && (isMainBot || inGroup || !bot.workDir || bot.extraDirs?.length > 0)),
         onChange: value => save({ private: value }),
       })),
     h(Card, { title: t('Instructions') },
       h(Row, { label: t('What this Bot does'), hint: t('Its job on the team. Part of the Bot\'s system prompt.'), stack: true },
         h(InlineText, { label: t('Instructions'), value: bot.instructions, multiline: true, disabled: readOnly, placeholder: t('What this Bot is responsible for…'), onSave: instructions => save({ instructions }) }))),
-    joined ? nodeOnlyCard(t('Capabilities')) : h(BotCapabilitiesCard, { bot, roster, actions, run, Card, disabled: readOnly }),
-    joined ? nodeOnlyCard(t('Control')) : h(BotComputerCard, { bot, roster, actions, run, Card, Row, disabled: readOnly }),
+    joined && settings === undefined ? nodeOnlyCard(t('Capabilities')) : h(BotCapabilitiesCard, { bot, roster: controlRoster, actions: controlActions, run, Card, disabled: readOnly || (joined && offline) }),
+    joined && settings === undefined ? nodeOnlyCard(t('Control')) : h(BotComputerCard, { bot, roster: controlRoster, actions: controlActions, run, Card, Row, node: joined, disabled: readOnly || (joined && offline) }),
     roster.memory === false ? null : h(MemoryCard, { bot, actions }),
     h(BotSchedules, { bot, roster, actions }),
     h(Card, null,
@@ -380,9 +402,9 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
       h(SwitchRow, { label: t('Pin'), hint: t('Kept above the other chats.'), on: bot.pinned === true, disabled: readOnly, onChange: pinned => run(actions.setFlags(bot.id, { pinned })) }),
       isMainBot ? null : h(SwitchRow, { label: t('Hide from sidebar'), hint: t('Search still finds it.'), on: bot.hidden === true, disabled: readOnly, onChange: hidden => run(actions.setFlags(bot.id, { hidden })) })),
     h(Card, { title: t('Manage') },
-      joined ? h('div', { className: 'bt-set-row bt-bs-row', 'aria-disabled': true },
+      joined && settings === undefined ? h('div', { className: 'bt-set-row bt-bs-row', 'aria-disabled': true },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Duplicate')), h('span', { className: 'bt-set-hint' }, t('A node Bot cannot be copied here: create a new Bot on the node instead'))))
-      : bot.private === true ? null : h('button', { type: 'button', className: 'bt-set-row bt-bs-row', disabled: readOnly, onClick: duplicate },
+      : bot.private === true ? null : h('button', { type: 'button', className: 'bt-set-row bt-bs-row', disabled: readOnly || (joined && offline), onClick: duplicate },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Duplicate')), h('span', { className: 'bt-set-hint' }, t('A copy with the same job and model, and fresh memory.'))),
         h('span', { className: 'bt-chevron' }, h(ChevronRightIcon))),
       isMainBot ? null : h('button', { type: 'button', className: 'bt-set-row bt-bs-row bt-bs-danger', disabled: readOnly, 'data-confirm': confirming || undefined, onClick: remove },

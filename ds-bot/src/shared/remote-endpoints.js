@@ -72,7 +72,7 @@ export const COMPUTER_ONLY_ENDPOINTS = new Set([
   // Enables the host's DSH schedule plugin via pluginManager; engine plugin changes stay on this computer.
   'schedule-enable',
   // Fork host surfaces: no remote device contract has been defined for these routes.
-  'remote-tasks', 'bot-create-targets', 'node-config', 'federation', 'joined-ensure',
+  'remote-tasks', 'bot-create-targets', 'node-config', 'federation', 'joined-ensure', 'joined-settings',
   'threads', 'thread-owner', 'thread-create', 'thread-rename', 'thread-archive', 'thread-queue', 'thread-queue-cancel',
   'memory-hub-scopes', 'memory-hub-view', 'memory-hub-add', 'memory-hub-forget',
   'list-talents', 'list-templates', 'market-browse', 'market-install',

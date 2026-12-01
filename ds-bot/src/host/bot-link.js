@@ -377,6 +377,10 @@ async function onHandoff(rt, msg) {
     refuse(`${data.to?.name ?? 'That Bot'} is not on ${ownNodeId(rt) ?? 'this machine'} any more.`)
     return
   }
+  if (to.private === true) {
+    refuse('This Bot is private. Ask the user to pass the message on.')
+    return
+  }
   // Its stand-in may not be here yet (the team directory comes after the link): not handled, so not acked; the
   // link sends it again.
   const asker = botOfRef(rt, data.from)

@@ -5,12 +5,13 @@
 // Needs the AC repo with the reliable link (REMOTE_AGENT_REPO, or a sibling dsh-ai-cluster).
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { threadWorld } from './thread-t2-world.js'
+import { fakeAttachments } from './fake-ctx.js'
 import { publishDirectory } from '../src/host/bot-network.js'
 import { handlePeerRoster } from '../src/host/federation.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
@@ -94,7 +95,8 @@ async function cluster(t, { splitMain = false, nodeModel } = {}) {
       return true
     }
     const network = createBotNetwork({ nodeId, send, sendHub: send })
-    const dispatch = createFrameDispatcher({ network, send, sendError() {}, logger: {}, ctx: undefined })
+    let nodeCtx
+    const dispatch = createFrameDispatcher({ network, send, sendError() {}, logger: {}, ctx: { get: (name, d) => nodeCtx?.get(name, d) } })
     const detach = attachNodeReliable({ nodeId, transport, send, network, log: linkLog })
     registry.nodes.set(nodeId, {
       nodeId, online: true, tasks: new Map(), hello: { hostname: `box-${nodeId}`, os: 'linux' },
@@ -106,6 +108,7 @@ async function cluster(t, { splitMain = false, nodeModel } = {}) {
       state.threads = { 'e10:main': { id: 'e10:main', botId: 'e10', title: 'Main', sessionId: null, lastSeq: 0 } }
     }
     const w = world(`w3-${nodeId}-`, state, { 'remote-agent:bot-network': network })
+    nodeCtx = w.ctx
     machines[nodeId] = { nodeId, transport, network, w, detach }
     return machines[nodeId]
   }
@@ -986,6 +989,112 @@ test('W4-1 a node Bot\'s own chat is copied to its hub page in order, with the p
   nodeTurn(n10.w, 'e10-part2', 1, { seqFrom: 100, said: 'after the switch' })
   await until(() => page.log.filter(e => e.type === 'turn/end').length === 3, 'the next part\'s turn is on the page')
   assert.deepEqual(page.log.filter(e => e.type === 'turn/start').map(e => e.data.turn), [1, 2, 3])
+})
+
+test('W4: a file staged in the Hub API reaches the node and downloads from the echoed history', { skip }, async t => {
+  const { hub, n10 } = await cluster(t)
+  const file = Buffer.from([0, 255, 12, 170])
+  const hubStore = fakeAttachments()
+  const hubUploads = { uploadStream() { assert.fail('the mirror has no local model admission') } }
+  const hubGet = hub.ctx.get.bind(hub.ctx)
+  hub.ctx.get = name => name === 'attachments' ? hubStore : name === 'fileUploads' ? hubUploads : hubGet(name)
+  const nodeGet = n10.w.ctx.get.bind(n10.w.ctx)
+  let received
+  n10.w.ctx.get = name => name === 'fileUploads' ? {
+    async uploadStream({ name, data }) {
+      const chunks = []
+      for await (const chunk of data) chunks.push(Buffer.from(chunk))
+      received = { name, data: Buffer.concat(chunks) }
+      return { receiptId: 'node-file' }
+    },
+  } : nodeGet(name)
+
+  const botId = 'joined:node010:e10'
+  const staged = await hub.call('stage-file', { name: 'data.bin', data: file.toString('base64') })
+  assert.equal(staged.ok, true, JSON.stringify(staged))
+  const sent = await hub.call('send', { sessionId: botId, requestId: 'hub-file-1', text: 'check', files: [staged.value.id] })
+  assert.equal(sent.ok, true, JSON.stringify(sent))
+  await until(() => n10.w.prompts.some(({ request }) => request.content?.some(block => block.receiptId === 'node-file')), 'node takes the staged file')
+  assert.deepEqual(received, { name: 'data.bin', data: file })
+  const { request } = n10.w.prompts.find(({ request }) => request.content?.some(block => block.receiptId === 'node-file'))
+  runTurn(n10.w, 'e10', {
+    source: { kind: 'user', rpcId: request.requestId },
+    content: [{ type: 'text', text: 'check' }, { type: 'file', attachment: { attachmentId: 'node-object', name: 'data.bin' } }],
+  }, 'checked')
+  await until(() => pageOf(hub, botId)?.log.some(event => event.type === 'user/message'), 'node user message replicated')
+  const session = pageOf(hub, botId)
+  const row = session.log.find(event => event.type === 'user/message')
+  assert.equal(row.data.source.rpcId, 'hub-file-1')
+  assert.deepEqual(row.data.content.map(block => block.type), ['text', 'file'])
+  assert.notEqual(row.data.content[1].attachment.attachmentId, 'node-object')
+  const downloaded = await hub.call('file-download', { sessionId: session.id, attachmentId: row.data.content[1].attachment.attachmentId })
+  assert.equal(downloaded.ok, true, JSON.stringify(downloaded))
+  assert.deepEqual(Buffer.from(downloaded.value.bytes, 'base64'), file)
+})
+
+test('the Hub sets and clears additional working folders on the node', { skip }, async t => {
+  const { hub, n10 } = await cluster(t)
+  const workspace = mkdtempSync(join(tmpdir(), 'dsbot-node-workspace-'))
+  const folder = join(workspace, 'extra')
+  mkdirSync(folder)
+  const nodeGet = n10.w.ctx.get.bind(n10.w.ctx)
+  n10.w.ctx.get = name => name === 'remote-agent:node-policy' ? { roots: [workspace] } : nodeGet(name)
+  const id = 'joined:node010:e10'
+  const saved = await hub.call('update-bot', { id, extraDirs: [folder] })
+  assert.equal(saved.ok, true, JSON.stringify(saved))
+  assert.deepEqual(n10.w.rt.botOf('e10').extraDirs, [folder])
+  assert.deepEqual(JSON.parse(readFileSync(n10.w.rt.statePath, 'utf8')).bots.e10.extraDirs, [folder])
+  assert.deepEqual(hub.rt.botOf(id).extraDirs, [folder])
+  const refused = await hub.call('update-bot', { id, extraDirs: [join(n10.w.home, '..', 'outside')] })
+  assert.equal(refused.ok, false)
+  assert.deepEqual(n10.w.rt.botOf('e10').extraDirs, [folder])
+  const cleared = await hub.call('update-bot', { id, extraDirs: [] })
+  assert.equal(cleared.ok, true, JSON.stringify(cleared))
+  assert.deepEqual(n10.w.rt.botOf('e10').extraDirs ?? [], [])
+  assert.deepEqual(hub.rt.botOf(id).extraDirs ?? [], [])
+})
+
+test('Hub settings apply privacy, capabilities, computer level and copies to the owning node', { skip }, async t => {
+  const { hub, n10 } = await cluster(t)
+  const workspace = mkdtempSync(join(tmpdir(), 'dsbot-private-fixture-'))
+  const id = 'joined:node010:e10'
+  const rt = n10.w.rt
+  await rt.updateBot('e10', { workDir: workspace })
+  const saved = () => JSON.parse(readFileSync(rt.statePath, 'utf8')).bots
+  const local = await hub.call('joined-settings', { id })
+  assert.equal(local.ok, true, JSON.stringify(local))
+  assert.equal(local.value.workDir, workspace)
+  const privacy = await hub.call('update-bot', { id, private: true })
+  assert.equal(privacy.ok, true, JSON.stringify(privacy))
+  assert.equal(saved().e10.private, true)
+  await until(() => hub.rt.botOf(id).private === true, 'the Hub has the node privacy state')
+  assert.equal((await hub.call('duplicate-bot', { id })).ok, false)
+  assert.equal((await hub.call('update-bot', { id, private: false })).ok, true)
+  await until(() => hub.rt.botOf(id).private !== true, 'the Hub has the open state')
+  const copy = await hub.call('duplicate-bot', { id })
+  assert.equal(copy.ok, true, JSON.stringify(copy))
+  const row = hub.rt.botOf(copy.value.id)
+  assert.equal(row.worker.nodeId, 'node010')
+  assert.notEqual(row.worker.remoteBotId, 'e10')
+  assert.equal(saved()[row.worker.remoteBotId].workDir, workspace)
+  assert.notEqual(hub.rt.botOf(id).worker.missingFromReport, true)
+
+  await rt.capabilitySave({ name: 'node-fixture', kind: 'pack', items: [] }, { ui: true })
+  const capability = await hub.call('bot-capability', { botId: id, name: 'node-fixture', attached: true, mode: 'catalog' })
+  assert.equal(capability.ok, true, JSON.stringify(capability))
+  assert.ok(saved().e10.packs.includes('node-fixture'))
+  assert.equal((await hub.call('computer-set-level', { botId: id, level: 'view' })).ok, false)
+  rt.state.computer = { enabled: true }
+  const control = await hub.call('computer-set-level', { botId: id, level: 'view' })
+  assert.equal(control.ok, true, JSON.stringify(control))
+  assert.equal(control.value.computer.level, 'view')
+  assert.equal(saved().e10.computer.level, 'view')
+  const privateWorkspace = mkdtempSync(join(tmpdir(), 'dsbot-private-owner-'))
+  await rt.updateBot('e10', { private: true, workDir: privateWorkspace })
+  await until(() => hub.rt.botOf(id).private === true, 'node-local privacy is mirrored to the Hub')
+  assert.equal(await n10.w.ctx.get('remote-agent:bot-turn')({
+    remoteBotId: 'e10', exchangeId: 'private-fixture', senderBotId: 'chief', text: 'test',
+  }).then(value => value.error), 'bot-is-private')
 })
 
 test('W4-2 a copy sent twice is written once, and a turn whose start the copy missed still lands in a turn', { skip }, async t => {

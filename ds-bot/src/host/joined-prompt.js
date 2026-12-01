@@ -25,7 +25,8 @@ import { wrapControllerMethod } from './controller-wrap.js'
 import { sendBotAction } from './node-cards.js'
 import { nodeCan } from './node-compat.js'
 import { stopOnNode } from './joined-turn.js'
-import { collectPrompt, forgetAttachments, hasAttachments, holdAttachments, stashAttachments } from './joined-attachments.js'
+import { collectPrompt, forgetAttachments, hasAttachments, stashAttachments } from './joined-attachments.js'
+import { installJoinedQueue } from './joined-queue.js'
 
 // A node refuses a message it cannot take (its Bot is not on its roster, an attachment it rejects…) right after it got
 // it. The composer waits this long for such a refusal and shows it; a message still running by then is accepted.
@@ -98,8 +99,7 @@ function isWaiting(rt, botId, requestId) {
   // On its way to the node right now (the page shows it only once the node's copy comes back).
   if (rt.joinedInFlight?.get(botId)?.requestId === requestId) return true
   if ([...(rt.joinedSide?.get(botId) ?? [])].some(record => record.requestId === requestId)) return true
-  if ((rt.joinedUserQueue?.get(botId) ?? []).some(item => item.requestId === requestId)) return true
-  if ((rt._joinedNextQueues?.get(botId)?.items ?? []).some(item => item.requestId === requestId)) return true
+  if (rt.joinedQueue?.has(botId, requestId)) return true
   return hasAttachments(requestId)
 }
 
@@ -121,6 +121,7 @@ export function install(rt) {
     rt.joinedLate?.clear()
     delete rt.flushLateReplies
   }, 'ds-bot: joined late reply listeners')
+  installJoinedQueue(rt)
   const controller = ctx?.sessionController
   // The phone's Stop (turns.js stopChat) ends a joined Bot's page turn through the same call.
   // Stop ends the wait on this host AND tells the node, as for a local Bot the work really ends. A node that
@@ -172,7 +173,7 @@ export function install(rt) {
 
     const timeoutMs = rt.joinedTurnTimeoutMs ?? JOINED_TURN_TIMEOUT_MS
     // isBusy: a page turn is already in-flight on this Bot's mirror Session.
-    const isBusy = () => rt.joinedInFlight?.has(bot.id) === true || rt.joinedStopping?.has(bot.id) === true
+    const isBusy = () => joinedBusy(rt, bot.id) || rt.joinedStopping?.has(bot.id) === true || rt.joinedQueue.hasWork(bot.id)
 
     // mode: 'steer' means "join the turn in flight": the message goes to the node now, as a bot/turn
     // carrying mode 'steer', and the node's Bot takes it at its next step.
@@ -182,13 +183,7 @@ export function install(rt) {
     const canSteer = () => mode === 'steer' && rt.joinedStopping?.has(bot.id) !== true && joinedBusy(rt, bot.id) && rt.joinedConcurrent !== false && nodeCan(rt, bot, 'steer')
 
     // Held behind the turn in front: its attachments wait with it.
-    const hold = () => {
-      if (!rt.joinedUserQueue) rt.joinedUserQueue = new Map()
-      const q = rt.joinedUserQueue.get(bot.id) ?? []
-      q.push({ text, requestId: request.requestId })
-      rt.joinedUserQueue.set(bot.id, q)
-      holdAttachments(request.requestId)
-    }
+    const hold = () => rt.joinedQueue.enqueue(bot.id, { text, requestId: request.requestId })
     // What could not reach the node is the composer's error (the page shows only what the node did).
     const refused = async error => remoteError('session/agent-unavailable', `无法送达节点：${failureText(error)}`, { reason: `JOINED_NODE_${error?.code ?? 'ERROR'}` })
     // The page is a copy of the node Bot's chat: what could not go, or what the node refused at once, is the composer's error.
@@ -211,7 +206,7 @@ export function install(rt) {
       try {
         started = startPageTurn({ rt, bot, text, requestId: request.requestId, tracker: rt.turnTracker, timeoutMs })
       } catch (error) {
-        if (error?.code === 'E_BUSY') { hold(); return }
+        if (error?.code === 'E_BUSY') { await hold(); return }
         forgetAttachments(request.requestId)
         throw await refused(error)
       }
@@ -253,7 +248,7 @@ export function install(rt) {
         }
       }
       if (isBusy()) {
-        hold()
+        await hold()
         return { accepted: true }
       }
     }

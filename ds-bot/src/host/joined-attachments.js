@@ -67,6 +67,26 @@ export function releaseBytes(requestId) {
 }
 export const forgetAttachments = requestId => { stash.delete(requestId) }
 
+// A result can arrive before the reliable conversation copy, or the Hub can restart between them.
+// Persist only the Hub's attachment references, so the node never supplies a Hub download locator.
+export async function rememberReplicaAttachments(rt, botId, exchangeId, requestId, held, queued) {
+  const blocks = held?.blocks.filter(block => block.attachment !== undefined) ?? []
+  if (!rt.state || (blocks.length === 0 && queued !== true)) return
+  const replicas = (rt.state.replicas ??= {})
+  const replica = (replicas[botId] ??= { sessions: {} })
+  const uploads = (replica.hubUploads ??= {})
+  const now = Date.now()
+  for (const [id, entry] of Object.entries(uploads)) if (now - entry.at > QUEUED_TTL_MS) delete uploads[id]
+  for (const id of Object.keys(uploads).slice(0, Math.max(0, Object.keys(uploads).length - 255))) delete uploads[id]
+  uploads[exchangeId] = { at: now, requestId, blocks }
+  try {
+    await rt.save?.({ required: true })
+  } catch (error) {
+    delete uploads[exchangeId]
+    throw error
+  }
+}
+
 /** The user's message as the page shows it: the words, then each image / file the user attached. */
 export function userContentOf(requestId, text) {
   const blocks = stash.get(requestId)?.blocks ?? []
@@ -90,6 +110,28 @@ async function readFileBytes(store, ref) {
   const chunks = []
   for await (const chunk of store.readFileStream(ref, AbortSignal.timeout(60_000))) chunks.push(Buffer.from(chunk))
   return Buffer.concat(chunks)
+}
+
+export async function snapshotQueuedAttachments(rt, held) {
+  if (held === undefined) return undefined
+  const store = storeOf(rt)
+  if (typeof store?.saveFile !== 'function') throw refuse('bot/queue-save', 'Could not save the attachments of this waiting message')
+  const items = []
+  for (const { data, ...item } of held.items) {
+    const ref = await store.saveFile({ name: item.name, data })
+    items.push({ ...item, ref })
+  }
+  return { items, blocks: held.blocks, sendText: held.sendText }
+}
+
+export async function restoreQueuedAttachments(rt, snapshot) {
+  const items = []
+  for (const { ref, ...item } of snapshot.items) {
+    const data = await readFileBytes(storeOf(rt), ref)
+    if (sha256Of(data) !== item.sha256) throw refuse('bot/queue-save', 'A saved attachment no longer matches the waiting message')
+    items.push({ ...item, data })
+  }
+  return { ...snapshot, items }
 }
 
 // A bare error out of the store (a missing object, a read that timed out) would reach the page as the gateway's
@@ -267,6 +309,15 @@ export async function collectPrompt(rt, bot, content, { sessionId, requestId, me
         block ??= { type: 'text', text: `[图片${name ? `：${name}` : ''}]` }
       } else throw refuse('session/joined-attachment-unsupported', '图片没有内容')
       name = name || `image-${imageNumber}.${EXT[mediaType] ?? 'png'}`
+    } else if (isPendingFile(part) && ArrayBuffer.isView(part.data)) {
+      name = part.name || 'file'
+      data = Buffer.from(part.data.buffer, part.data.byteOffset, part.data.byteLength)
+      if (data.length === 0) throw refuse('session/joined-attachment-unsupported', `${name} 是空的`)
+      if (total + data.length > MAX_TOTAL_BYTES) throw refuse('session/joined-attachment-too-large', `附件加起来不能超过 ${mb(MAX_TOTAL_BYTES)}`)
+      if (typeof store?.saveFile !== 'function') throw refuse('session/joined-attachment-unsupported', '这台主控存不了已上传的文件')
+      let attachment
+      try { attachment = await store.saveFile({ data, name }) } catch (error) { throw unreadable(name, error) }
+      block = { type: 'file', attachment }
     } else {
       if (part.attachment === undefined || typeof store?.readFileStream !== 'function') throw refuse('session/joined-attachment-unsupported', '这台主控读不了已上传的文件')
       try { data = await readFileBytes(store, part.attachment) } catch (error) { throw unreadable(part.attachment.name ?? 'file', error) }

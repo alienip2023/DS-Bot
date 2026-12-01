@@ -1,6 +1,7 @@
 import { createElement as h, Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { maskSecrets } from '../shared/secret-mask.js'
 import { isImeComposing } from './enter-key.js'
+import { isJoinedRemote } from './joined-errors.js'
 import { t } from './i18n.js'
 import { ArrowUpIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon, CloseIcon, PaperclipIcon, PencilIcon, QueueIcon, TrashIcon } from './icons.js'
 import { useEscape } from './overlay-hooks.js'
@@ -199,9 +200,9 @@ export function QueueDockPresenter({
                   h(RowButton, { label: t('Cancel editing'), disabled: busy !== null, onClick: () => setEditing(null) }, h(CloseIcon)))
                 : h(Fragment, null,
                   typeof onWithdraw === 'function' && h(RowButton, { label: t('Withdraw to input'), title: canWithdraw ? t('Withdraw to input') : t('Contains non-text content'), disabled: busy !== null || !canWithdraw, onClick: () => { void withdrawRow(row) } }, h(WithdrawIcon)),
-                  h(RowButton, { label: t('Edit queued message'), title: text === null ? t('Contains non-text content, so editing is not supported yet') : undefined, disabled: busy !== null || text === null, onClick: () => { if (text !== null) setEditing({ id: row.id, text }) } }, h(PencilIcon)),
+                  !row.joined && h(RowButton, { label: t('Edit queued message'), title: text === null ? t('Contains non-text content, so editing is not supported yet') : undefined, disabled: busy !== null || text === null, onClick: () => { if (text !== null) setEditing({ id: row.id, text }) } }, h(PencilIcon)),
                   h(RowButton, { label: t('Delete queued message'), disabled: busy !== null, onClick: () => { void applyAction(row.id, { kind: 'remove' }, t('Couldn’t delete the queued message — it may have started already.')) } }, h(TrashIcon)),
-                  h(RowButton, { label: t('Steer queued message'), title: running ? undefined : t('Only while a turn is running'), disabled: busy !== null || !running, onClick: () => { void applyAction(row.id, { kind: 'steer' }, t('Couldn’t steer the queued message. Try again.')) } }, h(ArrowUpIcon)))))
+                  !row.joined && h(RowButton, { label: t('Steer queued message'), title: running ? undefined : t('Only while a turn is running'), disabled: busy !== null || !running, onClick: () => { void applyAction(row.id, { kind: 'steer' }, t('Couldn’t steer the queued message. Try again.')) } }, h(ArrowUpIcon)))))
         }),
         listVisible && pendingQueue.map(submission => h('li', { key: submission.requestId, className: 'bt-queue-row bt-queue-pending' },
           rowCount === 1 && h('span', { className: 'bt-queue-lead', 'aria-hidden': true }, h(QueueIcon)),
@@ -221,14 +222,36 @@ export function QueueDockPresenter({
 // One item renders directly; several default to a collapsible count header; an
 // empty queue renders nothing. Rows still in flight show a sending state with
 // disabled actions until their queue rows arrive.
-export function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
+export function QueueDock({ sessionId, useSession, useProjection, useRoster, updateQueue, loadImage, renderFactorySlot, actions }) {
   const inbox = useProjection?.('inbox')
   const pendingSubmissions = useSession?.((s) => s.pendingSubmissions) ?? EMPTY_QUEUE
+  const joinedId = useRoster?.((state) => {
+    const bot = state.byId[sessionId]
+    return isJoinedRemote(bot) ? bot.id : undefined
+  })
+  const revision = useRoster?.(state => state.revision)
+  const [joinedQueue, setJoinedQueue] = useState(null)
+  const refresh = async (id) => {
+    const value = await actions.threadQueue(id)
+    return { id, items: value.items }
+  }
+  useEffect(() => {
+    if (joinedId === undefined || typeof actions?.threadQueue !== 'function') return undefined
+    let active = true
+    void refresh(joinedId).then(value => { if (active) setJoinedQueue(value) }).catch(() => {})
+    return () => { active = false }
+  }, [joinedId, revision, pendingSubmissions])
+  const joinedRows = joinedQueue?.id === joinedId ? joinedQueue?.items : undefined
   const queue = useMemo(() => {
-    const rows = (inbox?.['next-turn'] ?? EMPTY_QUEUE).filter(row => OWN_QUEUE_KINDS.has(row.source?.kind))
+    const rows = joinedId === undefined
+      ? (inbox?.['next-turn'] ?? EMPTY_QUEUE).filter(row => OWN_QUEUE_KINDS.has(row.source?.kind))
+      : (joinedRows ?? []).map(row => ({
+        id: row.queueId, joined: true, source: { kind: 'user', rpcId: row.requestId },
+        content: [{ type: 'text', text: row.preview }, ...(row.attachments ?? [])],
+      }))
     const inChat = new Set(pendingSubmissions.filter(item => item.placement === 'transcript').map(item => item.requestId))
     return inChat.size === 0 ? rows : rows.filter(({ source }) => source === null || typeof source !== 'object' || !('rpcId' in source) || !inChat.has(source.rpcId))
-  }, [inbox, pendingSubmissions])
+  }, [inbox, pendingSubmissions, joinedId, joinedRows])
   const pendingQueue = useMemo(() => {
     const admitted = new Set(queue.flatMap(({ source }) => (source !== null && typeof source === 'object' && 'rpcId' in source) ? [source.rpcId] : []))
     return pendingSubmissions.filter(submission => submission.placement === 'queued' && !admitted.has(submission.requestId))
@@ -241,7 +264,12 @@ export function QueueDock({ useSession, useProjection, updateQueue, loadImage, r
     pendingQueue,
     running,
     queueMutable,
-    updateQueue,
+    updateQueue: joinedId === undefined ? updateQueue : async (itemId, action) => {
+      if (action.kind !== 'remove') return { ok: false }
+      const outcome = await actions.cancelQueued(joinedId, itemId)
+      setJoinedQueue(await refresh(joinedId))
+      return { accepted: outcome.cancelled }
+    },
     loadImage,
     renderFactorySlot,
     actions,

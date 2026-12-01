@@ -21,10 +21,9 @@ export function refuseJoinedDispatch(bot) {
 // hub's shadow row. The sentence is also the client's i18n key (error-text / hostText).
 export const NODE_ONLY_REASON = 'This Bot runs on a node: change it there'
 // update-bot fields that only mean something on the machine the Bot runs on.
-const NODE_ONLY_UPDATE_KEYS = ['permission', 'private', 'type', 'worker', 'browserGrants']
+const NODE_ONLY_UPDATE_KEYS = ['permission', 'type', 'worker', 'browserGrants']
 const NODE_ONLY_ENDPOINTS = new Set([
-  'bot-capability', 'browser-takeover', 'browser-give-back', 'browser-stop',
-  'computer-set-level', 'computer-revoke-app', 'computer-takeover', 'computer-handback', 'computer-allow-foreground',
+  'browser-takeover', 'browser-give-back', 'browser-stop',
 ])
 
 // The refusal text for a client call that would only edit a node Bot's shadow row, or undefined.
@@ -209,7 +208,7 @@ export function applyRosterReport(state, report, now = Date.now(), onChange) {
   // Mark joined bots from this node that are no longer in the report as missing.
   // They are NOT auto-deleted (the host-side tombstone is the authoritative delete action);
   // the missing flag lets the UI surface a warning so the user can delete explicitly.
-  for (const bot of Object.values(state.bots)) {
+  for (const bot of report.partial === true ? [] : Object.values(state.bots)) {
     if (bot?.origin !== 'joined' || bot?.worker?.nodeId !== nodeId || bot?.worker?.home !== 'remote') continue
     if (seenIds.has(bot.id)) continue
     if (!bot.worker) bot.worker = {}

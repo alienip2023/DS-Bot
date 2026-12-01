@@ -41,7 +41,7 @@ test('a steer to a node without bot-turn-mode waits on the hub as a queue, hones
   await w.prompt(textRequest('first', 'req-1'))
   await w.prompt({ ...textRequest('and this', 'req-2'), mode: 'steer' })
   assert.equal(w.frames.length, 1, 'not sent while the first runs: the node would queue it anyway')
-  assert.equal(w.rt.joinedUserQueue.get(w.bot.id).length, 1)
+  assert.equal(w.rt.joinedQueue.list(w.bot.id).length, 1)
 })
 
 test('the Bot list says which AC version the node reported and which one is needed', () => {

@@ -33146,6 +33146,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     updateBot: (id, patch) => after(call2("update-bot", { id, ...patch })).catch((error) => {
       throw joinedUpdateError(error, roster.getSnapshot().byId?.[id]);
     }),
+    joinedSettings: (id) => call2("joined-settings", { id }),
     // Give up one wait the Bot has on a hand-off that will not come back.
     abandonWork: (id) => after(call2("abandon-work", { id })),
     resumeWork: (id) => after(call2("resume-work", { id })),
@@ -43385,7 +43386,7 @@ function ComputerPage({ roster, actions, run: run2, Section: Section2, Row: Row4
     )
   ];
 }
-function BotComputerCard({ bot, roster, actions, run: run2, Card: Card4, Row: Row4, disabled = false }) {
+function BotComputerCard({ bot, roster, actions, run: run2, Card: Card4, Row: Row4, disabled = false, node = false }) {
   const computer = roster.computer ?? { enabled: false };
   const apps = Object.entries(bot.computer?.apps ?? {});
   return (0, import_react18.createElement)(
@@ -43394,7 +43395,7 @@ function BotComputerCard({ bot, roster, actions, run: run2, Card: Card4, Row: Ro
     !computer.enabled ? (0, import_react18.createElement)(
       Row4,
       { label: t("Computer use"), hint: t("Off") },
-      actions.openSettings ? (0, import_react18.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => actions.openSettings("computer") }, t("Turn on")) : null
+      !node && actions.openSettings ? (0, import_react18.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => actions.openSettings("computer") }, t("Turn on")) : null
     ) : [
       (0, import_react18.createElement)(Row4, { key: "level", label: t("Computer use"), hint: providerWorks(computer.provider ?? { state: "loading" }) ? void 0 : t("Bots get no computer tools until the provider is ready.") }, (0, import_react18.createElement)(LevelPicker, { bot, actions, run: run2, disabled })),
       apps.map(([key, app]) => (0, import_react18.createElement)(
@@ -46744,7 +46745,7 @@ function FolderMenu({ value, group = false, team = false, node = false, adding =
     ), document.body) : null
   );
 }
-function ExtraFolders({ value = [], group = false, actions, run: run2, onSave, disabled = false }) {
+function ExtraFolders({ value = [], group = false, node = false, actions, run: run2, onSave, disabled = false }) {
   return (0, import_react26.createElement)(
     import_react26.Fragment,
     null,
@@ -46757,7 +46758,7 @@ function ExtraFolders({ value = [], group = false, actions, run: run2, onSave, d
         (0, import_react26.createElement)("span", { className: "bt-bs-label" }, t("Extra folders")),
         (0, import_react26.createElement)("span", { className: "bt-set-hint" }, group ? t("Every member also reads and changes files here, without asking you each time.") : t("The Bot also reads and changes files here, without asking you each time."))
       ),
-      (0, import_react26.createElement)(FolderMenu, { adding: true, actions, run: run2, disabled, onPick: (path2) => value.includes(path2) ? void 0 : onSave([...value, path2]) })
+      (0, import_react26.createElement)(FolderMenu, { adding: true, node, actions, run: run2, disabled, onPick: (path2) => value.includes(path2) ? void 0 : onSave([...value, path2]) })
     ),
     value.map((path2) => (0, import_react26.createElement)(
       "div",
@@ -49984,12 +49985,28 @@ function MemoryCard({ bot, actions }) {
     )
   );
 }
-function BotSettingsForm({ bot, roster, actions, run: run2 }) {
+function BotSettingsForm({ bot: savedBot, roster, actions, run: run2 }) {
+  const joined = isJoinedRemote(savedBot);
+  const [remoteSettings, setRemoteSettings] = (0, import_react33.useState)(null);
+  const settings = remoteSettings?.id === savedBot.id ? remoteSettings.value : void 0;
+  const offline = savedBot.worker?.online === false;
+  (0, import_react33.useEffect)(() => {
+    if (!joined || offline || typeof actions.joinedSettings !== "function") return void 0;
+    let active = true;
+    void actions.joinedSettings(savedBot.id).then((value) => {
+      if (active) setRemoteSettings({ id: savedBot.id, value });
+    }, () => {
+      if (active) setRemoteSettings(null);
+    });
+    return () => {
+      active = false;
+    };
+  }, [savedBot.id, joined, offline]);
+  const bot = settings === void 0 ? savedBot : { ...savedBot, ...settings, workDir: savedBot.workDir ?? settings.workDir };
   const readOnly = Boolean(roster?.readOnly);
   const [editing, setEditing] = (0, import_react33.useState)(false);
   const [editorShown, editorLeaving] = useLinger(editing && !readOnly, 120);
   const [confirming, setConfirming] = (0, import_react33.useState)(false);
-  const joined = isJoinedRemote(bot);
   const presetAvailable = !bot.engine && (joined || bot.type !== "remote-worker");
   const { presets, agentPreset, error: presetError, refresh: refreshPresets } = useAgentPresets(presetAvailable ? actions : void 0, joined ? bot.id : void 0);
   const selectedPreset = joined && agentPreset !== void 0 ? agentPreset : bot.agentPreset;
@@ -50006,7 +50023,11 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
   const inGroup = (roster.rooms ?? []).some((room2) => room2.members?.includes(bot.id));
   const privateHint = t("Other Bots cannot read its folder, memory or chats, and you approve what it shares with them.");
   const privacyHint = bot.private === true ? privateHint : isMainBot ? t("A Main Bot cannot be private.") : inGroup ? t("Leave its group chats before making it private.") : !bot.workDir ? t("Choose a working folder of its own first.") : bot.extraDirs?.length ? t("Remove its extra folders first.") : privateHint;
-  const save = (patch) => readOnly ? void 0 : run2(actions.updateBot(bot.id, patch));
+  const rememberSettings = (value) => {
+    if (value?.library !== void 0) setRemoteSettings({ id: savedBot.id, value });
+    return value;
+  };
+  const save = (patch) => readOnly ? void 0 : run2(Promise.resolve(actions.updateBot(bot.id, patch)).then(rememberSettings));
   const [nodeCaps, setNodeCaps] = (0, import_react33.useState)(null);
   (0, import_react33.useEffect)(() => {
     if (!isJoinedRemote(bot) || typeof actions.botCreateTargets !== "function") return void 0;
@@ -50023,6 +50044,12 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
   const nodeEntry = Array.isArray(nodeCaps) ? nodeCaps.find((n) => n.nodeId === nodeId) : void 0;
   const nodeTooOld = isJoinedRemote(bot) && nodeEntry !== void 0 && nodeEntry.federates !== true;
   const nodeOnlyCard = (title) => (0, import_react33.createElement)(Card2, { title }, (0, import_react33.createElement)("div", { className: "bt-set-row" }, (0, import_react33.createElement)("span", { className: "bt-set-hint" }, nodeOnlyReason())));
+  const controlActions = joined ? {
+    setBotCapability: (...args) => actions.setBotCapability(...args).then(rememberSettings),
+    computerSetLevel: (...args) => actions.computerSetLevel(...args).then(rememberSettings),
+    computerRevokeApp: (...args) => actions.computerRevokeApp(...args).then(rememberSettings)
+  } : actions;
+  const controlRoster = settings === void 0 ? roster : { ...roster, computer: settings.computer, capabilities: settings.library, capabilityStatuses: {} };
   const savePreset = (id) => {
     if (readOnly) return;
     const next = presetUpdate(id, selectedPreset);
@@ -50122,11 +50149,11 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
         "div",
         { className: "bt-set-row bt-bs-row" },
         (0, import_react33.createElement)("span", { className: "bt-set-copy" }, (0, import_react33.createElement)("span", { className: "bt-bs-label" }, t("Folder"))),
-        (0, import_react33.createElement)(FolderMenu, { value: bot.workDir, node: joined, actions, run: run2, disabled: readOnly, onPick: (workDir) => save({ workDir }) })
+        (0, import_react33.createElement)(FolderMenu, { value: savedBot.workDir ?? bot.workDir, node: joined, actions, run: run2, disabled: readOnly, onPick: (workDir) => save({ workDir }) })
       ),
       // A private Bot works in its own folder only; a local agent keeps its own file permissions.
       // A node Bot's folders are on its node, which this machine cannot browse.
-      bot.private === true || bot.engine !== void 0 || joined ? null : (0, import_react33.createElement)(ExtraFolders, { value: bot.extraDirs, actions, run: run2, disabled: readOnly, onSave: (extraDirs) => save({ extraDirs }) })
+      bot.private === true || bot.engine !== void 0 || joined && settings === void 0 ? null : (0, import_react33.createElement)(ExtraFolders, { value: bot.extraDirs, node: joined, actions, run: run2, disabled: readOnly || joined && offline, onSave: (extraDirs) => save({ extraDirs }) })
     ),
     bot.type === "remote-worker" || bot.type === void 0 ? (0, import_react33.createElement)(
       Card2,
@@ -50194,9 +50221,9 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
       { title: t("Privacy") },
       (0, import_react33.createElement)(SwitchRow, {
         label: t("Private"),
-        hint: joined ? nodeOnlyReason() : privacyHint,
+        hint: joined && settings === void 0 ? nodeOnlyReason() : privacyHint,
         on: bot.private === true,
-        disabled: readOnly || joined || bot.private !== true && (isMainBot || inGroup || !bot.workDir || bot.extraDirs?.length > 0),
+        disabled: readOnly || joined && (offline || settings === void 0) || bot.private !== true && (isMainBot || inGroup || !bot.workDir || bot.extraDirs?.length > 0),
         onChange: (value) => save({ private: value })
       })
     ),
@@ -50209,8 +50236,8 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
         (0, import_react33.createElement)(InlineText, { label: t("Instructions"), value: bot.instructions, multiline: true, disabled: readOnly, placeholder: t("What this Bot is responsible for…"), onSave: (instructions) => save({ instructions }) })
       )
     ),
-    joined ? nodeOnlyCard(t("Capabilities")) : (0, import_react33.createElement)(BotCapabilitiesCard, { bot, roster, actions, run: run2, Card: Card2, disabled: readOnly }),
-    joined ? nodeOnlyCard(t("Control")) : (0, import_react33.createElement)(BotComputerCard, { bot, roster, actions, run: run2, Card: Card2, Row, disabled: readOnly }),
+    joined && settings === void 0 ? nodeOnlyCard(t("Capabilities")) : (0, import_react33.createElement)(BotCapabilitiesCard, { bot, roster: controlRoster, actions: controlActions, run: run2, Card: Card2, disabled: readOnly || joined && offline }),
+    joined && settings === void 0 ? nodeOnlyCard(t("Control")) : (0, import_react33.createElement)(BotComputerCard, { bot, roster: controlRoster, actions: controlActions, run: run2, Card: Card2, Row, node: joined, disabled: readOnly || joined && offline }),
     roster.memory === false ? null : (0, import_react33.createElement)(MemoryCard, { bot, actions }),
     (0, import_react33.createElement)(BotSchedules, { bot, roster, actions }),
     (0, import_react33.createElement)(
@@ -50245,13 +50272,13 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
     (0, import_react33.createElement)(
       Card2,
       { title: t("Manage") },
-      joined ? (0, import_react33.createElement)(
+      joined && settings === void 0 ? (0, import_react33.createElement)(
         "div",
         { className: "bt-set-row bt-bs-row", "aria-disabled": true },
         (0, import_react33.createElement)("span", { className: "bt-set-copy" }, (0, import_react33.createElement)("span", { className: "bt-bs-label" }, t("Duplicate")), (0, import_react33.createElement)("span", { className: "bt-set-hint" }, t("A node Bot cannot be copied here: create a new Bot on the node instead")))
       ) : bot.private === true ? null : (0, import_react33.createElement)(
         "button",
-        { type: "button", className: "bt-set-row bt-bs-row", disabled: readOnly, onClick: duplicate },
+        { type: "button", className: "bt-set-row bt-bs-row", disabled: readOnly || joined && offline, onClick: duplicate },
         (0, import_react33.createElement)("span", { className: "bt-set-copy" }, (0, import_react33.createElement)("span", { className: "bt-bs-label" }, t("Duplicate")), (0, import_react33.createElement)("span", { className: "bt-set-hint" }, t("A copy with the same job and model, and fresh memory."))),
         (0, import_react33.createElement)("span", { className: "bt-chevron" }, (0, import_react33.createElement)(ChevronRightIcon))
       ),
@@ -85652,13 +85679,13 @@ function QueueDockPresenter({
                 typeof onWithdraw === "function" && (0, import_react107.createElement)(RowButton, { label: t("Withdraw to input"), title: canWithdraw ? t("Withdraw to input") : t("Contains non-text content"), disabled: busy !== null || !canWithdraw, onClick: () => {
                   void withdrawRow(row);
                 } }, (0, import_react107.createElement)(WithdrawIcon)),
-                (0, import_react107.createElement)(RowButton, { label: t("Edit queued message"), title: text2 === null ? t("Contains non-text content, so editing is not supported yet") : void 0, disabled: busy !== null || text2 === null, onClick: () => {
+                !row.joined && (0, import_react107.createElement)(RowButton, { label: t("Edit queued message"), title: text2 === null ? t("Contains non-text content, so editing is not supported yet") : void 0, disabled: busy !== null || text2 === null, onClick: () => {
                   if (text2 !== null) setEditing({ id: row.id, text: text2 });
                 } }, (0, import_react107.createElement)(PencilIcon)),
                 (0, import_react107.createElement)(RowButton, { label: t("Delete queued message"), disabled: busy !== null, onClick: () => {
                   void applyAction(row.id, { kind: "remove" }, t("Couldn’t delete the queued message — it may have started already."));
                 } }, (0, import_react107.createElement)(TrashIcon)),
-                (0, import_react107.createElement)(RowButton, { label: t("Steer queued message"), title: running ? void 0 : t("Only while a turn is running"), disabled: busy !== null || !running, onClick: () => {
+                !row.joined && (0, import_react107.createElement)(RowButton, { label: t("Steer queued message"), title: running ? void 0 : t("Only while a turn is running"), disabled: busy !== null || !running, onClick: () => {
                   void applyAction(row.id, { kind: "steer" }, t("Couldn’t steer the queued message. Try again."));
                 } }, (0, import_react107.createElement)(ArrowUpIcon))
               )
@@ -85689,14 +85716,41 @@ function QueueDockPresenter({
     )
   );
 }
-function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
+function QueueDock({ sessionId, useSession, useProjection, useRoster, updateQueue, loadImage, renderFactorySlot, actions }) {
   const inbox = useProjection?.("inbox");
   const pendingSubmissions = useSession?.((s) => s.pendingSubmissions) ?? EMPTY_QUEUE;
+  const joinedId = useRoster?.((state) => {
+    const bot = state.byId[sessionId];
+    return isJoinedRemote(bot) ? bot.id : void 0;
+  });
+  const revision = useRoster?.((state) => state.revision);
+  const [joinedQueue, setJoinedQueue] = (0, import_react107.useState)(null);
+  const refresh = async (id) => {
+    const value = await actions.threadQueue(id);
+    return { id, items: value.items };
+  };
+  (0, import_react107.useEffect)(() => {
+    if (joinedId === void 0 || typeof actions?.threadQueue !== "function") return void 0;
+    let active = true;
+    void refresh(joinedId).then((value) => {
+      if (active) setJoinedQueue(value);
+    }).catch(() => {
+    });
+    return () => {
+      active = false;
+    };
+  }, [joinedId, revision, pendingSubmissions]);
+  const joinedRows = joinedQueue?.id === joinedId ? joinedQueue?.items : void 0;
   const queue2 = (0, import_react107.useMemo)(() => {
-    const rows2 = (inbox?.["next-turn"] ?? EMPTY_QUEUE).filter((row) => OWN_QUEUE_KINDS.has(row.source?.kind));
+    const rows2 = joinedId === void 0 ? (inbox?.["next-turn"] ?? EMPTY_QUEUE).filter((row) => OWN_QUEUE_KINDS.has(row.source?.kind)) : (joinedRows ?? []).map((row) => ({
+      id: row.queueId,
+      joined: true,
+      source: { kind: "user", rpcId: row.requestId },
+      content: [{ type: "text", text: row.preview }, ...row.attachments ?? []]
+    }));
     const inChat = new Set(pendingSubmissions.filter((item) => item.placement === "transcript").map((item) => item.requestId));
     return inChat.size === 0 ? rows2 : rows2.filter(({ source }) => source === null || typeof source !== "object" || !("rpcId" in source) || !inChat.has(source.rpcId));
-  }, [inbox, pendingSubmissions]);
+  }, [inbox, pendingSubmissions, joinedId, joinedRows]);
   const pendingQueue = (0, import_react107.useMemo)(() => {
     const admitted = new Set(queue2.flatMap(({ source }) => source !== null && typeof source === "object" && "rpcId" in source ? [source.rpcId] : []));
     return pendingSubmissions.filter((submission) => submission.placement === "queued" && !admitted.has(submission.requestId));
@@ -85709,7 +85763,12 @@ function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFa
     pendingQueue,
     running,
     queueMutable,
-    updateQueue,
+    updateQueue: joinedId === void 0 ? updateQueue : async (itemId, action) => {
+      if (action.kind !== "remove") return { ok: false };
+      const outcome = await actions.cancelQueued(joinedId, itemId);
+      setJoinedQueue(await refresh(joinedId));
+      return { accepted: outcome.cancelled };
+    },
     loadImage,
     renderFactorySlot,
     actions
@@ -87436,6 +87495,7 @@ function apply(ctx) {
   }, "ds-bot: settings shell");
   const queueFace = (sessionId) => ({
     ...face(),
+    sessionId,
     updateQueue: async (itemId, action) => await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action) ?? { ok: false },
     loadImage: (attachment) => ctx.uiConversation.imageUrl(sessionId, attachment)
   });

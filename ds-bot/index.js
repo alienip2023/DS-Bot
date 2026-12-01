@@ -77,6 +77,7 @@ import * as joinedCreate from './src/host/joined-create.js'
 import * as configSource from './src/host/config-source.js'
 import * as nodeConfig from './src/host/node-config.js'
 import * as joinedPage from './src/host/joined-page.js'
+import { installJoinedSettings } from './src/host/joined-settings.js'
 import * as phone from './src/host/phone.js'
 import * as remote from './src/host/remote.js'
 import * as mobile from './src/host/mobile.js'
@@ -175,6 +176,7 @@ export function createRuntime(ctx, config = {}, codeMode) {
   // How long a joined Bot's turn waits for the node (config.joinedTurnTimeoutMs, default 10 minutes).
   rt.joinedTurnTimeoutMs = joinedTimeoutFrom(config.joinedTurnTimeoutMs)
   for (const module of [...MODULES, chatgpt]) module.install(rt)
+  installJoinedSettings(rt)
   if (codeMode !== undefined) installBotCodeMode(rt, codeMode)
   rt.installed = true
   // A live Agent can be scoped before the last module has added its tools (the memory

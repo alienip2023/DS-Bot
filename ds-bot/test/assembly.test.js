@@ -148,7 +148,7 @@ describe('S24-asm: the takeover is installed in the running chain', () => {
     assert.deepEqual(ack, { accepted: true }, 'the user is never blocked')
     assert.equal(w.frames.filter(f => f.type === 'bot/turn').length, 2, 'the steer runs next to the first')
     assert.equal(w.rt.joinedSide.get(w.bot.id).size, 1, 'it is a concurrent turn of the Bot')
-    assert.equal(w.rt.joinedUserQueue?.get(w.bot.id)?.length ?? 0, 0, 'nothing waits on the hub')
+    assert.equal(w.rt.joinedQueue.list(w.bot.id).length, 0, 'nothing waits on the hub')
     assert.equal(noted.length, 0)
   })
 })
@@ -246,7 +246,9 @@ describe('S30-asm: the page Stop is wired into the running chain', () => {
     assert.equal(w.frames.filter(f => f.type === 'bot/turn').length, 1)
     const stop = w.frames.find(frame => frame.type === 'bot/stop')
     w.emitter.emit('botStopResult', { requestId: stop.payload.requestId, nodeId: stop.nodeId, ok: true, stopped: true })
-    await new Promise(resolve => setImmediate(resolve))
+    for (let i = 0; i < 100 && w.frames.filter(f => f.type === 'bot/turn').length < 2; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
     assert.equal(w.frames.filter(f => f.type === 'bot/turn').length, 2)
 
     const result = await w.cancel('ordinary-session')

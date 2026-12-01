@@ -157,7 +157,7 @@ test('a page retry with the same requestId dispatches once while results are pen
   w.sessionOf('mirror-1').append('user/message', { message: { role: 'user', content: [{ type: 'text', text: 'long work' }] }, source: { rpcId: w.rt.joinedRequestOf(exchangeId) } }, { surfaceOp: 'append' })
   assert.deepEqual(await w.send(), { accepted: true })
   assert.equal(w.frames.length, 1)
-  assert.equal(w.rt._joinedNextQueues?.get(w.bot.id), undefined, 'the retry was not queued behind its own message')
+  assert.equal(w.rt.joinedQueue.list(w.bot.id).length, 0, 'the retry was not queued behind its own message')
   w.reply(0)
   await w.idle()
   assert.deepEqual(await w.send(), { accepted: true })

@@ -103,13 +103,13 @@ export function FolderMenu({ value, group = false, team = false, node = false, a
 // The folders a Bot, or every member of a group, works in besides its working folder:
 // a row with the menu that adds one, then one row each with a remove button. `onSave` gets the
 // whole new list.
-export function ExtraFolders({ value = [], group = false, actions, run, onSave, disabled = false }) {
+export function ExtraFolders({ value = [], group = false, node = false, actions, run, onSave, disabled = false }) {
   return h(Fragment, null,
     h('div', { className: 'bt-set-row bt-bs-row' },
       h('span', { className: 'bt-set-copy' },
         h('span', { className: 'bt-bs-label' }, t('Extra folders')),
         h('span', { className: 'bt-set-hint' }, group ? t('Every member also reads and changes files here, without asking you each time.') : t('The Bot also reads and changes files here, without asking you each time.'))),
-      h(FolderMenu, { adding: true, actions, run, disabled, onPick: path => (value.includes(path) ? undefined : onSave([...value, path])) })),
+      h(FolderMenu, { adding: true, node, actions, run, disabled, onPick: path => (value.includes(path) ? undefined : onSave([...value, path])) })),
     value.map(path => h('div', { key: path, className: 'bt-set-row bt-bs-row' },
       h('span', { className: 'bt-set-copy', title: path },
         h('span', { className: 'bt-bs-label' }, folderName(path)),

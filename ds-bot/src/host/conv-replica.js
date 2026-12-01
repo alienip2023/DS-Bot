@@ -32,6 +32,10 @@ function serviceOf(rt, name) {
 
 // A text past `max` keeps its start and says how much was cut.
 const cut = (text, max) => (text.length <= max ? text : `${text.slice(0, max)}\n[… ${text.length - max} more characters on the node]`)
+const attachmentLabel = (block) => {
+  const name = block.attachment?.name ?? block.name
+  return `[${block.type === 'image' ? '图片' : '文件'}${name ? ` ${name}` : ''}]`
+}
 
 /** What of an event goes over the wire: no attachment of the node, no stream chunks, no text past the caps. */
 export function sanitize(data, max = STRING_MAX) {
@@ -41,8 +45,7 @@ export function sanitize(data, max = STRING_MAX) {
       if (key === 'stream') return []
       return value.map(item => {
         if (item && typeof item === 'object' && (item.type === 'image' || item.type === 'file')) {
-          const name = item.attachment?.name ?? item.name
-          return { type: 'text', text: item.type === 'image' ? `[图片${name ? ` ${name}` : ''}]` : `[文件${name ? ` ${name}` : ''}]` }
+          return { type: 'text', text: attachmentLabel(item) }
         }
         return walk(item)
       })
@@ -86,8 +89,11 @@ function publishFrom(rt) {
       const row = (bot.tasks ?? []).find(item => item?.id === owner.taskId)
       task = { id: String(owner.taskId).slice(0, 64), title: String(row?.title ?? '').slice(0, TITLE_MAX), ...(typeof row?.origin === 'string' ? { origin: row.origin.slice(0, 32) } : {}) }
     }
+    const uploadSlots = event.type === 'user/message' && Array.isArray(event.data?.content)
+      ? event.data.content.flatMap((block, index) => block?.type === 'file' || block?.type === 'image' ? [index] : []).slice(0, 8)
+      : []
     try {
-      network.post('team/conv', { bot: ref, sid: sessionId, seq: event.seq, type: event.type, data: sanitize(event.data ?? {}), ...(task ? { task } : {}) })
+      network.post('team/conv', { bot: ref, sid: sessionId, seq: event.seq, type: event.type, data: sanitize(event.data ?? {}), ...(uploadSlots.length > 0 ? { uploadSlots } : {}), ...(task ? { task } : {}) })
     } catch (error) {
       rt.warn?.('ds-bot: an event of %s did not go to the hub: %s', bot.name, error?.message ?? error)
     }
@@ -231,6 +237,9 @@ async function onConv(rt, msg) {
   const running = copy === undefined ? on => noteRunning(rt, bot, on) : (on) => { copy.entry.running = on; copy.entry.at = Date.now() }
   const event = structuredClone(data.data ?? {})
   const nodeTurn = event.turn
+  const rpcId = data.type === 'user/message' && copy === undefined && event.source?.kind === 'user' ? event.source.rpcId : undefined
+  const upload = typeof rpcId === 'string' && Object.hasOwn(mine.hubUploads ?? {}, rpcId) ? mine.hubUploads[rpcId] : undefined
+  let wroteUpload = false
   try {
     writeAs(session, () => {
       if (data.type === 'turn/start') {
@@ -280,12 +289,23 @@ async function onConv(rt, msg) {
       if (data.type === 'user/message' && copy === undefined) {
         // The page's own message comes back with the id of the page's request, so the composer retires its echo.
         const rpcId = written.source?.rpcId
-        const requestId = typeof rpcId === 'string' ? rt.joinedRequestOf?.(rpcId) : undefined
+        const requestId = upload?.requestId ?? (typeof rpcId === 'string' ? rt.joinedRequestOf?.(rpcId) : undefined)
         if (requestId !== undefined) written.source = { ...written.source, rpcId: requestId }
+        if (upload !== undefined && Array.isArray(written.content) && Array.isArray(data.uploadSlots)) {
+          const local = [...upload.blocks]
+          const slots = new Set(data.uploadSlots.slice(0, 8))
+          written.content = written.content.map((block, index) => {
+            if (block?.type !== 'text' || !slots.has(index)) return block
+            const match = local.findIndex(item => block.text === attachmentLabel(item)
+              || block.text === attachmentLabel({ type: item.type, name: item.attachment?.name?.trim().slice(0, 200) }))
+            return match < 0 ? block : local.splice(match, 1)[0]
+          })
+        }
       }
       if (data.type === 'step/end') settleStep(session, false)
       else if (data.type === 'turn/end') settleStep(session, true)
       session.append(data.type, written, SURFACED.has(data.type) ? { surfaceOp: 'append' } : undefined)
+      wroteUpload = upload !== undefined
       if (data.type === 'turn/end') {
         if (Number.isInteger(nodeTurn)) {
           delete from.turns[nodeTurn]
@@ -300,6 +320,7 @@ async function onConv(rt, msg) {
   }
   try {
     await rt.ctx?.sessions?.flush?.(session)
+    if (wroteUpload) delete mine.hubUploads[rpcId]
   } catch (error) {
     rt.warn?.('ds-bot: the copy of %s could not be stored: %s', bot.name, error?.message ?? error)
   }

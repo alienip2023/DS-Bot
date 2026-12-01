@@ -478,6 +478,30 @@ function findLocal(rt, remoteBotId) {
   return Object.values(bots).find((bot) => bot && bot.id === remoteBotId)
 }
 
+async function recoverJoinedResult(rt, sessionId, exchangeId) {
+  const evidence = await rt.readSessionEvidence?.(sessionId)
+  let requestSeen = false
+  let reply = ''
+  for (const event of evidence?.events ?? []) {
+    if (event.type === 'turn/start') {
+      requestSeen = false
+      reply = ''
+    } else if (event.type === 'user/message' && (event.data?.source ?? event.data?.message?.source)?.rpcId === exchangeId) {
+      requestSeen = true
+      reply = ''
+    } else if (requestSeen && event.type === 'assistant/message') {
+      const text = (event.data?.message?.content ?? []).filter(item => item.type === 'text').map(item => item.text).join('\n')
+      if (text !== '') reply = text
+    } else if (requestSeen && event.type === 'turn/end') {
+      if (event.data?.reason?.kind !== 'completed') return { ok: false, error: 'bot-turn-interrupted' }
+      const session = rt.ctx?.sessions?.get?.(sessionId) ?? rt.ctx?.get?.('agents')?.get?.(sessionId)?.session
+      if (session !== undefined) await rt.ctx?.sessions?.flush?.(session)
+      return { ok: true, text: reply }
+    }
+  }
+  return { ok: false, error: 'bot-turn-admission-unavailable' }
+}
+
 export function remoteGroupSession(roomId, botId) {
   const hash = createHash('sha1').update(roomId + ':' + botId).digest('hex').slice(0, 32)
   return `session-${hash.slice(0, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}-${hash.slice(16, 20)}-${hash.slice(20)}`
@@ -489,6 +513,7 @@ export function createBotTurnReceiver(rt, { timeoutMs = JOINED_TURN_TIMEOUT_MS +
   const pending = new Map()
   const pendingBySession = new Map()
   const creating = new Map()
+  const processing = new Map()
   async function groupSessionFor(bot, roomId, roomName) {
     const sessionId = remoteGroupSession(roomId, bot.id)
     const existing = creating.get(sessionId)
@@ -567,7 +592,15 @@ export function createBotTurnReceiver(rt, { timeoutMs = JOINED_TURN_TIMEOUT_MS +
   // bot/trace (AC 0.4.21): the node's thinking and tool steps of an exchange, read from the Bot's own Session
   // while it runs and handed to AC (live through control.trace, whole in the result's `trace`). See node-trace.js.
   const feed = createTraceFeed(rt)
-  return async function acceptJoinedTurn(turn, control) {
+  return function acceptJoinedTurn(turn, control) {
+    const key = JSON.stringify([trimmed(turn?.remoteBotId), trimmed(turn?.exchangeId)])
+    const earlier = processing.get(key)
+    if (earlier !== undefined) return earlier
+    const work = runTurn(turn, control).finally(() => processing.delete(key))
+    processing.set(key, work)
+    return work
+  }
+  async function runTurn(turn, control) {
     const tracking = {}
     let result
     try {
@@ -590,6 +623,23 @@ export function createBotTurnReceiver(rt, { timeoutMs = JOINED_TURN_TIMEOUT_MS +
     if (!bot || bot.origin === 'joined' || (bot.type === 'remote-worker' && bot.origin !== 'joined')) {
       rt.discardAttachmentParts?.(turn)   // its chunks came ahead of it and will never be used
       return { ok: false, error: 'bot-not-on-roster', ...roomFields }
+    }
+    if (bot.private === true && (roomId || trimmed(turn?.senderBotId) || trimmed(turn?.senderName))) {
+      rt.discardAttachmentParts?.(turn)
+      return { ok: false, exchangeId, error: 'bot-is-private', ...roomFields }
+    }
+    if (rt.findAdmittedForSend !== undefined) {
+      try {
+        const sessionId = roomId ? remoteGroupSession(roomId, bot.id) : rt.chatOf?.(bot.id)
+        const admitted = await rt.findAdmittedForSend({ sessionId, requestId: exchangeId, targetOnly: true })
+        if (admitted?.admitted === true) {
+          rt.discardAttachmentParts?.(turn)
+          return { ...await recoverJoinedResult(rt, admitted.sessionId ?? sessionId, exchangeId), exchangeId, ...roomFields }
+        }
+      } catch (error) {
+        rt.warn?.('ds-bot: checking the node admission for %s failed: %s', exchangeId, error?.message ?? error)
+        return { ok: false, exchangeId, error: 'bot-turn-admission-unavailable', ...roomFields }
+      }
     }
     // The images and files the hub sent ahead of this turn: all of them, intact, or the turn is refused.
     let attachedParts = []

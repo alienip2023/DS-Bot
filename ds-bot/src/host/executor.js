@@ -12,7 +12,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { joinedShadow } from './roster-join.js'
-import { attachmentsOf, forgetAttachments, releaseBytes, sendChunks } from './joined-attachments.js'
+import { attachmentsOf, forgetAttachments, releaseBytes, rememberReplicaAttachments, sendChunks } from './joined-attachments.js'
 import { listenBotTurnResult, JOINED_TURN_TIMEOUT_MS, JOINED_LATE_WINDOW_MS } from './joined-turn.js'
 
 /**
@@ -74,7 +74,7 @@ function dispatchRemote(args) {
 // register the result listener. Its refusals throw before anything is sent; `send()` is the
 // one irreversible step (it throws E_OFFLINE when the node does not take the frame), and
 // `cancel()` drops the listener of a prepared turn that is never sent.
-function prepareRemote({ bot, text, rt, tracker, timeoutOverride, lateWindowMs = 0, onTimeout, mode, requestId }) {
+function prepareRemote({ bot, text, rt, tracker, timeoutOverride, lateWindowMs = 0, onTimeout, mode, requestId, exchangeId }) {
   if (!bot.worker) {
     throw new ExecutorError('E_NOT_FOUND', 'joined shadow missing worker config')
   }
@@ -90,7 +90,7 @@ function prepareRemote({ bot, text, rt, tracker, timeoutOverride, lateWindowMs =
     throw new ExecutorError('E_OFFLINE', 'registry unavailable')
   }
 
-  const turnId = randomUUID()
+  const turnId = exchangeId ?? randomUUID()
   // The node puts the page's message into its Bot's chat under this id; the copy of that message on the page goes
   // back to the page's own request id (conv-replica.js), so the composer retires its echo.
   if (typeof requestId === 'string' && requestId !== '') {
@@ -116,6 +116,9 @@ function prepareRemote({ bot, text, rt, tracker, timeoutOverride, lateWindowMs =
     let attachments
     try {
       const held = attachmentsOf(requestId)
+      await (held?.items.length > 0 || exchangeId !== undefined
+        ? rememberReplicaAttachments(rt, bot.id, turnId, requestId, held, exchangeId !== undefined) : undefined)
+      if (stopped) return
       if (held !== undefined && held.items.length > 0) {
         attachments = await sendChunks(registry, { nodeId, remoteBotId, exchangeId: turnId, items: held.items })
         releaseBytes(requestId)
@@ -125,6 +128,7 @@ function prepareRemote({ bot, text, rt, tracker, timeoutOverride, lateWindowMs =
       tracker?.finish(turnId, { status: 'failed', error: 'E_OFFLINE' })
       throw new ExecutorError('E_OFFLINE', `attachments not sent: ${sendErr?.message ?? sendErr}`)
     }
+    if (stopped) return
     try {
       sent = registry.send(nodeId, 'bot/turn', {
         nodeId,
@@ -166,7 +170,7 @@ function prepareRemote({ bot, text, rt, tracker, timeoutOverride, lateWindowMs =
       tracker?.finish(turnId, { status: 'timeout', error: 'E_TIMEOUT' })
       throw new ExecutorError('E_TIMEOUT', `no result within ${timeoutMs}ms`)
     }
-    if (!result || result.error === 'bridge-down') {
+    if (!result || result.error === 'bridge-down' || result.error === 'bot-turn-admission-unavailable') {
       tracker?.finish(turnId, { status: 'failed', error: 'E_OFFLINE' })
       throw new ExecutorError('E_OFFLINE', result?.error ?? 'bridge-down')
     }
@@ -280,22 +284,11 @@ export function failureText(err) {
 //
 // The page is a copy of the node Bot's own chat (conv-replica.js, work model W4): nothing here writes it. What stays
 // here is the control of what the page sends: one page message in flight per Bot (rt.joinedInFlight), a few
-// steers next to it (rt.joinedSide), the queue behind them (rt.joinedUserQueue), and Stop.
+// steers next to it (rt.joinedSide), the persisted queue, and Stop.
 
 /** Start the next queued page message of this Bot once nothing is in flight. */
 export function flushQueuedMessages(rt, botId) {
-  const queue = rt.joinedUserQueue?.get(botId)
-  if (!queue || queue.length === 0 || rt.joinedInFlight?.has(botId) || rt.joinedStopping?.has(botId)) return
-  const item = queue.shift()
-  if (queue.length === 0) rt.joinedUserQueue.delete(botId)
-  try {
-    const started = startPageTurn({ rt, bot: rt.botOf(botId), text: item.text, requestId: item.requestId, tracker: rt.turnTracker, timeoutMs: rt.joinedTurnTimeoutMs ?? JOINED_TURN_TIMEOUT_MS })
-    started.sent.catch(error => rt.warn?.('ds-bot: a queued message to %s did not reach the node: %s', botId, failureText(error)))
-  } catch (error) {
-    // Something took the slot in between: it keeps its place at the front, and the next release tries again.
-    if (error?.code === 'E_BUSY') rt.joinedUserQueue.set(botId, [item, ...(rt.joinedUserQueue.get(botId) ?? [])])
-    else rt.warn?.('ds-bot: a queued message to %s could not start: %s', botId, failureText(error))
-  }
+  rt.joinedQueue?.flush(botId)
 }
 
 const lateWindowOf = rt => (Number.isFinite(rt.joinedLateWindowMs) ? Math.max(1, rt.joinedLateWindowMs) : JOINED_LATE_WINDOW_MS)
@@ -315,7 +308,7 @@ function observe(rt, done, label, botId) {
  * the node answered or the page stopped waiting. The node's chat — the message, the work, the answer — reaches the
  * page as its copy.
  */
-export function startPageTurn({ rt, bot, text, requestId, tracker, timeoutMs }) {
+export function startPageTurn({ rt, bot, text, requestId, exchangeId, tracker, timeoutMs }) {
   if (!rt.joinedInFlight) rt.joinedInFlight = new Map()
   if (rt.joinedInFlight.has(bot.id) || rt.joinedStopping?.has(bot.id)) throw new ExecutorError('E_BUSY', 'a turn for this Bot is still in flight')
   const claim = { requestId, abort: undefined, startedAt: Date.now() }
@@ -330,7 +323,7 @@ export function startPageTurn({ rt, bot, text, requestId, tracker, timeoutMs }) 
   let prepared
   try {
     // Past the soft deadline it keeps waiting for the node (no clock ends a page message; Stop does).
-    prepared = prepareRemote({ bot, text, rt, requestId, tracker, timeoutOverride: timeoutMs, lateWindowMs: lateWindowOf(rt) })
+    prepared = prepareRemote({ bot, text, rt, requestId, exchangeId, tracker, timeoutOverride: timeoutMs, lateWindowMs: lateWindowOf(rt) })
   } catch (error) {
     release()
     forgetAttachments(requestId)   // nothing was sent: its bytes are not needed again
@@ -386,8 +379,7 @@ export function stopPageTurn(rt, botId) {
   return stopped
 }
 
-// How many page messages may run on one node Bot at the same time. One more is queued on the hub
-// (rt.joinedUserQueue) and starts when a slot frees.
+// How many page messages may run on one node Bot at the same time.
 export const JOINED_SIDE_LIMIT = 4
 
 /** Is anything of this joined Bot running on its node for the page (the main message or a steer)? */
