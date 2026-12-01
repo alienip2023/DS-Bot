@@ -117,6 +117,7 @@ async function cluster(t, { splitMain = false, nodeModel } = {}) {
   await Promise.all([hub.rt.load(), n10.w.rt.load(), n11.w.rt.load()])
   await publishDirectory(hub.rt)
   await until(() => peer(n11.w.rt, 'Exec10') !== undefined && peer(n10.w.rt, 'Exec11') !== undefined && peer(n10.w.rt, 'Chief') !== undefined, 'the nodes have the team directory')
+  await until(() => [n10, n11].every(node => node.network.reliablePending().every(entry => entry.type !== 'team/bot-privacy')), 'initial node privacy reports are stored')
   const goDown = nodeId => { machines[nodeId].transport.online = false; registry.nodes.get(nodeId).online = false }
   const comeBack = nodeId => {
     machines[nodeId].transport.online = true
