@@ -168,6 +168,20 @@ test('T2-cold thread chat keeps the turn across pages without starting an Agent'
   assert.equal(w.agents.has(sessionId), false)
 })
 
+test('send steers the active local session while leaving ordinary sends queued', async () => {
+  const w = threadWorld()
+  const bot = await makeBot(w)
+  const threadId = `${bot.id}:main`
+  const send = (text, mode) => w.call('send', { threadId, text, mode })
+  assert.equal((await send('first', 'queue')).ok, true)
+  assert.equal((await send('later', 'queue')).ok, true)
+  assert.equal((await send('change course', 'steer')).ok, true)
+  assert.deepEqual(w.prompts.map(({ request }) => [request.content[0].text, request.mode]), [
+    ['first', 'queue'],
+    ['change course', 'steer'],
+  ])
+})
+
 test('T2-send to an archived thread is refused', async () => {
   const w = threadWorld()
   const bot = await makeBot(w)

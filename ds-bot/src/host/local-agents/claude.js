@@ -423,7 +423,12 @@ class ClaudeSession {
           const used = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'].reduce((sum, key) => sum + (usage[key] ?? 0), 0)
           if (used > 0) this.emit({ type: 'context', used })
         }
-        for (const block of event.message?.content ?? []) {
+        const blocks = event.message?.content ?? []
+        if (topLevel) {
+          const text = blocks.filter(block => block.type === 'text').map(block => block.text ?? '').join('').trim()
+          if (text !== '') this.turnSawFinalText = true
+        }
+        for (const block of blocks) {
           if (block.type === 'text') this.emit({ type: 'text', text: block.text ?? '' })
           else if (block.type === 'thinking') this.emit({ type: 'thought', text: block.thinking ?? '' })
           else if (block.type === 'tool_use') {
@@ -447,6 +452,7 @@ class ClaudeSession {
           if (block?.type === 'tool_result') {
             this.cancelResultTimer()
             if (typeof block.tool_use_id === 'string') this.pendingToolUses.delete(block.tool_use_id)
+            this.turnSawFinalText = false
             this.awaitingToolResult = false
             this.messageHasToolUse = false
             this.messageStopReason = null
@@ -501,6 +507,12 @@ class ClaudeSession {
           if (typeof size === 'number' && size > 0) this.emit({ type: 'context', size })
         }
         const observedCalls = this.turnCalls.size
+        const succeeded = event.subtype === 'success' || event.is_error !== true
+        // Some CLI runs carry the answer only in the terminal result envelope.
+        const terminalText = typeof event.result === 'string' ? event.result.trim() : ''
+        if (succeeded && terminalText !== '' && !this.turnSawFinalText) {
+          this.emit({ type: 'text', text: event.result })
+        }
         this.resetTurnState()
         this.pendingPrompts -= 1
         this.running = this.pendingPrompts > 0
@@ -509,7 +521,7 @@ class ClaudeSession {
           this.pendingPermissions.clear()
         }
         const calls = positiveInt(event.num_turns) ?? (observedCalls > 0 ? observedCalls : undefined)
-        this.emit(event.subtype === 'success' || event.is_error !== true
+        this.emit(succeeded
           ? { type: 'done', reason: 'stop', usage: usageOf(event.usage, calls) }
           : { type: 'error', error: new Error(event.result ?? 'the agent failed') })
         break
@@ -543,6 +555,7 @@ class ClaudeSession {
     this.messageStopped = false
     this.turnSawStreamEvent = false
     this.turnHasAssistantOutput = false
+    this.turnSawFinalText = false
     this.turnUsage = undefined
   }
 

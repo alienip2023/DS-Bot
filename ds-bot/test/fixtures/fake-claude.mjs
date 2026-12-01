@@ -2,6 +2,8 @@
 // line, then answers each user message with thinking + text + result events.
 const sessionId = `claude-${Math.random().toString(36).slice(2)}`
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`)
+const resultOnly = process.argv.includes('--result-only')
+const progressThenResult = process.argv.includes('--progress-then-result')
 
 send({ type: 'system', subtype: 'init', session_id: sessionId })
 
@@ -54,7 +56,10 @@ process.stdin.on('data', (chunk) => {
     const tools = text.includes('meta-claude')
       ? [{ type: 'tool_use', name: 'search_tool', input: { query: 'dsbot schedule_create' } }, { type: 'tool_use', name: 'use_tool', input: { description: 'dsbot__schedule_create' } }, { type: 'tool_use', name: 'Read' }, { type: 'tool_use', name: 'Write', input: { file_path: 'src/b.js' } }]
       : [{ type: 'tool_use', name: 'Read' }]
-    send({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: `thought about: ${text.slice(0, 40)}` }, ...tools, { type: 'text', text: `ok: ${text.slice(0, 60)}${suffix}` }] } })
+    if (progressThenResult) {
+      send({ type: 'assistant', message: { content: [{ type: 'text', text: 'Checking. ' }, { type: 'tool_use', id: 'read-1', name: 'Read' }] } })
+      send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'read-1' }] } })
+    } else if (!resultOnly) send({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: `thought about: ${text.slice(0, 40)}` }, ...tools, { type: 'text', text: `ok: ${text.slice(0, 60)}${suffix}` }] } })
     send({ type: 'result', subtype: 'success', session_id: sessionId, result: `ok: ${text.slice(0, 60)}${suffix}`, usage: { input_tokens: 10, output_tokens: 5 } })
   }
 })

@@ -33,6 +33,31 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 const turnFrames = w => w.frames.filter(frame => frame.type === 'bot/turn')
 
 describe('S24: joined Bot page prompt takeover', () => {
+  it('steers a turn started on the node itself instead of sending a new queued turn', async () => {
+    const w = makeWorld()
+    // The node's session replica reported an open turn, without a hub-originated prompt.
+    w.rt.replicaOpen = new Set([w.bot.id])
+    await w.prompt({ ...textRequest('include this in the current turn'), mode: 'steer' })
+    assert.equal(turnFrames(w).length, 1)
+    assert.equal(turnFrames(w)[0].payload.mode, 'steer')
+    w.reply(0)
+    await w.idle()
+  })
+
+  it('hands a Queue choice to the node when its own turn occupies the session', async () => {
+    const w = makeWorld()
+    w.rt.replicaOpen = new Set([w.bot.id])
+    w.rt.state.prefs = { steerAsk: true }
+    let choose
+    w.rt.askSteer = ({ apply }) => { choose = apply; return true }
+    await w.prompt({ ...textRequest('run next'), mode: 'steer' })
+    assert.equal(turnFrames(w).length, 0)
+    await choose('queue')
+    assert.deepEqual(turnFrames(w).map(({ payload }) => [payload.text, payload.mode]), [['run next', undefined]])
+    w.reply(0)
+    await w.idle()
+  })
+
   it('S24-a joined mirror prompt: original prompt never, bot/turn once, the hub turn id maps back to the requestId, nothing written on the page', async () => {
     const w = makeWorld()
     const ack = await w.prompt(textRequest('hello node'))
@@ -255,9 +280,15 @@ describe('S24: joined Bot page prompt takeover', () => {
     await w.rt.ctx.sessionController.cancel({ sessionId: 'mirror-1' })
     await ticks()
     assert.equal(w.rt.joinedSide?.size ?? 0, 0, 'Stop released every side turn')
+    assert.equal(turnFrames(w).length, 5, 'the queued prompt waits for the node to handle Stop')
+    const stop = w.frames.find(frame => frame.type === 'bot/stop')
+    w.emitter.emit('botStopResult', { requestId: stop.payload.requestId, nodeId: 'n1', ok: true, stopped: true })
+    await ticks()
     const turns = w.frames.filter(frame => frame.type === 'bot/turn')
     assert.equal(turns.length, 6, 'the waiting message started once the slots were free')
     assert.equal(turns[5].payload.text, 'm5')
+    assert.deepEqual(w.frames.slice(-2).map(frame => frame.type), ['bot/stop', 'bot/turn'],
+      'the node is told to stop the current turn before it receives the queued prompt')
     w.reply(5)
     await w.idle()
     assert.equal(w.rt.joinedInFlight.size, 0)
@@ -403,6 +434,9 @@ describe('S30-stop: the page\'s Stop ends the wait and frees the Bot', () => {
     const w = makeWorld()
     await w.prompt(textRequest('stuck', 'req-1'))
     await w.cancel()
+    const stop = w.frames.find(frame => frame.type === 'bot/stop')
+    w.emitter.emit('botStopResult', { requestId: stop.payload.requestId, nodeId: 'n1', ok: true, stopped: true })
+    await ticks()
     const ack = await w.prompt(textRequest('again', 'req-2'))
     assert.deepEqual(ack, { accepted: true })
     const sent = w.frames.filter(f => f.type === 'bot/turn')

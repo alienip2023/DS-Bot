@@ -26,7 +26,7 @@ import { joinedRouteRefusal, joinedShadow } from './roster-join.js'
 import { compatOf, nodeCan } from './node-compat.js'
 import { ensureMirrorSession, hasPromptRequest } from './mirror.js'
 import { mirrorTurnOpen } from './joined-mirror-writer.js'
-import { startPageTurn, startSideTurn } from './executor.js'
+import { joinedBusy as joinedTurnRunning, startPageTurn, startSideTurn } from './executor.js'
 import { JOINED_TURN_TIMEOUT_MS } from './joined-turn.js'
 import { createTurnTracker } from './turn-tracker.js'
 import { pickRemoteTasks } from './remote-tasks.js'
@@ -130,7 +130,7 @@ export function trackerSweepMs(rt) {
 // does not know) and never waits out JOINED_TURN_TIMEOUT_MS to be accepted.
 const QUEUE_POLL_MS = 50
 
-const joinedBusy = (rt, botId) => rt.joinedInFlight?.has(botId) === true || mirrorTurnOpen(rt, botId)
+const joinedBusy = (rt, botId) => rt.joinedInFlight?.has(botId) === true || rt.joinedStopping?.has(botId) === true || mirrorTurnOpen(rt, botId)
 
 // Resolves when the Bot has no turn in flight. A turn that itself outlived the joined timeout
 // gets a visible timeout row and is released, so the queue cannot be held by it forever.
@@ -201,7 +201,7 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
       const prompt = await collectPrompt(rt, joinedBot, content, { sessionId: joinedBot.sessionId, requestId })
       const text = prompt.text
       stashAttachments(requestId, prompt.collected)
-      if (mode === 'steer' && joinedBusy(rt, joinedBot.id) && rt.joinedConcurrent !== false && nodeCan(rt, joinedBot, 'steer')) {
+      if (mode === 'steer' && rt.joinedStopping?.has(joinedBot.id) !== true && (joinedTurnRunning(rt, joinedBot.id) || mirrorTurnOpen(rt, joinedBot.id)) && rt.joinedConcurrent !== false && nodeCan(rt, joinedBot, 'steer')) {
         try {
           const started = startSideTurn({ rt, bot: joinedBot, text, requestId, tracker: rt.turnTracker, timeoutMs: rt.joinedTurnTimeoutMs ?? JOINED_TURN_TIMEOUT_MS })
           await started.sent
@@ -1924,8 +1924,9 @@ export function install(rt) {
               ownerComposer: meta?.ownerComposer === true,
             })
             const recipient = rt.botOf(owner?.botId)
-            const steerJoined = mode === 'steer' && joinedShadow(recipient)
-            if (typeof rt.sendThreadTurn === 'function' && !steerJoined) {
+            const steerRunning = mode === 'steer' && (joinedShadow(recipient)
+              || (owner?.botId !== undefined && rt.threadQueueLive?.(owner.botId)?.running?.sessionId === sessionId))
+            if (typeof rt.sendThreadTurn === 'function' && !steerRunning) {
               await rt.sendThreadTurn({
                 botId: owner?.botId, threadId: owner?.threadId, sessionId, requestId,
                 kind: 'send', preview: text, text: ids.length === 0 && fileIds.length === 0 ? text : '', run,

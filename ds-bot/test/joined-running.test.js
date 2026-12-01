@@ -329,6 +329,8 @@ describe('S36-e9: what happens at the moment the slot is released', () => {
     const w = makeWorld({ timeoutMs: 20 })
     await w.prompt(textRequest('first (slow)', 'req-1'))
     await w.cancel()
+    const stop = w.frames.find(frame => frame.type === 'bot/stop')
+    w.emitter.emit('botStopResult', { requestId: stop.payload.requestId, nodeId: 'n1', ok: true, stopped: true })
     await w.idle()
     w.rt.joinedTurnTimeoutMs = 5000
     await w.prompt(textRequest('second', 'req-2'))

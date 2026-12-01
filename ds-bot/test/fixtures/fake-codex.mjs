@@ -21,6 +21,7 @@ import { randomUUID } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
 const exitAfterTurn = process.argv.includes('--exit-after-turn')
 const textOnly = process.argv.includes('--text-only')
+const parityCompletion = process.argv.includes('--parity-completion')
 const holdCompact = process.argv.includes('--hold-compact')
 const failResume = process.argv.includes('--fail-resume')
 const failStart = process.argv.includes('--fail-start')
@@ -86,6 +87,13 @@ async function elicitTurn(thread, turnId, text) {
 }
 
 function runTurn(thread, turnId, text, effort, images = []) {
+  if (parityCompletion) {
+    const marker = /\bcodex-delegated-[a-f0-9]{12}\b/.exec(text)?.[0]
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i1', type: 'agentMessage', text: `ok: ${marker ?? 'fixture setup'}` } })
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
   if (text.includes('list-team-tools')) {
     const finish = text => {
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i1', type: 'agentMessage', text } })

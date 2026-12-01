@@ -242,7 +242,11 @@ describe('S30-asm: the page Stop is wired into the running chain', () => {
     assert.deepEqual(ack, { accepted: true })
     assert.equal(w.cancelCalls.length, 0, 'never reaches the core')
     assert.equal(w.rt.joinedInFlight.has(w.bot.id), false, 'the Bot is free again')
-    await w.prompt(textRequest('mirror-1', 'again', 'req-2'))   // not agent-busy
+    await w.prompt(textRequest('mirror-1', 'again', 'req-2'))
+    assert.equal(w.frames.filter(f => f.type === 'bot/turn').length, 1)
+    const stop = w.frames.find(frame => frame.type === 'bot/stop')
+    w.emitter.emit('botStopResult', { requestId: stop.payload.requestId, nodeId: stop.nodeId, ok: true, stopped: true })
+    await new Promise(resolve => setImmediate(resolve))
     assert.equal(w.frames.filter(f => f.type === 'bot/turn').length, 2)
 
     const result = await w.cancel('ordinary-session')

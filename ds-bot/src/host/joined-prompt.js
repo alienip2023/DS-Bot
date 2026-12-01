@@ -17,7 +17,7 @@
 // is `${message} (${code})` except for the two attachment-invalid codes.
 import { joinedShadow } from './roster-join.js'
 import { ensureMirrorSession, hasPromptRequest } from './mirror.js'
-import { startPageTurn, startSideTurn, stopPageTurn, failureText, flushQueuedMessages } from './executor.js'
+import { joinedBusy, startPageTurn, startSideTurn, stopPageTurn, failureText, flushQueuedMessages } from './executor.js'
 import { JOINED_TURN_TIMEOUT_MS } from './joined-turn.js'
 import { dropJoinedMirrorQueues } from './joined-mirror-writer.js'
 import { installRunning } from './joined-running.js'
@@ -130,15 +130,25 @@ export function install(rt) {
     const bot = rt.botOf?.(botId)
     if (!joinedShadow(bot) || bot.worker?.home !== 'remote') return
     // The page is a copy of the node Bot's chat (conv-replica.js): a node that did not stop shows it still running.
-    void stopOnNode(rt, bot).then((result) => {
+    return stopOnNode(rt, bot).then((result) => {
       if (!result.ok) rt.warn?.('ds-bot: %s did not stop on its node: %s', bot.name, stopReasons[result.error] ?? result.error ?? 'unknown')
     }).catch(error => rt.warn?.('ds-bot: telling the node to stop %s failed: %s', botId, error?.message ?? error))
   }
   rt.tellNodeToStop = tellNodeToStop
   rt.stopJoinedTurn = (botId, { notifyNode = true } = {}) => {
+    const pending = rt.joinedStopping ??= new Set()
+    const running = joinedBusy(rt, botId)
+    if (notifyNode && running && !pending.has(botId)) {
+      pending.add(botId)
+      const receipt = tellNodeToStop(botId)
+      if (receipt === undefined) pending.delete(botId)
+      else void receipt.finally(() => {
+        pending.delete(botId)
+        flushQueuedMessages(rt, botId)
+      })
+    }
     const stopped = stopPageTurn(rt, botId)
-    if (notifyNode) tellNodeToStop(botId)
-    return stopped
+    return stopped || (pending.has(botId) && rt.replicaOpen?.has(botId) === true)
   }
   installCancel(rt, controller)
   installRunning(rt, controller, joinedBotOfSession)
@@ -162,13 +172,14 @@ export function install(rt) {
 
     const timeoutMs = rt.joinedTurnTimeoutMs ?? JOINED_TURN_TIMEOUT_MS
     // isBusy: a page turn is already in-flight on this Bot's mirror Session.
-    const isBusy = () => rt.joinedInFlight?.has(bot.id) === true
+    const isBusy = () => rt.joinedInFlight?.has(bot.id) === true || rt.joinedStopping?.has(bot.id) === true
 
     // mode: 'steer' means "join the turn in flight": the message goes to the node now, as a bot/turn
     // carrying mode 'steer', and the node's Bot takes it at its next step.
     // mode: 'queue' (default) means "wait until the current turn ends, then run".
     // Both are accepted immediately (accepted: true) — the user is never blocked.
     const mode = request.mode === 'steer' ? 'steer' : 'queue'
+    const canSteer = () => mode === 'steer' && rt.joinedStopping?.has(bot.id) !== true && joinedBusy(rt, bot.id) && rt.joinedConcurrent !== false && nodeCan(rt, bot, 'steer')
 
     // Held behind the turn in front: its attachments wait with it.
     const hold = () => {
@@ -195,7 +206,18 @@ export function install(rt) {
     const steerNow = async () => {
       await sentOrRefused(startSideTurn({ rt, bot, text, requestId: request.requestId, tracker: rt.turnTracker, timeoutMs, mode: 'steer' }))
     }
-    if (isBusy() && mode === 'steer' && rt.state?.prefs?.steerAsk === true) {
+    const queueOnNode = async () => {
+      let started
+      try {
+        started = startPageTurn({ rt, bot, text, requestId: request.requestId, tracker: rt.turnTracker, timeoutMs })
+      } catch (error) {
+        if (error?.code === 'E_BUSY') { hold(); return }
+        forgetAttachments(request.requestId)
+        throw await refused(error)
+      }
+      await sentOrRefused(started)
+    }
+    if (canSteer() && rt.state?.prefs?.steerAsk === true) {
       // Opt-in: ask where it goes (never blocks; unanswered, it steers). Only the composer reaches this.
       const asked = rt.askSteer?.({
         sessionId: request.sessionId, text,
@@ -203,19 +225,19 @@ export function install(rt) {
         // ways that carry them, never one that would send the words and drop the files.
         ...(withAttachments ? { choices: ['steer', 'queue'] } : {}),
         apply: async (choice) => {
-          if (choice === 'queue') return hold()
+          if (choice === 'queue') return queueOnNode()
           if (choice === 'independent' || choice === 'related') return sendBotAction(rt, bot, 'task-start', { text, relation: choice })
-          try { await steerNow() } catch (error) { if (error?.code === 'E_BUSY') hold(); else throw error }
+          try { await steerNow() } catch (error) { if (error?.code === 'E_BUSY') await queueOnNode(); else throw error }
         },
       })
       if (asked === true) return { accepted: true }
     }
-    if (isBusy()) {
+    if (isBusy() || canSteer()) {
       // Steer: the message goes to the node now and joins the turn there (the node's Bot takes it at
       // its next step, in the same Session with its whole context). Queue: it waits here until the
       // turn in flight ends — queue means wait, on a node as on this host.
       // A node without bot-turn-mode would queue a steer on its side anyway: hold it here, honestly as a queue.
-      if (mode === 'steer' && rt.joinedConcurrent !== false && nodeCan(rt, bot, 'steer')) {
+      if (canSteer()) {
         let started
         try {
           started = startSideTurn({ rt, bot, text, requestId: request.requestId, tracker: rt.turnTracker, timeoutMs, mode: 'steer' })
@@ -230,22 +252,13 @@ export function install(rt) {
           return { accepted: true }
         }
       }
-      hold()
-      return { accepted: true }
-    }
-
-    let started
-    try {
-      started = startPageTurn({ rt, bot, text, requestId: request.requestId, tracker: rt.turnTracker, timeoutMs })
-    } catch (error) {
-      if (error?.code === 'E_BUSY') {
+      if (isBusy()) {
         hold()
         return { accepted: true }
       }
-      forgetAttachments(request.requestId)
-      throw await refused(error)
     }
-    await sentOrRefused(started)
+
+    await queueOnNode()
     return { accepted: true }
   }, 'ds-bot: joined Bot prompt takeover')
 }

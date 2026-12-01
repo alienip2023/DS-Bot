@@ -13,6 +13,9 @@ import { test } from 'node:test'
 import { threadWorld } from './thread-t2-world.js'
 import { publishDirectory } from '../src/host/bot-network.js'
 import { handlePeerRoster } from '../src/host/federation.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
+import { CodexEngine } from '../src/host/local-agents/codex.js'
+import { ClaudeEngine } from '../src/host/local-agents/claude.js'
 import { WORK_FILE_HINT, workMessageText } from '../src/shared/work-message.js'
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -33,7 +36,7 @@ const joined = (nodeId, id, name) => ({ ...bot(`joined:${nodeId}:${id}`, name), 
 const SURFACE = new Set(['system/message', 'developer/message', 'user/message', 'assistant/message', 'tool/result'])
 const team = bots => ({ version: 1, mainBotIds: [], revision: 1, whaleStored: true, bots: Object.fromEntries(bots.map(b => [b.id, b])), rooms: {}, exchanges: [], exchangeTurns: {}, questions: {} })
 
-async function cluster(t, { splitMain = false } = {}) {
+async function cluster(t, { splitMain = false, nodeModel } = {}) {
   const linkLog = process.env.W3_TEST_TRACE === '1' ? (...args) => t.diagnostic(JSON.stringify(args)) : undefined
   const { NodeRegistry } = await load('hub/node-registry.js')
   const { createHubBotNetwork } = await load('hub/bot-network.js')
@@ -106,7 +109,7 @@ async function cluster(t, { splitMain = false } = {}) {
     machines[nodeId] = { nodeId, transport, network, w, detach }
     return machines[nodeId]
   }
-  const n10 = node('node010', bot('e10', 'Exec10'))
+  const n10 = node('node010', { ...bot('e10', 'Exec10'), ...(nodeModel === undefined ? {} : { model: nodeModel }) })
   const n11 = node('node011', bot('e11', 'Exec11'))
   await Promise.all([hub.rt.load(), n10.w.rt.load(), n11.w.rt.load()])
   await publishDirectory(hub.rt)
@@ -207,6 +210,58 @@ test('a remote assignment and its answer are readable in both Main pages when Bo
   assert.equal(target.followups.filter(d => d.message.source.role === 'request').length, 1)
   assert.equal(delivered(hub).filter(d => d.message.source.role === 'results').length, 1)
 })
+
+for (const [kind, route, Engine, fixtureArgs] of [
+  ['codex', 'local-codex-cli', CodexEngine, []],
+  ['claude', 'local-claude-code', ClaudeEngine, []],
+  ['claude', 'local-claude-code', ClaudeEngine, ['--result-only']],
+  ['claude', 'local-claude-code', ClaudeEngine, ['--progress-then-result']],
+]) {
+  const variant = fixtureArgs.length > 0 ? ` (${fixtureArgs[0]})` : ''
+  test(`a node Bot on ${kind}${variant} returns CLI output to the dispatcher's original chat`, { skip }, async t => {
+    const { hub, n10 } = await cluster(t, { nodeModel: `${route}/default` })
+    const marker = 'Verify the CLI result.'
+    const caller = userTurn(hub, 'chief', 'Delegate to the CLI')
+    await messageBot(hub.rt, 'chief', 'Exec10', marker)
+    caller.end('Assigned.')
+    await until(() => delivered(n10.w).some(({ message }) => message.source.role === 'request'), 'CLI Bot received an assignment')
+    const job = delivered(n10.w).find(({ message }) => message.source.role === 'request')
+    assert.ok(textOf(job.message).includes(marker))
+    const adapter = new LocalAgentAdapter({
+      customAgents: () => [],
+      findExecutable: () => process.execPath,
+      spawnEngine: (_, provider, spec) => new Engine(provider, {
+        ...spec, command: process.execPath, args: [join(PLUGIN, 'test', 'fixtures', `fake-${kind}.mjs`), ...fixtureArgs],
+      }, { findExecutable: () => process.execPath }),
+      record: () => undefined,
+      saveRecord: () => {},
+      presetFor: () => 'workspace-write',
+      cwdFor: async () => n10.w.home,
+      toolsFor: () => [],
+    })
+    t.after(() => adapter.dispose())
+    const execution = runTurn(n10.w, job.sessionId, job.message)
+    let reply = ''
+    let finish
+    for await (const chunk of adapter.stream({
+      sessionId: job.sessionId, provider: route, model: 'default', messages: [job.message],
+      signal: AbortSignal.timeout(15_000),
+    })) {
+      if (chunk.type === 'text-delta') reply += chunk.text
+      if (chunk.type === 'finish') finish = chunk.reason
+    }
+    assert.equal(finish?.kind, 'stop')
+    assert.match(reply, fixtureArgs.includes('--progress-then-result') ? /^Checking\.\s+ok: / : /^ok: /)
+    assert.equal(reply.split('ok: ').length, 2, 'the terminal result does not duplicate streamed text')
+    execution.end(reply)
+    await until(() => delivered(hub).some(({ message }) => message.source.role === 'results'), 'CLI result returned')
+    const returns = delivered(hub).filter(({ message }) => message.source.role === 'results')
+    assert.equal(returns.length, 1)
+    assert.equal(returns[0].sessionId, 'chief')
+    assert.ok(textOf(returns[0].message).includes(reply))
+    assert.equal(n10.w.rt.state.works[job.message.source.exchangeId], undefined)
+  })
+}
 
 test('a remote explicit queue does not interrupt the target Main', { skip }, async t => {
   const { hub, n10 } = await cluster(t)

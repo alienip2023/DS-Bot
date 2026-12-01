@@ -48,6 +48,16 @@ test('an explicit page steer reaches a busy joined Bot without waiting for its o
   w.reply(0, { nodeId: 'n1' })
 })
 
+test('sendUser steers a node-originated turn reported by the session replica', async t => {
+  const w = pageWorld(t)
+  w.rt.replicaOpen = new Set([w.bot.id])
+  await w.send('node-origin-steer', 'steer')
+  assert.equal(w.frames.length, 1)
+  assert.equal(w.frames[0].payload.mode, 'steer')
+  w.reply(0, { nodeId: 'n1' })
+  await w.idle()
+})
+
 test('A: page sendUser accepts within 100ms with zero result frames and a pending assistant message', async t => {
   const w = pageWorld(t)
   const started = performance.now()

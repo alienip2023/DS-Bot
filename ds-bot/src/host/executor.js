@@ -285,7 +285,7 @@ export function failureText(err) {
 /** Start the next queued page message of this Bot once nothing is in flight. */
 export function flushQueuedMessages(rt, botId) {
   const queue = rt.joinedUserQueue?.get(botId)
-  if (!queue || queue.length === 0 || rt.joinedInFlight?.has(botId)) return
+  if (!queue || queue.length === 0 || rt.joinedInFlight?.has(botId) || rt.joinedStopping?.has(botId)) return
   const item = queue.shift()
   if (queue.length === 0) rt.joinedUserQueue.delete(botId)
   try {
@@ -317,7 +317,7 @@ function observe(rt, done, label, botId) {
  */
 export function startPageTurn({ rt, bot, text, requestId, tracker, timeoutMs }) {
   if (!rt.joinedInFlight) rt.joinedInFlight = new Map()
-  if (rt.joinedInFlight.has(bot.id)) throw new ExecutorError('E_BUSY', 'a turn for this Bot is still in flight')
+  if (rt.joinedInFlight.has(bot.id) || rt.joinedStopping?.has(bot.id)) throw new ExecutorError('E_BUSY', 'a turn for this Bot is still in flight')
   const claim = { requestId, abort: undefined, startedAt: Date.now() }
   rt.joinedInFlight.set(bot.id, claim)
   const release = () => {
@@ -392,7 +392,7 @@ export const JOINED_SIDE_LIMIT = 4
 
 /** Is anything of this joined Bot running on its node for the page (the main message or a steer)? */
 export function joinedBusy(rt, botId) {
-  return rt.joinedInFlight?.has(botId) === true || (rt.joinedSide?.get(botId)?.size ?? 0) > 0
+  return rt.joinedInFlight?.has(botId) === true || (rt.joinedSide?.get(botId)?.size ?? 0) > 0 || rt.replicaOpen?.has(botId) === true
 }
 
 /**

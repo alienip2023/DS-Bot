@@ -155,6 +155,8 @@ function decide(body) {
   const blocks = Array.isArray(last?.content) ? last.content : []
   if (process.env.MOCK_DESKTOP_CHECK === '1') {
     const line = textOf(last?.content)
+    const parityInput = last?.role === 'user' && /\bcodex-parity-(?:steer|after-stop)-[a-f0-9]{12}\b/.exec(line)?.[0]
+    if (parityInput) return [text(`Desktop check: ${parityInput}`)]
     const held = /^\s*(codex-joined-[a-f0-9]{12}) codex-hold-next-step\b/m.exec(line)
     if (held && tools.has('list_bots') && !isResults(last)) {
       return Object.assign([tool('list_bots', {})], { gate: process.env.MOCK_JOINED_GATE })
