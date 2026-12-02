@@ -32902,7 +32902,19 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
       } else {
         const state = await mirrorState(botId);
         if (state === "unknown") throw new Error(t("The conversation list could not be refreshed, so the mirror conversation of this remote Bot could not be checked. Try again in a moment."));
-        if (state === "missing") throw new Error(t("The mirror conversation file of this remote Bot is damaged or cannot be read, so it cannot be opened here. The conversation on the node is not affected. Ask the maintainer to rebuild the mirror (the cause is in the DS Bot log)."));
+        if (state === "missing") {
+          let ensured = false;
+          try {
+            const result = await after(call2("joined-ensure", { botId }));
+            ensured = botHasHome(botId) && result?.sessionId === roster.getSnapshot().byId?.[botId]?.sessionId;
+          } catch (error) {
+            noteClientError("joined-mirror-recovery", error);
+          }
+          if (navigation?.isCurrent() === false) return false;
+          if (!ensured || await mirrorState(botId) !== "listed") {
+            throw new Error(t("The mirror conversation file of this remote Bot is damaged or cannot be read, so it cannot be opened here. The conversation on the node is not affected. Ask the maintainer to rebuild the mirror (the cause is in the DS Bot log)."));
+          }
+        }
       }
       if (navigation?.isCurrent() === false) return false;
     } catch (error) {

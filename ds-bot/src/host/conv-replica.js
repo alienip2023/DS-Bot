@@ -23,6 +23,7 @@ const STRING_MAX = 16_000
 const FRAME_MAX = 200_000
 // DSH's surface events: each is written with a surface marker (and only these may carry one).
 const SURFACED = new Set(['system/message', 'developer/message', 'user/message', 'assistant/message', 'tool/result'])
+const STEP_EVENTS = new Set(['step/start', 'step/end', 'assistant/message', 'tool/call', 'tool/result'])
 const TITLE_MAX = 120
 const COPY_VERSION = 2
 
@@ -70,6 +71,8 @@ function publishFrom(rt) {
   return (session, event) => {
     const sessionId = session?.id
     if (typeof sessionId !== 'string' || !REPLICATED.has(event?.type) || !Number.isInteger(event.seq)) return
+    // Surface replacements refer to the node's own event offsets, not the Hub's.
+    if (event.type === 'tool/result' && event.surfaceOp?.op === 'replace') return
     // The Bot's own chat, and its own background tasks and work threads (read-only on the hub); not its group Sessions.
     if (rt.groupOwners?.has(sessionId)) return
     const owner = rt.taskOwners?.get(sessionId)
@@ -168,6 +171,16 @@ function hubSource(rt, nodeId, source) {
 }
 
 const eventsOf = session => (typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : Array.isArray(session.log) ? session.log : [])
+
+function lastStepOf(session, turn) {
+  const events = eventsOf(session)
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event.type === 'turn/start') break
+    if (event.type === 'step/start' && event.data?.turn === turn) return event.data.step
+  }
+  return 0
+}
 
 // The page's open step and the tool calls in it that have no result yet (DSH refuses to load a Session whose step
 // ends with one: "step/end leaves unresolved tool call").
@@ -274,7 +287,9 @@ async function onConv(rt, msg) {
         running(true)
       }
       if (turn === undefined && Number.isInteger(nodeTurn)) {
-        // A step of a turn whose start was before the copy began: open it here, so the step has a turn to be in.
+        // Only an observed step boundary or user message can start a missing turn.
+        if (data.type !== 'step/start' && data.type !== 'user/message') return
+        if (data.type === 'step/start' && (!Number.isInteger(event.step) || event.step < 1)) return
         turn = lastTurnOf(session) + 1
         from.turns[nodeTurn] = turn
         const open = openTurnOf(session)
@@ -283,8 +298,26 @@ async function onConv(rt, msg) {
         running(true)
       }
       const written = turn === undefined ? event : { ...event, turn }
-      const stepBase = Number.isInteger(nodeTurn) ? from.stepBase?.[nodeTurn] : undefined
-      if (stepBase !== undefined && Number.isInteger(written.step)) written.step -= stepBase
+      if (STEP_EVENTS.has(data.type) && (data.type !== 'assistant/message' || nodeTurn !== undefined || event.step !== undefined)) {
+        if (!Number.isInteger(nodeTurn) || !Number.isInteger(event.step) || event.step < 1 || turn === undefined) return
+        const offset = from.stepBase?.[nodeTurn] ?? 0
+        const open = openStepOf(session)
+        if (data.type === 'step/start') {
+          const last = lastStepOf(session, turn)
+          if (event.step - offset <= last) return
+          if (open !== undefined) settleStep(session, true)
+          written.step = last + 1
+          ;(from.stepBase ??= {})[nodeTurn] = event.step - written.step
+        } else {
+          if (open?.turn !== turn || open.step !== event.step - offset) return
+          written.step = open.step
+          if (data.type === 'tool/call') {
+            const call = open.calls.get(event.callId)
+            if (!call || call.started || call.name !== event.name || call.arguments !== event.arguments) return
+          }
+          if (data.type === 'tool/result' && open.calls.get(event.message?.toolCallId)?.started !== true) return
+        }
+      }
       if (data.type === 'user/message') written.source = hubSource(rt, msg.from, written.source)
       if (data.type === 'user/message' && copy === undefined) {
         // The page's own message comes back with the id of the page's request, so the composer retires its echo.

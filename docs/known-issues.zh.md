@@ -4,6 +4,8 @@
 
 ## Bot 会话无法打开（`tool/result is outside an open turn` 或回合外孤儿 `tool/result`）
 
+如果报错来自节点 Bot 在 Hub 上的主会话，先重新打开这个 Bot。新版 DS Bot 会在打开或收到下一条节点事件时尝试恢复可修复的镜像。新镜像通过 DSH 读取校验后才切换，原日志与节点会话保留，后续事件继续从已记录的节点序号接收。缺少明确步骤归属或校验失败时，保留原日志供离线诊断。需要重建时，应先确认节点原历史可读，再核对新镜像中的历史范围及新回复。
+
 如果报错 `tool/result is outside an open turn` 或 `tool/result does not match an open turn and step`，可能是旧版本在回合结束后裁剪了工具结果（[#2649](https://github.com/Fei-Craft/DS-Bot/issues/2649)），或在轮次之间残留了孤儿 `tool/result` 事件（[#2666](https://github.com/Fei-Craft/DS-Bot/issues/2666)）。DS Bot 会以只读方式隔离该会话，不会修改原日志。按以下步骤诊断并恢复历史：
 
 1. 退出 DS Bot 以及使用同一数据目录的所有 DSH 实例。

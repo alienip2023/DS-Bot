@@ -4,6 +4,7 @@
 import { createUserMessage, createAssistantMessage, createSystemMessage } from '@deepseek-ai/dsh-llm'
 import { userContentOf } from './joined-attachments.js'
 import { turnEnd } from './turn-end.js'
+import { recoverMirror } from './mirror-recovery.js'
 
 const MIRROR_PROVIDER = 'mirror'
 const MIRROR_MODEL = 'mirror-proxy'
@@ -424,10 +425,17 @@ export async function uploadSessionOf(rt, botId) {
 async function createMirrorSession(rt, bot) {
   bot = rt.botOf?.(bot.id) ?? bot
   if (typeof bot?.sessionId === 'string' && bot.sessionId !== '') {
+    const oldId = bot.sessionId
     try {
-      const agent = await rt.resolveAgent(bot.sessionId)
+      const agent = await rt.resolveAgent(oldId)
       return agent.session
     } catch (err) {
+      try {
+        const repaired = await recoverMirror(rt, bot, oldId, err)
+        if (repaired) return repaired
+      } catch (recoveryError) {
+        rt.warn?.('ds-bot: joined mirror recovery for %s failed: %s', oldId, recoveryError?.message ?? recoveryError)
+      }
       throw Object.assign(new Error('mirror session resume failed: ' + (err?.message ?? err)), { code: 'no-session' })
     }
   }

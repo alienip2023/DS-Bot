@@ -63,14 +63,18 @@ function world({ hostItems = [], remoteMode = () => 'ok', withRemote = true } = 
   return { ctx, manager, listStore, log, remote }
 }
 
-function homeActions({ w, mirrorInCore = false }) {
+function homeActions({ w, mirrorInCore = false, call = async () => ({}) }) {
   if (mirrorInCore) { w.manager.summaries = [{ sessionId: MIRROR }]; w.manager.phase = 'ready'; w.listStore.snapshot = { ids: [MIRROR], byId: { [MIRROR]: { sessionId: MIRROR } }, phase: 'ready', projectionsBySession: {} } }
   const rt = joinedRuntime({ mirrorSessionId: MIRROR })
   const roster = hostRoster(rt)
   const opened = []
   const ui = { state: {}, set(fn) { this.state = fn(this.state) }, getSnapshot() { return this.state } }
   const actions = teamActions({
-    call: async () => ({}), after: async p => p, partFor: () => null,
+    call, after: async p => {
+      const value = await p
+      if (value?.sessionId) roster.byId['bot-j1'].sessionId = value.sessionId
+      return value
+    }, partFor: () => null,
     roster: { getSnapshot: () => roster }, ui,
     live: { getSnapshot: () => ({}) }, cards: { getSnapshot: () => ({}) }, heldCards: { getSnapshot: () => ({}) },
     turnClock: { getSnapshot: () => ({}) }, panelFolded: () => false,
@@ -110,6 +114,20 @@ describe('S42: openJoinedHome with the core\'s list-failure semantics', () => {
     assert.deepEqual(opened, [])
     assert.match(toast(), /damaged or cannot be read/)
     assert.doesNotMatch(toast(), /could not be refreshed/)
+  })
+
+  it('a missing mirror opens once the host has recovered and listed its replacement', async () => {
+    const hostItems = []
+    const w = world({ hostItems })
+    const { actions, opened, toast } = homeActions({ w, call: async (endpoint, body) => {
+      assert.equal(endpoint, 'joined-ensure')
+      assert.equal(body.botId, 'bot-j1')
+      hostItems.push('recovered')
+      return { sessionId: 'recovered' }
+    } })
+    assert.equal(await actions.openJoinedHome('bot-j1'), true)
+    assert.deepEqual(opened, ['bot-j1'])
+    assert.equal(toast(), '')
   })
 
   it('S42-c: the core\'s refresh REJECTS -> the "list could not be refreshed" toast', async () => {

@@ -4,6 +4,8 @@ English | [中文](known-issues.zh.md)
 
 ## A Bot session will not open (`tool/result is outside an open turn` or out-of-step orphan `tool/result`)
 
+When the error affects a joined Bot's main conversation on the Hub, try opening the Bot again. DS Bot attempts to recover a repairable mirror on open or when the next node event arrives. It checks the new mirror through the DSH reader before switching to it, preserves the original log and the conversation on the node, and resumes replication from the saved node event position. When the step boundaries are ambiguous or validation fails, the original log stays available for offline diagnosis. If the mirror needs to be rebuilt, check the node history first and verify the history range and a new reply on the replacement.
+
 If a session fails to load with `tool/result is outside an open turn` or `tool/result does not match an open turn and step`, an older version may have written tool-result replacements after closing a turn ([#2649](https://github.com/Fei-Craft/DS-Bot/issues/2649)) or left orphan `tool/result` rows between turns ([#2666](https://github.com/Fei-Craft/DS-Bot/issues/2666)). DS Bot quarantines the session read-only without modifying the original log. To inspect and recover the history:
 
 1. Quit DS Bot and any DSH instances using the same data folder.

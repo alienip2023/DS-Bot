@@ -1660,6 +1660,62 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
   }
 }
 
+// A read-only Hub replica can miss step boundaries while the source continues running.
+// Use a recorded step/start or an assistant message as evidence of a step. Never
+// infer a missing step from a tool result, or rewrite a non-replica Session.
+export function planMirrorStepRepair(header, events, options = {}) {
+  const prior = planSessionLogRepair(header, events, options)
+  const allowed = new Set(['step-start-invalid', 'step-end-invalid', 'step-mismatch', 'tool-result-outside-step', 'unresolved-tool-call'])
+  if (prior.status !== 'unrepairable' || header.isSeeded || prior.violations.some(v => !allowed.has(v.code))) return prior
+  const output = []
+  let turn
+  let sourceStep
+  let step = 0
+  let synthetic = events.at(-1).seq + 1
+  const emit = (edge, source) => output.push({ seq: synthetic++, type: `step/${edge}`, time: source.time, data: { turn, step } })
+  for (const event of events) {
+    const data = event.data
+    if (event.type === 'turn/start') {
+      turn = data.turn
+      sourceStep = undefined
+      step = 0
+    } else if (event.type === 'turn/end') {
+      if (sourceStep !== undefined) emit('end', event)
+      turn = sourceStep = undefined
+    } else if (turn !== undefined && data?.turn === turn && Number.isInteger(data.step)
+      && (STEP_EVENT_TYPES.has(event.type) || event.type === 'step/start' || event.type === 'step/end'
+        || event.type === 'assistant/message' || event.type === 'tool/call' || (event.type === 'tool/result' && event.surfaceOp === 'append'))) {
+      if (event.type === 'step/start' || (event.type === 'assistant/message' && data.step !== sourceStep)) {
+        if (sourceStep !== undefined) {
+          if (data.step <= sourceStep) return prior
+          emit('end', event)
+        }
+        sourceStep = data.step
+        step++
+        if (event.type === 'assistant/message') emit('start', event)
+      }
+      if (data.step !== sourceStep) {
+        return { ...prior, reason: `Cannot associate ${event.type} at seq ${event.seq} with a recorded mirror step` }
+      }
+      output.push({ ...event, data: { ...data, step } })
+      if (event.type === 'step/end') sourceStep = undefined
+      continue
+    }
+    output.push(event)
+  }
+  try {
+    const normalized = remapSequence(output)
+    const verified = diagnoseV4Log(header, normalized)
+    if (!verified.valid) return { ...prior, reason: verified.violations[0]?.message ?? prior.reason }
+    return {
+      ...prior, status: 'repairable', repaired: true, strategy: 'restore-replica-steps', events: normalized,
+      reason: undefined, eventCountBefore: events.length, eventCountAfter: normalized.length,
+    }
+  } catch {
+    return prior
+  }
+}
+
 /**
  * Summarize fail-all violations concisely by code for host warnings and CLI output.
  */
@@ -1677,7 +1733,7 @@ export function summarizeViolations(violations = []) {
  * Read-only fail-all inspection of a persisted v4 session log file on disk.
  * Never modifies the file or any sibling files.
  */
-export async function inspectSessionLogFile(logPath) {
+export async function inspectSessionLogFile(logPath, { joinedMirror = false } = {}) {
   let originalBytes
   try {
     originalBytes = await readFile(logPath)
@@ -1714,7 +1770,9 @@ export async function inspectSessionLogFile(logPath) {
       reason: `Session repair only supports v4 logs (got v${String(parsed.header.version)}).`,
     }
   }
-  const plan = planSessionLogRepair(parsed.header, parsed.events, { frameIssues: parsed.frameIssues })
+  const options = { frameIssues: parsed.frameIssues }
+  const plan = joinedMirror ? planMirrorStepRepair(parsed.header, parsed.events, options)
+    : planSessionLogRepair(parsed.header, parsed.events, options)
   return {
     ...plan,
     logPath,

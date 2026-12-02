@@ -262,6 +262,21 @@ describe('S22: channel sendUser routing (via createSendUser)', () => {
     assert.equal(chatPageArgs[0], 'bot-j1', 'rt.chatPage must receive bot.id, not sessionId')
     assert.notEqual(chatPageArgs[0], 'sess-xyz-99', 'must NOT pass sessionId')
   })
+  it('retries a corrupt joined history read against the recovered Main session', async () => {
+    const bot = makeJoinedBotFull({ sessionId: 'old-mirror' })
+    const { rt } = makeChannelRt(bot)
+    rt.load = async () => {}
+    rt.isCorruptSessionError = error => error.code === 'session/log_unreadable'
+    rt.resolveAgent = async () => {
+      bot.sessionId = 'recovered-mirror'
+      return { session: { id: bot.sessionId } }
+    }
+    rt.chatPage = async () => {
+      if (bot.sessionId === 'old-mirror') throw Object.assign(new Error('bad log'), { code: 'session/log_unreadable' })
+      return { sessionId: bot.sessionId, items: [], cursor: null }
+    }
+    assert.equal((await createChatPageRoute(rt)({ botId: bot.id })).sessionId, 'recovered-mirror')
+  })
   it('S22-chat-page-empty: joined bot with null sessionId returns empty page, no chatPage call', async () => {
     // Knife: delete empty-session branch in createChatPageRoute → falls through to rt.chatPage(botId) → wrong
     const bot = makeJoinedBotFull({ sessionId: null })

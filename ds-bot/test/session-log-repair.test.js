@@ -25,14 +25,40 @@ import { CodeModeExecutor } from '../src/host/code-mode.js'
 import { mountBrowserPlugin } from '../src/host/browser/mount.js'
 import {
   diagnoseV4Log,
+  planMirrorStepRepair,
   parseSessionLogBuffer,
   planSessionLogRepair,
 } from '../src/host/session-log-repair.js'
 import { checkSessionLog, repairSessionDetailed } from '../bin/repair-session.mjs'
+import { ensureMirrorSession } from '../src/host/mirror.js'
+import { install as installReplica } from '../src/host/conv-replica.js'
 import { fakeContext } from './fake-ctx.js'
 
 const CLI_PATH = fileURLToPath(new URL('../bin/ds-bot-cli.mjs', import.meta.url))
 const HARNESS_LOADER = new URL('./harness-resolve.mjs', import.meta.url).href
+
+test('joined mirror repair restores missing and skipped step boundaries without dropping messages', () => {
+  const header = { type: 'session', version: 4, id: 'mirror', createdAt: 1, isSeeded: false, delegationDepth: 0 }
+  const answer = { role: 'assistant', content: [{ type: 'text', text: 'keep me' }], source: { kind: 'model', provider: 'mock', model: 'm' } }
+  const rows = [
+    ['turn/start', { turn: 1 }],
+    ['assistant/message', { turn: 1, step: 12, message: answer, stream: [] }, 'append'],
+    ['step/end', { turn: 1, step: 12 }],
+    ['step/start', { turn: 1, step: 36 }],
+    ['assistant/message', { turn: 1, step: 36, message: answer, stream: [] }, 'append'],
+    ['step/end', { turn: 1, step: 36 }],
+    ['turn/end', { turn: 1, reason: { kind: 'completed' } }],
+  ]
+  const events = rows.map(([type, data, surfaceOp], seq) => ({ seq, type, time: 2 + seq, data, ...(surfaceOp ? { surfaceOp } : {}) }))
+  assert.equal(planSessionLogRepair(header, events).status, 'unrepairable')
+  const plan = planMirrorStepRepair(header, events)
+  assert.equal(plan.status, 'repairable')
+  assert.deepEqual(plan.events.filter(e => e.type === 'assistant/message').map(e => e.data.message), [answer, answer])
+  assert.deepEqual(plan.events.filter(e => e.type === 'step/start').map(e => e.data.step), [1, 2])
+  assert.equal(diagnoseV4Log(header, plan.events).valid, true)
+  const orphan = events.filter(e => e.type !== 'assistant/message')
+  assert.equal(planMirrorStepRepair(header, orphan).status, 'unrepairable')
+})
 
 function runCli(...args) {
   return spawnSync(process.execPath, ['--import', HARNESS_LOADER, CLI_PATH, ...args], { encoding: 'utf8' })
@@ -283,6 +309,94 @@ test('#2666 exact shape: repair-session drops 7 post-turn/end orphan tool/result
   }))
   await resumedAgent.whenIdle()
   assert.ok(resumedAgent.session.deriveMessages().some(m => m.role === 'assistant' && m.content[0]?.text === 'Awake after orphan repair!'))
+})
+
+test('a corrupt joined mirror is recovered once through DSH storage and can append after reopening', async (t) => {
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'dsb-joined-recovery-'))
+  t.after(() => rmSync(fixtureDir, { recursive: true, force: true, maxRetries: 5 }))
+  const storageRoot = join(fixtureDir, 'sessions')
+  const { root, agents } = await bootRealSessionRuntime(t, {
+    storageRoot, workspace: fixtureDir, onTurn: () => ({ text: 'old mirror reply' }),
+  })
+  const originalId = SessionId('joined-corrupt-mirror')
+  const agentOptions = { provider: 'mock', model: 'm' }
+  const { agent } = await agents.create({ sessionId: originalId, agentOptions, meta: { cwd: fixtureDir } })
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'query' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+  agent.session.append('tool/result', {
+    turn: 1, step: 1,
+    message: createToolResultMessage({ callId: 'orphan', content: [{ type: 'text', text: 'orphan' }], isError: false }),
+  }, { surfaceOp: 'append' })
+  await root.sessions.flush(agent.session)
+  const { location } = await root.sessionPersistence.stat(originalId)
+  await root.fiber.dispose()
+  const original = readFileSync(location.path)
+  assert.equal(checkSessionLog(location.path).repairable, true)
+
+  const resumed = await bootRealSessionRuntime(t, {
+    storageRoot, workspace: fixtureDir, onTurn: () => ({ text: 'new mirror reply' }),
+  })
+  const bot = { id: 'joined:node:a', name: 'Node Bot', origin: 'joined', worker: { home: 'remote', nodeId: 'node' }, sessionId: originalId }
+  const replica = { sessions: { nodeSession: { seq: 91, turns: {} } } }
+  let saved
+  let recoveredAgent
+  let receive
+  const network = { onReliable: (_type, fn) => { receive = fn } }
+  const rt = {
+    ctx: {
+      sessions: resumed.root.sessions,
+      sessionPersistence: resumed.root.sessionPersistence,
+      effect: fn => t.after(fn()),
+      get: name => name === 'remote-agent:bot-network' ? network
+        : name === 'remote-agent:registry' ? { onlineNodes() {} } : undefined,
+    },
+    state: { bots: { [bot.id]: bot }, replicas: { [bot.id]: replica } }, botOf: () => bot,
+    readOnly: () => undefined,
+    async resolveAgent(resumeSessionId) {
+      if (recoveredAgent?.session.id === resumeSessionId) return recoveredAgent
+      const result = await resumed.agents.resume({ resumeSessionId, agentOptions })
+      recoveredAgent = result.agent
+      return result.agent
+    },
+    save: async ({ stage, commit } = {}) => {
+      if (!stage) return
+      const revert = stage()
+      saved = bot.sessionId
+      revert()
+      commit()
+    },
+  }
+  const [first, second] = await Promise.all([ensureMirrorSession(rt, bot), ensureMirrorSession(rt, bot)])
+  assert.equal(first, second)
+  assert.equal(bot.sessionId, first.id)
+  assert.equal(saved, first.id)
+  assert.notEqual(first.id, originalId)
+  assert.equal(bot.legacyMirrorSessionId, originalId)
+  assert.equal(replica.sessions.nodeSession.seq, 91, 'keep the node-side deduplication watermark')
+  assert.deepEqual(readFileSync(location.path), original)
+  assert.ok(first.deriveMessages().some(m => m.content[0]?.text === 'old mirror reply'))
+
+  installReplica(rt)
+  const post = (seq, type, data) => receive({ from: 'node', data: {
+    bot: { id: bot.id, nodeId: 'node' }, sid: 'nodeSession', seq, type, data,
+  } })
+  await post(91, 'turn/start', { turn: 20 })
+  await post(92, 'turn/start', { turn: 21 })
+  await post(93, 'step/start', { turn: 21, step: 1 })
+  await post(94, 'assistant/message', { turn: 21, step: 1, stream: [], message: {
+    role: 'assistant', id: 'replica-answer', source: { kind: 'model', provider: 'mock', model: 'm' },
+    content: [{ type: 'text', text: 'new mirror reply' }],
+  } })
+  await post(95, 'step/end', { turn: 21, step: 1 })
+  await post(96, 'turn/end', { turn: 21, reason: { kind: 'completed' } })
+  assert.equal(replica.sessions.nodeSession.seq, 96)
+  assert.equal(first.snapshotEvents().filter(e => e.type === 'turn/start').length, 2, 'old frame was not duplicated')
+  const recoveredPath = (await resumed.root.sessionPersistence.stat(first.id)).location.path
+  await resumed.root.fiber.dispose()
+  assert.equal(checkSessionLog(recoveredPath).valid, true)
+  const reopened = await bootRealSessionRuntime(t, { storageRoot, workspace: fixtureDir, onTurn: () => ({}) })
+  const { agent: recovered } = await reopened.agents.resume({ resumeSessionId: first.id, agentOptions })
+  assert.ok(recovered.session.deriveMessages().some(m => m.content[0]?.text === 'new mirror reply'))
 })
 
 test('repair-session moves out-of-turn replacement blocks across interleaved inter-turn events and --in-place preserves SHA-256-verified backup', async (t) => {

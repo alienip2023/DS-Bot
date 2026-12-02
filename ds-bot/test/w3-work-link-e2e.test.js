@@ -1124,6 +1124,29 @@ test('W4-2 a copy sent twice is written once, and a turn whose start the copy mi
   assert.deepEqual(hub.rt.ctx.get('remote-agent:bot-network').reliablePending(), [], 'nothing left to send again')
 })
 
+test('W4 a mirror ignores old tool results and resumes at the next observed step', { skip }, async t => {
+  const { hub, n10 } = await cluster(t)
+  const bot = { id: 'joined:node010:e10', name: 'Exec10', nodeId: 'node010' }
+  const post = (seq, type, data) => n10.network.post('team/conv', { bot, sid: 'e10', seq, type, data })
+  const answer = (turn, step, text) => ({ turn, step, message: { role: 'assistant', content: [{ type: 'text', text }] }, stream: [] })
+  post(1, 'tool/result', { turn: 8, step: 7 })
+  post(2, 'turn/end', { turn: 8, reason: { kind: 'completed' } })
+  post(3, 'step/start', { turn: 9, step: 36 })
+  post(4, 'assistant/message', answer(9, 35, 'wrong step'))
+  post(5, 'assistant/message', answer(9, 36, 'first visible answer'))
+  post(6, 'step/end', { turn: 9, step: 36 })
+  post(7, 'step/start', { turn: 9, step: 38 })
+  post(8, 'assistant/message', answer(9, 38, 'next visible answer'))
+  post(9, 'step/end', { turn: 9, step: 38 })
+  post(10, 'turn/end', { turn: 9, reason: { kind: 'completed' } })
+  await until(() => pageOf(hub, bot.id)?.log.at(-1)?.type === 'turn/end'
+    && pageOf(hub, bot.id).log.some(e => e.type === 'assistant/message'), 'the resumed turn closed')
+  assert.deepEqual(pageOf(hub, bot.id).log.map(e => [e.type, e.data.turn, e.data.step]), [
+    ['turn/start', 1, undefined], ['step/start', 1, 1], ['assistant/message', 1, 1], ['step/end', 1, 1],
+    ['step/start', 1, 2], ['assistant/message', 1, 2], ['step/end', 1, 2], ['turn/end', 1, undefined],
+  ])
+})
+
 test('W4-3 the hub can read the replica of a node Bot’s legacy work thread', { skip }, async t => {
   const { hub, n10 } = await cluster(t)
   const asker = peer(n10.w.rt, 'Chief')

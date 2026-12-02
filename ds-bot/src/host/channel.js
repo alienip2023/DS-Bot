@@ -272,11 +272,11 @@ export function createJoinedEnsureRoute(rt) {
     const bot = rt.botOf(botId)
     if (!joinedShadow(bot)) return refuse('Not a joined Bot')
     try {
-      await ensureMirrorSession(rt, bot)
+      const session = await ensureMirrorSession(rt, bot)
+      return ok({ sessionId: session?.id ?? rt.botOf(botId)?.sessionId })
     } catch (error) {
       return refuse(`Could not open the Bot's page: ${error?.message ?? error}`)
     }
-    return ok({ sessionId: bot.sessionId })
   }
 }
 
@@ -294,7 +294,16 @@ export function createChatPageRoute(rt) {
       if (typeof chatBot.sessionId !== 'string' || chatBot.sessionId === '') {
         return { sessionId: chatBot.id, items: [], cursor: null }
       }
-      return await rt.chatPage(chatBot.id, body.cursor ?? undefined, body.steps === true)
+      const oldId = chatBot.sessionId
+      try {
+        return await rt.chatPage(chatBot.id, body.cursor ?? undefined, body.steps === true)
+      } catch (error) {
+        if (rt.readOnly?.() != null || !rt.isCorruptSessionError?.(error)) throw error
+        const session = await ensureMirrorSession(rt, chatBot).catch(() => undefined)
+        if (!session?.id) throw error
+        // A repair can renumber the log. Continue from the head of the replacement.
+        return await rt.chatPage(chatBot.id, session.id === oldId ? body.cursor ?? undefined : undefined, body.steps === true)
+      }
     }
     return await rt.chatPage(String(body.botId ?? ''), body.cursor ?? undefined, body.steps === true)
   }

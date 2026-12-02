@@ -75,12 +75,16 @@ describe('S23b: openJoinedHome (real teamActions)', () => {
       claimJoinedNavigation: claimNavigation,
       // `listed`: undefined = no list wired; { now, afterRefresh } = what the core's session list holds
       ...(listed === undefined ? {} : {
-        sessionListed: id => { calls.push(['listed?', id]); return listed.refreshed ? listed.afterRefresh : listed.now },
+        sessionListed: id => {
+          calls.push(['listed?', id])
+          if (id === 'sess-mirror-new' && listed.replacementAfterRefresh) return listed.refreshCount === 2
+          return listed.refreshCount ? listed.afterRefresh : listed.now
+        },
         refreshSessions: async () => {
           calls.push(['refreshSessions'])
           await listed.waitForRefresh
           if (listed.refreshFails) return false
-          listed.refreshed = true
+          listed.refreshCount = (listed.refreshCount ?? 0) + 1
           return true
         },
       }),
@@ -137,7 +141,7 @@ describe('S23b: openJoinedHome (real teamActions)', () => {
   })
 
   // A mirror session whose stored log is damaged is dropped from DSH's session list; the core opener
-  // then waits for it forever. The click must say so (O10).
+  // then waits for it forever. Try recovery before giving up (O10).
   describe('S37: openJoinedHome reports a mirror session the core does not list', () => {
     const sayings = (ui) => ui.state.toast?.text ?? ''
 
@@ -156,12 +160,21 @@ describe('S23b: openJoinedHome (real teamActions)', () => {
     })
 
     it('S37-unreadable: still not listed after the refresh -> a toast that says the mirror file is damaged, the page is not opened', async () => {
-      const { actions, calls, ui } = harness({ mirrorSessionId: 'sess-mirror', listed: { now: false, afterRefresh: false } })
+      const { actions, calls, ui } = harness({ mirrorSessionId: 'sess-mirror', ensure: 'fail', listed: { now: false, afterRefresh: false } })
       await actions.openJoinedHome('bot-j1')
-      assert.equal(calls.some(call => call[0] === 'openSession'), false, 'nothing opened')
-      assert.equal(calls.filter(call => call[0] === 'refreshSessions').length, 1, 'read the list again exactly once')
+      assert.deepEqual(calls, [['listed?', 'sess-mirror'], ['refreshSessions'], ['listed?', 'sess-mirror'], ['joined-ensure', { botId: 'bot-j1' }]])
       assert.match(sayings(ui), /mirror conversation file/)
       assert.match(sayings(ui), /not affected/)
+    })
+
+    it('S37-recovered: the replacement mirror opens after the refreshed list includes it', async () => {
+      const { actions, calls, ui } = harness({ mirrorSessionId: 'sess-mirror', listed: { now: false, afterRefresh: false, replacementAfterRefresh: true } })
+      assert.equal(await actions.openJoinedHome('bot-j1'), true)
+      assert.deepEqual(calls, [
+        ['listed?', 'sess-mirror'], ['refreshSessions'], ['listed?', 'sess-mirror'], ['joined-ensure', { botId: 'bot-j1' }],
+        ['listed?', 'sess-mirror-new'], ['refreshSessions'], ['listed?', 'sess-mirror-new'], ['openSession', 'bot-j1'],
+      ])
+      assert.equal(sayings(ui), '')
     })
 
     it('S37-unreadable-zh: in Chinese the toast names the damaged mirror and the next step', async () => {
@@ -173,7 +186,7 @@ describe('S23b: openJoinedHome (real teamActions)', () => {
       })
       try {
         await ensureLocale('zh')
-        const { actions, ui } = harness({ mirrorSessionId: 'sess-mirror', listed: { now: false, afterRefresh: false } })
+        const { actions, ui } = harness({ mirrorSessionId: 'sess-mirror', ensure: 'fail', listed: { now: false, afterRefresh: false } })
         await actions.openJoinedHome('bot-j1')
         const text = sayings(ui)
         assert.match(text, /镜像对话文件已损坏或无法读取/)
