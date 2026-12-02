@@ -18,6 +18,7 @@ const { outputFiles } = await build({
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
 const react = new Proxy({
+  Component: class Component {},
   createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), Fragment: Symbol('Fragment'),
   useState: initial => [initial, () => {}], useEffect() {}, useLayoutEffect() {}, useMemo: make => make(), useRef: current => ({ current }),
   useCallback: fn => fn, createContext: value => ({ value, Provider: () => null }), useContext: ctx => ctx?.value, useId: () => 'id',

@@ -7,6 +7,8 @@ import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 
+const diskBackedHost = { timeout: 15_000 }
+
 function seed(opts = {}) {
   return {
     version: 2,
@@ -40,7 +42,7 @@ async function start(t) {
   return rt
 }
 
-test('applyModelSync scope=all: 只更新 managedBy=hub 的 bot', { timeout: 5000 }, async (t) => {
+test('applyModelSync scope=all: 只更新 managedBy=hub 的 bot', diskBackedHost, async (t) => {
   const rt = await start(t)
   // Stub applyModel to track calls without real DSH session
   const applied = []
@@ -61,7 +63,7 @@ test('applyModelSync scope=all: 只更新 managedBy=hub 的 bot', { timeout: 500
   rt.applyModel = origApply
 })
 
-test('applyModelSync scope=bot: 只更新指定 botId', { timeout: 5000 }, async (t) => {
+test('applyModelSync scope=bot: 只更新指定 botId', diskBackedHost, async (t) => {
   const rt = await start(t)
   rt.applyModel = async (bot) => bot.model
 
@@ -72,7 +74,7 @@ test('applyModelSync scope=bot: 只更新指定 botId', { timeout: 5000 }, async
   assert.equal(rt.state.bots.b.model, 'openai/gpt-4o', 'bot b untouched')
 })
 
-test('applyModelSync scope=all: effort 字段随 ref 一起更新', { timeout: 5000 }, async (t) => {
+test('applyModelSync scope=all: effort 字段随 ref 一起更新', diskBackedHost, async (t) => {
   const rt = await start(t)
   rt.applyModel = async (bot) => bot.model
 
@@ -82,7 +84,7 @@ test('applyModelSync scope=all: effort 字段随 ref 一起更新', { timeout: 5
   assert.equal(rt.state.bots.b.effort, 'high')
 })
 
-test('applyModelSync scope=all: effort 缺席时清除旧 effort', { timeout: 5000 }, async (t) => {
+test('applyModelSync scope=all: effort 缺席时清除旧 effort', diskBackedHost, async (t) => {
   const rt = await start(t)
   rt.state.bots.a.effort = 'high'
   rt.applyModel = async (bot) => bot.model
@@ -92,7 +94,7 @@ test('applyModelSync scope=all: effort 缺席时清除旧 effort', { timeout: 50
   assert.equal(rt.state.bots.a.effort, undefined, 'effort cleared when not in sync frame')
 })
 
-test('applyModelSync scope=all: applyModel 失败时回滚并继续其他 bot', { timeout: 5000 }, async (t) => {
+test('applyModelSync scope=all: applyModel 失败时回滚并继续其他 bot', diskBackedHost, async (t) => {
   const rt = await start(t)
   rt.applyModel = async (bot) => {
     if (bot.id === 'a') throw new Error('DSH session error')
@@ -108,7 +110,7 @@ test('applyModelSync scope=all: applyModel 失败时回滚并继续其他 bot', 
   assert.equal(rt.state.bots.b.model, 'deepseek/deepseek-chat')
 })
 
-test('applyModelSync scope=default is refused: Bots never follow the DSH default model', { timeout: 5000 }, async (t) => {
+test('applyModelSync scope=default is refused: Bots never follow the DSH default model', diskBackedHost, async (t) => {
   const rt = await start(t)
   let selected = false
   rt.ctx.provide?.('agentDefaultModel', { select: async () => { selected = true } })

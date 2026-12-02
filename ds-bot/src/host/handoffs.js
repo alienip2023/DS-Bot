@@ -1222,7 +1222,18 @@ export function install(rt) {
     for (const [id, work] of gone) {
       if (work.parent !== undefined) continue
       const waiting = activeTaskThreadOf(work)
-      if (waiting === undefined) continue
+      if (waiting === undefined) {
+        // Old standalone exchange rows may have no evidence that anyone was waiting.
+        // A vanished recipient is not enough to turn one of those rows into a new reply.
+        if (work.room === undefined && work.fromRoom === undefined && work.remote === undefined && work.link === undefined
+          && work.ref === undefined && work.goal === undefined && work.fromPart === undefined && work.toSession === undefined
+          && (work.state === undefined || work.state === 'open') && work.paused === undefined
+          && work.held === undefined && !work.worked && !work.open?.length && !work.results?.length
+          && rt.exchangeOf?.(id, work.from, work.to) === undefined) {
+          dropWork(id)
+        }
+        continue
+      }
       const key = waiting.targetSession
       if (!roots.has(key)) roots.set(key, openRootWork({ to: waiting.callerBot.id, part: key }))
       work.parent = roots.get(key)

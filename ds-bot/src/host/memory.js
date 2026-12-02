@@ -246,7 +246,6 @@ export function install(rt) {
       }
     }
   }
-  registerLegacyMounts()
   const journalPath = join(root, 'journal.jsonl')
   // The half-written row of the change log, kept beside it as the evidence it is.
   const tornPath = join(root, 'journal.torn')
@@ -258,8 +257,8 @@ export function install(rt) {
   const TEAM = { kind: 'team' }
   const ownScope = (botId) => {
     const clusterBotId = state.bots[botId]?.clusterBotId
-    return typeof clusterBotId === 'string' && clusterBotId !== ''
-      ? { kind: 'clusterBot', clusterBotId } : { kind: 'bot', botId }
+    if (typeof clusterBotId !== 'string' || clusterBotId === '') return { kind: 'bot', botId }
+    return { kind: 'clusterBot', clusterBotId }
   }
   const scopeBotId = scope => (scope.kind === 'clusterBot'
     ? Object.values(state.bots).find(bot => bot.clusterBotId === scope.clusterBotId)?.id
@@ -383,8 +382,11 @@ export function install(rt) {
     })
   }
   const loadScope = scope => loadDir(dirOf(scope))
-  const mountedFiles = scope => scope.kind !== 'clusterBot' ? []
-    : [...botScopeMounts.get(resolve(dirOf(scope))) ?? []].flatMap(dir => loadDir(dir).map(file => ({ ...file, mountedFrom: dir })))
+  const mountedFiles = (scope) => {
+    if (scope.kind !== 'clusterBot') return []
+    registerLegacyMounts()
+    return [...botScopeMounts.get(resolve(dirOf(scope))) ?? []].flatMap(dir => loadDir(dir).map(file => ({ ...file, mountedFrom: dir })))
+  }
   const loadScopeAsync = async (scope) => {
     const dir = dirOf(scope)
     const names = await topicNamesAsync(scope)
@@ -3543,7 +3545,7 @@ export function install(rt) {
       fresh: activeCount === 0 || saved?.hash === hash,
       summarizing: summarizing.has(panel.id),
       tidy,
-      keys: Object.fromEntries(Object.entries(panel.scopes).map(([tag, scope]) => [tag, scopeKey(scope)])),
+      keys: Object.fromEntries(Object.entries(panel.scopes).map(([tag, scope]) => [tag, logKeyOf(scope)])),
       places: [
         ...Object.values(state.bots).map(bot => ({ key: logKeyOf(remoteOwnScope(bot) ?? ownScope(bot.id)), kind: 'bot', name: bot.name })),
         ...Object.values(state.rooms).map(room => ({ key: scopeKey(groupScope(room.id)), kind: 'group', name: room.name })),
@@ -3764,7 +3766,7 @@ export function install(rt) {
   // Every change the owner's scopes made, oldest first across the logs they
   // landed in. A row outside those scopes is not the owner's to see or undo.
   async function ownerRowsAsync(panel) {
-    const keys = new Set(Object.values(panel.scopes).map(scopeKey))
+    const keys = new Set(Object.values(panel.scopes).map(logKeyOf))
     const paths = await journalPathsOfAsync(panel)
     const lists = await Promise.all(paths.map(path => journalRowsAsync(path)))
     const rows = []
@@ -3831,7 +3833,7 @@ export function install(rt) {
     const panel = panelOf(body)
     const before = body.before !== undefined && body.before !== null ? body.before : undefined
     const { page, hasMore, undone } = await settled(async () => {
-      const keys = new Set(Object.values(panel.scopes).map(scopeKey))
+      const keys = new Set(Object.values(panel.scopes).map(logKeyOf))
       const seenUndone = new Set()
       const collected = []
       let order = 0

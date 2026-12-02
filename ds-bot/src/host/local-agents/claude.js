@@ -535,7 +535,7 @@ class ClaudeSession {
           if (typeof size === 'number' && size > 0) this.emit({ type: 'context', size })
         }
         const observedCalls = this.turnCalls.size
-        const succeeded = event.subtype === 'success' || event.is_error !== true
+        const succeeded = event.is_error !== true && (event.subtype === 'success' || event.subtype === undefined)
         // Some CLI runs carry the answer only in the terminal result envelope.
         const terminalText = typeof event.result === 'string' ? event.result.trim() : ''
         if (succeeded && terminalText !== '' && !this.turnSawFinalText) {

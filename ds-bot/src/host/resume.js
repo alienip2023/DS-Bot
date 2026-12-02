@@ -293,7 +293,9 @@ export async function resumeTurn(rt, sessionId, record) {
 }
 
 export function install(rt) {
-  installSchedulerRecovery(rt)
+  if (rt.state !== undefined && 'coordDb' in rt) installSchedulerRecovery(rt)
+  const recoverScheduler = (options) => rt.adoptLiveWork?.(options)
+    ?? rt.reconcileTasksAfterRestart?.(options?.keepTaskSessions ?? new Set())
   const scheduler = {
     unreadOf: rt.unreadOf,
     forgetDelivery: rt.forgetDelivery,
@@ -559,11 +561,11 @@ export function install(rt) {
   rt.unreadOf = sessionId => {
     const durable = (queued[sessionId] ?? []).map(item => item.args)
     const durableIds = new Set(durable.map(args => args.exchangeId))
-    return [...durable, ...scheduler.unreadOf(sessionId).filter(args =>
+    return [...durable, ...(scheduler.unreadOf?.(sessionId) ?? []).filter(args =>
       args.exchangeId === undefined || !durableIds.has(args.exchangeId))]
   }
   rt.forgetDelivery = exchangeId => {
-    scheduler.forgetDelivery(exchangeId)
+    scheduler.forgetDelivery?.(exchangeId)
     forgetQueued(exchangeId)
   }
   rt.forgetTaskStartDeliveries = forgetTaskStartDeliveries
@@ -578,14 +580,14 @@ export function install(rt) {
     persist()
   }
   rt.forgetWorkDeliveries = workId => {
-    scheduler.forgetWorkDeliveries(workId)
+    scheduler.forgetWorkDeliveries?.(workId)
     forgetWorkDeliveries(workId)
   }
   rt.hasPendingRecovery = sessionId => Object.hasOwn(recoveringTurns, sessionId) || Object.hasOwn(turns, sessionId)
-    || (queued[sessionId]?.length ?? 0) > 0 || scheduler.hasPendingRecovery(sessionId)
+    || (queued[sessionId]?.length ?? 0) > 0 || scheduler.hasPendingRecovery?.(sessionId) === true
   rt.hasPendingTaskReport = taskId => Object.values(queued).some(list => Array.isArray(list)
     && list.some(item => item?.args?.role === 'task-report' && item.args.taskId === taskId))
-    || scheduler.hasPendingTaskReport(taskId)
+    || scheduler.hasPendingTaskReport?.(taskId) === true
     || (!rt.isTaskSettling?.(taskId) && coord?.hasPendingObligation?.(`task-report:${taskId}`) === true)
 
   // A message is done with once a turn takes it up, or once it leaves the inbox untaken
@@ -598,7 +600,7 @@ export function install(rt) {
     if (rt.isMovingInboxMessage?.(message?.id) === true) return
     const source = message?.source
     if (source?.kind === SOURCE_KIND && source.exchangeId) {
-      scheduler.forgetDelivery(source.exchangeId)
+      scheduler.forgetDelivery?.(source.exchangeId)
       // A withdrawal can emit this before the Harness inbox removal reaches disk.
       if (!cancelledDelivery(source)) forgetQueued(source.exchangeId)
     }
@@ -2333,7 +2335,7 @@ export function install(rt) {
       // group task does not keep `hasRoomTasks` true and mask a stuck batch.
       persist()
       await recoverObligations(keepTaskSessions).catch(error => rt.warn('ds-bot: replaying pending obligations failed: %s', error))
-      await rt.adoptLiveWork?.({ keepTaskSessions }).catch(error => rt.warn('ds-bot: reconciling background tasks failed: %s', error))
+      await Promise.resolve(recoverScheduler({ keepTaskSessions })).catch(error => rt.warn('ds-bot: reconciling background tasks failed: %s', error))
       // What a group's members were asked for and will not pick up is settled now.
       recoverWaitingResults()
       await rt.settleRoomBatches?.({ startup: true })
@@ -2376,8 +2378,8 @@ export function install(rt) {
             const hasWork = (coord?.listTerminalMarkers?.().length ?? 0) > 0
               || (coord?.listPendingObligations?.().length ?? 0) > 0
             return hasWork
-              ? reconcileTerminalMarkers().then(() => recoverObligations()).then(() => rt.adoptLiveWork?.({ lazy: true }))
-              : rt.adoptLiveWork?.({ lazy: true })
+              ? reconcileTerminalMarkers().then(() => recoverObligations()).then(() => recoverScheduler({ lazy: true }))
+              : recoverScheduler({ lazy: true })
           })
           .then(() => recoverWaitingResults())
           .then(() => rt.settleRoomBatches?.({ startup: true }))

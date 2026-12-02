@@ -508,7 +508,7 @@ export function installReview(rt, memory) {
   async function reviewGroup(seen) {
     const live = rt.roomOf(seen.roomId)
     const keeper = live === undefined ? undefined : keeperOf(live)
-    if (keeper === undefined) return
+    if (keeper === undefined || backendOf(keeper) !== 'file') return
     const since = (await cursorsAsync())[seen.key]
     if (since !== undefined) {
       await rt.backfillGroupLog?.(live.id, since).catch((error) => {

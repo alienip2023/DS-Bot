@@ -364,11 +364,14 @@ test('ACP prompts omit the DSH skill catalog and runtime context on replay and d
   assert.doesNotMatch(digest.text, /available_skills|Current DSH file policy/)
 })
 
-test('ACP resumes from an older cursor without sending staged DSH-only context', async (t) => {
+for (const confirmed of [true, false]) test(`ACP ${confirmed ? 'resumes a bound cursor' : 'rebuilds an unbound cursor'} without sending staged DSH-only context`, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-cursor-'))
+  const recordPath = join(dir, 'rpc.jsonl')
   const records = {
     s1: {
       cliSessionId: 'old-acp-session',
       handedId: 'runtime',
+      ...(confirmed ? { handedCliSessionId: 'old-acp-session' } : {}),
       pendingContext: [
         { id: 'runtime', kind: 'runtime-context', key: 'runtime-context', text: 'staged DSH runtime' },
         { id: 'catalog', kind: 'skill-catalog', key: 'skill-catalog', text: 'staged DSH catalog' },
@@ -376,14 +379,30 @@ test('ACP resumes from an older cursor without sending staged DSH-only context',
       ],
     },
   }
-  const adapter = makeAdapter({ records })
-  t.after(() => adapter.dispose())
-  const out = await collect(adapter.stream(options('s1', [
+  const adapter = makeAdapter({ records, acpArgs: ['--record', recordPath], cwdFor: async () => dir })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
+  await collect(adapter.stream(options('s1', [
     user('m1', 'already delivered'),
     { ...user('runtime', 'old DSH runtime'), source: { kind: 'runtime-context' } },
     user('m2', 'new input'),
   ])))
-  assert.match(out.text, /^ok: DS Bot memory\s+new input$/)
+  const rpc = readFileSync(recordPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  const prompts = rpc.filter(entry => entry.method === 'session/prompt')
+  assert.equal(prompts.length, 1)
+  const prompt = prompts[0].params.prompt.map(block => block.text ?? '').join('\n')
+  assert.doesNotMatch(prompt, /staged DSH|old DSH runtime/)
+  if (confirmed) {
+    assert.equal(prompts[0].params.sessionId, 'old-acp-session')
+    assert.match(prompt, /^DS Bot memory\s+new input$/)
+  } else {
+    assert.match(prompt, /Read-only conversation background/)
+    assert.match(prompt, /already delivered/)
+    assert.match(prompt, /DS Bot memory/)
+    assert.match(prompt, /new input/)
+  }
 })
 
 test('each DS Bot Session maps to its own CLI session', async (t) => {
@@ -1631,11 +1650,11 @@ test('codex app-server: permission downgrade during mid-recycle closeLive spawns
   const resumes = calls.filter(c => c.method === 'thread/resume')
   assert.equal(starts.length, 1)
   assert.equal(starts[0].params.sandbox, 'danger-full-access')
-  assert.equal(starts[0].params.approvalPolicy, 'never')
+  assert.equal(starts[0].params.approvalPolicy, 'on-request')
   assert.equal(resumes.length, 1)
   assert.equal(resumes[0].params.threadId, threadId)
   assert.equal(resumes[0].params.sandbox, 'read-only', 'replacement Codex process must launch with tightened read-only sandbox, never stale danger-full-access')
-  assert.equal(resumes[0].params.approvalPolicy, 'on-request', 'replacement Codex process must launch with on-request approvalPolicy, never stale never')
+  assert.equal(resumes[0].params.approvalPolicy, 'on-request')
 })
 
 test('codex app-server: permission downgrade during maintain()/openFor() reopens with tightened policy before turn/start (#2565)', async (t) => {
@@ -1689,7 +1708,7 @@ test('codex app-server: permission downgrade during maintain()/openFor() reopens
   assert.equal(resumes.length, 2, 'stale open must be discarded and reopened with tightened policy')
   assert.equal(resumes[0].params.threadId, threadId)
   assert.equal(resumes[0].params.sandbox, 'danger-full-access')
-  assert.equal(resumes[0].params.approvalPolicy, 'never')
+  assert.equal(resumes[0].params.approvalPolicy, 'on-request')
   assert.equal(resumes[1].params.threadId, threadId)
   assert.equal(resumes[1].params.sandbox, 'read-only')
   assert.equal(resumes[1].params.approvalPolicy, 'on-request')

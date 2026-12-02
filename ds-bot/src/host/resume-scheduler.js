@@ -747,6 +747,11 @@ export function install(rt) {
           }
           return result
         })
+        if (deliveryStatus.consumed === true && !['already_terminal', 'keep_paused'].includes(reconciled.action) && work.status !== 'stopping') {
+          rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? 0, sessionId, {
+            deliveryKey: deliveryStatus.idempotencyKey ?? work.activeDeliveryKey,
+          })
+        }
         if (reconciled.action === 'adopt_live') {
           liveTaskSessions.add(sessionId)
           await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)

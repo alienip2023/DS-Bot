@@ -1722,6 +1722,50 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
   // Records a Bot-to-Bot message in `pair-*.jsonl` (consumed by `exchangesOf` / UI history)
   // when messages flow directly through `rt.coordDb` + `rt.kickScheduler()` instead of `rt.deliver()`.
   const pairBook = (a, b) => `pair-${[String(a), String(b)].sort().join('-')}`
+  const deliveredPairMarks = new Set()
+  const pendingPairMarks = new Map()
+  const rememberPairMark = (key) => {
+    deliveredPairMarks.add(key)
+    if (deliveredPairMarks.size > 4000) deliveredPairMarks.delete(deliveredPairMarks.values().next().value)
+  }
+
+  function appendPairMark(book, { id, to, sessionId, work, time }) {
+    const key = `${book}\u0000${id}`
+    const pending = pendingPairMarks.get(key)
+    if (pending !== undefined) return pending
+    if (deliveredPairMarks.has(key)) return id
+    // The caller may be recovering a mark already written by a previous host.
+    const hasMark = () => rt.ledger.records?.(book)?.some(row => row?.event === 'delivered' && row?.id === id) === true
+    if (hasMark()) {
+      if (typeof rt.ledger.flush !== 'function') return id
+      // Another path can have appended this mark optimistically. Give its write
+      // time to settle before treating the record as durable.
+      return Promise.resolve(rt.ledger.flush(book)).then(() => {
+        if (!hasMark()) return appendPairMark(book, { id, to, sessionId, work, time })
+        rememberPairMark(key)
+        return id
+      })
+    }
+    rt.ledger.append(book, {
+      event: 'delivered',
+      id,
+      sessionId: sessionId ?? rt.chatOf?.(to),
+      time,
+      ...(typeof work === 'string' && work !== '' ? { work } : {}),
+    })
+    const written = rt.ledger.written?.(book)
+    if (written && typeof written.then === 'function') {
+      const write = written.then(() => {
+        rememberPairMark(key)
+        return id
+      }).finally(() => pendingPairMarks.delete(key))
+      pendingPairMarks.set(key, write)
+      return write
+    }
+    rememberPairMark(key)
+    return id
+  }
+
   function recordPairExchange({
     id,
     from,
@@ -1737,6 +1781,7 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
     audience,
     roomId,
     work,
+    delivered = true,
   }) {
     if (!writes() || typeof rt.ledger?.append !== 'function') return undefined
     if (typeof from !== 'string' || typeof to !== 'string' || from === '' || to === '' || from === to) return undefined
@@ -1758,18 +1803,26 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
       ...(audience === 'user' ? { audience } : {}),
       ...(roomId ? { roomId } : {}),
     })
-    rt.ledger.append(book, {
-      event: 'delivered',
-      id: entryId,
-      sessionId: sessionId ?? rt.chatOf?.(to),
-      time: now,
-      ...(typeof work === 'string' && work !== '' ? { work } : {}),
-    })
+    if (delivered) return appendPairMark(book, { id: entryId, to, sessionId, work, time: now })
     const written = rt.ledger.written?.(book)
     if (written && typeof written.then === 'function') {
       return written.then(() => entryId)
     }
     return entryId
+  }
+
+  function markPairExchangeDelivered({
+    id,
+    from,
+    to,
+    sessionId,
+    work,
+  }) {
+    if (!writes() || typeof rt.ledger?.append !== 'function') return undefined
+    if (typeof id !== 'string' || id === '') return undefined
+    if (typeof from !== 'string' || typeof to !== 'string' || from === '' || to === '' || from === to) return undefined
+    if (rt.botOf(from) === undefined || rt.botOf(to) === undefined) return undefined
+    return appendPairMark(pairBook(from, to), { id, to, sessionId, work, time: Date.now() })
   }
 
   // Subagent sub-work lifecycle helpers backed by `coordDb` (`meta.child`).
@@ -1861,6 +1914,7 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
         replyTo: work.workId,
         ...(call.roomId ? { roomId: call.roomId } : {}),
         ...(call.parentWorkId ? { work: call.parentWorkId } : {}),
+        delivered: typeof rt.markPairExchangeDelivered !== 'function',
       }, 'work settlement')
     }
   })
@@ -1868,6 +1922,7 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
   const offAdopted = rt.onAdopted?.(() => {
     whole.clear()
     heldAnswers.clear()
+    deliveredPairMarks.clear()
     resetWorkRefSeq()
   })
   ctx?.effect?.(() => {
@@ -2070,6 +2125,7 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
       return outcome
     },
     ...(typeof rt.recordPairExchange === 'function' ? {} : { recordPairExchange }),
+    ...(typeof rt.markPairExchangeDelivered === 'function' ? {} : { markPairExchangeDelivered }),
   })
   return {
     pruneSchedulerResultFiles: pruneOrphanResultFiles,

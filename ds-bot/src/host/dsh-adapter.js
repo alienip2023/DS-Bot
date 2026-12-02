@@ -1334,20 +1334,30 @@ export function install(rt) {
 
   // Reconciles durable pair-ledger `delivered` marks for inbox rows already committed to a
   // DSH Session (`turn/user-message`, `adoptActiveDelivery`, or post-crash D2 recovery).
-  const markWorkDeliveredPairs = (workOrId, throughSeq, sessionId) => {
+  const markWorkDeliveredPairs = (workOrId, throughSeq, sessionId, { deliveryKey } = {}) => {
     if (typeof rt.markPairExchangeDelivered !== 'function') return
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (!coordDb || coordDb.isClosed?.()) return
     const work = typeof workOrId === 'string' ? coordDb.getWork(workOrId) : workOrId
     if (!work) return
-    const bound = Number.isInteger(throughSeq) && throughSeq > 0
+    const bound = Number.isInteger(throughSeq) && throughSeq >= 0
       ? throughSeq
       : Math.max(work.lastDeliveredSeq ?? 0, work.claimedInboxSeq ?? 0)
-    if (bound <= 0) return
     try {
-      const rows = coordDb.listInbox(work.workId, { unreadOnly: false, includeNotes: false, limit: 500 })
-        .filter(row => row.seq <= bound)
-      markBatchPairExchangesDelivered(work, rows, sessionId ?? work.sessionId)
+      // Match D2's inbox acknowledgement. A direct delivery can consume a newer
+      // item with an older result still waiting, so a matching key takes precedence.
+      const exact = typeof deliveryKey === 'string' && deliveryKey !== ''
+        && coordDb.listInbox(work.workId, { idempotencyKey: deliveryKey, limit: 1 }).length > 0
+      if (!exact && bound <= 0) return
+      const filter = exact ? { idempotencyKey: deliveryKey } : { throughSeq: bound }
+      const pageSize = 200
+      let afterSeq = 0
+      while (true) {
+        const rows = coordDb.listInbox(work.workId, { ...filter, afterSeq, includeNotes: false, limit: pageSize })
+        markBatchPairExchangesDelivered(work, rows, sessionId ?? work.sessionId)
+        if (rows.length < pageSize) break
+        afterSeq = rows.at(-1).seq
+      }
     } catch { /* best-effort */ }
   }
 
@@ -1770,7 +1780,16 @@ export function install(rt) {
       if (src?.coordWorkId && Number.isInteger(src.coordExactSeq)) {
         // Single-row exact direct-message ack (e.g. `deliverToTask` follow-up):
         // NEVER marks earlier unread `result`/`answer`/`note` messages read.
-        try { coordDb.ackInboxSeq(src.coordWorkId, src.coordExactSeq, { turn: event.turn }) } catch {}
+        try {
+          coordDb.ackInboxSeq(src.coordWorkId, src.coordExactSeq, { turn: event.turn })
+          const work = coordDb.getWork(src.coordWorkId)
+          if (work !== undefined) {
+            const rows = coordDb.listInbox(src.coordWorkId, {
+              afterSeq: src.coordExactSeq - 1, throughSeq: src.coordExactSeq, includeNotes: false, limit: 1,
+            })
+            markBatchPairExchangesDelivered(work, rows, sessionId)
+          }
+        } catch { /* best-effort ledger repair */ }
       }
       if (src?.coordWorkId && Number.isInteger(src.coordThroughSeq)) {
         try { coordDb.ackInbox(src.coordWorkId, src.coordThroughSeq, { turn: event.turn }) } catch {}
@@ -2345,7 +2364,7 @@ export function install(rt) {
     seedAdoptedLiveTurnEvidence(sessionId, work.activeDeliveryKey, deliveryStatus, work.activeTurn)
 
     if (deliveryStatus?.status !== 'queued') {
-      markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
+      markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { deliveryKey: deliveryStatus?.idempotencyKey ?? claimRecord.deliveryKey })
       return { adopted: true, woken: false }
     }
 
@@ -2353,7 +2372,7 @@ export function install(rt) {
       await rt.ensureCapabilities?.(sessionId)
       const agent = await rt.resolveAgent(sessionId)
       if (agent.status === 'running') {
-        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { deliveryKey: deliveryStatus?.idempotencyKey ?? claimRecord.deliveryKey })
         return { adopted: true, woken: false }
       }
 
@@ -2374,7 +2393,7 @@ export function install(rt) {
           else agent.followup(msg)
         }
         await ctx.sessions?.flush?.(agent.session)
-        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { deliveryKey: key })
         return { adopted: true, woken: true }
       }
 
@@ -2403,7 +2422,7 @@ export function install(rt) {
         return { adopted: false, woken: false, paused }
       }
       if (rechecked?.consumed === true || rechecked?.status === 'running' || rechecked?.status === 'completed') {
-        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { deliveryKey: rechecked.idempotencyKey ?? key })
       }
       const reconciled = coordDb.reconcileDeliveryStatus({
         workId: work.workId,

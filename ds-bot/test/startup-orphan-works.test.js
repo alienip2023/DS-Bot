@@ -167,6 +167,12 @@ test('restart skips answered legacy exchange shells but preserves unanswered del
 
   const host = startHost(t, {
     home,
+    agentSetup(id, agent) {
+      if (id === 'dm-b') agent.inbox.nextTurn.push({
+        id: 'w-real-request', role: 'user', content: [{ type: 'text', text: 'Review a change' }],
+        source: { kind: 'bot', role: 'request', exchangeId: 'w-real', senderSessionId: 'c' },
+      })
+    },
     team: seedTeam({
       exchanges: [
         { id: 'reply-empty', from: 'b', to: 'a', role: 'reply', replyTo: 'ex-empty', text: 'Done' },
@@ -181,10 +187,13 @@ test('restart skips answered legacy exchange shells but preserves unanswered del
     }),
   })
   await host.rt.adoptLiveWork()
+  await host.rt.reconcileOrphanWorks()
 
   const db = host.rt.coordDb
   assert.equal(db.getWork('handoff:ex-gone'), undefined, 'a deleted recipient cannot reply even when its ledger is gone')
   assert.equal(db.getWork('handoff:ex-empty'), undefined, 'a recorded reply makes the shell stale')
+  assert.equal(host.rt.state.works['ex-gone'], undefined)
+  assert.equal(host.rt.state.works['ex-empty'], undefined)
   assert.equal(db.listWaits({ workId: 'fg:a', status: 'open' }).length, 0)
   assert.equal(db.listInbox('fg:a').length, 0)
   assert.deepEqual(host.agentOf('dm-a').calls, [])
@@ -200,15 +209,14 @@ test('restart skips answered legacy exchange shells but preserves unanswered del
   // The ledger gets its delivered mark so the replay never repeats.
   const ledgerLines = readFileSync(join(ledger, 'pair-b-c.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
   assert.ok(ledgerLines.some(record => record.event === 'delivered' && record.id === 'reply-pending'), 'the ledger is marked delivered')
-  // The caller still legitimately waits on the real delegation w-real here, so it is NOT
-  // requeued yet — the result waits in its inbox for the normal required-wait path (the
-  // dedicated wake case is covered by the replay regression test below).
-  assert.equal(db.getWork('handoff:w-real')?.title, 'Review a change')
-  assert.equal(db.getCall('call:w-real')?.status, 'open')
+  // A live legacy delegation still belongs to the compatibility journal and inbox.
+  assert.equal(host.rt.state.works['w-real']?.goal, 'Review a change')
+  assert.equal(db.getWork('handoff:w-real'), undefined, 'SQLite must not claim the same live request')
   // An unanswered legacy shell without any goal has nothing recoverable: it is dropped
   // silently rather than kept as an unfinishable waiting zombie or announced as restart work.
   const dropped = db.getWork('handoff:ex-unanswered')
   assert.ok(dropped === undefined || ['done', 'failed', 'stopped'].includes(dropped.status), `empty unanswered shell must not stay active, got ${dropped?.status}`)
+  assert.equal(host.rt.state.works['ex-unanswered'], undefined)
   assert.equal(db.listWaits({ workId: 'fg:c', status: 'open' }).some(wait => wait.targetWorkId === 'handoff:ex-unanswered'), false)
   assert.equal(host.agentOf('dm-a').calls.length, 0, 'dropping an empty shell never wakes its caller')
 })

@@ -103,9 +103,10 @@ export function projectToolSchemaEntry(entry) {
 // whose root is not selected yet) — not that the Agent serves no tools; callers
 // that mask by enumeration must then decide how to fail, never crash with
 // `ctx.tools.schemas is not a function` (#2553).
-export function toolSchemasOf(ctx, agent) {
+export function toolSchemasOf(ctx, agent, { namesOnly = false } = {}) {
   const tools = ctx?.tools
-  const enumerate = typeof tools?.schemas === 'function' ? () => tools.schemas(agent)
+  const enumerate = namesOnly && typeof tools?.definitions === 'function' ? () => tools.definitions(agent)
+    : typeof tools?.schemas === 'function' ? () => tools.schemas(agent)
     : typeof tools?.getAll === 'function' ? () => tools.getAll(agent)
       : typeof tools?.definitions === 'function' ? () => tools.definitions(agent)
         : undefined
@@ -122,6 +123,7 @@ export function toolSchemasOf(ctx, agent) {
   // treat this as non-enumerable (undefined), not as "the Agent serves exactly
   // one tool" — or every bridged and blind-denied tool falls away (#2553).
   if (entries.length === 1 && entries[0] !== null && typeof entries[0] === 'object' && entries[0]?.name === 'run_code') return undefined
+  if (namesOnly) return entries.filter(entry => typeof entry?.name === 'string').map(({ name }) => ({ name }))
   // Only entries with a string name mean anything to the masking callers, and
   // the projected schema is detached from the host's live definition: callers
   // compare and re-register these, so they must not alias or leak a mutable
@@ -1817,7 +1819,7 @@ export function install(rt) {
     async execute(args, exec) {
       await rt.load()
       const badRole = roleProblem(args.role)
-      if (badRole !== undefined) return badRole
+      if (badRole !== undefined) return `Could not create the Bot: ${badRole}`
       const workerErr = workerCreateBotCheck(args)
       if (workerErr) return workerErr
       // The team is the hub's: on a node the call runs there, as this Bot (team-act.js).
@@ -1909,6 +1911,8 @@ export function install(rt) {
       if (workerRole() === 'worker' && bot.id !== caller.id) return `${NODE_NO_MAIN}。Leave out bot to change yourself.`
       if (bot.id !== caller.id && !canManage(self)) return 'Only a Main Bot can change another Bot. Leave out bot to change yourself, or ask a Main Bot with message_bot.'
       if (bot.id !== caller.id && rt.isMain(bot.id) && !rt.isMain(self)) return `${bot.name} is a Main Bot: only a Main Bot can change it.`
+      const badRole = roleProblem(args.role)
+      if (badRole !== undefined) return `Could not update the Bot: ${badRole} Nothing was changed.`
       // A Bot that lives on a node is changed there (bot/update), not only on this hub's row of it.
       if (isNodeBot(bot)) return await updateNodeBot(rt, bot, args)
       try {
@@ -3003,7 +3007,7 @@ export function install(rt) {
       // Prefix matching enumerates what the Agent serves; a host whose tools service
       // offers no enumeration (DSH 0.2.3 renamed schemas() to getAll(), and a PTC-rooted
       // host may refuse the read) cannot be prefix-masked, but must never crash (#2553).
-      const schemas = toolSchemasOf(ctx, agent)
+      const schemas = toolSchemasOf(ctx, agent, { namesOnly: true })
       // The enumeration omits tools our current mask already hid. Keep those names
       // while computing the next mask, or the next tools/change would lift it.
       const served = schemas === undefined ? undefined

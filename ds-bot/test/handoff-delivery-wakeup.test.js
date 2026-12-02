@@ -874,12 +874,14 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     ctx.dispose()
   })
 
-  it('#2694 P1 #4: crash before ledger flush is recovered durably via resume/adopt without duplicating delivered marks', async () => {
+  for (const keyed of [false, true]) it(`#2694 P1 #4: crash before ledger flush recovers ${keyed ? 'only the keyed reply after 500 rows' : 'the batch'} without duplicate marks`, async () => {
     const home = makeHome('crash-ledger-recovery')
     const agentB = makeFakeAgent('sess-b', { status: 'idle' })
     const deliveryKey = 'work:w-crash:1'
     const ctx = makeFakeCtx(new Map([['sess-b', agentB]]))
-    ctx.sessionController.deliveryStatus = async () => ({ status: 'completed', consumed: true, turn: 1, assistantText: 'Recovered answer' })
+    ctx.sessionController.deliveryStatus = async () => keyed
+      ? { status: 'aborted', consumed: true, turn: 1, idempotencyKey: deliveryKey, interruptedTools: ['test-tool'] }
+      : { status: 'completed', consumed: true, turn: 1, assistantText: 'Recovered answer' }
     const rt = {
       ctx,
       home,
@@ -913,6 +915,16 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     // and SQLite recorded `lastDeliveryKey` / `lastDeliveredSeq`, BEFORE `pair-*.jsonl` wrote `delivered`.
     const fgA = rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'sess-a' }).work
     const wCrash = rt.coordDb.createWork({ workId: 'w-crash', botId: 'b', kind: 'task', parentWorkId: fgA.workId, sessionId: 'sess-b' }).work
+    if (keyed) {
+      rt.coordDb.transaction(() => {
+        for (let i = 0; i < 501; i += 1) {
+          rt.coordDb.receiveMessage({ workId: wCrash.workId, kind: 'revise', bodyPreview: `old ${i}`, wake: false })
+        }
+      })
+      rt.coordDb.receiveMessage({ workId: wCrash.workId, kind: 'result', wake: false,
+        payload: { pairExchange: { id: 'ex-older-unread', from: 'a', to: 'b' } } })
+      rt.recordPairExchange({ id: 'ex-older-unread', from: 'a', to: 'b', role: 'reply', text: 'Older unread result', delivered: false })
+    }
     rt.coordDb.createCall({
       parentWorkId: fgA.workId,
       childWorkId: wCrash.workId,
@@ -937,25 +949,31 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
       delivered: false,
     })
     const claimed = rt.coordDb.claimReady({ workId: 'w-crash', owner: 'old-process' })
-    rt.coordDb.beginDeliveryAttempt({
+    const attempt = rt.coordDb.beginDeliveryAttempt({
       workId: 'w-crash',
       claimToken: claimed.claimToken,
-      deliveryKey,
+      idempotencyKey: deliveryKey,
       throughSeq: claimed.claimedInboxSeq,
     })
+    if (keyed) {
+      assert.equal(attempt.deliveryKey, deliveryKey)
+      rt.coordDb.receiveMessage({ workId: wCrash.workId, kind: 'revise', wake: false, dshIdempotencyKey: deliveryKey,
+        payload: { pairExchange: { id: 'ex-crash-1', from: 'a', to: 'b' } } })
+    }
 
     // Confirm pair-*.jsonl has no `delivered` mark yet.
     assert.equal(rt.exchangesOf('a', 'b').length, 0)
 
     // Startup recovery reconciles DSH deliveryStatus (`consumed: true`) and restores the `delivered` mark!
     await rt.adoptLiveWork({ lazy: false })
+    assert.equal(rt.exchangesOf('a', 'b').some(e => e.id === 'ex-older-unread'), false, 'recovery must not confirm an earlier unread reply')
     await waitUntil(() => rt.exchangesOf('a', 'b').some(e => e.id === 'ex-crash-1'), 2_000)
     assert.equal(rt.ledger.records('pair-a-b').filter(r => r.event === 'delivered' && r.id === 'ex-crash-1').length, 1)
 
     // Calling `markPairExchangeDelivered` again after simulated restart (`onAdopted` clears in-memory Set)
     // MUST check durable ledger records and NOT append a duplicate `delivered` event!
     rt.markPairExchangeDelivered({ id: 'ex-crash-1', from: 'a', to: 'b', sessionId: 'sess-b', work: 'w-crash' })
-    rt.markWorkDeliveredPairs('w-crash', claimed.claimedInboxSeq, 'sess-b')
+    if (!keyed) rt.markWorkDeliveredPairs('w-crash', claimed.claimedInboxSeq, 'sess-b')
     assert.equal(rt.ledger.records('pair-a-b').filter(r => r.event === 'delivered' && r.id === 'ex-crash-1').length, 1, 'durable dedup prevents duplicate delivered marks across restarts')
     await rt.ledger.flush()
     ctx.dispose()

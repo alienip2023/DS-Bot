@@ -96,6 +96,7 @@ async function startHost(home, team, options = {}) {
     route = options
     return register(options)
   }
+  options.beforeStart?.(agentOf)
   rt = createRuntime(ctx, { home })
   let seq = 0
   const emit = (id, type, data) => {
@@ -336,7 +337,14 @@ test('a restart gives up a wait whose target no longer exists, and only those', 
     'gone-room': { from: 'd', room: 'no-such-room', parent: 'p3', open: [], results: [], at: 6 },
   }
   const { home, start } = bench(t)
-  const host = await start(team)
+  const host = await start(team, {
+    beforeStart(agentOf) {
+      agentOf('d').inbox.nextTurn.push({
+        id: 'pending-before-restart', role: 'user', content: textBlock('Review the draft.'),
+        source: { kind: 'bot', role: 'request', exchangeId: 'live-bot', senderSessionId: 'b' },
+      })
+    },
+  })
   await host.rt.adoptLiveWork()
   await settled(() => {
     try {

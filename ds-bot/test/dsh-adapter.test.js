@@ -549,16 +549,18 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     const agent = makeFakeAgent(sessionId, { status: 'running' })
     const ctx = makeFakeCtx({ agentsMap: new Map([[sessionId, agent]]) })
     const live = new Map([[sessionId, { turn: 8 }]])
+    const pairMarks = []
     const rt = {
       ctx, live, home: makeHome(), readOnly: () => undefined, warn() {},
       chatOwners: new Map([[sessionId, 'main']]), chatOf: () => sessionId, resolveAgent: async () => agent,
+      markPairExchangeDelivered: mark => pairMarks.push(mark),
     }
     installCoordDb(rt)
     installAdapter(rt)
     try {
       const { work: parent } = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId })
       const { work: child } = rt.coordDb.createWork({ botId: 'worker', kind: 'task' })
-      rt.coordDb.createCall({
+      const call = rt.coordDb.createCall({
         parentWorkId: parent.workId, childWorkId: child.workId, callerBotId: 'main', calleeBotId: 'worker',
         meta: { foregroundReport: { sessionId, turn: 7 } },
       })
@@ -571,7 +573,9 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       const [report] = (await step()).messages
       assert.match(report.content[0].text, /Only mine/)
       assert.equal(rt.coordDb.listInbox(parent.workId, { unreadOnly: true }).length, 1)
+      assert.deepEqual(pairMarks, [], 'the ledger must wait for session consumption')
       rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId, turn: 7, source: report.source })
+      assert.deepEqual(pairMarks, [{ id: `reply:${call.call.callId}`, from: 'worker', to: 'main', sessionId, work: parent.workId }])
       assert.deepEqual((await step()).messages, [])
       live.clear()
       await rt.kickScheduler({ workId: parent.workId })

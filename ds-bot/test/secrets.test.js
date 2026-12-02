@@ -926,7 +926,11 @@ test('a key the hub shares is in the shell of every Bot on the node as $DSH_SECR
   const value = fresh()
   const counts = await rt.applyHubSecrets([{ name: 'ERP_KEY', value, purpose: 'ERP' }])
   assert.deepEqual(counts, { added: 1, removed: 0, kept: 0 })
-  for (const id of ['m1', 'b2', 'c3']) assert.equal(bench.env(id).DSH_SECRET_ERP_KEY, value, id)
+  const command = 'erp --key "$DSH_SECRET_ERP_KEY"'
+  for (const id of ['m1', 'b2', 'c3']) {
+    assert.equal(bench.env(id, command).DSH_SECRET_ERP_KEY, value, id)
+    assert.equal(bench.env(id).DSH_SECRET_ERP_KEY, undefined, id)
+  }
   const team = await bench.view()
   const view = team.secrets.find(secret => secret.name === 'ERP_KEY')
   assert.equal(view.sharedFrom, 'hub')
@@ -934,6 +938,6 @@ test('a key the hub shares is in the shell of every Bot on the node as $DSH_SECR
   assert.equal(rt.redactSecrets(`x ${value} y`).includes(value), false)
   // the hub took it back
   assert.deepEqual(await rt.applyHubSecrets([]), { added: 0, removed: 1, kept: 0 })
-  for (const id of ['m1', 'b2', 'c3']) assert.equal(bench.env(id).DSH_SECRET_ERP_KEY, undefined, id)
+  for (const id of ['m1', 'b2', 'c3']) assert.equal(bench.env(id, command).DSH_SECRET_ERP_KEY, undefined, id)
   assert.equal(rt.redactSecrets(`x ${value} y`).includes(value), true, 'a key that is gone is no longer something to hide')
 })

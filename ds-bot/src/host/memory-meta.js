@@ -1,4 +1,5 @@
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 const FLUSH_MS = 60_000
@@ -86,9 +87,14 @@ export function createMemoryMeta({ home, warn = () => {} }) {
     return removed
   }
 
-  function load() {
+  async function load() {
     if (loaded) return data
-    const text = read(federationPath)
+    const readAsync = path => readFile(path, 'utf8').catch(error => {
+      if (error?.code === 'ENOENT') return ''
+      throw error
+    })
+    const [text, inboxText] = await Promise.all([readAsync(federationPath), readAsync(inboxPath)])
+    if (loaded) return data
     if (text !== '') {
       try {
         const stored = JSON.parse(text)
@@ -96,7 +102,7 @@ export function createMemoryMeta({ home, warn = () => {} }) {
         if (object(stored.nodes)) data.nodes = stored.nodes
       } catch (error) { warn('memory metadata could not be read: %s', error?.message ?? error) }
     }
-    for (const line of read(inboxPath).split('\n').filter(Boolean)) {
+    for (const line of inboxText.split('\n').filter(Boolean)) {
       inboxLines += 1
       try {
         const entry = JSON.parse(line)

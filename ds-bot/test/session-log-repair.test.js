@@ -532,7 +532,9 @@ test('host quarantine & guidance: corrupt session is quarantined read-only with 
   }
 
   const rt = createRuntime(ctx, { home })
-  rt.warn = (...args) => warnings.push(args.map(String).join(' '))
+  rt.warn = (...args) => {
+    if (String(args[0]).includes('quarantined corrupt session')) warnings.push(args.map(String).join(' '))
+  }
 
   // 1) First resolveAgent hits corruption -> quarantines read-only with actionable guidance.
   await assert.rejects(

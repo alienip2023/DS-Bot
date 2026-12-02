@@ -414,7 +414,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (cache !== undefined && entry?.epoch !== epoch) {
         if (!spec.modelScopedThoughtLevels) return this.listModels(route)
         const wanted = target === undefined ? cache.map(entry => entry.id) : cache.some(entry => entry.id === target) ? [target] : []
-        if (this.engines.get(route)?.hasProbedThoughtOptions(workspace, wanted)) return this.listModels(route)
+        if (this.engines.get(route)?.hasProbedThoughtOptions?.(workspace, wanted)) return this.listModels(route)
       }
       if (entry === undefined || entry.epoch !== epoch) {
         entry = { epoch, target, promise: undefined }
@@ -446,7 +446,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const probes = this.workspaceProbesFor(route)
     const key = `${cwd}\u0000${model}`
     if (probes.has(key)) return probes.get(key)
-    if (cwd === this.modelCatalogCwds.get(route) && this.engines.get(route)?.hasProbedThoughtOptions(cwd, [model])) {
+    if (cwd === this.modelCatalogCwds.get(route) && this.engines.get(route)?.hasProbedThoughtOptions?.(cwd, [model])) {
       const cached = this.modelCache.get(route)
       if (cached?.some(entry => entry.id === model)) return Promise.resolve(cached)
     }

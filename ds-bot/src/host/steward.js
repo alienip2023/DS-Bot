@@ -16,6 +16,7 @@ export const DEFAULT_CHECK_RATIO = 0.8
 const HARD_SHARE = 0.95
 const STEWARD_TOKENS = 6_000
 const STEWARD_LINE_MAX = 1_500
+export const CHECKPOINT_FRAMING_HEADROOM = 112
 
 export function linesFor({ window, reserve, checkRatio, checkTokens }) {
   const declared = Number.isInteger(window) && window > 0 ? window : DEFAULT_WINDOW
@@ -207,6 +208,7 @@ export function selectRetainedRange(session, measurement, retainTokens) {
     bodyTokens += tokens
     if (index < keepFromIdx) prefixTokens += tokens
   }
+  if (prefixTokens <= CHECKPOINT_FRAMING_HEADROOM) return null
   if (bodyTokens >= 4_000 && (prefixTokens < 1_500 || prefixTokens < bodyTokens * 0.25)) return null
   return { start: surfaceNodes[firstIdx], end: surfaceNodes[keepFromIdx - 1] }
 }

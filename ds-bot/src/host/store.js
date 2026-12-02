@@ -524,7 +524,7 @@ export function install(rt) {
     } catch (error) {
       return { state: undefined, seen: nextSeen, stuck: undefined, brokenError: error }
     }
-    if (parsed?.version === 1) {
+    if (parsed?.version === 1 || parsed?.version === STATE_VERSION) {
       return { state: parsed, seen: nextSeen, stuck: undefined }
     }
     return { state: undefined, seen: nextSeen, stuck: 'saved by a newer DS Bot; update DS Bot' }
@@ -1248,9 +1248,8 @@ export function install(rt) {
   )
 
   let queued
-  const writeState = ({ required = false, force = false, stage, commit } = {}) => {
-    if (stopped) return required ? Promise.reject(new Error('The Bot team cannot be saved after this host stopped.')) : writing
-    indexSessions()
+  const writeState = ({ required = false, force = false, stage, commit, duringShutdown = false } = {}) => {
+    if (stopped && !duringShutdown) return required ? Promise.reject(new Error('The Bot team cannot be saved after this host stopped.')) : writing
     // A reading host keeps the file's revision, so its window does not skip the next change.
     if (!writable()) return required ? Promise.reject(new Error(`This host cannot save the Bot team: ${readOnly()}`)) : writing
     // If reclaiming the lock or an earlier check queued an external-state adoption,
@@ -1412,12 +1411,12 @@ export function install(rt) {
     })
   }
 
-  const flush = () => {
+  const flush = (duringShutdown = false) => {
     cancelSaveTimer()
     if (!deferred) return writing
     const epoch = lockEpoch
     deferred = false
-    return writeState().catch(error => {
+    return writeState({ duringShutdown }).catch(error => {
       if (lockEpoch === epoch) deferred = true
       throw error
     })
@@ -1426,7 +1425,7 @@ export function install(rt) {
   ctx.effect(() => () => {
     stopped = true
     clearTimeout(waitingForSchedules)
-    return Promise.allSettled([flush(), retiring, sweeping, rt.stopRetiringTasks?.(), ...noteOps.values(), ...activePreloads, ...noteReads.values()]).finally(() => lock.release())
+    return Promise.allSettled([flush(true), retiring, sweeping, rt.stopRetiringTasks?.(), ...noteOps.values(), ...activePreloads, ...noteReads.values()]).finally(() => lock.release())
   }, 'ds-bot: state lock')
 
   const botOf = id => (id === undefined ? undefined : own(state.bots, id))

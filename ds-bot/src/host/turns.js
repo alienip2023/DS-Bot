@@ -744,7 +744,7 @@ export function install(rt) {
     const agents = ctx.get?.('agents')
     if (agents?.list === undefined) return
     await rt.load()
-    const known = id => rt.isBotSession(id) || rt.roomOf(id) !== undefined
+    const known = id => !joinedShadow(rt.botOf(rt.selfOf(id) ?? id)) && (rt.isBotSession(id) || rt.roomOf(id) !== undefined)
     const runningSubagents = []
     for (const agent of agents.list()) {
       if (agent?.status !== 'running') continue
@@ -755,7 +755,7 @@ export function install(rt) {
         runningSubagents.push({ parentId, childId: sessionId })
         continue
       }
-      if (typeof sessionId !== 'string' || !known(sessionId)) continue
+      if (typeof sessionId !== 'string' || isReplicaPage(agent.session) || !known(sessionId)) continue
       const entry = liveOf(sessionId)
       if (entry.turn !== undefined) continue
 

@@ -128,13 +128,26 @@ async function start({ platform = 'telegram', adapter, seed, home, services = {}
       prompt: async (request) => { prompts.push(request); return { ok: true } },
       resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
       selectModel: async () => {},
+      page: async ({ address }) => ({
+        records: (agents.get(address.sessionId)?.session.snapshotEvents?.() ?? []).map(event => ({ event })),
+        hasMore: false,
+      }),
     },
     sessions: { flush: async () => {} },
   })
   const fake = adapter ?? fakeAdapter()
   const real = adapters[platform]
   adapters[platform] = fake
+  let botRoute
+  const register = ctx.connection.fetch.register
+  ctx.connection.fetch.register = (route) => {
+    if (route.path === '/api/bot') botRoute = route
+    return register(route)
+  }
   const rt = createRuntime(ctx, { home })
+  const call = async (endpoint, payload) => (await botRoute.fetch(new Request('http://localhost/api/bot', {
+    method: 'POST', body: JSON.stringify({ endpoint, payload }),
+  }))).json()
   const emitEvent = (sessionId, type, data) => {
     for (const listener of ctx.listeners.get('session/event') ?? []) {
       if (listener.length >= 2) listener({ id: sessionId }, { type, data, time: Date.now() })
@@ -159,7 +172,7 @@ async function start({ platform = 'telegram', adapter, seed, home, services = {}
     emitEvent(sessionId, 'turn/start', { turn: prompts.length })
     emitEvent(sessionId, 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'from the chat' }] })
   }
-  return { ctx, rt, home, fake, prompts, agents, agentOf, emitEvent, fireApprovals, imTurn, close, stop, flush, platform }
+  return { ctx, rt, home, fake, prompts, agents, agentOf, call, emitEvent, fireApprovals, imTurn, close, stop, flush, platform }
 }
 
 const FIELDS = {
@@ -5360,7 +5373,7 @@ test('IM dispatch return or task-report coalesced into a non-IM Web/Bot turn nev
   assert.deepEqual(s.fake.sent.map(e => [e.chat.key, e.text]), [['dm-u1', '纯净的 IM 回报汇总']])
 })
 
-test('a desktop task_read preserves completion replies to the IM chat for legacy and SQLite origins', async (t) => {
+test('a desktop bot-task-read preserves completion replies to the IM chat for legacy and SQLite origins', async (t) => {
   const s = await start()
   t.after(s.stop)
   const { one } = await pairedConn(s)
@@ -5376,7 +5389,6 @@ test('a desktop task_read preserves completion replies to the IM chat for legacy
     agent.inbox.nextTurn.splice(index, 1)
     return true
   }
-  const read = s.rt.teamTools.find(tool => tool.name === 'task_read')
   for (const [index, store] of ['legacy', 'sqlite'].entries()) {
     const taskId = `im-report-${store}`
     const taskSid = `task-session-${store}`
@@ -5388,7 +5400,9 @@ test('a desktop task_read preserves completion replies to the IM chat for legacy
     }
     s.rt.botOf('a').tasks = [task]
     s.agentOf(taskSid).session.snapshotEvents = () => [
-      { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } },
+      { type: 'turn/start', seq: 1, data: { turn: 1 } },
+      { type: 'assistant/message', seq: 2, data: { message: { content: [{ type: 'text', text }] } } },
+      { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } },
     ]
     if (store === 'sqlite') {
       s.rt.coordDb.createWork({
@@ -5401,7 +5415,9 @@ test('a desktop task_read preserves completion replies to the IM chat for legacy
     s.emitEvent('a', 'turn/start', { turn })
     s.emitEvent('a', 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'Read the task on Desktop.' }] })
     await s.rt.deliver({ toId: 'a', sessionId: 'a', role: 'task-report', exchangeId: `task-report:${taskId}`, taskId, text, recordExchange: false })
-    assert.ok((await read.execute({ task: taskId }, { agent })).includes(text))
+    const page = await s.call('bot-task-read', { botId: 'a', taskId })
+    assert.equal(page.ok, true, JSON.stringify(page))
+    assert.ok(JSON.stringify(page.value.items).includes(text), JSON.stringify(page))
     s.emitEvent('a', 'turn/end', { turn, reason: { kind: 'completed' } })
 
     const report = agent.inbox.nextTurn.shift()

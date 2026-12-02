@@ -29,7 +29,7 @@ import { install as ensureContextRuntime } from './context-runtime.js'
 import { assembleLlmStream } from './models.js'
 import { markPrefixReusableCompaction, unmarkPrefixReusableCompaction } from './cache-prefix.js'
 import { compressedRelayPreview, parseReplies, presentedFileName, presentedFiles, relayRange, stackReplies } from '../shared/group-replies.js'
-import { CHECKPOINT_PROMPT, DEFAULT_CHECK_RATIO, STEWARD_SYSTEM, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, parseDecision, selectRetainedRange, stewardRequest } from './steward.js'
+import { CHECKPOINT_FRAMING_HEADROOM, CHECKPOINT_PROMPT, DEFAULT_CHECK_RATIO, STEWARD_SYSTEM, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, parseDecision, selectRetainedRange, stewardRequest } from './steward.js'
 import { RESUME_DELAY_MS } from './resume.js'
 import { clip, createClock, escapeRegExp, estimateTokens, reminderPrompts, splitRef, textOf } from './text.js'
 import { stripToolCallTags } from '../shared/assistant-text.js'
@@ -1677,7 +1677,7 @@ export function install(rt) {
       // 112 tokens for its three-block checkpoint framing and headroom.
       const replacedTokens = rangeTokens ?? input.messages.filter(message => message.role !== 'system')
         .reduce((total, message) => total + meter.estimateMessage(message), 0)
-      const budget = Math.floor(replacedTokens * 0.95) - 112
+      const budget = Math.floor(replacedTokens * 0.95) - CHECKPOINT_FRAMING_HEADROOM
       const cost = value => meter.estimateMessage(createUserMessage({ content: [{ type: 'text', text: value }] }))
       while (kept.length > 0 && cost(text) > budget) {
         kept.shift()
@@ -4992,8 +4992,10 @@ export function install(rt) {
       ? rawEvents
       : rawEvents.filter(event => !Number.isInteger(event?.seq) || event.seq >= minSeq)
     const hitFloor = minSeq !== undefined && (rawEvents.length === 0 || (Number.isInteger(rawEvents[0]?.seq) && rawEvents[0].seq <= minSeq))
-    const seedTurn = await turnBefore(part.sessionId, events[0]?.seq, signal)
-    const items = displayItems(part.sessionId, events, undefined, seedTurn, options)
+    const seedTurn = session === undefined && page.hasMore && events[0]?.type !== 'turn/start'
+      ? await turnBefore(part.sessionId, events[0]?.seq, signal)
+      : undefined
+    const items = displayItems(part.sessionId, events, session, seedTurn, options)
     if (options.taskView === true) {
       for (const item of items) {
         if (item.sessionId === undefined) item.sessionId = part.sessionId
