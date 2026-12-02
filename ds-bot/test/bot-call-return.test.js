@@ -813,6 +813,33 @@ test('a busy Main assignment stays open on ask_back and receives answer_work in 
   assert.equal((rt.state.bots.b.tasks ?? []).length, 0)
 })
 
+test('P0 #2: delegated work stays need_input on ask_back and receives answer_work cleanly without spawning a background task', async (t) => {
+  const { rt, agentOf, emit, tool, stop } = await start()
+  t.after(stop)
+
+  const delegated = await tool('delegate_work', { to: 'Writer', goal: '整理部署清单' }, 'a')
+  assert.match(delegated, /Delegated work #W1 to Writer/)
+  assert.equal(rt.state.bots.b.tasks?.length ?? 0, 0, 'no hidden bot-handoff background task spawned')
+  const work = rt.resolveWork('W1')?.work
+  assert.equal(work?.toSession, 'b')
+
+  // Writer runs and calls ask_back, then its turn ends cleanly.
+  const req = agentOf('b').calls[0][1]
+  emit('b', 'turn/start', { turn: 1 })
+  emit('b', 'user/message', { content: req.content, source: req.source })
+  await tool('ask_back', { question: '要包含灰度环境吗？' }, 'b')
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await delay(30)
+
+  assert.equal(rt.workStateOf(work.id), 'need_input')
+
+  // Chief answers via answer_work -> delivered cleanly to Writer.
+  await tool('answer_work', { answer: '只包含生产环境。' }, 'a')
+  const answerCall = agentOf('b').calls.find(([, m]) => m.source?.role === 'answer')
+  assert.ok(answerCall, 'Writer must receive answer_work')
+  assert.match(textOf(answerCall[1].content), /\[Work #W1 · Chief answered your question/)
+})
+
 test('P0 #4: concurrent resumePausedWork dispatches once, cancel_work/stop_bot wake waiting parent, and cancelled joined request is not re-delivered', async (t) => {
   const { rt, agentOf, emit, tool, stop } = await start()
   t.after(stop)

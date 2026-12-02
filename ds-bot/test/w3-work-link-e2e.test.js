@@ -403,17 +403,22 @@ test('an upgraded node resumes a legacy linked question without a clarification 
   assert.equal(n10.w.followups.filter(d => d.message.source.role === 'request').length, 1)
 })
 
-test('a late cross-machine question settles when the calling task was stopped', { skip }, async t => {
+test('a late cross-machine question settles when its legacy calling task ended', { skip }, async t => {
   const { hub, n10 } = await cluster(t, { splitMain: true })
   const sid = 'e10-live'
-  const task = await hub.rt.startTask('chief', { title: 'Calling task', brief: 'Delegate work' }, undefined, { api: true })
-  const caller = userTurn(hub, task.sessionId, 'Assign one job.')
-  await messageBot(hub.rt, task.sessionId, 'Exec10', 'Ask for a value.')
+  const chief = hub.rt.botOf('chief')
+  const callerSid = await hub.rt.createSession('Legacy caller')
+  const task = { id: 'legacy-caller', title: 'Legacy caller', sessionId: callerSid, status: 'running' }
+  chief.tasks = [...(chief.tasks ?? []), task]
+  await hub.rt.save({ required: true })
+  const caller = userTurn(hub, callerSid, 'Assign one job.')
+  await messageBot(hub.rt, callerSid, 'Exec10', 'Ask for a value.')
   caller.end('Assigned.')
   await until(() => n10.w.followups.length === 1, 'the assignment reaches Main')
   const request = n10.w.followups[0].message
   const id = request.source.exchangeId
-  assert.equal(await hub.rt.stopTask('chief', task.id), true)
+  task.status = 'cancelled'
+  await hub.rt.save({ required: true })
   const worker = runTurn(n10.w, sid, request)
   await n10.w.rt.teamTools.find(tool => tool.name === 'ask_back').execute(
     { question: 'What value?' }, { agent: { id: sid }, callId: 'ask_back', signal: new AbortController().signal },
@@ -698,6 +703,11 @@ test('scheduler recovery repairs an older remote cancellation and delivers only 
   await until(() => delivered(hub).length === 1, 'original session resumed from the scheduler inbox')
   assert.equal(delivered(hub)[0].sessionId, sid)
   assert.match(textOf(delivered(hub)[0].message), /saved result/)
+  const deliveryKey = delivered(hub)[0].message.source.idempotencyKey
+  assert.ok(deliveryKey, 'the recovered delivery has a stable receipt key')
+  hub.ctx.sessionController.deliveryStatus = async (query) => query.sessionId === sid && query.idempotencyKey === deliveryKey
+    ? { status: 'queued', consumed: false, toolCalls: 0, interruptedTools: [] }
+    : { status: 'not_found', consumed: false, toolCalls: 0, interruptedTools: [] }
   await hub.rt.adoptLiveWork()
   assert.equal(delivered(hub).length, 1)
 })
@@ -1114,12 +1124,14 @@ test('W4-2 a copy sent twice is written once, and a turn whose start the copy mi
   assert.deepEqual(hub.rt.ctx.get('remote-agent:bot-network').reliablePending(), [], 'nothing left to send again')
 })
 
-test('W4-3 a node Bot\'s work thread is copied to the hub too: listed on its page, readable there, standing between works', { skip }, async t => {
+test('W4-3 the hub can read the replica of a node Bot’s legacy work thread', { skip }, async t => {
   const { hub, n10 } = await cluster(t)
   const asker = peer(n10.w.rt, 'Chief')
-  const { task, sessionId } = await n10.w.rt.workThreadFor(n10.w.rt.botOf('e10'), asker, 'compat-test')
-  n10.w.rt.openWork('w4-copy-test', { from: asker.id, to: 'e10' })
-  await n10.w.rt.workThreadTakes(task, 'w4-copy-test')
+  const owner = n10.w.rt.botOf('e10')
+  const sessionId = await n10.w.rt.createSession('Legacy work')
+  const legacy = { id: 'w4-legacy-test', title: '@Chief · 工作', origin: 'bot-work', status: 'standing', sessionId, startedAt: Date.now() }
+  owner.tasks = [...(owner.tasks ?? []), legacy]
+  await n10.w.rt.save({ required: true })
   await n10.w.rt.deliver({ fromId: asker.id, toId: 'e10', sessionId, role: 'request', exchangeId: 'w4-copy-test', text: 'check the build' })
   await until(() => workThread(n10.w.rt, 'e10') !== undefined && delivered(n10.w).some(d => d.sessionId === workThread(n10.w.rt, 'e10').sessionId), 'the request reached node010')
   const thread = workThread(n10.w.rt, 'e10')
@@ -1134,7 +1146,6 @@ test('W4-3 a node Bot\'s work thread is copied to the hub too: listed on its pag
   // Not on the Bot's own page: that stays its chat with the user.
   assert.equal((pageOf(hub, 'joined:node010:e10')?.log ?? []).some(e => /check the build/.test(JSON.stringify(e.data))), false)
   // The hub lists it on Exec10's page, standing by, and opens it.
-  await until(() => thread.status === 'standing', 'the thread stands by on node010')
   hub.rt.state.mainBotIds = ['chief']
   const answer = await hub.call('state', {})
   assert.equal(answer.ok, true, JSON.stringify(answer).slice(0, 400))

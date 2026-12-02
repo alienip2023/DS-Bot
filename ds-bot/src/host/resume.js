@@ -1190,7 +1190,9 @@ export function install(rt) {
     if (exchangeId === undefined) return
     const primaryAsker = ownsPrimary ? rt.workAsker(workId) : undefined
     const primarySender = primaryAsker?.senderSessionId
-    const canSettlePrimary = ownsPrimary && primarySender !== undefined && rt.botOf(primarySender) !== undefined
+    const primaryState = rt.workStateOf?.(workId)
+    const canSettlePrimary = ownsPrimary && primaryState !== 'need_input' && primaryState !== 'paused'
+      && primarySender !== undefined && rt.botOf(primarySender) !== undefined
     const name = rt.botOf(rt.selfOf(sessionId))?.name ?? rt.botOf(record.botId)?.name ?? 'The other Bot'
     // DSH stopped that turn as it shut down: it is picked up at the next start.
     if (ended.reason?.kind === 'aborted' && ended.reason.reason?.kind === 'disposed') {
@@ -1489,6 +1491,7 @@ export function install(rt) {
       seen.add(exchangeId)
       // A request whose work is gone was closed, or answered, in another run.
       if (source.role === 'request' && !rt.ownsWork(record.botId, exchangeId)) continue
+      if (source.role === 'request' && ['need_input', 'paused'].includes(rt.workStateOf?.(exchangeId))) continue
       const sender = source.senderSessionId
       if (sender === undefined || rt.botOf(sender) === undefined) continue
       // Handed back after this turn ended: it is already in the Session's log, and the
@@ -2330,7 +2333,7 @@ export function install(rt) {
       // group task does not keep `hasRoomTasks` true and mask a stuck batch.
       persist()
       await recoverObligations(keepTaskSessions).catch(error => rt.warn('ds-bot: replaying pending obligations failed: %s', error))
-      await rt.reconcileTasksAfterRestart?.(keepTaskSessions).catch(error => rt.warn('ds-bot: reconciling background tasks failed: %s', error))
+      await rt.adoptLiveWork?.({ keepTaskSessions }).catch(error => rt.warn('ds-bot: reconciling background tasks failed: %s', error))
       // What a group's members were asked for and will not pick up is settled now.
       recoverWaitingResults()
       await rt.settleRoomBatches?.({ startup: true })
@@ -2373,8 +2376,8 @@ export function install(rt) {
             const hasWork = (coord?.listTerminalMarkers?.().length ?? 0) > 0
               || (coord?.listPendingObligations?.().length ?? 0) > 0
             return hasWork
-              ? reconcileTerminalMarkers().then(() => recoverObligations()).then(() => rt.reconcileTasksAfterRestart?.(new Set()))
-              : rt.reconcileTasksAfterRestart?.(new Set())
+              ? reconcileTerminalMarkers().then(() => recoverObligations()).then(() => rt.adoptLiveWork?.({ lazy: true }))
+              : rt.adoptLiveWork?.({ lazy: true })
           })
           .then(() => recoverWaitingResults())
           .then(() => rt.settleRoomBatches?.({ startup: true }))

@@ -7,6 +7,8 @@ import * as diagnostics from './src/host/diagnostics.js'
 import * as branding from './src/host/branding.js'
 import * as telemetry from './src/host/telemetry.js'
 import * as store from './src/host/store.js'
+import * as sessionRecovery from './src/host/session-recovery.js'
+import * as sessionLifecycle from './src/host/session-lifecycle.js'
 import * as contextRuntime from './src/host/context-runtime.js'
 import * as coordinationDb from './src/host/coordination-db.js'
 import * as legacyCoordination from './src/host/coordination.js'
@@ -56,6 +58,7 @@ import * as capabilities from './src/host/capabilities.js'
 import * as plugins from './src/host/plugins/index.js'
 import * as learning from './src/host/learning.js'
 import * as schedules from './src/host/schedules.js'
+import * as providerGate from './src/host/provider-gate.js'
 import * as usage from './src/host/usage.js'
 import * as update from './src/host/update.js'
 import * as releaseNotes from './src/host/release-notes.js'
@@ -109,6 +112,7 @@ import * as capabilityShare from './src/host/capability-share.js'
 import * as waker from './src/host/waker.js'
 import { installBotCodeMode } from './src/host/bot-code-mode.js'
 import * as deepseekServices from './src/host/deepseek-services.js'
+import * as mentions from './src/host/mentions.js'
 
 export { COLORS } from './src/host/constants.js'
 export { defineBotPlugin, defineBrowserProvider } from './src/host/plugins/sdk.js'
@@ -131,13 +135,13 @@ const coordinationStores = {
 }
 
 export const MODULES = [
-  diagnostics, branding, store, contextRuntime, coordinationStores, ledger, dshAdapter, models, providers,
+  diagnostics, branding, store, sessionRecovery, sessionLifecycle, contextRuntime, coordinationStores, ledger, mentions, dshAdapter, models, providers,
   permissions, turns, steer, steerLatency, handoffs, requests, delivery, remoteTasks,
   workerBridge, rosterJoin, roster, federation, folders, privacy, agents, prompt, timeContext,
   hostContext, tools, issueReport, deepseekServices, chatIndex, groups, goals, agentCommands,
   tasks, approvals, extraFolders, resume, memory, memoryFederation, parts, botTasks, changes,
   images, avatarLibrary, appearance, secrets, connectors, capabilities, plugins, learning,
-  schedules, browser, browserPlugins, computer, inbox, usage, update, releaseNotes, dshUpdate,
+  schedules, browser, browserPlugins, computer, inbox, chatgpt, providerGate, usage, update, releaseNotes, dshUpdate,
   telemetry, thinking, threadQueue, mobile, sessionControls, feed, fonts, sessionFollow, jobs,
   workspacePanel, engineSettings, messageFeedback, phone, im, externalApi, channel, remote,
   joinedTurn, nodeCards, joinedAttachments, nodeTeam, steerAsk, joinedPrompt, threadPrompt,
@@ -175,7 +179,7 @@ export function createRuntime(ctx, config = {}, codeMode) {
   rt.botHomeEnabled = config.features?.botHome !== false
   // How long a joined Bot's turn waits for the node (config.joinedTurnTimeoutMs, default 10 minutes).
   rt.joinedTurnTimeoutMs = joinedTimeoutFrom(config.joinedTurnTimeoutMs)
-  for (const module of [...MODULES, chatgpt]) module.install(rt)
+  for (const module of MODULES) module.install(rt)
   installJoinedSettings(rt)
   if (codeMode !== undefined) installBotCodeMode(rt, codeMode)
   rt.installed = true

@@ -248,17 +248,17 @@ test('B1: idle checkContext skips pruning when savings cannot drop below check l
 //     tool outputs already brings the session below hard line.
 // -----------------------------------------------------------------------------
 test('B2: mid-turn pruning prunes older oversized tool results first and leaves current turn tool output intact', async (t) => {
-  const oldHugeOutput = 'OLD_BUILD_LOG_CHUNK '.repeat(5_000) // ~100,000 chars (~25k tokens)
+  const oldHugeOutput = 'OLD_BUILD_LOG_CHUNK '.repeat(3_200) // ~64k chars, below the first-turn deferred-prune threshold
   const freshOutput = `FRESH_HEAD ${'FRESH_MIDDLE_KEEP '.repeat(600)} FRESH_TAIL` // ~10,800 chars (>8192)
   const { rt, agent, calls, runTurn } = await bootRealDshBot(t, {
     contextWindow: 50_000,
     defaultMaxTokens: 4_000,
-    checkRatio: 0.7, // usable=46k, check=32.2k, hard=43.7k
+    checkRatio: 0.8, // usable=46k, check=36.8k, hard=43.7k
     withPruner: true,
     toolExecute: async ({ path }) => (path === 'old.log' ? oldHugeOutput : freshOutput),
     onTurn: (step) => {
       if (step === 1) return { toolCall: { id: 'tc-old', name: 'inspect_file', args: { path: 'old.log' } }, usage: { inputTokens: 2_000, outputTokens: 100 } }
-      if (step === 2) return { text: 'Checked old.log', usage: { inputTokens: 28_000, outputTokens: 100 } } // below check=32.2k
+      if (step === 2) return { text: 'Checked old.log', usage: { inputTokens: 28_000, outputTokens: 100 } } // below check=36.8k
       if (step === 3) return { toolCall: { id: 'tc-fresh', name: 'inspect_file', args: { path: 'fresh.log' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
       return { text: 'USED_FRESH_LOG_INTACT', usage: { inputTokens: 20_000, outputTokens: 100 } }
     },
@@ -690,7 +690,7 @@ test('B20: failed post-move forward retries automatically via backoff without du
 })
 
 test('B2-steer: mid-turn pruning uses turn/start so a mid-turn steer does not expose earlier tool results of the same turn', async (t) => {
-  const oldHugeOutput = 'TURN1_OLD_LOG '.repeat(5_000) // ~70k chars (~17.5k tokens)
+  const oldHugeOutput = 'TURN1_OLD_LOG '.repeat(3_200) // ~45k chars, below the first-turn deferred-prune threshold
   const turn2FirstOutput = `T2_FIRST_HEAD ${'T2_FIRST_KEEP '.repeat(700)} T2_FIRST_TAIL` // ~10k chars (>8192)
   const turn2SecondOutput = `T2_SECOND_HEAD ${'T2_SECOND_KEEP '.repeat(700)} T2_SECOND_TAIL` // ~10k chars (>8192)
   const { rt, agent, calls, runTurn } = await bootRealDshBot(t, {

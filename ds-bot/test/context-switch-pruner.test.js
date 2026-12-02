@@ -19,9 +19,12 @@ import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createRuntime } from '../index.js'
+import { decompressZstdFrames } from '../bin/repair-session.mjs'
 import { HANDOFF_ACK, REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
 import { FORWARDED_UNKNOWN_SOURCE_KIND } from '../src/host/context-messages.js'
 import { isReplacementToolResult } from '../src/host/context-pack.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
+import { CodexEngine } from '../src/host/local-agents/codex.js'
 import { install as installParts } from '../src/host/parts.js'
 import { output } from '../src/host/tools.js'
 import { fakeContext } from './fake-ctx.js'
@@ -51,11 +54,14 @@ async function bootRealDshBot(t, {
   onNote,
   toolExecute,
   config = {},
+  localCodex = false,
   resumeFrom,
 } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-ctx-switch-'))
-  const workspace = resumeFrom?.workspace ?? home
-  const agentOptions = { provider: 'mock', model: 'm', maxTokens: defaultMaxTokens, reasoningEffort: 'high', temperature: 0.3 }
+  const workspace = localCodex ? realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-ctx-workspace-'))) : (resumeFrom?.workspace ?? home)
+  const [provider, model] = localCodex ? ['local-codex-cli', 'default'] : ['mock', 'm']
+  const agentOptions = localCodex ? { provider, model }
+    : { provider, model, maxTokens: defaultMaxTokens, reasoningEffort: 'high', temperature: 0.3 }
   const root = new Context()
   await mountAgentLoopTestDependencies(root)
   await root.plugin(TokenMeter)
@@ -141,6 +147,19 @@ async function bootRealDshBot(t, {
   }
 
   root.llm.registerAdapter(['mock'], new RealContractAdapter())
+  if (localCodex) {
+    const fixture = fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url))
+    const register = root.llm.registerAdapter.bind(root.llm)
+    t.mock.method(root.llm, 'registerAdapter', (routes, adapter) => {
+      if (adapter instanceof LocalAgentAdapter) {
+        const spawn = adapter.deps.spawnEngine
+        adapter.deps.spawnEngine = (kind, route, spec) => kind === 'codex'
+          ? new CodexEngine(route, { ...spec, command: process.execPath, args: [fixture, '--folder-handoff', '--record', join(home, 'codex.jsonl')] }, { findExecutable: path => path })
+          : spawn(kind, route, spec)
+      }
+      return register(routes, adapter)
+    })
+  }
   if (resumeFrom !== undefined) await applyJsonlPersistence(root, { root: resumeFrom.storageRoot })
   await mountAgentLoopTestHarness(root)
   const { agents, tools } = await new Promise(resolve => root.inject(['agents', 'tools'], resolve))
@@ -156,7 +175,7 @@ async function bootRealDshBot(t, {
   root.provide('workspaceRegistry', {
     archiveSession: async id => { archived.push(String(id)) },
     unarchiveSession: async () => {},
-    resolveByPath: async () => ({ id: 'ws-1', path: workspace }),
+    resolveByPath: async path => (!localCodex || path === workspace ? { id: 'ws-1', path: workspace } : undefined),
     create: async () => ({ id: 'ws-1', path: workspace }),
     get: () => ({ id: 'ws-1', path: workspace }),
     list: () => [{ id: 'ws-1', path: workspace }],
@@ -178,8 +197,8 @@ async function bootRealDshBot(t, {
       const id = `part-${++partCounter}`
       const created = await agents.create({
         sessionId: id,
-        agentOptions: { provider: 'mock', model: 'm', maxTokens: defaultMaxTokens, reasoningEffort: 'high', temperature: 0.3 },
-        meta: { cwd: cwd ?? home },
+        agentOptions,
+        meta: { cwd: cwd ?? workspace },
       })
       return { sessionId: id, agent: created.agent }
     },
@@ -191,7 +210,7 @@ async function bootRealDshBot(t, {
     workspaceId: 'ws-1',
     mainBotIds: ['m1'],
     revision: 1,
-    bots: { m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief', instructions: '', createdAt: 1, model: 'mock/m', ...(resumeFrom ? { workDir: workspace } : {}) } },
+    bots: { m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief', instructions: '', createdAt: 1, model: `${provider}/${model}`, ...(resumeFrom ? { workDir: workspace } : {}) } },
     rooms: {},
     exchanges: [],
     exchangeTurns: {},
@@ -206,6 +225,7 @@ async function bootRealDshBot(t, {
   t.after(async () => {
     await root.fiber.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+    if (localCodex) rmSync(workspace, { recursive: true, force: true, maxRetries: 5 })
   })
 
   const runTurn = async (text, targetAgent = agent) => {
@@ -218,8 +238,30 @@ async function bootRealDshBot(t, {
     await done
   }
 
-  return { root, rt, agent, agents, calls, archived, runTurn, home }
+  return { root, rt, agent, agents, calls, archived, runTurn, home, workspace }
 }
+
+test('Codex update_bot saves a handoff note after interrupting its own suspended turn', { timeout: 15_000 }, async (t) => {
+  const { rt, runTurn, home, workspace, agents, archived } = await bootRealDshBot(t, { localCodex: true, withPruner: false })
+  const folder = join(workspace, 'project-alpha')
+  mkdirSync(folder)
+  await runTurn(`move-work-dir ${folder}`)
+  assert.equal(rt.botOf('m1').workDir, folder)
+  assert.ok(await waitFor(() => archived.includes('m1')), 'old part was not archived')
+  const bot = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).bots.m1
+  const segment = bot.segments.find(part => part.sessionId === 'm1')
+  assert.equal(segment.fallback, undefined)
+  assert.equal(segment.hasNote, true)
+  assert.equal(agents.get(bot.sessionId).session.header.cwd, folder)
+  const requests = readFileSync(join(home, 'codex.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  const move = requests.findIndex(entry => entry.method === 'turn/start' && entry.params.input.some(item => item.text?.includes('move-work-dir')))
+  assert.ok(move >= 0, 'the folder-change prompt never reached Codex')
+  const { threadId } = requests[move].params
+  const interrupt = requests.findIndex(entry => entry.method === 'turn/interrupt' && entry.params.threadId === threadId)
+  const note = requests.findIndex(entry => entry.method === 'turn/start' && entry.params.threadId === threadId
+    && entry.params.input.some(item => item.text?.includes('You are now writing a handoff note to yourself.')))
+  assert.ok(move < interrupt && interrupt < note, 'the interrupted Codex thread writes its own note')
+})
 
 // -----------------------------------------------------------------------------
 // P0-1A: Async idle switch race must not kill an already-running turn mid-flight
@@ -832,6 +874,28 @@ test('cold-loading a v4 log retains turns after a legacy idle prune', async (t) 
   assert.equal(existsSync(repairedPath), false)
   await resumed.runTurn('wake the repaired Bot')
   assert.ok(resumed.agent.session.deriveMessages().some(m => m.role === 'assistant' && m.content[0]?.text === 'Bot woke after repair.'))
+})
+
+test('decompressZstdFrames reads concatenated multi-frame streams and rejects truncated or corrupt frames', () => {
+  const frame = (text, checksum = true) => zstdCompressSync(Buffer.from(text), checksum
+    ? { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } }
+    : undefined)
+  const skippable = Buffer.from([0x50, 0x2a, 0x4d, 0x18, 0x03, 0x00, 0x00, 0x00, 0xaa, 0xbb, 0xcc])
+  const rlePayload = 'A'.repeat(200_000) + '\n'
+  const second = '{"seq":1,"type":"user/message"}\n'
+  const third = '{"seq":2,"type":"turn/end"}\n'
+  const combined = Buffer.concat([frame('{"version":4}\n'), frame(''), skippable, frame(rlePayload), frame(second, false), frame(third)])
+  assert.equal(decompressZstdFrames(combined).toString('utf8'), '{"version":4}\n' + rlePayload + second + third)
+
+  // Truncating inside a frame's 4-byte checksum or payload must fail closed on every Node version (including Node 22).
+  const f = frame('{"seq":0}\n')
+  assert.throws(() => decompressZstdFrames(Buffer.alloc(0)), /empty/)
+  assert.throws(() => decompressZstdFrames(Buffer.concat([frame('{"version":4}\n'), f.subarray(0, f.length - 1)])), /Truncated Zstandard frame checksum/)
+  assert.throws(() => decompressZstdFrames(Buffer.concat([frame('{"version":4}\n'), f.subarray(0, f.length - 6)])), /Truncated Zstandard/)
+  assert.throws(() => decompressZstdFrames(Buffer.concat([frame('{"version":4}\n'), Buffer.from('garbage')])), /Invalid Zstandard frame magic/)
+  const badChecksum = Buffer.from(f)
+  badChecksum[badChecksum.length - 1] ^= 0xff
+  assert.throws(() => decompressZstdFrames(Buffer.concat([frame('{"version":4}\n'), badChecksum])))
 })
 
 // Records the runtime's own info lines (the idle check reports its deferral there); the
@@ -1741,7 +1805,10 @@ test('real DSH runtime: idle compactNow overflow wraps cause in ManualCompaction
   assert.equal(calls.filter(c => c.kind === 'turn').length, 1, 'moving an idle conversation must not replay its completed user turn')
   assert.ok(agent2, 'the fresh part must accept the next user message')
   await runTurn('Continue with a new question.', agent2)
-  assert.deepEqual(calls.filter(c => c.kind === 'turn').map(c => c.sessionId), [part1, part2])
+  const modelSessionIds = calls.filter(c => c.kind === 'turn').map(c => c.sessionId)
+  assert.equal(modelSessionIds.length, 2)
+  for (const id of modelSessionIds) assert.match(id, /^h:session:[\da-f]+$/u)
+  assert.notEqual(modelSessionIds[0], modelSessionIds[1], 'a new part gets its own model session identity')
 })
 
 test('real DSH runtime: pruneToolResults returns busy quietly without steward call when ReactLoopAgent is in maintenance', async (t) => {

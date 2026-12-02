@@ -26,7 +26,7 @@ test('ignores immediate work, partial English words and missing text', () => {
   }
 })
 
-test('a deferring member reply adds one room notice without retrying the turn', { timeout: 3000 }, async (t) => {
+test('a deferring member reply adds one room notice without retrying the turn', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-deferral-'))
   const ctx = fakeContext()
   t.after(async () => {

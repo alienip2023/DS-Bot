@@ -624,8 +624,10 @@ async function onResult(rt, msg) {
       const summary = long?.text ?? text
       const result = db.settleWork({
         workId: data.id, outcome: failed ? data.outcome : 'done', force: true, archiveLate: false, summary,
+        pairReplyRecorded: true,
         resultMeta: {
           role: 'reply', replyTo: data.id, senderName: name, text: summary,
+          pairExchange: { id: replyId, from: work.to, to: work.from },
           ...(long?.files?.length ? { files: long.files, length: long.length } : {}),
           ...(artifacts.length ? { workArtifacts: artifacts } : {}),
         },

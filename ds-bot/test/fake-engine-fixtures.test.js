@@ -20,6 +20,8 @@ const DIR = fileURLToPath(new URL('./fixtures/', import.meta.url))
 const tmp = () => mkdtempSync(join(tmpdir(), 'dsb-fx-'))
 // Not engines: listed so a new fixture cannot be skipped silently.
 const NOT_ENGINES = { 'echo-argv-env': 'argv/env echo helper', 'echo-mcp-server': 'stdio MCP server helper', 'gateway-egress': 'gateway egress probe server', 'self-signed': 'TLS certificate helper', 'im-view-crash': 'IM view crash helper' }
+// OpenCode has a separate protocol and model-discovery oracle in local-agents-2479-2564.test.js.
+const SEPARATE_ENGINE_TESTS = ['fake-opencode-acp']
 // fixture -> [engine kind, route, default args]
 const ROUTES = {
   'counting-acp': ['acp', 'local-acp-fake', () => [join(tmp(), 'count')]],
@@ -390,8 +392,8 @@ const ORACLE = {
 const isEngine = name => name.endsWith('.mjs') && (name.startsWith('fake-') || name === 'counting-acp.mjs')
 const discovered = readdirSync(DIR).filter(isEngine).map(name => name.slice(0, -4)).sort()
 
-test('15 fixture discovery matches the oracle table and git', () => {
-  assert.deepEqual(discovered, Object.keys(ORACLE).sort())
+test('15 fixture discovery matches both test inventories and git', () => {
+  assert.deepEqual(discovered, [...Object.keys(ORACLE), ...SEPARATE_ENGINE_TESTS].sort())
   assert.deepEqual(Object.keys(ROUTES).sort(), Object.keys(ORACLE).sort())
   const all = readdirSync(DIR).filter(name => name.endsWith('.mjs')).map(name => name.slice(0, -4))
   for (const name of all) assert.ok(discovered.includes(name) || name in NOT_ENGINES, `fixture ${name} is neither an engine with an oracle nor a listed non-engine`)

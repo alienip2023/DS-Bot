@@ -20,7 +20,7 @@ import { install as installSide } from './side.js'
 import { handoffReply, historySeedTurn, questionReply, viewReply } from './parts.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { validateViewAnswer } from 'deep-view/core'
-import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, HISTORY_TIMEOUT_MS, ROUTE, THREAD_TITLE_MAX } from './constants.js'
+import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, HISTORY_TIMEOUT_MS, MAX_USAGE_MODEL_COLORS, ROUTE, THREAD_TITLE_MAX } from './constants.js'
 import { mainThreadId, ownerOfSession, threadOf, threadsOfBot } from './bot-store.js'
 import { joinedRouteRefusal, joinedShadow } from './roster-join.js'
 import { compatOf, nodeCan } from './node-compat.js'
@@ -216,7 +216,10 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
       if (admittedAfter !== undefined) return admittedAfter
     }
     await rt.ensureCapabilities(sessionId)
-    const promptMode = !handoffFallback && mode === 'steer' ? 'steer' : 'queue'
+    const liveEntry = owner === undefined ? undefined : rt.live?.get(sessionId)
+    const activeInfo = liveEntry?.info ?? liveEntry?.claimed?.find(item => item?.silent !== true)
+    const hiddenPeerTurn = owner !== undefined && rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo) === true
+    const promptMode = !handoffFallback && !hiddenPeerTurn && mode === 'steer' ? 'steer' : 'queue'
     const request = {
       requestId,
       sessionId,
@@ -237,11 +240,13 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
       try {
         await _ctx.sessionController.prompt(request, AbortSignal.timeout(30_000))
       } catch (error) {
+        if (rt.isCorruptSessionError?.(error)) throw await rt.decorateCorruptSessionError(sessionId, error)
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
         const queued = { ...request, mode: 'queue' }
         rt.markThreadPromptAdmitted?.(queued)
         await _ctx.sessionController.prompt(queued, AbortSignal.timeout(30_000))
       }
+      rt.clearCorruptSession?.(sessionId)
       accepted = true
       rt.noteSendPrompted?.(sessionId, requestId)
       return { sessionId, alreadyAdmitted: false, durable: false }
@@ -746,7 +751,7 @@ export function install(rt) {
   }
   // What a host that only reads the team may still answer.
   // Updates change the dsh profile, not the team, so a reading host may run them too.
-  const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-detail', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'telemetry-status', 'telemetry-client-error', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-search', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'terminal-shells', 'engine-settings-list', 'engine-account-state', 'engine-account-running-tasks', 'engine-plugins-list', 'engine-plugins-inventory', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-credentials-describe', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail', 'changes-summary', 'changes-diff', 'threads', 'thread-queue', 'thread-owner', 'remote-tasks'])
+  const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-detail', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'telemetry-status', 'telemetry-client-error', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'session-mentions', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-search', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'terminal-shells', 'engine-settings-list', 'engine-account-state', 'engine-account-running-tasks', 'engine-plugins-list', 'engine-plugins-inventory', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-credentials-describe', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail', 'changes-summary', 'changes-diff', 'threads', 'thread-queue', 'thread-owner', 'remote-tasks'])
   READS.add('chatgpt')
 
   const modelRequests = { approvalModel: 0, defaultBotModel: 0 }
@@ -875,6 +880,42 @@ export function install(rt) {
       const sizes = Object.entries(body.memoryLimits ?? {}).filter(([scope, size]) => MEMORY_LIMIT_SCOPES.has(scope) && Number.isInteger(size) && size >= MEMORY_LIMIT_MIN && size <= MEMORY_LIMIT_MAX)
       if (sizes.length === 0) delete state.prefs.memoryLimits
       else state.prefs.memoryLimits = { ...state.prefs.memoryLimits, ...Object.fromEntries(sizes) }
+    }
+    if (body.usageModelColors !== undefined) {
+      if (body.usageModelColors === null) {
+        delete state.prefs.usageModelColors
+      } else if (typeof body.usageModelColors === 'object' && !Array.isArray(body.usageModelColors)) {
+        const allowedInks = new Set([...COLORS, ...EXTRA_COLORS])
+        const existing = state.prefs.usageModelColors && typeof state.prefs.usageModelColors === 'object' && !Array.isArray(state.prefs.usageModelColors)
+          ? state.prefs.usageModelColors
+          : null
+        const next = Object.create(null)
+        if (existing) {
+          for (const [k, v] of Object.entries(existing)) {
+            if (k && k.length <= 256 && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') next[k] = v
+          }
+        }
+        for (const [key, value] of Object.entries(body.usageModelColors)) {
+          if (!key || key.length > 256 || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+            throw invalid('Invalid model color key')
+          }
+          if (value === null || value === '') {
+            delete next[key]
+          } else if (typeof value === 'string' && (allowedInks.has(value) || /^#[0-9a-f]{6}$/i.test(value))) {
+            next[key] = value
+          } else {
+            throw invalid('Model color must be a known ink or #rrggbb color')
+          }
+        }
+        const entries = Object.entries(next)
+        if (entries.length > MAX_USAGE_MODEL_COLORS) {
+          throw invalid(`At most ${MAX_USAGE_MODEL_COLORS} custom model colors can be saved`)
+        }
+        if (entries.length === 0) delete state.prefs.usageModelColors
+        else state.prefs.usageModelColors = Object.fromEntries(entries)
+      } else {
+        throw invalid('Model colors must be an object')
+      }
     }
     let secretShellModeChanged = false
     let secretProvidersChanged = false
@@ -1065,7 +1106,19 @@ export function install(rt) {
         }
         case 'earlier':
           await rt.load()
-          return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined))
+          return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true))
+        case 'session-mentions': {
+          const { sessionId, seqs } = body
+          if (typeof sessionId !== 'string' || !/^[\w-]{1,128}$/.test(sessionId)
+            || !Array.isArray(seqs) || seqs.length > 64 || seqs.some(seq => !Number.isSafeInteger(seq) || seq < 0)) {
+            return fail('Expected a Session and up to 64 message sequence numbers', 'bot/invalid')
+          }
+          await rt.load()
+          return ok(Object.fromEntries([...new Set(seqs)].flatMap(seq => {
+            const refs = rt.sessionMentionData?.(sessionId, seq)
+            return refs === undefined ? [] : [[seq, refs]]
+          })))
+        }
         case 'chat': {
           await rt.load()
           // A Thread other than Main reads its own Session; Main keeps the Bot's chat page.
@@ -1776,12 +1829,14 @@ export function install(rt) {
         case 'avatar':
         case 'room-chat':
         case 'file-download':
-        case 'markdown-image':
         case 'usage-summary':
         case 'memory-edit':
         case 'memory-add':
           await rt.load()
           return ok(await rt.mobileEndpoint(endpoint, body))
+        case 'markdown-image':
+          await rt.load()
+          return ok(await rt.mobileEndpoint(endpoint, body, { allowAgentArtifacts: !remote }))
         case 'image':
           if (remote && body?.parent != null && String(body.parent).trim() !== '') {
             return fail('Session logs are read on the computer', 'bot/refused')
@@ -2057,19 +2112,7 @@ export function install(rt) {
           await rt.load()
           return ok(await rt.localAgentsEndpoint(endpoint, body))
         case 'bot-move-to-background': {
-          await rt.load()
-          const botId = typeof body.botId === 'string' && body.botId !== ''
-            ? body.botId
-            : typeof body.sessionId === 'string'
-              ? rt.chatOwners.get(body.sessionId)
-              : undefined
-          if (!botId || rt.botOf(botId) === undefined) return fail('Unknown Bot', 'bot/not-found')
-          return ok(await rt.moveForegroundToBackground({
-            botId,
-            ...(typeof body.sessionId === 'string' && body.sessionId !== '' ? { expectedSessionId: body.sessionId } : {}),
-            ...(typeof body.expectedTurn === 'number' && Number.isInteger(body.expectedTurn) ? { expectedTurn: body.expectedTurn } : {}),
-            ...(typeof body.operationId === 'string' && body.operationId !== '' ? { operationId: body.operationId } : {}),
-          }))
+          return fail('Moving a live turn to a background task has been retired. Queue your message or delegate to another Bot.', 'bot/unsupported')
         }
         case 'bot-steer-queue': {
           await rt.load()
@@ -2083,31 +2126,16 @@ export function install(rt) {
           const ids = Array.isArray(body.ids) ? body.ids.filter(id => typeof id === 'string' && id !== '') : undefined
           return ok(rt.steerQueued?.(sessionId, ids) ?? { steered: 0 })
         }
-        case 'bot-stop-task': {
-          await rt.load()
-          const bot = rt.botOf(String(body.botId ?? ''))
-          if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
-          return ok(await rt.stopTask(bot.id, String(body.taskId ?? '')))
-        }
+        case 'bot-stop-task':
         case 'bot-task-send': {
           await rt.load()
           const bot = rt.botOf(String(body.botId ?? ''))
-          if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
           const taskId = String(body.taskId ?? '')
-          const hasTask = (bot.tasks ?? []).some(item => item?.id === taskId)
-            || rt.nodeTaskOf?.(bot, taskId) !== undefined
-            || rt.taskById?.(taskId)?.bot?.id === bot.id
-            || (() => {
-              const db = existingCoord()
-              if (!db || db.isClosed?.()) return false
-              try {
-                const work = db.getWork(`task:${taskId}`) ?? db.getWork(taskId)
-                return work !== undefined && work.botId === bot.id
-              } catch {
-                return false
-              }
-            })()
-          if (!hasTask) return fail('Unknown task', 'bot/not-found')
+          if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
+          if (rt.nodeTaskOf?.(bot, taskId) === undefined) {
+            return fail('Per-Bot background task sessions were retired (#2808).', 'bot/unsupported')
+          }
+          if (endpoint === 'bot-stop-task') return ok(await rt.stopTask(bot.id, taskId))
           const text = String(body.text ?? '').trim()
           if (text === '') return fail('Message text is required', 'bot/invalid')
           return ok(await rt.deliverToTask(taskId, { text, role: 'task-followup', note: 'User follow-up' }))
@@ -2323,6 +2351,7 @@ export function install(rt) {
     forgetOwnerPrompt(agent.id, message?.source?.rpcId)
   })
   ctx.on('agent/disposed', ({ agent }) => ownerPrompts.delete(agent.id))
+  rt.onSessionReleased?.((id) => ownerPrompts.delete(id))
 
   // How a user message reaches a Session: a Bot id, a group chat's id, or an earlier
   // part of either resolves to its current part. `content` is the prompt blocks DSH

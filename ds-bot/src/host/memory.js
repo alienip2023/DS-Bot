@@ -26,16 +26,18 @@
 // anyway), freezes it anew.
 import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs'
-import { appendFile, mkdir, rename, truncate, unlink, writeFile } from 'node:fs/promises'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
+import { appendFile, mkdir, open as openFile, readdir, readFile, rename, stat, truncate, unlink, writeFile } from 'node:fs/promises'
+import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import { HarnessError, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { MEMORY_BACKENDS, REPLY_KIND } from './constants.js'
 import { isActiveTask, openSessions } from './threads.js'
 import { replaceFile } from './files.js'
 import { assembleLlmStream } from './models.js'
-import { inside, pendingPath, read as readPending, record as pendingRecord, relativePath, serialize as serializePending } from './memory-pending.js'
+import { stableCacheKey } from './cache-key.js'
+import { inside, pendingPath, read as readPending, readAsync as readPendingAsync, record as pendingRecord, relativePath, serialize as serializePending } from './memory-pending.js'
 import { linesFor } from './steward.js'
 import { estimateTokens, splitRef, textOf, unquote } from './text.js'
 import { EMPTY_MAIN, GONE, DENIED, MAIN, MEMORY_LIMITS, NO_MATCH, RECENT_REMOVAL, REFUSED, ROUTED, SNAPSHOT_TRUNCATED, addLink, bodySize, cleanDay, cleanEntry, cleanTopic, entryId, fitWindow, formatEntry, insertEntry, isEmptyTopic, isExpired, isPinned, joinLines, looksSecret, matchEntries, newEntryId, parseAsk, parseMemory, promptEntry, readdMatch, TEAM_SHARED, removeLink, splitMeta, squash, topicAbout, WINDOW_SHARE, wordsOf } from './memory-entries.js'
@@ -129,6 +131,7 @@ const FAILED = 'memory/failed'
 const EMPTY = 'memory/empty'
 const NEWS_TEXT_MAX = 160
 const SNAPSHOT_PRUNE_MS = 30 * 60_000
+const SNAPSHOT_PRUNE_BATCH = 8
 // The re-add guard: an entry memory dropped is not silently re-added within this
 // window. The scan reads back from the end of each log until a row older than the
 // window turns up, bounded in bytes so a large log stays a bounded read.
@@ -136,6 +139,22 @@ const READD_WINDOW_MS = 14 * 24 * 60 * 60_000
 const READD_SCAN_CHUNK = 64 * 1024
 const READD_SCAN_MAX_BYTES = 4 * 1024 * 1024
 const READD_CLIP = 160
+const MEMORY_IO_CONCURRENCY = 16
+
+async function mapLimited(items, limit, work) {
+  if (items.length === 0) return []
+  const results = new Array(items.length)
+  let next = 0
+  const lane = async () => {
+    while (next < items.length) {
+      const index = next
+      next += 1
+      results[index] = await work(items[index], index)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane))
+  return results
+}
 
 
 // Ids are Session ids; anything else becomes a hash, so no id can leave the folder.
@@ -305,6 +324,49 @@ export function install(rt) {
       return unreadable(path, error)
     }
   }
+  const readTextAsync = async (path) => {
+    try {
+      return await readFile(path, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') return ''
+      return unreadable(path, error)
+    }
+  }
+  const existsAsync = async (path) => {
+    try {
+      await stat(path)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const statSizeAsync = async (path) => {
+    try {
+      return (await stat(path)).size
+    } catch (error) {
+      if (error?.code === 'ENOENT') return 0
+      throw error
+    }
+  }
+  const topicNames = (scope) => {
+    const dir = dirOf(scope)
+    try {
+      return readdirSync(dir).filter(name => name.endsWith('.md') && name !== MAIN).map(name => name.slice(0, -3)).sort()
+    } catch (error) {
+      if (error?.code === 'ENOENT') return []
+      return unreadable(dir, error)
+    }
+  }
+  const topicNamesAsync = async (scope) => {
+    const dir = dirOf(scope)
+    try {
+      return (await readdir(dir)).filter(name => name.endsWith('.md') && name !== MAIN).map(name => name.slice(0, -3)).sort()
+    } catch (error) {
+      if (error?.code === 'ENOENT') return []
+      return unreadable(dir, error)
+    }
+  }
+  // MEMORY.md first, then the topics by name.
   const topicsIn = (dir) => {
     try {
       return readdirSync(dir).filter(name => name.endsWith('.md') && name !== MAIN).map(name => name.slice(0, -3)).sort()
@@ -313,8 +375,6 @@ export function install(rt) {
       return unreadable(dir, error)
     }
   }
-  const topicNames = scope => topicsIn(dirOf(scope))
-  // MEMORY.md first, then the topics by name.
   const loadDir = (dir) => {
     return [undefined, ...topicsIn(dir)].map((topic) => {
       const file = topic === undefined ? MAIN : `${topic}.md`
@@ -325,9 +385,15 @@ export function install(rt) {
   const loadScope = scope => loadDir(dirOf(scope))
   const mountedFiles = scope => scope.kind !== 'clusterBot' ? []
     : [...botScopeMounts.get(resolve(dirOf(scope))) ?? []].flatMap(dir => loadDir(dir).map(file => ({ ...file, mountedFrom: dir })))
-  const mainLimit = (scope) => {
-    const kind = scope.kind === 'clusterBot' ? 'bot' : scope.kind
-    return state.prefs.memoryLimits?.[kind] ?? MEMORY_LIMITS[kind]
+  const loadScopeAsync = async (scope) => {
+    const dir = dirOf(scope)
+    const names = await topicNamesAsync(scope)
+    return mapLimited([undefined, ...names], MEMORY_IO_CONCURRENCY, async (topic) => {
+      const file = topic === undefined ? MAIN : `${topic}.md`
+      const path = join(dir, file)
+      const content = await readTextAsync(path)
+      return { topic, file, path, content, ...parseMemory(content) }
+    })
   }
   // Recall runs on every step, and a Bot may search on every turn, so each file is kept
   // parsed and tokenized until it changes. The file is looked at before it is read: a
@@ -337,9 +403,18 @@ export function install(rt) {
   const mainCache = new Map()
   const revisionOf = (path) => {
     try {
-      const stat = statSync(path, { bigint: true, throwIfNoEntry: false })
-      return stat === undefined ? undefined : `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+      const s = statSync(path, { bigint: true, throwIfNoEntry: false })
+      return s === undefined ? undefined : `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`
     } catch (error) {
+      return unreadable(path, error)
+    }
+  }
+  const revisionOfAsync = async (path) => {
+    try {
+      const s = await stat(path, { bigint: true })
+      return `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined
       return unreadable(path, error)
     }
   }
@@ -350,6 +425,16 @@ export function install(rt) {
     if (revision === undefined) return undefined
     if (cached?.revision === revision) return cached
     const content = readText(path)
+    const parsed = { topic, file, path, content, ...parseMemory(content) }
+    return { revision, entries: parsed.entries.map(entry => ({ ...entry, file: parsed })).map(entry => ({ ...entry, words: entryWords(entry) })) }
+  }
+  const parsedFileAsync = async (dir, topic, cached) => {
+    const file = topic === undefined ? MAIN : `${topic}.md`
+    const path = join(dir, file)
+    const revision = await revisionOfAsync(path)
+    if (revision === undefined) return undefined
+    if (cached?.revision === revision) return cached
+    const content = await readTextAsync(path)
     const parsed = { topic, file, path, content, ...parseMemory(content) }
     return { revision, entries: parsed.entries.map(entry => ({ ...entry, file: parsed })).map(entry => ({ ...entry, words: entryWords(entry) })) }
   }
@@ -379,6 +464,35 @@ export function install(rt) {
     recallCache.set(dir, { topics, entries })
     return entries
   }
+  const recallEntriesAsync = async (scope, providedNames) => {
+    const dir = dirOf(scope)
+    const names = providedNames ?? await topicNamesAsync(scope)
+    if (names.length === 0) {
+      recallCache.delete(dir)
+      return EMPTY_ENTRIES
+    }
+    const prev = recallCache.get(dir)
+    const prevTopics = prev?.topics
+    const loaded = await mapLimited(names, MEMORY_IO_CONCURRENCY, async (topic) => {
+      const prevParsed = prevTopics?.get(topic)
+      const parsed = await parsedFileAsync(dir, topic, prevParsed)
+      return { topic, prevParsed, parsed }
+    })
+    let unchanged = prevTopics !== undefined && prevTopics.size === names.length
+    const topics = new Map()
+    for (const { topic, prevParsed, parsed } of loaded) {
+      if (!prevTopics?.has(topic) || parsed !== prevParsed) unchanged = false
+      if (parsed !== undefined) topics.set(topic, parsed)
+    }
+    if (unchanged) return prev.entries
+    if (topics.size === 0) {
+      recallCache.delete(dir)
+      return EMPTY_ENTRIES
+    }
+    const entries = [...topics.values()].flatMap(parsed => parsed.entries)
+    recallCache.set(dir, { topics, entries })
+    return entries
+  }
   // Every entry of a scope, MEMORY.md first, read in loadScope's order so an unreadable
   // file fails the same way.
   const searchEntries = (scope) => {
@@ -389,6 +503,16 @@ export function install(rt) {
     else mainCache.set(dir, main)
     return [...(main?.entries ?? []), ...recallEntries(scope, names)]
   }
+  const searchEntriesAsync = async (scope) => {
+    const dir = dirOf(scope)
+    const names = await topicNamesAsync(scope)
+    const main = await parsedFileAsync(dir, undefined, mainCache.get(dir))
+    if (main === undefined) mainCache.delete(dir)
+    else mainCache.set(dir, main)
+    const topics = await recallEntriesAsync(scope, names)
+    return [...(main?.entries ?? []), ...topics]
+  }
+  const mainLimit = scope => state.prefs.memoryLimits?.[scope.kind] ?? MEMORY_LIMITS[scope.kind]
   const fileName = file => (file.topic === undefined ? MAIN : `topic [[${file.topic}]]`)
 
   async function writeText(path, text) {
@@ -435,7 +559,7 @@ export function install(rt) {
         await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
       } else if (step.action === 'append') {
         await mkdir(dirname(path), { recursive: true })
-        const size = statSync(path, { throwIfNoEntry: false })?.size ?? 0
+        const size = await statSizeAsync(path)
         if (size < step.offset) throw new Error(`Cannot append to ${step.path} at offset ${step.offset}: file size is ${size}`)
         if (size > step.offset) await truncate(path, step.offset)
         await appendFile(path, step.text, 'utf8')
@@ -443,7 +567,7 @@ export function install(rt) {
         if (step.offset === 0) {
           await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
         } else {
-          const size = statSync(path, { throwIfNoEntry: false })?.size ?? 0
+          const size = await statSizeAsync(path)
           if (size > step.offset) await truncate(path, step.offset)
         }
       } else {
@@ -454,9 +578,9 @@ export function install(rt) {
 
   // The change log as it is. A log that cannot be read stops the memory: it is what
   // says what was done.
-  function readJournal(path) {
+  async function readJournalAsync(path) {
     try {
-      return readFileSync(path, 'utf8')
+      return await readFile(path, 'utf8')
     } catch (error) {
       if (error?.code === 'ENOENT') return ''
       unreadable(path, error)
@@ -467,23 +591,23 @@ export function install(rt) {
   // row and what follows it. Every write finishes an interrupted change first, so the
   // row of a change that is finished twice is the last one in its log, and a half row
   // can only be at the end. The log only grows, so a write does not read all of it.
-  function journalTail(path) {
-    let fd
+  async function journalTailAsync(path) {
+    let fh
     try {
-      fd = openSync(path, 'r')
+      fh = await openFile(path, 'r')
     } catch (error) {
       if (error?.code === 'ENOENT') return { start: 0, text: '' }
       unreadable(path, error)
     }
     try {
-      const size = fstatSync(fd).size
+      const { size } = await fh.stat()
       for (let length = JOURNAL_TAIL_BYTES; ; length *= 2) {
         const start = Math.max(0, size - length)
         const bytes = Buffer.alloc(size - start)
         for (let at = 0; at < bytes.length;) {
-          const read = readSync(fd, bytes, at, bytes.length - at, start + at)
-          if (read === 0) break
-          at += read
+          const { bytesRead } = await fh.read(bytes, at, bytes.length - at, start + at)
+          if (bytesRead === 0) break
+          at += bytesRead
         }
         const last = bytes.lastIndexOf(0x0a)
         // A newline byte is never part of a longer character, so cutting after one
@@ -495,7 +619,7 @@ export function install(rt) {
     } catch (error) {
       unreadable(path, error)
     } finally {
-      closeSync(fd)
+      await fh.close().catch(() => {})
     }
   }
 
@@ -528,7 +652,7 @@ export function install(rt) {
   // are whole, and the row after it starts on a line of its own.
   async function journalRow(row) {
     const { path, torn } = journalFor(row.scope, row.op, row.nodeId)
-    const { start, text } = journalTail(path)
+    const { start, text } = await journalTailAsync(path)
     if (journalled(text, row.id)) {
       rememberRow(row)
       return false
@@ -536,7 +660,7 @@ export function install(rt) {
     const cut = text.lastIndexOf('\n') + 1
     const half = text.slice(cut)
     const line = JSON.stringify(row)
-    mkdirSync(dirname(path), { recursive: true })
+    await mkdir(dirname(path), { recursive: true })
     if (half === '') {
       await appendFile(path, `${line}\n`, 'utf8')
       rememberRow(row)
@@ -550,7 +674,7 @@ export function install(rt) {
       return true
     }
     await appendFile(torn, `${half}\n`, 'utf8')
-    truncateSync(path, start + Buffer.byteLength(text.slice(0, cut), 'utf8'))
+    await truncate(path, start + Buffer.byteLength(text.slice(0, cut), 'utf8'))
     await appendFile(path, `${line}\n`, 'utf8')
     rememberRow(row)
     return true
@@ -695,6 +819,103 @@ export function install(rt) {
     return false
   }
 
+  async function openReadableFileAsync(path) {
+    let s
+    try {
+      s = await stat(path)
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined
+      unreadable(path, error)
+    }
+    if (s.isDirectory()) unreadable(path, Object.assign(new Error('EISDIR: illegal operation on a directory, read'), { code: 'EISDIR' }))
+    try {
+      return await openFile(path, 'r')
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined
+      unreadable(path, error)
+    }
+  }
+  async function readBufferFromAsync(path, offset, length) {
+    if (length <= 0) return Buffer.alloc(0)
+    const fh = await openReadableFileAsync(path)
+    if (fh === undefined) return undefined
+    try {
+      const buf = Buffer.alloc(length)
+      let at = 0
+      while (at < length) {
+        const { bytesRead } = await fh.read(buf, at, length - at, offset + at)
+        if (bytesRead === 0) break
+        at += bytesRead
+      }
+      return buf.subarray(0, at)
+    } catch (error) {
+      unreadable(path, error)
+    } finally {
+      await fh.close().catch(() => {})
+    }
+  }
+
+  async function readTailAsync(path) {
+    let s
+    try {
+      s = await stat(path, { bigint: true })
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        tailsRead.delete(path)
+        return
+      }
+      unreadable(path, error)
+    }
+    if (s.isDirectory()) unreadable(path, Object.assign(new Error('EISDIR: illegal operation on a directory, read'), { code: 'EISDIR' }))
+    const prev = tailsRead.get(path)
+    if (prev !== undefined && prev.ino === s.ino && prev.size === s.size && prev.mtimeNs === s.mtimeNs) return
+    const size = Number(s.size)
+    const sameFile = prev !== undefined && prev.ino === s.ino && size >= prev.offset
+    let start
+    let truncated
+    let minTime
+    if (sameFile && size - prev.offset <= RECENT_TAIL_CHARS) {
+      start = prev.offset
+      truncated = prev.truncated
+      minTime = prev.minTime
+    } else {
+      start = Math.max(0, size - RECENT_TAIL_CHARS)
+      truncated = start > 0
+      minTime = undefined
+    }
+    const buf = await readBufferFromAsync(path, start, size - start)
+    if (buf === undefined) {
+      tailsRead.delete(path)
+      return
+    }
+    let sliceStart = 0
+    if (start > 0 && !sameFile) {
+      const firstNl = buf.indexOf(0x0a)
+      sliceStart = firstNl === -1 ? buf.length : firstNl + 1
+    } else if (start > 0 && size - prev.offset > RECENT_TAIL_CHARS) {
+      const firstNl = buf.indexOf(0x0a)
+      sliceStart = firstNl === -1 ? buf.length : firstNl + 1
+    }
+    const lastNl = buf.lastIndexOf(0x0a)
+    const parseLine = (line) => {
+      if (line === '') return
+      try {
+        const row = JSON.parse(line)
+        if (typeof row?.id === 'string' && typeof row.time === 'string') {
+          rememberRow(row)
+          if (minTime === undefined || row.time < minTime) minTime = row.time
+        }
+      } catch { /* a line cut by the tail, or half-written */ }
+    }
+    if (lastNl >= sliceStart) {
+      for (const line of buf.subarray(sliceStart, lastNl).toString('utf8').split('\n')) parseLine(line)
+    }
+    const trailStart = lastNl >= sliceStart ? lastNl + 1 : sliceStart
+    if (trailStart < buf.length) parseLine(buf.subarray(trailStart).toString('utf8'))
+    const nextOffset = lastNl >= sliceStart ? start + lastNl + 1 : start
+    tailsRead.set(path, { ino: s.ino, offset: nextOffset, size: s.size, mtimeNs: s.mtimeNs, truncated, minTime })
+  }
+
   // Read paths for a Bot's journals: includes legacy per-Bot journal.jsonl read-only
   // after toggling a private Bot back to public so history and updates stay continuous.
   function botJournalPaths(botId) {
@@ -706,6 +927,15 @@ export function install(rt) {
     }
     return [...paths]
   }
+  async function botJournalPathsAsync(botId) {
+    const paths = new Set([journalPath])
+    if (botId !== undefined) {
+      paths.add(journalFor(scopeKey(ownScope(botId)), 'read').path)
+      const ownLog = join(dirOf(ownScope(botId)), 'journal.jsonl')
+      if (await existsAsync(ownLog)) paths.add(ownLog)
+    }
+    return [...paths]
+  }
 
   // Whether anything but a tidy changed a memory after a time.
   function changedSince(key, time) {
@@ -713,6 +943,12 @@ export function install(rt) {
       : key.startsWith('clusterBot:') ? scopeBotId({ kind: 'clusterBot', clusterBotId: key.slice(11) })
         : undefined
     for (const path of botJournalPaths(botId)) readTail(path)
+    return recentRows.some(row => row.scope === key && (time === undefined || row.time > time) && row.op !== 'tidy' && row.op !== 'tidy-undo')
+  }
+  async function changedSinceAsync(key, time) {
+    const botId = key.startsWith('bot:') ? key.slice(4) : undefined
+    const paths = await botJournalPathsAsync(botId)
+    await Promise.all(paths.map(path => readTailAsync(path)))
     return recentRows.some(row => row.scope === key && (time === undefined || row.time > time) && row.op !== 'tidy' && row.op !== 'tidy-undo')
   }
 
@@ -744,29 +980,22 @@ export function install(rt) {
   // READD_SCAN_MAX_BYTES. Append-only order makes the cutoff meaningful; a row
   // without a time or written out of order is kept as fresh evidence, erring on
   // the side of the guard.
-  function rowsToCutoff(path, cutoff) {
+  async function rowsToCutoffAsync(path, cutoff) {
     let size
     try {
-      const stat = statSync(path, { throwIfNoEntry: false })
-      if (stat === undefined || stat.isDirectory()) return []
-      size = stat.size
+      const s = await stat(path)
+      if (s.isDirectory()) return []
+      size = s.size
     } catch {
-      // The scan is advisory evidence, not the write itself: a log that cannot
-      // be read yields no evidence, and the write below faces the real failure —
-      // the change stays pending and recovers, exactly as without the guard.
       return []
     }
     if (size === 0) return []
-    // Expanding tails; a few reads of the end for a log under the byte bound, and
-    // the whole scan stays within READD_SCAN_MAX_BYTES.
     let bytes = READD_SCAN_CHUNK
     for (;;) {
       const start = Math.max(0, size - bytes)
-      const buf = readBufferFrom(path, start, size - start)
+      const buf = await readBufferFromAsync(path, start, size - start)
       if (buf === undefined) return []
       const firstNl = buf.indexOf(0x0a)
-      // Cut at a newline so a row split by the scan is not half-read; the first
-      // line of a file read whole (start 0) is complete as it is.
       const body = start === 0 ? buf : (firstNl === -1 ? Buffer.alloc(0) : buf.subarray(firstNl + 1))
       const rows = []
       let older = false
@@ -787,39 +1016,26 @@ export function install(rt) {
 
   /** @type {Map<string, {sig: string, window: string, entries: Array<{text: string, mergedInto?: string}>}>} */
   const droppedCache = new Map()
-  const signatureOf = (path) => {
+  const signatureOfAsync = async (path) => {
     try {
-      const stat = statSync(path, { bigint: true, throwIfNoEntry: false })
-      return stat === undefined || stat.isDirectory() ? undefined : `${stat.ino}:${stat.size}:${stat.mtimeNs}`
+      const s = await stat(path, { bigint: true })
+      return s.isDirectory() ? undefined : `${s.ino}:${s.size}:${s.mtimeNs}`
     } catch {
       return undefined
     }
   }
 
-  // The texts one file says left this memory within the window. The journal row
-  // of a remove carries the line it took out in `before`; retired.jsonl rows are
-  // written one batch at a time with the full line in `line`. Rows some later
-  // restore already undid are no evidence: the removal did not stand. Entries
-  // the tidy retired as expired (why 'ended') do not count — the fact was already
-  // over, not removed or forgotten; re-adding it when it recurs is legitimate.
-  // `key` scopes the evidence: the shared journal holds every scope's rows, and a
-  // removal in one memory must never guard another — a fact Bot B dropped cannot
-  // block what Bot A or a group keeps. Per-scope journals (a private Bot's, and
-  // retired.jsonl, which sits inside the scope's own folder) hold only their own
-  // scope's rows, so they pass undefined and keep every row.
-  function droppedInFile(path, cutoff, kind, key) {
-    const sig = signatureOf(path)
+  async function droppedInFileAsync(path, cutoff, kind, key) {
+    const sig = await signatureOfAsync(path)
     if (sig === undefined) return []
     const cached = droppedCache.get(`${path}::${key ?? ''}`)
     if (cached?.sig === sig && cached.window === cutoff) return cached.entries
     let scanned = []
     try {
-      scanned = rowsToCutoff(path, cutoff)
+      scanned = await rowsToCutoffAsync(path, cutoff)
     } catch { /* advisory evidence: a log that cannot be read yields none */ }
     const restored = new Set()
     for (const row of scanned) if (typeof row.restored === 'string') restored.add(row.restored)
-    // Only rows inside the window are evidence; the scan itself reads a little
-    // past the cutoff to know it reached far enough.
     const fresh = row => typeof row.time !== 'string' || row.time === '' || row.time >= cutoff
     const entries = []
     const note = (raw, mergedInto) => {
@@ -828,10 +1044,6 @@ export function install(rt) {
       if (text !== '') entries.push({ text, mergedInto })
     }
     if (kind === 'retired') {
-      // `scanned` is newest-first. Track forward merge edges (`sourceId -> into`)
-      // from newer batches so older merge constituents resolve transitively to the
-      // current survivor ID across repeated merges. Non-merge retirements and
-      // expirations place a `null` tombstone so lineage never crosses a retirement.
       const nextTarget = new Map()
       const resolveTarget = (id) => {
         let cur = id
@@ -865,8 +1077,6 @@ export function install(rt) {
     } else {
       for (const row of scanned) {
         if (row.op !== 'remove' || !fresh(row) || restored.has(row.id)) continue
-        // A row that names another scope is no evidence here; one that names none
-        // predates scoped rows and stays evidence for the scope the file serves.
         if (key !== undefined && row.scope !== undefined && row.scope !== key) continue
         note(row.before, undefined)
       }
@@ -876,41 +1086,24 @@ export function install(rt) {
     return entries
   }
 
-  // The logs a scope's leavers land in: its own journal path, the scope's journal
-  // files a private Bot writes beside its memory, and retired.jsonl in the same
-  // folder. Nothing outside the scope is scanned: evidence stays where the entry
-  // would go back, and a private Bot's removed entries never leak into another
-  // scope's guard.
-  function droppedEntries(scope) {
+  async function droppedEntriesAsync(scope) {
     if (config.memoryReaddGuard === false) return []
     const cutoff = readdCutoff()
     const key = logKeyOf(scope)
-    const paths = scope.nodeId !== undefined
-      ? [journalFor(key, 'read', scope.nodeId).path]
-      : botJournalPaths(key?.startsWith('bot:') ? key.slice(4) : undefined)
-    const journals = []
-    for (const path of paths) {
-      try {
-        // The shared journal is filtered to this scope's rows; a journal inside the
-        // scope's own folder holds only its rows and needs no filter.
-        if (existsSync(path)) journals.push(...droppedInFile(path, cutoff, 'journal', scope.nodeId !== undefined || path === journalPath ? key : undefined))
-      } catch { /* advisory evidence: a log that cannot be read yields none */ }
-    }
+    const paths = scope.nodeId === undefined
+      ? await botJournalPathsAsync(scopeBotId(scope))
+      : [journalFor(key, 'read', scope.nodeId).path]
     const retired = join(dirOf(scope), 'retired.jsonl')
-    try {
-      if (existsSync(retired)) journals.push(...droppedInFile(retired, cutoff, 'retired'))
-    } catch { /* advisory evidence */ }
-    return journals
+    const tasks = [
+      ...paths.map(path => droppedInFileAsync(path, cutoff, 'journal', path === journalPath || scope.nodeId !== undefined ? key : undefined).catch(() => [])),
+      droppedInFileAsync(retired, cutoff, 'retired').catch(() => []),
+    ]
+    return (await Promise.all(tasks)).flat()
   }
 
-  // The removed or retired entry `text` would silently bring back, or undefined
-  // when nothing this close left within the window. Journal removals and explicit
-  // retirements are always guarded; only a tidy merge constituent whose transitive
-  // merge lineage leads to a live input entry that still carries it is exempted so
-  // routine corrections on a merged memory are not self-blocked.
-  function readdGuarded(scope, text, { liveInputs } = {}) {
+  async function readdGuardedAsync(scope, text, { liveInputs } = {}) {
     const inputs = Array.isArray(liveInputs) ? liveInputs : []
-    for (const dropped of droppedEntries(scope)) {
+    for (const dropped of await droppedEntriesAsync(scope)) {
       if (!readdMatch(text, dropped.text)) continue
       if (dropped.mergedInto !== undefined && inputs.some(input => input.id === dropped.mergedInto && readdMatch(input.text, dropped.text))) continue
       return dropped.text
@@ -926,17 +1119,19 @@ export function install(rt) {
   // behind, and the change is finished before memory is read or written again.
   // A move or tidy can change the resident entries even when its journal row
   // describes a topic or an entire batch. Record the actual change once here.
-  function mainChanges(scope, steps, row) {
-    // Only this host's scopes have a MEMORY.md whose before/after the panel undoes.
-    if (!/^(team$|bot:|clusterBot:|group:)/.test(String(scope ?? ''))) return undefined
-    const path = join(dirOf(journalScope(scope)), MAIN)
+  async function mainChangesAsync(scope, steps, row) {
+    const owner = row.nodeId === undefined ? journalScope(scope)
+      : row.remoteBotId === undefined ? { kind: 'node', nodeId: row.nodeId }
+        : { kind: 'bot', nodeId: row.nodeId, botId: row.remoteBotId }
+    if (owner === undefined) return undefined
+    const path = join(dirOf(owner), MAIN)
     const step = steps.findLast(item => item.path === relativePath(root, path))
     if (step === undefined) return undefined
     const byId = (content) => {
       const { lines, entries } = parseMemory(content)
       return Map.groupBy(entries.map(entry => ({ ...entry, raw: lines[entry.line] })), entryId)
     }
-    const before = byId(readText(path))
+    const before = byId(await readTextAsync(path))
     const after = byId(step.text)
     const changes = [...new Set([...before.keys(), ...after.keys()])].flatMap((id) => {
       // Older entries derive a short id from their text, so several can share one.
@@ -957,7 +1152,8 @@ export function install(rt) {
   async function publish({ op, scope, steps, row }) {
     const id = randomUUID()
     const time = nextRowTime()
-    const record = pendingRecord({ id, time, op, scope: scope ?? row.scope, steps, row: { ...row, mainChanges: mainChanges(scope, steps, row) } })
+    const key = scope ?? row.scope
+    const record = pendingRecord({ id, time, op, scope: key, steps, row: { ...row, mainChanges: await mainChangesAsync(key, steps, row) } })
     // The record has to be readable back, so its size is checked before the change
     // is accepted: a record that cannot be read would stop the memory for good.
     const text = serializePending(record)
@@ -978,7 +1174,7 @@ export function install(rt) {
   // its row is not written twice.
   async function recoverPending() {
     if (rt.readOnly() !== undefined) return
-    const record = readPending(root)
+    const record = await readPendingAsync(root)
     if (record === undefined) return
     await applySteps(record.steps)
     await journalRow(record.row)
@@ -992,21 +1188,36 @@ export function install(rt) {
   // A read waits for the writer's line, so it reads files that are whole.
   const settled = (read) => queued(async () => {
     await recoverPending()
-    return read()
+    return await read()
   })
 
   // A change that was interrupted is finished when the host starts, and orphaned
   // snapshots from settled tasks or retired segments are pruned once loaded.
+  let snapshotPruneStopped = false
+  /** @type {Set<Promise<unknown>>} */
+  const activePrunes = new Set()
+  // Per-session-stem serialization for snapshot `.md` / `.seen` disk mutations so
+  // `pruneSnapshotsAsync()` never unlinks a snapshot concurrently being written or activated.
+  /** @type {Map<string, Promise<unknown>>} */
+  const snapshotOps = new Map()
+  const pruneInBackground = () => pruneSnapshotsAsync().catch(error => rt.warn('ds-bot: memory snapshot cleanup failed: %s', error))
   ctx.effect(() => {
     void rt.load().then(async () => {
-      // The store loads asynchronously, after modules have installed on an empty state.
-      registerLegacyMounts()
+      if (snapshotPruneStopped) return
       await recover()
-      pruneSnapshots()
+      if (snapshotPruneStopped) return
+      await pruneInBackground()
     }).catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
-    const timer = setInterval(() => pruneSnapshots(), SNAPSHOT_PRUNE_MS)
+    const timer = setInterval(() => void pruneInBackground(), SNAPSHOT_PRUNE_MS)
     timer.unref?.()
-    return () => clearInterval(timer)
+    return async () => {
+      snapshotPruneStopped = true
+      clearInterval(timer)
+      await Promise.allSettled([...activePrunes, ...snapshotOps.values()])
+      if (activePrunes.size > 0 || snapshotOps.size > 0) {
+        await Promise.allSettled([...activePrunes, ...snapshotOps.values()])
+      }
+    }
   }, 'ds-bot: memory recovery')
 
   // Checked when the write runs: a Bot or group chat deleted after the write was
@@ -1214,7 +1425,7 @@ export function install(rt) {
 
   async function addEntryNow({ scope, topic, text, meta, actor, label, moving = false }) {
     writable(scope, actor)
-    const files = loadScope(scope)
+    const files = await loadScopeAsync(scope)
     const entries = allEntries(files)
     const same = entries.find(entry => squash(entry.text) === squash(text))
     const rawLine = formatEntry(text, { id: meta.id ?? newEntryId(entries), ...meta })
@@ -1230,7 +1441,7 @@ export function install(rt) {
     // within the guard window. The exact-copy case above already returned, so a
     // hit here is always a re-add under the window.
     if (actor?.id !== 'user') {
-      const dropped = readdGuarded(scope, text)
+      const dropped = await readdGuardedAsync(scope, text)
       if (dropped !== undefined) throw readdRefusal(dropped)
     }
     const id = moving && meta.id !== undefined && entries.some(entry => entryId(entry) === meta.id)
@@ -1296,7 +1507,7 @@ export function install(rt) {
     return queued(async () => {
       await recoverPending()
       writable(scope, actor)
-      const files = loadScope(scope)
+      const files = await loadScopeAsync(scope)
       const old = findWritable(scope, files, topic, match, label)
       if (topicOnly && old.file.topic === undefined) throw Object.assign(new Error('Changing a team entry that every conversation reads requires always: true.'), { code: DENIED })
       const duplicate = allEntries(files).find(entry => squash(entry.text) === squash(text) && !(entry.file === old.file && entry.line === old.line))
@@ -1308,7 +1519,7 @@ export function install(rt) {
       // that merely goes back and forth between two live versions never matches,
       // because the guard only reads removals, never a replace's before-line.
       if (actor?.id !== 'user') {
-        const dropped = readdGuarded(scope, text, { liveInputs: [{ id: entryId(old), text: old.text }] })
+        const dropped = await readdGuardedAsync(scope, text, { liveInputs: [{ id: entryId(old), text: old.text }] })
         if (dropped !== undefined) throw readdRefusal(dropped)
       }
       const hasUntil = Object.hasOwn(meta, 'until')
@@ -1335,7 +1546,7 @@ export function install(rt) {
     return queued(async () => {
       await recoverPending()
       writable(scope, actor)
-      const files = loadScope(scope)
+      const files = await loadScopeAsync(scope)
       const old = findWritable(scope, files, topic, match, label)
       if (topicOnly && old.file.topic === undefined) {
         throw Object.assign(new Error('Removing a team entry that every conversation reads requires always: true. Pass always: true only if you intend to delete an always-loaded entry from team MEMORY.md.'), { code: DENIED })
@@ -1394,13 +1605,12 @@ export function install(rt) {
       // A change that was interrupted is finished first, so the archive holds it.
       await recoverPending()
       await unlink(join(root, 'summaries', `${safeId(botId)}.json`)).catch(() => {})
-      const hasPrimary = existsSync(dir)
-      const hasLegacy = legacy !== undefined && existsSync(legacy)
+      const hasPrimary = await existsAsync(dir)
+      const hasLegacy = legacy !== undefined && await existsAsync(legacy)
       if (!hasPrimary && !hasLegacy) {
         mainCache.delete(dir)
         recallCache.delete(dir)
-        if (legacy !== undefined) recallCache.delete(legacy)
-        pruneSnapshots()
+        await pruneSnapshotsAsync()
         return
       }
       const name = `${safeId(botId)}-${new Date().toISOString().replace(/[:.]/g, '-')}`
@@ -1416,7 +1626,7 @@ export function install(rt) {
         tailsRead.delete(join(legacy, 'journal.jsonl'))
       }
       tailsRead.delete(join(dir, 'journal.jsonl'))
-      pruneSnapshots()
+      await pruneSnapshotsAsync()
       // The memory is in the archive from here: a log row that cannot be written must not
       // hide where it went, which the privacy guard needs to keep a private archive closed.
       await journalRow({ id: randomUUID(), time: nextRowTime(), op: 'archive', scope: logKeyOf(scope), ...logPlaceOf(scope), actor: 'user', actorName: 'user', botName: bot?.name, to: `archive/${name}` })
@@ -1444,10 +1654,10 @@ export function install(rt) {
       // A change that was interrupted is finished first, so the archive holds it.
       await recoverPending()
       await unlink(summaryPath(room.id)).catch(() => {})
-      if (!existsSync(dir)) {
+      if (!await existsAsync(dir)) {
         mainCache.delete(dir)
         recallCache.delete(dir)
-        pruneSnapshots()
+        await pruneSnapshotsAsync()
         return
       }
       const name = `group-${safeId(room.id)}-${new Date().toISOString().replace(/[:.]/g, '-')}`
@@ -1456,7 +1666,7 @@ export function install(rt) {
       mainCache.delete(dir)
       recallCache.delete(dir)
       tailsRead.delete(join(dir, 'journal.jsonl'))
-      pruneSnapshots()
+      await pruneSnapshotsAsync()
       await journalRow({ id: randomUUID(), time: nextRowTime(), op: 'archive', scope: scopeKey(groupScope(room.id)), actor: 'user', actorName: 'user', groupName: room.name, to: `archive/${name}` })
     }).catch(error => rt.warn('ds-bot: memory of group %s not archived: %s', room.name, error))
   }
@@ -1545,6 +1755,15 @@ export function install(rt) {
       return `Topic [[${name}]]${about === '' ? '' : `: ${about}`}`
     })
   }
+  const topicLineAsync = async (scope) => {
+    const dir = dirOf(scope)
+    const names = await topicNamesAsync(scope)
+    if (scope.kind === 'team') return names.map(name => `Topic [[${name}]]`)
+    return mapLimited(names, MEMORY_IO_CONCURRENCY, async (name) => {
+      const about = topicAbout(parseMemory(await readFile(join(dir, `${name}.md`), 'utf8')))
+      return `Topic [[${name}]]${about === '' ? '' : `: ${about}`}`
+    })
+  }
   // The prompt section reads on its own: it may not throw, or one unreadable memory
   // would fail the whole turn. The unreadable file shows as a line instead of entries.
   const sectionRead = (path) => {
@@ -1556,10 +1775,26 @@ export function install(rt) {
       return { text: '', failed: `(this memory could not be read: ${error?.code ?? error?.name ?? 'error'})` }
     }
   }
+  const sectionReadAsync = async (path) => {
+    try {
+      return { text: await readFile(path, 'utf8') }
+    } catch (error) {
+      if (error?.code === 'ENOENT') return { text: '' }
+      rt.warn('ds-bot: unreadable memory file %s: %s', path, error)
+      return { text: '', failed: `(this memory could not be read: ${error?.code ?? error?.name ?? 'error'})` }
+    }
+  }
   const sectionEntries = (read, topics, bot) => (read.failed === undefined ? shownEntries(parseMemory(read.text), topics, windowTokens(bot)) : [read.failed])
   const sectionTopics = (scope) => {
     try {
       return { lines: topicLine(scope) }
+    } catch {
+      return { lines: [], failed: true }
+    }
+  }
+  const sectionTopicsAsync = async (scope) => {
+    try {
+      return { lines: await topicLineAsync(scope) }
     } catch {
       return { lines: [], failed: true }
     }
@@ -1579,12 +1814,207 @@ export function install(rt) {
     ]
     return { text: lines.join('\n'), failed: main.failed !== undefined || team.failed !== undefined || ownTopics.failed === true || teamTopics.failed === true }
   }
-  // ---------------------------------------------------------------------------
-  // Federated memory renders from the cache the hub last sent: sectionFor runs before
-  // every step, so it must never touch a file or the network. The three segments are
-  // the hub's own rendering, kept byte for byte; only the headings and the one
-  // "last synced" line around them are added here. A snapshot older than the applied
-  // one never reaches the cache (see memory-federation.js), so this cannot rewind.
+  async function ownMemoryBodyAsync(bot) {
+    const own = ownScope(bot.id)
+    const [main, team, ownTopics, teamTopics] = await Promise.all([
+      sectionReadAsync(join(dirOf(own), MAIN)),
+      sectionReadAsync(join(dirOf(TEAM), MAIN)),
+      sectionTopicsAsync(own),
+      sectionTopicsAsync(TEAM),
+    ])
+    const lines = [
+      OWN_HEADING,
+      ...sectionEntries(main, ownTopics.lines, bot),
+      '',
+      '## Team memory, shared by every Bot (team/MEMORY.md)',
+      ...sectionEntries(team, teamTopics.lines, bot),
+    ]
+    return { text: lines.join('\n'), failed: main.failed !== undefined || team.failed !== undefined || ownTopics.failed === true || teamTopics.failed === true }
+  }
+  function memoryRulesSection(bot) {
+    return [
+      '# Your memory',
+      memoryRules(reviewOn),
+      teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id)),
+    ].join('\n')
+  }
+  function groupSection(roomId, bot) {
+    const group = groupScope(roomId)
+    const groupRead = sectionRead(join(dirOf(group), MAIN))
+    const groupTopics = sectionTopics(group)
+    return {
+      text: [GROUP_HEADING, groupNote(reviewOn), '', ...sectionEntries(groupRead, groupTopics.lines, bot)].join('\n'),
+      failed: groupRead.failed !== undefined || groupTopics.failed === true,
+    }
+  }
+  async function groupSectionAsync(roomId, bot) {
+    const group = groupScope(roomId)
+    const [groupRead, groupTopics] = await Promise.all([
+      sectionReadAsync(join(dirOf(group), MAIN)),
+      sectionTopicsAsync(group),
+    ])
+    return {
+      text: [GROUP_HEADING, groupNote(reviewOn), '', ...sectionEntries(groupRead, groupTopics.lines, bot)].join('\n'),
+      failed: groupRead.failed !== undefined || groupTopics.failed === true,
+    }
+  }
+
+  // A change that was interrupted is finished before memory is read again. Until it
+  // is, the section is not frozen, so the next render reads the finished state; a
+  // record that cannot be read stops the memory, as an unreadable file does.
+  function pendingChange() {
+    try {
+      return { pending: readPending(root) !== undefined }
+    } catch (error) {
+      rt.warn('ds-bot: %s', error?.message ?? error)
+      return { failed: true }
+    }
+  }
+  async function pendingChangeAsync() {
+    try {
+      return { pending: await readPendingAsync(root) !== undefined }
+    } catch (error) {
+      rt.warn('ds-bot: %s', error?.message ?? error)
+      return { failed: true }
+    }
+  }
+
+  /** @type {Map<string, string>} */
+  const frozen = new Map()
+  /** @type {Map<string, string>} */
+  const ownSnapshots = new Map()
+  const snapshotPath = sessionId => join(root, 'snapshots', `${safeId(sessionId)}.md`)
+  // Where a Session's memory stands: the time of its snapshot, then of the last update.
+  // `.seen` stores a plain ISO timestamp (written atomically), while `seenAtIds` tracks
+  // exact committed row IDs at that millisecond so same-ms writes are never dropped.
+  const seenPath = sessionId => join(root, 'snapshots', `${safeId(sessionId)}.seen`)
+  const seenTimes = new Map()
+  /** @type {Map<string, Set<string>>} */
+  const seenAtIds = new Map()
+  /** @type {Map<string, {time: string, ids: Set<string>}>} */
+  const groupSeen = new Map()
+  /** @type {Map<string, number>} */
+  const activeSnapshotWrites = new Map()
+  const queueSnapshotOp = (stem, run) => {
+    const prev = snapshotOps.get(stem) ?? Promise.resolve()
+    const next = prev.then(run, run)
+    const settled = next.catch(() => {})
+    snapshotOps.set(stem, settled)
+    settled.finally(() => {
+      if (snapshotOps.get(stem) === settled) snapshotOps.delete(stem)
+    })
+    return next
+  }
+  const withSnapshotWrite = async (sessionId, run) => {
+    const stem = safeId(sessionId)
+    activeSnapshotWrites.set(stem, (activeSnapshotWrites.get(stem) ?? 0) + 1)
+    try {
+      return await queueSnapshotOp(stem, run)
+    } finally {
+      const left = (activeSnapshotWrites.get(stem) ?? 1) - 1
+      if (left <= 0) activeSnapshotWrites.delete(stem)
+      else activeSnapshotWrites.set(stem, left)
+    }
+  }
+  const RENAME_BUSY = new Set(['EPERM', 'EACCES', 'EBUSY'])
+  const SYNC_WAIT = new Int32Array(new SharedArrayBuffer(4))
+  function writeFileAtomicSync(path, text) {
+    mkdirSync(dirname(path), { recursive: true })
+    const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
+    try {
+      writeFileSync(temp, text, 'utf8')
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          renameSync(temp, path)
+          return
+        } catch (error) {
+          if (process.platform !== 'win32' || attempt >= 5 || !RENAME_BUSY.has(error?.code)) throw error
+          Atomics.wait(SYNC_WAIT, 0, 0, 20 * attempt)
+        }
+      }
+    } catch (error) {
+      try { unlinkSync(temp) } catch { /* ignore */ }
+      throw error
+    }
+  }
+  const seenOfAsync = async (sessionId) => {
+    if (seenTimes.has(sessionId)) return seenTimes.get(sessionId)
+    const inflight = snapshotOps.get(safeId(sessionId))
+    if (inflight !== undefined) {
+      await inflight
+      if (seenTimes.has(sessionId)) return seenTimes.get(sessionId)
+    }
+    try {
+      const time = (await readFile(seenPath(sessionId), 'utf8')).trim()
+      if (time !== '') seenTimes.set(sessionId, time)
+      return time || undefined
+    } catch {
+      return undefined
+    }
+  }
+  const markSeen = (sessionId, time, ids) => {
+    const prev = seenTimes.get(sessionId)
+    seenTimes.set(sessionId, time)
+    if (ids !== undefined) seenAtIds.set(sessionId, new Set(ids))
+    else if (prev !== time) seenAtIds.delete(sessionId)
+    if (rt.readOnly() !== undefined) return
+    try {
+      writeFileAtomicSync(seenPath(sessionId), time)
+    } catch (error) {
+      rt.warn('ds-bot: memory place for %s not saved: %s', sessionId, error)
+    }
+    const stem = safeId(sessionId)
+    if (snapshotOps.has(stem)) {
+      void withSnapshotWrite(sessionId, async () => {
+        if (rt.readOnly() === undefined && seenTimes.get(sessionId) === time) {
+          await writeText(seenPath(sessionId), time).catch(() => {})
+        }
+      })
+    }
+  }
+  const markSeenAsync = async (sessionId, time, ids) => {
+    const prev = seenTimes.get(sessionId)
+    seenTimes.set(sessionId, time)
+    if (ids !== undefined) seenAtIds.set(sessionId, new Set(ids))
+    else if (prev !== time) seenAtIds.delete(sessionId)
+    if (rt.readOnly() !== undefined) return
+    try {
+      await withSnapshotWrite(sessionId, async () => {
+        if (rt.readOnly() !== undefined || seenTimes.get(sessionId) !== time) return
+        await writeText(seenPath(sessionId), time)
+      })
+    } catch (error) {
+      rt.warn('ds-bot: memory place for %s not saved: %s', sessionId, error)
+    }
+  }
+  // Captures the highest committed journal watermark BEFORE reading memory files so
+  // any concurrent publish() that commits after this point is delivered on the next
+  // memoryUpdate instead of being silently skipped by wall-clock skew.
+  function cursorBeforeRead(keys, paths) {
+    for (const path of paths) {
+      try { readTail(path) } catch { /* non-throwing for snapshot render */ }
+    }
+    let latestTime
+    for (const row of recentRows) {
+      if (!keys.has(row.scope)) continue
+      if (latestTime === undefined || row.time > latestTime) latestTime = row.time
+    }
+    if (latestTime === undefined) return { time: new Date(Date.now() - 1).toISOString(), ids: new Set() }
+    const ids = new Set(recentRows.filter(row => keys.has(row.scope) && row.time === latestTime).map(row => row.id))
+    return { time: latestTime, ids }
+  }
+  async function cursorBeforeReadAsync(keys, paths) {
+    await Promise.all(paths.map(path => readTailAsync(path).catch(() => {})))
+    let latestTime
+    for (const row of recentRows) {
+      if (!keys.has(row.scope)) continue
+      if (latestTime === undefined || row.time > latestTime) latestTime = row.time
+    }
+    if (latestTime === undefined) return { time: new Date(Date.now() - 1).toISOString(), ids: new Set() }
+    const ids = new Set(recentRows.filter(row => keys.has(row.scope) && row.time === latestTime).map(row => row.id))
+    return { time: latestTime, ids }
+  }
+
   const syncedAgo = (at) => {
     if (!Number.isFinite(at) || at <= 0) return 'not synced with the hub yet'
     const minutes = Math.floor((Date.now() - at) / 60_000)
@@ -1648,13 +2078,6 @@ export function install(rt) {
     return text
   }
 
-  function memoryRulesSection(bot) {
-    return [
-      '# Your memory',
-      memoryRules(reviewOn),
-      teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id)),
-    ].join('\n')
-  }
   function groupSection(roomId, bot) {
     const group = groupScope(roomId)
     const groupRead = sectionRead(join(dirOf(group), MAIN))
@@ -1678,79 +2101,6 @@ export function install(rt) {
   }
 
   /** @type {Map<string, string>} */
-  const frozen = new Map()
-  /** @type {Map<string, string>} */
-  const ownSnapshots = new Map()
-  const snapshotPath = sessionId => join(root, 'snapshots', `${safeId(sessionId)}.md`)
-  // Where a Session's memory stands: the time of its snapshot, then of the last update.
-  // `.seen` stores a plain ISO timestamp (written atomically), while `seenAtIds` tracks
-  // exact committed row IDs at that millisecond so same-ms writes are never dropped.
-  const seenPath = sessionId => join(root, 'snapshots', `${safeId(sessionId)}.seen`)
-  const seenTimes = new Map()
-  /** @type {Map<string, Set<string>>} */
-  const seenAtIds = new Map()
-  /** @type {Map<string, {time: string, ids: Set<string>}>} */
-  const groupSeen = new Map()
-  const RENAME_BUSY = new Set(['EPERM', 'EACCES', 'EBUSY'])
-  const SYNC_WAIT = new Int32Array(new SharedArrayBuffer(4))
-  function writeFileAtomicSync(path, text) {
-    mkdirSync(dirname(path), { recursive: true })
-    const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
-    try {
-      writeFileSync(temp, text, 'utf8')
-      for (let attempt = 1; ; attempt += 1) {
-        try {
-          renameSync(temp, path)
-          return
-        } catch (error) {
-          if (process.platform !== 'win32' || attempt >= 5 || !RENAME_BUSY.has(error?.code)) throw error
-          Atomics.wait(SYNC_WAIT, 0, 0, 20 * attempt)
-        }
-      }
-    } catch (error) {
-      try { unlinkSync(temp) } catch { /* ignore */ }
-      throw error
-    }
-  }
-  const seenOf = (sessionId) => {
-    if (seenTimes.has(sessionId)) return seenTimes.get(sessionId)
-    try {
-      const time = readFileSync(seenPath(sessionId), 'utf8').trim()
-      if (time !== '') seenTimes.set(sessionId, time)
-      return time || undefined
-    } catch {
-      return undefined
-    }
-  }
-  const markSeen = (sessionId, time, ids) => {
-    const prev = seenTimes.get(sessionId)
-    seenTimes.set(sessionId, time)
-    if (ids !== undefined) seenAtIds.set(sessionId, new Set(ids))
-    else if (prev !== time) seenAtIds.delete(sessionId)
-    if (rt.readOnly() !== undefined) return
-    try {
-      writeFileAtomicSync(seenPath(sessionId), time)
-    } catch (error) {
-      rt.warn('ds-bot: memory place for %s not saved: %s', sessionId, error)
-    }
-  }
-  // Captures the highest committed journal watermark BEFORE reading memory files so
-  // any concurrent publish() that commits after this point is delivered on the next
-  // memoryUpdate instead of being silently skipped by wall-clock skew.
-  function cursorBeforeRead(keys, paths) {
-    for (const path of paths) {
-      try { readTail(path) } catch { /* non-throwing for snapshot render */ }
-    }
-    let latestTime
-    for (const row of recentRows) {
-      if (!keys.has(row.scope)) continue
-      if (latestTime === undefined || row.time > latestTime) latestTime = row.time
-    }
-    if (latestTime === undefined) return { time: new Date(Date.now() - 1).toISOString(), ids: new Set() }
-    const ids = new Set(recentRows.filter(row => keys.has(row.scope) && row.time === latestTime).map(row => row.id))
-    return { time: latestTime, ids }
-  }
-
   function sectionFor(sessionId) {
     if (sessionId === undefined) return ''
     const bot = rt.botOf(rt.selfOf(sessionId))
@@ -1780,15 +2130,56 @@ export function install(rt) {
     if (existsSync(path)) {
       const snap = sectionRead(path)
       if (snap.text !== '' && (snap.text.includes(OWN_HEADING) || snap.text.includes(GROUP_HEADING)) && holds(snap.text)) {
-        if (snap.failed === undefined) frozen.set(sessionId, snap.text)
+        if (snap.failed === undefined) {
+          frozen.set(sessionId, snap.text)
+          const stem = safeId(sessionId)
+          if (snapshotOps.has(stem) && rt.readOnly() === undefined) {
+            void withSnapshotWrite(sessionId, async () => {
+              if (rt.readOnly() === undefined && frozen.get(sessionId) === snap.text) {
+                await writeText(path, snap.text).catch(() => {})
+              }
+            })
+          }
+        }
         return snap.text
       }
     }
     return memoryRulesSection(bot)
   }
+  const renewGen = new Map()
+  async function sectionForAsync(sessionId) {
+    if (sessionId === undefined) return ''
+    const bot = rt.botOf(rt.selfOf(sessionId))
+    if (bot === undefined) return ''
+    const marks = [memoryRules(reviewOn), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
+    const holds = text => marks.every(mark => text.includes(mark))
+    const kept = frozen.get(sessionId)
+    if (kept !== undefined && (kept.includes(OWN_HEADING) || kept.includes(GROUP_HEADING)) && holds(kept)) return kept
+    const path = snapshotPath(sessionId)
+    const genBefore = renewGen.get(sessionId) ?? 0
+    // Coordinate with `snapshotOps` / `activeSnapshotWrites` so a re-activated session
+    // reusing an old `.md` waits for any in-flight `pruneSnapshotsAsync` op on its sid
+    // (or prevents a queued prune from unlinking it mid-read) and falls back cleanly if
+    // the file was already unlinked.
+    return await withSnapshotWrite(sessionId, async () => {
+      if ((renewGen.get(sessionId) ?? 0) !== genBefore) return memoryRulesSection(bot)
+      const cached = frozen.get(sessionId)
+      if (cached !== undefined && (cached.includes(OWN_HEADING) || cached.includes(GROUP_HEADING)) && holds(cached)) return cached
+      if (await existsAsync(path)) {
+        const snap = await sectionReadAsync(path)
+        if ((renewGen.get(sessionId) ?? 0) !== genBefore) return memoryRulesSection(bot)
+        if (snap.text !== '' && (snap.text.includes(OWN_HEADING) || snap.text.includes(GROUP_HEADING)) && holds(snap.text)) {
+          if (snap.failed === undefined) frozen.set(sessionId, snap.text)
+          return snap.text
+        }
+      }
+      return memoryRulesSection(bot)
+    })
+  }
   // The Session's next render freezes the memory as it is then.
   function renewMemory(sessionId) {
     if (sessionId === undefined) return
+    renewGen.set(sessionId, (renewGen.get(sessionId) ?? 0) + 1)
     frozen.delete(sessionId)
     frozenFederation.delete(sessionId)
     ownSnapshots.delete(sessionId)
@@ -1797,11 +2188,17 @@ export function install(rt) {
     groupSeen.delete(sessionId)
     try { unlinkSync(snapshotPath(sessionId)) } catch { /* none saved */ }
     try { unlinkSync(seenPath(sessionId)) } catch { /* none saved */ }
+    const stem = safeId(sessionId)
+    if (snapshotOps.has(stem)) {
+      void queueSnapshotOp(stem, async () => {
+        if (!frozen.has(sessionId)) await unlink(snapshotPath(sessionId)).catch(() => {})
+        if (!seenTimes.has(sessionId)) await unlink(seenPath(sessionId)).catch(() => {})
+      })
+    }
   }
   // Removes orphaned snapshot and `.seen` files left behind by settled background
   // tasks, archived segments, removed group members, or deleted Bots/groups.
-  function pruneSnapshots() {
-    if (rt.readOnly() !== undefined || rt.hasLoaded?.() === false) return 0
+  function collectLiveSnapshotIds() {
     const live = new Set()
     const liveRaw = new Set()
     const keep = (sid) => {
@@ -1831,31 +2228,63 @@ export function install(rt) {
       keep(oldSid)
       keep(sw?.next)
     }
-    contextRuntime.prune(liveRaw)
-    rt.pruneLocalAgentSessions?.(liveRaw)
-    const dir = join(root, 'snapshots')
-    let entries
-    try {
-      entries = readdirSync(dir)
-    } catch {
-      entries = []
-    }
-    let removed = 0
-    for (const name of entries) {
-      if (!name.endsWith('.md') && !name.endsWith('.seen')) continue
-      const stem = name.endsWith('.md') ? name.slice(0, -3) : name.slice(0, -5)
-      if (live.has(stem)) continue
-      try {
-        unlinkSync(join(dir, name))
-        removed += 1
-      } catch { /* already gone */ }
-    }
+    return { live, liveRaw }
+  }
+  const canPruneSnapshots = () => !snapshotPruneStopped && rt.hasLoaded?.() !== false && rt.readOnly() === undefined
+    && (rt.teamWriteAccess === undefined || rt.teamWriteAccess() !== undefined)
+  function pruneSnapshotMaps(live) {
     for (const map of [frozen, ownSnapshots, seenTimes, seenAtIds, groupSeen]) {
       for (const sid of map.keys()) {
-        if (!live.has(safeId(sid))) map.delete(sid)
+        const stem = safeId(sid)
+        if (!live.has(stem) && !activeSnapshotWrites.has(stem)) map.delete(sid)
       }
     }
-    return removed
+  }
+  function pruneSnapshotsAsync() {
+    if (!canPruneSnapshots()) return Promise.resolve(0)
+    const run = (async () => {
+      const dir = join(root, 'snapshots')
+      const entries = await readdir(dir).catch(() => [])
+      if (!canPruneSnapshots()) return 0
+      const stemOf = name => name.endsWith('.md') ? name.slice(0, -3) : name.slice(0, -5)
+      let active = collectLiveSnapshotIds()
+      const candidates = entries.filter(name => (name.endsWith('.md') || name.endsWith('.seen')) && !active.live.has(stemOf(name)))
+      let removed = 0
+      for (let offset = 0; offset < candidates.length; offset += SNAPSHOT_PRUNE_BATCH) {
+        if (offset > 0) {
+          await yieldToLoop()
+          if (!canPruneSnapshots()) return removed
+          active = collectLiveSnapshotIds()
+        }
+        const batch = candidates.slice(offset, offset + SNAPSHOT_PRUNE_BATCH)
+        await mapLimited(batch, MEMORY_IO_CONCURRENCY, async (name) => {
+          if (!canPruneSnapshots()) return
+          const stem = stemOf(name)
+          if (active.live.has(stem) || activeSnapshotWrites.has(stem)) return
+          // Serialize unlink per session stem and re-check active snapshot writes + live
+          // sessions inside the lock so a concurrent activation or snapshot write can never
+          // be unlinked by an in-flight prune.
+          await queueSnapshotOp(stem, async () => {
+            if (!canPruneSnapshots()) return
+            if (activeSnapshotWrites.has(stem) || collectLiveSnapshotIds().live.has(stem)) return
+            try {
+              await unlink(join(dir, name))
+              removed += 1
+            } catch { /* already gone */ }
+          })
+        })
+      }
+      if (!canPruneSnapshots()) return removed
+      const finalActive = collectLiveSnapshotIds()
+      contextRuntime.prune(finalActive.liveRaw)
+      rt.pruneLocalAgentSessions?.(finalActive.liveRaw)
+      pruneSnapshotMaps(finalActive.live)
+      return removed
+    })().finally(() => {
+      activePrunes.delete(run)
+    })
+    activePrunes.add(run)
+    return run
   }
   // Current authorized memory view for a Session whose working context is being
   // rebuilt (such as a local CLI whose saved session could not be resumed), so
@@ -1887,7 +2316,17 @@ export function install(rt) {
     const ownFullLegacy = hasLegacySystemEntries ? `${memoryRulesSection(bot)}\n\n${ownBody.text}` : undefined
     if (rt.readOnly() === undefined) {
       try {
-        if (ownFullLegacy !== undefined) writeFileAtomicSync(path, ownFullLegacy)
+        if (ownFullLegacy !== undefined) {
+          writeFileAtomicSync(path, ownFullLegacy)
+          const stem = safeId(sessionId)
+          if (snapshotOps.has(stem)) {
+            void withSnapshotWrite(sessionId, async () => {
+              if (rt.readOnly() === undefined && frozen.get(sessionId) === ownFullLegacy) {
+                await writeText(path, ownFullLegacy).catch(() => {})
+              }
+            })
+          }
+        }
         markSeen(sessionId, cursor.time, cursor.ids)
       } catch (error) {
         rt.warn('ds-bot: memory snapshot for %s not saved: %s', bot.name, error)
@@ -1945,19 +2384,19 @@ export function install(rt) {
       return derivedHistory
     }
     const front = []
-    const ownSnap = ownSnapshot(agent, bot, decision, historyOf)
+    const ownSnap = await ownSnapshotAsync(agent, bot, decision, historyOf)
     if (ownSnap !== undefined) front.push(ownSnap)
-    const snapshot = member ? groupSnapshot(agent, roomId, bot, decision, historyOf) : undefined
+    const snapshot = member ? await groupSnapshotAsync(agent, roomId, bot, decision, historyOf) : undefined
     if (snapshot !== undefined) front.push(snapshot)
     const ownUnavailable = ownSnap?.source?.pending === true || ownSnap?.source?.failed === true
     const update = ownUnavailable
       ? undefined
-      : memoryUpdate(agent, bot, member ? roomId : undefined, {
+      : await memoryUpdateAsync(agent, bot, member ? roomId : undefined, {
           groupRefreshed: snapshot !== undefined,
           historyOf,
         })
     if (update !== undefined) front.push(update)
-    const recalled = autoRecall(agent, bot, member ? roomId : undefined, decision, front, historyOf)
+    const recalled = await autoRecallAsync(agent, bot, member ? roomId : undefined, decision, front, historyOf)
     if (recalled !== undefined) front.push(recalled)
     return front.length === 0 ? decision : { ...decision, messages: [...front, ...decision.messages] }
   })
@@ -2026,24 +2465,24 @@ export function install(rt) {
     const tail = AUTO_RECALL_QUERY_MAX - head
     return `${raw.slice(0, head)}\n${raw.slice(-tail)}`
   }
-  const mainEntries = (scope) => {
+  const mainEntriesAsync = async (scope) => {
     const dir = dirOf(scope)
-    const main = parsedFile(dir, undefined, mainCache.get(dir))
+    const main = await parsedFileAsync(dir, undefined, mainCache.get(dir))
     if (main === undefined) mainCache.delete(dir)
     else mainCache.set(dir, main)
     return main?.entries ?? []
   }
-  function omittedMainEntries(scope, bot, snapText) {
+  async function omittedMainEntriesAsync(scope, bot, snapText) {
     if (typeof snapText !== 'string' || !snapText.includes(OMITTED_ENTRIES_MARK)) return []
     const tag = tagOf(scope, bot.id)
-    return mainEntries(scope)
+    return (await mainEntriesAsync(scope))
       .filter((entry) => {
         const id = entryId(entry)
         return !snapText.includes(`[${id}]`) && !snapText.includes(`[${id} · `)
       })
       .map(entry => ({ ...entry, tag }))
   }
-  function autoRecall(agent, bot, roomId, decision, front = [], historyOf) {
+  async function autoRecallAsync(agent, bot, roomId, decision, front = [], historyOf) {
     if (state.prefs.memoryAutoRecall === false) return undefined
     const said = decision.messages.findLast(isRecallTrigger)
     const query = said === undefined ? '' : recallQueryOf(said, { group: roomId !== undefined })
@@ -2061,22 +2500,27 @@ export function install(rt) {
     const scopes = [own, ...(roomId === undefined ? [] : [groupScope(roomId)]), TEAM]
     let candidates
     try {
-      candidates = scopes.flatMap(scope => recallEntries(scope).map(entry => ({ ...entry, tag: tagOf(scope, bot.id) })))
+      const perScope = await Promise.all(scopes.map(async scope => (await recallEntriesAsync(scope)).map(entry => ({ ...entry, tag: tagOf(scope, bot.id) }))))
+      candidates = perScope.flat()
       // Also surface MEMORY.md entries that were omitted by the 2% resident window cap.
       const ownMsg = [...history, ...front, ...decision.messages].findLast(message => isOwnMemory(message) && message.source?.pending !== true && message.source?.failed !== true)
       const ownSnap = ownMsg !== undefined
         ? textOf(ownMsg.content)
-        : ownSnapshots.get(agent.id) ?? frozen.get(agent.id) ?? (existsSync(snapshotPath(agent.id)) ? sectionRead(snapshotPath(agent.id)).text : '')
+        : ownSnapshots.get(agent.id) ?? frozen.get(agent.id) ?? (await existsAsync(snapshotPath(agent.id)) ? (await sectionReadAsync(snapshotPath(agent.id))).text : '')
       if (ownSnap.includes(OMITTED_ENTRIES_MARK)) {
         const splitAt = ownSnap.indexOf('## Team memory')
         const ownPart = splitAt === -1 ? ownSnap : ownSnap.slice(0, splitAt)
         const teamPart = splitAt === -1 ? '' : ownSnap.slice(splitAt)
-        candidates.push(...omittedMainEntries(own, bot, ownPart), ...omittedMainEntries(TEAM, bot, teamPart))
+        const [ownOmitted, teamOmitted] = await Promise.all([
+          omittedMainEntriesAsync(own, bot, ownPart),
+          omittedMainEntriesAsync(TEAM, bot, teamPart),
+        ])
+        candidates.push(...ownOmitted, ...teamOmitted)
       }
       if (roomId !== undefined) {
         const groupMsg = [...history, ...front, ...decision.messages].findLast(isGroupMemory)
         const groupSnap = groupMsg === undefined ? '' : textOf(groupMsg.content)
-        if (groupSnap.includes(OMITTED_ENTRIES_MARK)) candidates.push(...omittedMainEntries(groupScope(roomId), bot, groupSnap))
+        if (groupSnap.includes(OMITTED_ENTRIES_MARK)) candidates.push(...await omittedMainEntriesAsync(groupScope(roomId), bot, groupSnap))
       }
     } catch (error) {
       rt.warn('ds-bot: memory recall for %s not read: %s', bot.name, error?.message ?? error)
@@ -2100,29 +2544,60 @@ export function install(rt) {
     })
   }
 
-  function ownSnapshot(agent, bot, decision, historyOf) {
-    if (sectionFor(agent.id).includes(OWN_HEADING)) return undefined
+  const SNAPSHOT_READ_ATTEMPTS = 3
+  const snapshotStatAsync = async (path) => {
+    try {
+      const s = await stat(path, { bigint: true })
+      return `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`
+    } catch (error) {
+      if (error?.code === 'ENOENT') return ''
+      return null
+    }
+  }
+
+  async function ownSnapshotAsync(agent, bot, decision, historyOf) {
+    if ((await sectionForAsync(agent.id)).includes(OWN_HEADING)) return undefined
     const epoch = contextRuntime.epochOf(agent.id)
     if (decision.messages.some(message => isOwnMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
     const history = historyOf !== undefined
       ? historyOf()
       : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
     if (history.some(message => isOwnMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
-    const pending = pendingChange()
-    if (pending.pending === true || pending.failed === true) {
-      if (pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
+    // Serialize within this runtime via `queued()` AND bracket the read with
+    // pre/post `pendingChangeAsync()` + `MEMORY.md` stat checks so even a read-only
+    // runtime sharing disk with another writer runtime can never freeze an
+    // uncommitted `MEMORY.md` edit whose `pending.json` appeared mid-read.
+    const result = await queued(async () => {
+      const ownPaths = [join(dirOf(ownScope(bot.id)), MAIN), join(dirOf(TEAM), MAIN)]
+      const ownKeys = new Set([scopeKey(ownScope(bot.id)), scopeKey(TEAM)])
+      for (let attempt = 0; attempt < SNAPSHOT_READ_ATTEMPTS; attempt += 1) {
+        const pendingBefore = await pendingChangeAsync()
+        if (pendingBefore.pending === true || pendingBefore.failed === true) return { pending: pendingBefore }
+        const statsBefore = await Promise.all(ownPaths.map(snapshotStatAsync))
+        const cursor = await cursorBeforeReadAsync(ownKeys, await botJournalPathsAsync(bot.id))
+        const own = await ownMemoryBodyAsync(bot)
+        const pendingAfter = await pendingChangeAsync()
+        if (pendingAfter.pending === true || pendingAfter.failed === true) return { pending: pendingAfter }
+        if (own.failed) return { cursor, own }
+        const statsAfter = await Promise.all(ownPaths.map(snapshotStatAsync))
+        if (statsBefore.every((before, i) => before !== null && before === statsAfter[i])) {
+          return { cursor, own }
+        }
+      }
+      return { pending: { unstable: true } }
+    })
+    if (result.pending !== undefined) {
+      if (result.pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
       const text = 'Memory is unavailable until its pending change has been recovered. Use bot_recall after recovery.'
       return createUserMessage({
         content: [{ type: 'text', text }],
         source: { kind: OWN_MEMORY_SOURCE, form: 'snapshot', epoch, pending: true, sections: [{ name: OWN_MEMORY_SOURCE, text }] },
       })
     }
-    const ownKeys = new Set([scopeKey(ownScope(bot.id)), scopeKey(TEAM)])
-    const cursor = cursorBeforeRead(ownKeys, botJournalPaths(bot.id))
-    const own = ownMemoryBody(bot)
+    const { cursor, own } = result
     if (!own.failed) {
       ownSnapshots.set(agent.id, own.text)
-      markSeen(agent.id, cursor.time, cursor.ids)
+      await markSeenAsync(agent.id, cursor.time, cursor.ids)
     }
     return createUserMessage({
       content: [{ type: 'text', text: own.text }],
@@ -2136,20 +2611,37 @@ export function install(rt) {
     })
   }
 
-  function groupSnapshot(agent, roomId, bot, decision, historyOf) {
+  async function groupSnapshotAsync(agent, roomId, bot, decision, historyOf) {
     const epoch = contextRuntime.epochOf(agent.id)
-    if (sectionFor(agent.id).includes(GROUP_HEADING) || decision.messages.some(message => isGroupMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
+    if ((await sectionForAsync(agent.id)).includes(GROUP_HEADING) || decision.messages.some(message => isGroupMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
     const history = historyOf !== undefined
       ? historyOf()
       : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
     if (history.some(message => isGroupMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
-    const pending = pendingChange()
-    if (pending.pending === true || pending.failed === true) {
-      if (pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
+    const result = await queued(async () => {
+      const groupMainPath = join(dirOf(groupScope(roomId)), MAIN)
+      const groupKeys = new Set([scopeKey(groupScope(roomId))])
+      for (let attempt = 0; attempt < SNAPSHOT_READ_ATTEMPTS; attempt += 1) {
+        const pendingBefore = await pendingChangeAsync()
+        if (pendingBefore.pending === true || pendingBefore.failed === true) return { pending: pendingBefore }
+        const statBefore = await snapshotStatAsync(groupMainPath)
+        const groupCursor = await cursorBeforeReadAsync(groupKeys, [journalPath])
+        const group = await groupSectionAsync(roomId, bot)
+        const pendingAfter = await pendingChangeAsync()
+        if (pendingAfter.pending === true || pendingAfter.failed === true) return { pending: pendingAfter }
+        if (group.failed) return { groupCursor, group }
+        const statAfter = await snapshotStatAsync(groupMainPath)
+        if (statBefore !== null && statBefore === statAfter) {
+          return { groupCursor, group }
+        }
+      }
+      return { pending: { unstable: true } }
+    })
+    if (result.pending !== undefined) {
+      if (result.pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
       return undefined
     }
-    const groupCursor = cursorBeforeRead(new Set([scopeKey(groupScope(roomId))]), [journalPath])
-    const group = groupSection(roomId, bot)
+    const { groupCursor, group } = result
     if (group.failed) return undefined
     groupSeen.set(agent.id, groupCursor)
     return createUserMessage({
@@ -2178,10 +2670,11 @@ export function install(rt) {
     }
     return { time, ids }
   }
-  const allRowsFrom = (paths) => {
+  const allRowsFromAsync = async (paths) => {
     const byId = new Map()
-    for (const path of paths) {
-      for (const row of journalRows(path)) {
+    const lists = await Promise.all(paths.map(path => journalRowsAsync(path)))
+    for (const list of lists) {
+      for (const row of list) {
         if (typeof row?.id === 'string' && typeof row.time === 'string') byId.set(row.id, row)
       }
     }
@@ -2191,12 +2684,12 @@ export function install(rt) {
   // What changed in the memory a Session has in view since it last looked, as a message
   // of its own at the end of the conversation: the prompt above stays byte for byte, so
   // the provider's prefix cache holds. A Session's own writes are not news to it.
-  function memoryUpdate(agent, bot, roomId, { groupRefreshed = false, historyOf } = {}) {
+  async function memoryUpdateAsync(agent, bot, roomId, { groupRefreshed = false, historyOf } = {}) {
     const sessionId = agent.id
     const own = ownScope(bot.id)
     const keys = new Set([scopeKey(own), scopeKey(TEAM), ...(roomId === undefined ? [] : [scopeKey(groupScope(roomId))])])
-    const paths = botJournalPaths(bot.id)
-    let seen = seenOf(sessionId)
+    const paths = await botJournalPathsAsync(bot.id)
+    let seen = await seenOfAsync(sessionId)
     let seenIds = seenAtIds.get(sessionId)
     if (seen === undefined || seenIds === undefined) {
       const history = historyOf !== undefined
@@ -2218,12 +2711,12 @@ export function install(rt) {
       }
     }
     if (seen === undefined) {
-      const initial = cursorBeforeRead(keys, paths)
-      markSeen(sessionId, initial.time, initial.ids)
+      const initial = await cursorBeforeReadAsync(keys, paths)
+      await markSeenAsync(sessionId, initial.time, initial.ids)
       return undefined
     }
     try {
-      for (const path of paths) readTail(path)
+      await Promise.all(paths.map(path => readTailAsync(path)))
     } catch (error) {
       rt.warn('ds-bot: memory update for %s not read: %s', bot.name, error?.message ?? error)
       return undefined
@@ -2248,7 +2741,7 @@ export function install(rt) {
     }
     const earliestNeeded = gCursor !== undefined && gCursor.time < baseCursor.time ? gCursor.time : baseCursor.time
     const rows = needsFullScan(paths, earliestNeeded)
-      ? allRowsFrom(paths)
+      ? await allRowsFromAsync(paths)
       : recentRows
     const matched = rows.filter((row) => {
       if (!keys.has(row.scope) || row.session === sessionId) return false
@@ -2276,7 +2769,7 @@ export function install(rt) {
       },
     })
     if (nextGroup !== undefined) groupSeen.set(sessionId, nextGroup)
-    markSeen(sessionId, nextBase.time, nextBase.ids)
+    await markSeenAsync(sessionId, nextBase.time, nextBase.ids)
     return message
   }
 
@@ -2690,7 +3183,12 @@ export function install(rt) {
       const searching = !wantsTopic && query !== ''
       let loaded
       try {
-        loaded = await settled(() => scopes.map(scope => ({ scope, tag: tagOf(scope, self), label: labelOf(scope, self), ...(searching ? { entries: searchEntries(scope) } : { files: loadScope(scope) }) })))
+        loaded = await settled(async () => Promise.all(scopes.map(async scope => ({
+          scope,
+          tag: tagOf(scope, self),
+          label: labelOf(scope, self),
+          ...(searching ? { entries: await searchEntriesAsync(scope) } : { files: await loadScopeAsync(scope) }),
+        }))))
       } catch (failure) {
         return failure.message
       }
@@ -2796,16 +3294,6 @@ export function install(rt) {
     return route
   }
   const modelTimeoutMs = config.memoryModelTimeoutMs ?? MODEL_TIMEOUT_MS
-  const CACHE_KEY_MAX = 64
-  const VALID_CACHE_KEY = /^[\x21-\x7E]{1,64}$/
-  const stableCacheKey = (key) => {
-    if (typeof key !== 'string' || key === '') return undefined
-    if (VALID_CACHE_KEY.test(key)) return key
-    const colon = key.indexOf(':')
-    const prefix = (colon > 0 ? key.slice(0, colon) : 'mem').replace(/[^\x21-\x7E]/g, '').slice(0, 24) || 'mem'
-    const digest = createHash('sha256').update(key).digest('hex').slice(0, CACHE_KEY_MAX - prefix.length - 1)
-    return `${prefix}:${digest}`
-  }
   // The panel's model calls belong to the Bot or group whose memory they serve;
   // without the tag the meter would file them under "other". Auxiliary memory calls
   // can pass a dedicated `cacheKey` so their prompt_cache_key / session-id does not
@@ -2896,10 +3384,10 @@ export function install(rt) {
   const summarizing = new Map()
   const summaryFailures = new Map()
   const summaryPath = id => join(root, 'summaries', `${safeId(id)}.json`)
-  const savedSummary = (id) => {
+  const savedSummaryAsync = async (id) => {
     if (summaries.has(id)) return summaries.get(id)
     try {
-      const value = JSON.parse(readFileSync(summaryPath(id), 'utf8'))
+      const value = JSON.parse(await readFile(summaryPath(id), 'utf8'))
       if (typeof value?.hash === 'string' && typeof value.text === 'string') {
         summaries.set(id, value)
         return value
@@ -3036,12 +3524,12 @@ export function install(rt) {
   async function memoryView(body) {
     const panel = panelOf(body)
     const day = today()
-    const loaded = await settled(() => Object.fromEntries(Object.entries(panel.scopes).map(([tag, scope]) => [tag, loadScope(scope)])))
+    const loaded = await settled(async () => Object.fromEntries(await Promise.all(Object.entries(panel.scopes).map(async ([tag, scope]) => [tag, await loadScopeAsync(scope)]))))
     const entries = Object.entries(loaded).flatMap(([tag, files]) => panelEntries(files, tag))
     const activeCount = entries.filter(entry => !entry.expired).length
     const language = languageNow()
     const hash = createHash('sha256').update(JSON.stringify([language, ...Object.values(loaded).map(files => activeLinesFor(files, day))])).digest('hex')
-    const saved = savedSummary(panel.id)
+    const [saved, tidy] = await Promise.all([savedSummaryAsync(panel.id), tidyViewAsync(panel.scopes)])
     const prior = summaryFailures.get(panel.id)
     const failed = prior?.hash === hash && prior.model === panel.keeper?.model ? prior : undefined
     const wanted = body.regenerate === true || (body.summarize === true && saved?.hash !== hash && failed === undefined)
@@ -3054,8 +3542,8 @@ export function install(rt) {
       summary: activeCount > 0 && saved !== undefined ? { text: saved.text, at: saved.at } : null,
       fresh: activeCount === 0 || saved?.hash === hash,
       summarizing: summarizing.has(panel.id),
-      tidy: tidyView(panel.scopes),
-      keys: Object.fromEntries(Object.entries(panel.scopes).map(([tag, scope]) => [tag, logKeyOf(scope)])),
+      tidy,
+      keys: Object.fromEntries(Object.entries(panel.scopes).map(([tag, scope]) => [tag, scopeKey(scope)])),
       places: [
         ...Object.values(state.bots).map(bot => ({ key: logKeyOf(remoteOwnScope(bot) ?? ownScope(bot.id)), kind: 'bot', name: bot.name })),
         ...Object.values(state.rooms).map(room => ({ key: scopeKey(groupScope(room.id)), kind: 'group', name: room.name })),
@@ -3071,7 +3559,7 @@ export function install(rt) {
     const text = String(body.text ?? '').trim().slice(0, ASK_TEXT_MAX)
     if (text === '') throw new Error('Type a question or a change first')
     const budget = await panelBudget(panel.keeper)
-    const loadedScopes = await settled(() => Object.entries(panel.scopes).map(([tag, scope]) => [tag, loadScope(scope)]))
+    const loadedScopes = await settled(async () => Promise.all(Object.entries(panel.scopes).map(async ([tag, scope]) => [tag, await loadScopeAsync(scope)])))
     const { numbered, left } = boundedAskEntries(loadedScopes, text, budget)
     const answer = parseAsk(await botShot(panel.keeper, askSystem(panel.group), askRequest({ name: panel.name, group: panel.group, numbered, left, language: languageNow(), text }), panel.tag))
     const meta = { source: 'memory panel', by: 'user', added: today() }
@@ -3150,7 +3638,7 @@ export function install(rt) {
     await queued(async () => {
       await recoverPending()
       writable(scope, USER)
-      const files = loadScope(scope)
+      const files = await loadScopeAsync(scope)
       const old = findOne(files, topic, String(body.text ?? ''), label)
       const always = body.always === true
       if (always === (old.file.topic === undefined)) return
@@ -3192,7 +3680,7 @@ export function install(rt) {
       await queued(async () => {
         await recoverPending()
         writable(from, USER)
-        const files = loadScope(from)
+        const files = await loadScopeAsync(from)
         const wantedTopic = userTopic(body.topic)
         const file = files.find(item => item.topic === wantedTopic)
         const entry = file?.entries.find(item => item.text === body.text)
@@ -3216,7 +3704,7 @@ export function install(rt) {
     await queued(async () => {
       await recoverPending()
       writable(scope, USER)
-      const old = findOne(loadScope(scope), topic, String(body.text ?? ''), label)
+      const old = findOne(await loadScopeAsync(scope), topic, String(body.text ?? ''), label)
       const { pinned: _pinned, ...meta } = old.meta
       const line = formatEntry(old.text, { ...meta, id: entryId(old), ...(body.pin === true ? { pinned: 'user' } : {}) })
       const lines = [...old.file.lines]
@@ -3249,23 +3737,22 @@ export function install(rt) {
         : undefined)
 
   // The logs a panel's scopes write to: the shared log, plus a private Bot's own
-  // for its `bot:` scope (or legacy per-Bot journal left from before toggling Private ->
-  // Public) read-only. journalFor decides which, exactly as it does for writes.
-  const journalPathsOf = (panel) => {
+  // (or legacy per-Bot journal left from before toggling Private -> Public) read-only.
+  const journalPathsOfAsync = async (panel) => {
     const paths = new Set()
     for (const scope of Object.values(panel.scopes)) {
       paths.add(journalFor(logKeyOf(scope), 'restore', scope.nodeId).path)
       if ((scope.kind === 'bot' && scope.nodeId === undefined) || scope.kind === 'clusterBot') {
         const ownLog = join(dirOf(scope), 'journal.jsonl')
-        if (existsSync(ownLog)) paths.add(ownLog)
+        if (await existsAsync(ownLog)) paths.add(ownLog)
       }
     }
     return [...paths]
   }
 
-  const journalRows = (path) => {
+  const journalRowsAsync = async (path) => {
     const rows = []
-    for (const line of readJournal(path).split('\n')) {
+    for (const line of (await readJournalAsync(path)).split('\n')) {
       try {
         const row = JSON.parse(line)
         if (row !== null && typeof row === 'object') rows.push(row)
@@ -3276,22 +3763,24 @@ export function install(rt) {
 
   // Every change the owner's scopes made, oldest first across the logs they
   // landed in. A row outside those scopes is not the owner's to see or undo.
-  function ownerRows(panel) {
-    const keys = new Set(Object.values(panel.scopes).map(logKeyOf))
+  async function ownerRowsAsync(panel) {
+    const keys = new Set(Object.values(panel.scopes).map(scopeKey))
+    const paths = await journalPathsOfAsync(panel)
+    const lists = await Promise.all(paths.map(path => journalRowsAsync(path)))
     const rows = []
-    for (const path of journalPathsOf(panel)) {
-      for (const row of journalRows(path)) if (keys.has(row.scope)) rows.push(row)
+    for (const list of lists) {
+      for (const row of list) if (keys.has(row.scope)) rows.push(row)
     }
     return rows.sort((a, b) => String(a.time).localeCompare(String(b.time)))
   }
 
-  // Reads a change log backwards in bounded 64 KB byte chunks so paging history never
-  // loads a large append-only journal synchronously into memory.
-  function* reverseJournalChunks(path, chunkBytes = JOURNAL_TAIL_BYTES) {
-    const fd = openReadableFile(path)
-    if (fd === undefined) return
+  // Reads a change log backwards in bounded 64 KB byte chunks asynchronously so
+  // paging history never loads a large append-only journal synchronously into memory.
+  async function* reverseJournalChunksAsync(path, chunkBytes = JOURNAL_TAIL_BYTES) {
+    const fh = await openReadableFileAsync(path)
+    if (fh === undefined) return
     try {
-      let pos = fstatSync(fd).size
+      let pos = (await fh.stat()).size
       let tail = Buffer.alloc(0)
       while (pos > 0) {
         const readSize = Math.min(chunkBytes, pos)
@@ -3299,9 +3788,9 @@ export function install(rt) {
         const buf = Buffer.alloc(readSize)
         let at = 0
         while (at < readSize) {
-          const got = readSync(fd, buf, at, readSize - at, pos + at)
-          if (got === 0) break
-          at += got
+          const { bytesRead } = await fh.read(buf, at, readSize - at, pos + at)
+          if (bytesRead === 0) break
+          at += bytesRead
         }
         const slice = buf.subarray(0, at)
         const combined = tail.length > 0 ? Buffer.concat([slice, tail]) : slice
@@ -3331,7 +3820,7 @@ export function install(rt) {
     } catch (error) {
       unreadable(path, error)
     } finally {
-      closeSync(fd)
+      await fh.close().catch(() => {})
     }
   }
 
@@ -3341,12 +3830,12 @@ export function install(rt) {
   async function memoryHistory(body) {
     const panel = panelOf(body)
     const before = body.before !== undefined && body.before !== null ? body.before : undefined
-    const { page, hasMore, undone } = await settled(() => {
-      const keys = new Set(Object.values(panel.scopes).map(logKeyOf))
+    const { page, hasMore, undone } = await settled(async () => {
+      const keys = new Set(Object.values(panel.scopes).map(scopeKey))
       const seenUndone = new Set()
       const collected = []
       let order = 0
-      const streams = journalPathsOf(panel).map(path => ({ iter: reverseJournalChunks(path), done: false, minTime: undefined }))
+      const streams = (await journalPathsOfAsync(panel)).map(path => ({ iter: reverseJournalChunksAsync(path), done: false, minTime: undefined }))
       let dirty = false
       const ensureSorted = () => {
         if (!dirty) return
@@ -3376,7 +3865,7 @@ export function install(rt) {
               : stream.minTime === undefined ? stream
                 : cmpTime(stream.minTime, best.minTime) > 0 ? stream : best
           ))
-          const step = nextStream.iter.next()
+          const step = await nextStream.iter.next()
           if (step.done) {
             nextStream.done = true
             continue
@@ -3395,7 +3884,7 @@ export function install(rt) {
           if (chunkMin !== undefined) nextStream.minTime = chunkMin
         }
       } finally {
-        for (const stream of streams) stream.iter.return?.()
+        await Promise.all(streams.map(stream => stream.iter.return?.()))
       }
       const slice = sliceAfterBefore() ?? []
       return {
@@ -3441,7 +3930,7 @@ export function install(rt) {
       await recoverPending()
       // Only a change the owner's own scopes made can be undone: the row comes
       // from the same logs memory-history reads.
-      const rows = ownerRows(panel)
+      const rows = await ownerRowsAsync(panel)
       const row = rows.find(record => record.id === id)
       if (row === undefined) throw new Error('That change is not in the change log of this memory.')
       if (rows.some(record => record.restored === id)) throw new Error('That change is already restored.')
@@ -3455,7 +3944,7 @@ export function install(rt) {
       }
       writable(scope, USER)
       const label = labelOf(scope)
-      const files = loadScope(scope)
+      const files = await loadScopeAsync(scope)
       const target = files.find(file => file.file === row.file)
       const base = { scope: logKeyOf(scope), ...logPlaceOf(scope), file: row.file, ...actorOf(USER), restored: row.id }
       const steps = []
@@ -3506,7 +3995,7 @@ export function install(rt) {
           // loaded variant is the same file; a sensitive file system keeps them
           // apart and rebuilds. The journal names what is written, so a restore of
           // this row finds it again.
-          if (existsSync(join(dirOf(scope), row.file))) {
+          if (await existsAsync(join(dirOf(scope), row.file))) {
             file = files.find(item => item.file.toLowerCase() === row.file.toLowerCase())
             if (file === undefined) throw noMatch(`A file named ${row.file} is already in ${label}; the entry the change took out can be restored by hand.`)
           } else {
@@ -3555,9 +4044,9 @@ export function install(rt) {
     return await memoryView(panelBody(panel))
   }
 
-  const { memoryReviews, forgetBotReview, forgetGroupReview } = installReview(rt, { backendOf, root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, botShot, languageNow, taskOwnerOf })
+  const { memoryReviews, forgetBotReview, forgetGroupReview } = installReview(rt, { backendOf, root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, loadScopeAsync, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, botShot, languageNow, taskOwnerOf })
 
-  const { tidyView, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, searchEntries, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, USER, changedSince, noteWindow, windowUsable, readdGuarded })
+  const { tidyViewAsync, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, USER, changedSince, changedSinceAsync, noteWindow, windowUsable, readdGuarded: readdGuardedAsync })
 
   async function memoryTidyUndo(body) {
     const panel = panelOf(body)
@@ -3582,10 +4071,7 @@ export function install(rt) {
 
   Object.assign(rt, {
     memoryEnabled: true, renewMemory, freshMemoryView, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryEdit, memoryAdd, memoryReviews,
-    memoryNews: () => Object.fromEntries(news), botShot, tidyMemoryNow: tidyNow, tidyMemoryTick: tidyTick, pruneMemorySnapshots: pruneSnapshots,
-    // The one write path of the files that the hub's memory federation reuses. A
-    // remote change goes through the same `queued` line as a local one; the adapter
-    // never opens a second writer.
+    memoryNews: () => Object.fromEntries(news), botShot, tidyMemoryNow: tidyNow, tidyMemoryTick: tidyTick, pruneMemorySnapshots: pruneSnapshotsAsync,
     memoryHost: Object.freeze({
       TEAM, ownScope, groupScope, dirOf, mainLimit, loadScope,
       readScope: scope => settled(() => [...loadScope(scope), ...mountedFiles(scope)]),

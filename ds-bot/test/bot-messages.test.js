@@ -137,25 +137,6 @@ async function start(seed) {
 
 const textOf = content => content.map(block => block.text ?? '').join('\n')
 
-test('the legacy work-thread allocator opens only one thread for concurrent callers of the same pair', async (t) => {
-  const { rt, stop } = await start(team())
-  t.after(stop)
-  const open = rt.openTaskPart
-  let opens = 0
-  rt.openTaskPart = async (...args) => {
-    opens += 1
-    await new Promise(resolve => setImmediate(resolve))
-    return open(...args)
-  }
-  const pick = () => rt.workThreadFor(rt.botOf('b'), rt.botOf('a'), 'a')
-  const [first, second] = await Promise.all([pick(), pick()])
-  assert.equal(opens, 1)
-  assert.equal(first.sessionId, second.sessionId)
-  assert.equal(first.task, second.task)
-  assert.equal(first.opened, true)
-  assert.equal(second.opened, false)
-})
-
 test('message_bot opens the target Main; a busy peer accepts a request for its next turn', async (t) => {
   const { rt, agents, emit, tool, stop } = await start(team())
   t.after(stop)
@@ -1229,6 +1210,52 @@ test('an earlier part keeps the request its Bot answered', async () => {
   assert.equal(items[0].botId, 'a')
 })
 
+test('earlierPage can return standalone deliverables with their original file indexes', async () => {
+  const rt = earlierParts([
+    { type: 'deliverables/presented', seq: 1, time: 10, data: {
+      turn: 1, files: [{ path: '' }, { path: '/repo/screen.png', description: 'Screenshot' }],
+    } },
+    { type: 'deliverables/presented', seq: 2, time: 11, data: {
+      turn: 2, files: [{ path: '/repo/internal.png' }],
+    } },
+  ])
+  rt.state.exchangeTurns.b1 = [2]
+  assert.deepEqual((await rt.earlierPage('b2', undefined, true)).items, [{
+    kind: 'deliverables', sessionId: 'b1', seq: 1, time: 10,
+    files: [{ path: '/repo/screen.png', description: 'Screenshot', index: 1 }],
+  }])
+  assert.deepEqual((await rt.earlierPage('b2')).items, [])
+})
+
+test('earlierPage skips an empty intermediate part so two divider lines never stack', async () => {
+  const writer = {
+    id: 'b', name: 'Writer', createdAt: 1, sessionId: 'b3',
+    segments: [{ sessionId: 'b1', endedAt: 100 }, { sessionId: 'b2', endedAt: 200 }],
+  }
+  const byPart = {
+    b1: [{ type: 'user/message', seq: 1, time: 50, data: { content: [{ type: 'text', text: 'switch model' }], source: { kind: 'user' } } }],
+    // b2 only had a handoff message (no visible rows) before switching on to b3.
+    b2: [{ type: 'user/message', seq: 1, time: 150, data: { content: [{ type: 'text', text: '[Handoff · part 2]' }], source: { kind: 'bot', handoff: true } } }],
+  }
+  const rt = {
+    ctx: { on() {}, effect() {}, get() {}, sessionController: { page: async ({ address }) => ({ records: (byPart[address.sessionId] ?? []).map(event => ({ event })), hasMore: false }) } },
+    config: {},
+    state: { exchangeTurns: {} },
+    chatOwners: new Map([['b3', 'b']]),
+    pastOwners: new Map([['b1', { botId: 'b' }], ['b2', { botId: 'b' }]]),
+    botOf: id => (id === 'b' ? writer : undefined),
+    roomOf: () => undefined,
+    chatOf: () => 'b3',
+    resolveAgent: async id => ({ session: { id, seq: 3 } }),
+  }
+  installParts(rt)
+  const page = await rt.earlierPage('b3')
+  assert.equal(page.partIndex, 0)
+  assert.equal(page.startedAt, 200)
+  assert.equal(page.cursor, null)
+  assert.deepEqual(page.items.map(item => [item.kind, item.text]), [['user', 'switch model']])
+})
+
 // #537: an archived earlier part may have no live agent to resolve; the page
 // still loads from the stored events.
 
@@ -1961,7 +1988,7 @@ test('W1-4 no clock runs on a work: an unanswered request stays open, and nobody
   assert.ok(open !== undefined, 'still waiting for Writer')
 })
 
-// ── Work model W2: one standing work thread per (recipient, asker, the asker's conversation). Real turns only.
+// ── Bot-to-Bot work on Main. Real turns only.
 
 test('three rounds of one pair use the same Main without creating background tasks', async (t) => {
   const team = await start(threeBots())
@@ -1999,54 +2026,6 @@ test('what Writer hands on from Main comes back to Main once', async (t) => {
   const resume = callsOf(agents, 'b')[1]
   assert.equal(resume.sessionId, writerMain)
   assert.equal(resume[1].source.role, 'results')
-})
-
-test('the legacy allocator evicts the oldest standing work thread', async (t) => {
-  const seed = team()
-  for (let at = 0; at < 11; at += 1) seed.bots[`x${at}`] = { id: `x${at}`, name: `Asker ${at}`, role: 'Ask', sessionId: `x${at}`, createdAt: 10 + at }
-  const { rt, stop } = await start(seed)
-  t.after(stop)
-  const pick = at => rt.workThreadFor(rt.botOf('b'), rt.botOf(`x${at}`), `x${at}`)
-  for (let at = 0; at < 10; at += 1) {
-    const { task } = await pick(at)
-    task.updatedAt = 1000 + at
-  }
-  const threads = () => rt.botOf('b').tasks.filter(task => task.origin === 'bot-work' && task.status !== 'completed')
-  assert.equal(threads().length, 10)
-  await pick(10)
-  assert.equal(threads().length, 10)
-  assert.equal(threads().some(task => task.workFor.botId === 'x0'), false, 'Asker 0\'s thread made room')
-  assert.ok(threads().some(task => task.workFor.botId === 'x10'))
-})
-
-test('stopping a legacy work thread leaves the next message free to use Main', async (t) => {
-  const team = await start(threeBots())
-  t.after(team.stop)
-  const { rt, agents, tool } = team
-  const { task: first } = await rt.workThreadFor(rt.botOf('b'), rt.botOf('a'), 'a')
-  await rt.stopTask('b', first.id)
-  assert.equal(first.status, 'stopped')
-  await tool('message_bot', { to: 'Writer', message: 'part 2' }, 'a')
-  const open = rt.botOf('b').tasks.filter(task => task.origin === 'bot-work' && task.status !== 'stopped')
-  assert.equal(open.length, 0)
-  assert.equal(callsOf(agents, 'b').at(-1).sessionId, rt.chatOf('b'))
-})
-
-test('stopping an active legacy work thread tells the requester without writing to Main', async (t) => {
-  const team = await start(threeBots())
-  t.after(team.stop)
-  const { rt, agents, emit } = team
-  const turns = turnTaker(agents, emit)
-  const { task: thread, sessionId } = await rt.workThreadFor(rt.botOf('b'), rt.botOf('a'), 'a')
-  const exchangeId = randomUUID()
-  rt.openWork(exchangeId, { from: 'a', to: 'b', fromPart: 'a', toSession: sessionId, toTaskId: thread.id })
-  await rt.workThreadTakes(thread, exchangeId)
-  await rt.deliver({ fromId: 'a', toId: 'b', sessionId, text: 'part 1', role: 'request', exchangeId })
-  turns.take('b')
-  await rt.stopTask('b', thread.id)
-  await settled(() => callsOf(agents, 'a').length === 1)
-  assert.match(textOf(callsOf(agents, 'a')[0][1].content), /Writer was stopped before it could answer your message\./)
-  assert.equal(agents.get('b'), undefined, 'no task report in the user\'s chat with Writer')
 })
 
 // fork.126: what comes back for a work and could not be delivered once (DSH refused the write) goes again, instead of

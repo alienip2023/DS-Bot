@@ -22,7 +22,7 @@ import { MemberApprovals, MemberState, StopMemberWork, StopRoomWork, useMemberWo
 import { canSetGoal, goalView, hasGoalAdmin } from './goal.js'
 import { PermissionPicker, presetDanger, presetName } from './permission-picker.js'
 import { TaskBoard } from './task-board.js'
-import { DetailsTaskList, isActiveTask, taskCountsOf, tasksForChat } from './bot-tasks.js'
+import { DetailsTaskList, isActiveTask, tasksForChat } from './bot-tasks.js'
 import { BotConnectors } from './connectors.js'
 import { ComputerView } from './computer.js'
 import { useEscape } from './overlay-hooks.js'
@@ -244,7 +244,7 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
   const part = owner ? currentPart(owner) : sessionId
   const isMainBot = isMainOf(roster, owner?.id)
   const [tab, setTab] = useState(
-    startTab === 'tasks' ? 'tasks'
+    startTab === 'tasks' && isJoinedRemote(owner) ? 'tasks'
       : startTab === 'computer' && owner && !isJoinedRemote(owner) && roster.computer?.enabled === true ? 'computer'
       : startTab === 'browser' && owner && !isJoinedRemote(owner) ? 'browser'
       : 'details',
@@ -259,12 +259,11 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
   useEscape(cancelRename, editing)
   const [error, setError] = useState('')
   const bot = owner
-  const chatTasks = bot || room ? tasksForChat({ bot, room, roster }) : []
-  const activeTaskCount = chatTasks.filter(isActiveTask).length
-  // Tab sets: Tasks appears as its own clean tab only when this chat has background tasks.
+  const nodeTasks = isJoinedRemote(bot) ? tasksForChat({ bot }) : []
+  const activeTaskCount = nodeTasks.filter(isActiveTask).length
   const tabs = [
     'details',
-    ...(chatTasks.length > 0 ? ['tasks'] : []),
+    ...(nodeTasks.length > 0 ? ['tasks'] : []),
     // The browser and the computer belong to the machine the Bot runs on: a node Bot has none here.
     ...(bot && !isJoinedRemote(bot) ? ['browser'] : []),
     ...(bot && !isJoinedRemote(bot) && roster.computer?.enabled === true ? ['computer'] : []),
@@ -284,13 +283,12 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
   const doing = useActivity(map => map[bot?.id ?? sessionId])
   const { fgApproval, bgApproval } = useBotApprovals(bot?.id, useWork, useComputer)
   const handoff = useBotHandoff(bot?.id, useBrowserHolds, useComputer)
-  const botTaskCounts = bot ? taskCountsOf({ bot }) : { active: 0, waitingApproval: 0 }
   const botMarkState = bot ? dmMarkState({
     running,
     doing,
     failed,
-    background: botTaskCounts.active > 0,
-    waitingApproval: botTaskCounts.waitingApproval > 0,
+    background: false,
+    waitingApproval: false,
     fgApproval,
     bgApproval,
     handoff,
@@ -371,7 +369,7 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
         key === 'tasks' && activeTaskCount > 0 ? h('span', { className: 'bt-tab-badge' }, activeTaskCount) : null))) : null,
     h('div', { key: `body:${activeTab}`, className: 'bt-drawer-body', 'data-move': move },
       errorLine,
-      activeTab === 'tasks' ? h(DetailsTaskList, { tasks: chatTasks, sessionId, showBot: room !== undefined, actions, run }) : null,
+      activeTab === 'tasks' ? h(DetailsTaskList, { tasks: nodeTasks, sessionId, actions, run }) : null,
       room && activeTab === 'details' ? h(GroupOverview, { room, roster, actions, usage, useWork, useComputer, openSettings: () => setView('settings') }) : null,
       bot && activeTab === 'computer' ? h(ComputerView, { bot, actions, hooks: { useComputer } }) : null,
       bot && activeTab === 'details' ? [

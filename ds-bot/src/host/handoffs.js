@@ -19,6 +19,8 @@ const own = (obj, key) => (obj != null && typeof key === 'string' && Object.hasO
 const safeKey = key => typeof key === 'string' && key !== '' && key !== '__proto__' && key !== 'constructor' && key !== 'prototype'
 const contentKey = text => createHash('sha256').update(String(text ?? '').trim()).digest('hex')
 
+export { extractClaimKeys, mergeDuplicateRevision, normalizeGoalKey, stripLeadingMentions } from './delegation-dedup.js'
+
 const minutes = since => {
   const count = Math.floor((Date.now() - since) / 60_000)
   return count < 1 ? 'for less than a minute' : `for ${count} min`
@@ -1481,9 +1483,9 @@ export function install(rt) {
     pausedWorksView: () => [...pausedWorksView(), ...scheduler.pausedWorksView()],
     statusOf: botId => Object.values(works()).some(work => work.to === botId || work.from === botId)
       ? statusOf(botId) : scheduler.statusOf(botId),
-    reconcileLostWorks: () => {
+    reconcileLostWorks: (options) => {
       reconcileLostWorks()
-      scheduler.reconcileLostWorks()
+      scheduler.reconcileLostWorks(options)
     },
   })
 }

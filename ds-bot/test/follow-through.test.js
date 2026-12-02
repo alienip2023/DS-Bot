@@ -938,19 +938,22 @@ test('a written tool call is told apart from text about one', () => {
   assert.equal(stripWrittenCalls('a < b or c > d'), 'a < b or c > d')
 })
 
-test('a standing legacy work thread survives a restart, while a new request goes to Main', async (t) => {
+test('a legacy work thread is archived on restart, while a new request goes to Main', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const home = freshHome(t)
   const first = await start(home)
-  const { task: thread } = await rt.workThreadFor(rt.botOf('b'), rt.botOf('a'), 'a')
+  const thread = { id: 'legacy-standing', title: 'Legacy work', sessionId: 'b-legacy-work', origin: 'bot-work', status: 'standing' }
+  rt.botOf('b').tasks = [thread]
+  await rt.save({ required: true })
   await settleState(t, () => stateOf(home).bots.b.tasks?.find(task => task.id === thread.id)?.status === 'standing')
   await first.stop()
 
   const second = await start(home)
   t.mock.timers.tick(3000)
-  await new Promise(resolve => setImmediate(resolve))
+  await rt.adoptLiveWork()
   const kept = rt.botOf('b').tasks.find(task => task.id === thread.id)
-  assert.equal(kept.status, 'standing', 'not settled as interrupted by the restart')
+  assert.equal(kept.status, 'stopped')
+  assert.equal(kept.retired, true)
   assert.equal(second.agentOf('a').calls.some(message => /interrupted/.test(text(message))), false, 'Chief is told nothing')
   await second.tool('message_bot', { to: 'Writer', message: 'Now the budget' }, 'a')
   assert.equal(second.agentOf(thread.sessionId).calls.length, 0)
