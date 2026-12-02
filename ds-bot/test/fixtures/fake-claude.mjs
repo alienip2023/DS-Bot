@@ -109,6 +109,10 @@ process.stdin.on('data', (chunk) => {
       timer.unref?.()
       continue
     }
+    if (text.includes('stall-claude-retry')) {
+      send({ type: 'system', subtype: 'api_retry', attempt: 1 })
+      continue
+    }
     if (text.includes('api-retry-then-hang-after-stream')) {
       send({ type: 'system', subtype: 'api_retry', attempt: 1 })
       setTimeout(() => {

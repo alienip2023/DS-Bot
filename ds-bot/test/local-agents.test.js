@@ -695,86 +695,121 @@ test('acp: a tool call silent past the tool timeout still fails as stalled', asy
 // active-tool deadline instead of being killed at idleCloseMs, and close at
 // idleCloseMs once the tool_result arrives or api_retry clears.
 test('claude: open tool_use stays alive past idleCloseMs and stalls only after activeToolCloseMs (#2556)', async (t) => {
-  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 1_800 })
+  const clock = makeFakeClock()
+  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 1_800, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
   t.after(() => adapter.dispose())
-  const started = Date.now()
-  const pending = collect(adapter.stream(options('s-claude-tool-hang', [user('m1', 'hang-tool-use')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
-  await delay(800)
-  assert.equal(adapter.live.has('s-claude-tool-hang'), true, 'turn with open tool_use must stay alive past idleCloseMs')
+  const sessionId = 's-claude-tool-hang'
+  const pending = collect(adapter.stream(options(sessionId, [user('m1', 'hang-tool-use')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
+  await waitForClaudeEvent(adapter, sessionId, live => live.engine.toolRunning(live.engineSession))
+  clock.advance(1_799)
+  assert.equal(adapter.live.has(sessionId), true, 'turn with open tool_use must stay alive until its tool deadline')
+  clock.advance(1)
   const outcome = await pending
-  assert.ok(Date.now() - started >= 1_700, `closed after ${Date.now() - started} ms`)
   assert.equal(outcome.error?.code, 'LOCAL_AGENT_EXIT')
   assert.match(outcome.error.message, /stalled/)
 })
 
-test('claude: long tool_use that completes after idleCloseMs finishes cleanly (#2556)', async (t) => {
-  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 2_500 })
-  t.after(() => adapter.dispose())
-  const outcome = await collect(adapter.stream(options('s-claude-tool-late-ok', [user('m1', 'tool-result-complete-late')], { provider: 'local-claude-code' })))
-  assert.equal(outcome.finish?.kind, 'stop')
-  assert.match(outcome.text, /done after long tool/)
-})
+async function waitForClaudeEvent(adapter, sessionId, ready) {
+  for (let i = 0; i < 1_500; i += 1) {
+    const live = adapter.live.get(sessionId)
+    if (live?.engineSession && ready(live)) {
+      await flushPump()
+      return live.engineSession
+    }
+    await delay(10)
+  }
+  throw new Error('the Claude fixture did not produce its first event')
+}
 
-test('claude: late tool_result resets idle timer via idle event so model reply finishes cleanly (#2556)', async (t) => {
-  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 2_500 })
-  t.after(() => adapter.dispose())
-  // tool_result arrives at 300ms (near idleCloseMs=400ms) and reply lands at 550ms
-  // (250ms after tool_result, past the initial 400ms deadline): without the {type:'idle'}
-  // reset on tool_result, the original 400ms watchdog would prematurely kill the turn.
-  const nearOut = await collect(adapter.stream(options('s-claude-tool-near-idle', [user('m1', 'tool-result-near-idle-then-finish')], { provider: 'local-claude-code' })))
-  assert.equal(nearOut.finish?.kind, 'stop')
-  assert.match(nearOut.text, /done after idle reset/)
-
-  // tool_result arrives past idleCloseMs (550ms) and reply lands 200ms later (750ms).
-  const pastOut = await collect(adapter.stream(options('s-claude-tool-past-idle', [user('m1', 'tool-result-past-idle-then-finish')], { provider: 'local-claude-code' })))
-  assert.equal(pastOut.finish?.kind, 'stop')
-  assert.match(pastOut.text, /done after late tool_result/)
-})
+for (const { toolAt, replyAt } of [{ toolAt: 700, replyAt: 700 }, { toolAt: 300, replyAt: 550 }, { toolAt: 550, replyAt: 750 }]) {
+  test(`claude: Claude finishes after a tool result at ${toolAt} ms and reply at ${replyAt} ms (#2556)`, async (t) => {
+    const clock = makeFakeClock()
+    const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 2_500, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+    t.after(() => adapter.dispose())
+    const sessionId = 'claude-tool-result'
+    const stream = adapter.stream(options(sessionId, [user('m1', 'stall-claude-tool')], { provider: 'local-claude-code' }))
+    const outcome = collect(stream).catch(error => ({ error }))
+    const session = await waitForClaudeEvent(adapter, sessionId, live => live.engine.toolRunning(live.engineSession))
+    clock.advance(toolAt)
+    assert.equal(adapter.live.has(sessionId), true)
+    session.onLine(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'done' }] } }))
+    await flushPump()
+    clock.advance(replyAt - toolAt)
+    assert.equal(adapter.live.has(sessionId), true, 'the reply arrives before the new idle deadline')
+    session.onLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'done after tool result' }], stop_reason: 'end_turn' } }))
+    session.onLine(JSON.stringify({ type: 'result', subtype: 'success', result: 'done after tool result' }))
+    const result = await outcome
+    assert.equal(result.finish?.kind, 'stop')
+    assert.match(result.text, /done after tool result/)
+  })
+}
 
 test('claude: silence after tool_result closes at idleCloseMs instead of activeToolCloseMs (#2556)', async (t) => {
-  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 3_000 })
+  const clock = makeFakeClock()
+  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 3_000, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
   t.after(() => adapter.dispose())
-  const started = Date.now()
-  const outcome = await collect(adapter.stream(options('s-claude-tool-res-hang', [user('m1', 'tool-result-then-hang')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
-  assert.ok(Date.now() - started < 1_800, `closed after ${Date.now() - started} ms`)
+  const sessionId = 's-claude-tool-res-hang'
+  const { flag, outcome: pending } = watchStall(adapter.stream(options(sessionId, [user('m1', 'stall-claude-tool after-result')], { provider: 'local-claude-code' })))
+  await waitForClaudeEvent(adapter, sessionId, live => flag.toolStarted && !live.engine.toolRunning(live.engineSession))
+  clock.advance(399)
+  assert.equal(adapter.live.has(sessionId), true)
+  clock.advance(1)
+  const outcome = await pending
   assert.equal(outcome.error?.code, 'LOCAL_AGENT_EXIT')
   assert.match(outcome.error.message, /stalled/)
 })
 
 test('claude: system/api_retry gets bounded activeToolCloseMs grace and clears on next stream_event/assistant (#2556)', async (t) => {
-  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 1_800 })
+  const clock = makeFakeClock()
+  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 1_800, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
   t.after(() => adapter.dispose())
-  // Repeated api_retry events keep the turn alive past idleCloseMs, without resetting
-  // quietMs infinitely, so it still hits activeToolCloseMs.
-  const retryStart = Date.now()
-  const retryPending = collect(adapter.stream(options('s-claude-retry-hang', [user('m1', 'hang-api-retry')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
-  await delay(800)
-  assert.equal(adapter.live.has('s-claude-retry-hang'), true, 'api_retry must stay alive past idleCloseMs')
-  const retryOut = await retryPending
-  assert.ok(Date.now() - retryStart >= 1_700, `closed after ${Date.now() - retryStart} ms`)
-  assert.equal(retryOut.error?.code, 'LOCAL_AGENT_EXIT')
+  const run = async (sessionId) => {
+    const result = collect(adapter.stream(options(sessionId, [user('m1', 'stall-claude-retry')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
+    return { result, session: await waitForClaudeEvent(adapter, sessionId, live => live.engineSession.retryingApi === true) }
+  }
+  const retryId = 's-claude-retry-hang'
+  const retry = await run(retryId)
+  for (let i = 0; i < 4; i += 1) {
+    clock.advance(400)
+    assert.equal(adapter.live.has(retryId), true)
+    retry.session.onLine(JSON.stringify({ type: 'system', subtype: 'api_retry', attempt: i + 2 }))
+    await flushPump()
+  }
+  clock.advance(200)
+  await flushPump()
+  assert.equal(adapter.live.has(retryId), false)
+  assert.equal((await retry.result).error?.code, 'LOCAL_AGENT_EXIT')
 
-  // Once a top-level stream_event/assistant arrives, retryingApi clears and silence closes at idleCloseMs.
-  const clearedStart = Date.now()
-  const clearedOut = await collect(adapter.stream(options('s-claude-retry-clear', [user('m1', 'api-retry-then-hang-after-stream')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
-  assert.ok(Date.now() - clearedStart < 1_400, `closed after ${Date.now() - clearedStart} ms`)
-  assert.equal(clearedOut.error?.code, 'LOCAL_AGENT_EXIT')
+  const clearedId = 's-claude-retry-clear'
+  const cleared = await run(clearedId)
+  clock.advance(40)
+  cleared.session.onLine(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm-retry-cleared' } } }))
+  await flushPump()
+  clock.advance(399)
+  assert.equal(adapter.live.has(clearedId), true)
+  clock.advance(1)
+  await flushPump()
+  assert.equal(adapter.live.has(clearedId), false)
+  assert.equal((await cleared.result).error?.code, 'LOCAL_AGENT_EXIT')
 })
 
 test('claude: clearing api_retry after idleCloseMs resets extended watchdog back to idleCloseMs (#2556)', async (t) => {
-  const adapter = makeAdapter({ idleCloseMs: 300, activeToolCloseMs: 3_000 })
+  const clock = makeFakeClock()
+  const adapter = makeAdapter({ idleCloseMs: 300, activeToolCloseMs: 3_000, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
   t.after(() => adapter.dispose())
-  const started = Date.now()
-  // api_retry stays active past idleCloseMs (300ms) so watchdog extends to 3000ms;
-  // at 500ms, stream_event(message_start) clears retryingApi and then hangs with no
-  // assistant text. Emitting {type:'idle'} must reset the watchdog back to ~300ms
-  // after clear (~800ms total), NOT leave it at activeToolCloseMs (3000ms).
-  const pending = collect(adapter.stream(options('s-claude-retry-late-clear', [user('m1', 'api-retry-clear-after-idle-then-hang')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
-  await delay(400)
-  assert.equal(adapter.live.has('s-claude-retry-late-clear'), true, 'api_retry must survive past idleCloseMs before clearing')
+  const sessionId = 's-claude-retry-late-clear'
+  const pending = collect(adapter.stream(options(sessionId, [user('m1', 'stall-claude-retry')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
+  const session = await waitForClaudeEvent(adapter, sessionId, live => live.engineSession.retryingApi === true)
+  clock.advance(500)
+  assert.equal(adapter.live.has(sessionId), true, 'api_retry survives past the initial idle deadline')
+  session.onLine(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm-retry-late-clear' } } }))
+  await flushPump()
+  clock.advance(299)
+  assert.equal(adapter.live.has(sessionId), true, 'the retry gets a complete idle window after clearing')
+  clock.advance(1)
+  await flushPump()
+  assert.equal(adapter.live.has(sessionId), false, 'the watchdog closes at the normal idle deadline')
   const outcome = await pending
-  const elapsed = Date.now() - started
-  assert.ok(elapsed >= 750 && elapsed < 1_800, `expected stall ~idleCloseMs after 500ms clear, closed after ${elapsed} ms`)
   assert.equal(outcome.error?.code, 'LOCAL_AGENT_EXIT')
   assert.match(outcome.error.message, /stalled/)
 })
