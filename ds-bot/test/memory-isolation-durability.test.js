@@ -653,6 +653,7 @@ test('P1-5 + G-10: group review fails closed on ledger errors, retries malformed
   // 6. applyReview targets entries with bracket suffixes via exact identity and overflowed caps at exactly 4 passes.
   let pass = 0
   const rPasses = start({
+    config: { memoryReviewCatchupDelayMs: 120_000 },
     replies: () => {
       pass += 1
       if (pass === 1) {

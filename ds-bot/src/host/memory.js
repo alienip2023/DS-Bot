@@ -238,14 +238,6 @@ export function install(rt) {
 
   const reviewOn = config.memoryReview !== false
   const root = join(home, 'memory')
-  const registerLegacyMounts = () => {
-    for (const bot of Object.values(state.bots)) {
-      if (typeof bot.clusterBotId === 'string' && bot.clusterBotId !== ''
-        && existsSync(scopeDir(root, { kind: 'bot', botId: bot.id }))) {
-        registerBotScopeMount(root, bot.clusterBotId, bot.id)
-      }
-    }
-  }
   const journalPath = join(root, 'journal.jsonl')
   // The half-written row of the change log, kept beside it as the evidence it is.
   const tornPath = join(root, 'journal.torn')
@@ -339,6 +331,15 @@ export function install(rt) {
       return false
     }
   }
+  // Mount only the legacy directories present when this host loads its team.
+  const legacyMountsReady = Promise.resolve().then(() => rt.load()).then(async () => {
+    const bots = Object.values(state.bots).filter(bot => typeof bot.clusterBotId === 'string' && bot.clusterBotId !== '')
+    await mapLimited(bots, MEMORY_IO_CONCURRENCY, async (bot) => {
+      if (await existsAsync(scopeDir(root, { kind: 'bot', botId: bot.id }))) {
+        registerBotScopeMount(root, bot.clusterBotId, bot.id)
+      }
+    })
+  })
   const statSizeAsync = async (path) => {
     try {
       return (await stat(path)).size
@@ -384,7 +385,6 @@ export function install(rt) {
   const loadScope = scope => loadDir(dirOf(scope))
   const mountedFiles = (scope) => {
     if (scope.kind !== 'clusterBot') return []
-    registerLegacyMounts()
     return [...botScopeMounts.get(resolve(dirOf(scope))) ?? []].flatMap(dir => loadDir(dir).map(file => ({ ...file, mountedFrom: dir })))
   }
   const loadScopeAsync = async (scope) => {
@@ -1204,6 +1204,7 @@ export function install(rt) {
   const snapshotOps = new Map()
   const pruneInBackground = () => pruneSnapshotsAsync().catch(error => rt.warn('ds-bot: memory snapshot cleanup failed: %s', error))
   ctx.effect(() => {
+    void legacyMountsReady.catch(error => rt.warn('ds-bot: legacy memory mount failed: %s', error?.message ?? error))
     void rt.load().then(async () => {
       if (snapshotPruneStopped) return
       await recover()
@@ -1493,9 +1494,10 @@ export function install(rt) {
     return found[0]
   }
 
-  function findWritable(scope, files, topic, wanted, label) {
+  async function findWritable(scope, files, topic, wanted, label) {
     const pool = topic === undefined ? files : files.filter(file => file.topic === topic)
     if (matchEntries(allEntries(pool), wanted).length === 0) {
+      await legacyMountsReady
       const mounted = mountedFiles(scope).filter(file => topic === undefined || file.topic === topic)
       if (matchEntries(allEntries(mounted), wanted).length > 0) {
         throw Object.assign(new Error('Mounted memory is read-only.'), { code: REFUSED })
@@ -1510,7 +1512,7 @@ export function install(rt) {
       await recoverPending()
       writable(scope, actor)
       const files = await loadScopeAsync(scope)
-      const old = findWritable(scope, files, topic, match, label)
+      const old = await findWritable(scope, files, topic, match, label)
       if (topicOnly && old.file.topic === undefined) throw Object.assign(new Error('Changing a team entry that every conversation reads requires always: true.'), { code: DENIED })
       const duplicate = allEntries(files).find(entry => squash(entry.text) === squash(text) && !(entry.file === old.file && entry.line === old.line))
       if (duplicate !== undefined) {
@@ -1549,7 +1551,7 @@ export function install(rt) {
       await recoverPending()
       writable(scope, actor)
       const files = await loadScopeAsync(scope)
-      const old = findWritable(scope, files, topic, match, label)
+      const old = await findWritable(scope, files, topic, match, label)
       if (topicOnly && old.file.topic === undefined) {
         throw Object.assign(new Error('Removing a team entry that every conversation reads requires always: true. Pass always: true only if you intend to delete an always-loaded entry from team MEMORY.md.'), { code: DENIED })
       }
@@ -4076,7 +4078,10 @@ export function install(rt) {
     memoryNews: () => Object.fromEntries(news), botShot, tidyMemoryNow: tidyNow, tidyMemoryTick: tidyTick, pruneMemorySnapshots: pruneSnapshotsAsync,
     memoryHost: Object.freeze({
       TEAM, ownScope, groupScope, dirOf, mainLimit, loadScope,
-      readScope: scope => settled(() => [...loadScope(scope), ...mountedFiles(scope)]),
+      readScope: scope => settled(async () => {
+        if (scope.kind === 'clusterBot') await legacyMountsReady
+        return [...loadScope(scope), ...mountedFiles(scope)]
+      }),
       addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, logKeyOf, logPlaceOf,
     }),
   })

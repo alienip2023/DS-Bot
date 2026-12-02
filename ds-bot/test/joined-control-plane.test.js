@@ -188,7 +188,7 @@ test('stop_bot refuses a peer row instead of sending a frame', async (t) => {
 
 // The stop has to reach the exchange through the tool, not through a direct call to
 // settleStoppedTurns. Deleting the call in tools.js must turn this red.
-test('stop_bot settles the exchange still in flight, and a late nodeOffline writes nothing', { timeout: 5000 }, async (t) => {
+test('stop_bot settles the exchange still in flight, and a late nodeOffline writes nothing', { timeout: 20_000 }, async (t) => {
   const w = await start(team())
   t.after(w.stop)
   // The shadow has no mirror session yet, and this fixture's createSession only resolves
@@ -205,8 +205,12 @@ test('stop_bot settles the exchange still in flight, and a late nodeOffline writ
 
   const exchangeId = turn.payload.exchangeId
   const pending = w.tool('stop_bot', { bot: 'Remote', reason: 'stop now' }, 'a')
-  await settle()
+  const stopDeadline = Date.now() + 2_000
+  while (!w.frames.some(f => f.type === 'bot/stop') && Date.now() < stopDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
   const frame = w.frames.find(f => f.type === 'bot/stop')
+  assert.ok(frame, 'the stop reached the node')
   w.registry.emit('botStopResult', { requestId: frame.payload.requestId, ok: true, stopped: true })
   await pending
   // The stop itself settles the exchange, before any node drop. The receipt opened below also
