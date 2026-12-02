@@ -8,6 +8,7 @@ import { install } from '../src/host/schedules.js'
 import { install as installQueue } from '../src/host/thread-queue.js'
 import { createSendUser } from '../src/host/channel.js'
 import { createBotTurnReceiver } from '../src/host/joined-turn.js'
+import { install as installTools } from '../src/host/tools.js'
 import { fakeContext } from './fake-ctx.js'
 import { threadWorld, makeBot } from './thread-t2-world.js'
 
@@ -28,7 +29,13 @@ function world(t, { offline = false, reject = false, state, hostSchedule = true 
   const rt = {
     ctx, state: state ?? { bots: { writer: local, [joined.id]: joined }, threads: {} },
     chatOwners: new Map([['part-1', 'writer'], ['mirror', joined.id]]), groupOwners: new Map(), pastOwners: new Map(),
-    load: async () => {}, save: async () => { persisted.push(structuredClone(rt.state)) }, warn() {},
+    load: async () => {},
+    save: async ({ stage, commit } = {}) => {
+      const revert = stage?.()
+      try { persisted.push(structuredClone(rt.state)) } finally { revert?.() }
+      commit?.()
+    },
+    warn() {},
     roomOf: () => undefined, botOf: id => rt.state.bots[id], chatOf: id => rt.state.bots[id]?.sessionId,
     bySessionId: id => Object.values(rt.state.bots).find(bot => bot.sessionId === id),
     ensureCapabilities: async () => {}, resolveAgent: async id => ({ session: sessions.get(id) }),
@@ -86,6 +93,90 @@ test('a Bot target is stored and listed by stable Bot identity', async t => {
   assert.equal(view.tasks[0].botId, 'writer')
   assert.equal(w.legacy.length, 0, 'unsupported targets must never be passed to DSH schedule')
   assert.equal(w.persisted.at(-1).routines[view.tasks[0].id].target.botId, 'writer')
+})
+
+function routineToolWorld(t) {
+  const w = world(t, { hostSchedule: false })
+  const { rt } = w
+  Object.assign(rt, {
+    teamTools: [], selfOf: id => rt.bySessionId(id)?.id, isMain: () => false,
+    findBot: name => Object.values(rt.state.bots).find(bot => bot.name === name),
+  })
+  installTools(rt)
+  const tool = rt.teamTools.find(tool => tool.name === 'record_routine')
+  const call = (args, id = 'part-1') => tool.execute(args, { agent: { id } })
+  return { ...w, callTool: call }
+}
+
+test('record_routine finds, updates and deletes an existing routine by ID', async t => {
+  const w = routineToolWorld(t)
+  const { rt, callTool: call } = w
+  const created = await call({ bot: 'Writer', title: 'Check', prompt: 'Original prompt', when: { every_seconds: 120 } })
+  const [before] = await rt.routines.view()
+  assert.match(created, new RegExp(before.id))
+  assert.match(await call({ action: 'list' }), new RegExp(before.id))
+  assert.doesNotMatch(await call({ action: 'list' }, 'mirror'), new RegExp(before.id))
+  assert.match(await call({ action: 'update', routine_id: before.id, prompt: 'Other Bot edit' }, 'mirror'), /No such routine/i)
+  assert.match(await call({ action: 'delete', routine_id: before.id }, 'mirror'), /No such routine/i)
+  assert.match(await call({ action: 'update', routine_id: before.id, title: 'Renamed' }), /updated/i)
+  const [renamed] = await rt.routines.view()
+  assert.equal(renamed.scheduledAt, before.scheduledAt)
+  assert.equal(renamed.prompt, before.prompt)
+  assert.match(await call({ action: 'update', routine_id: before.id, when: { every_seconds: 10 } }), /could not update/i)
+  assert.match(await call({ action: 'update', routine_id: before.id, prompt: 'Revised prompt', when: { daily: '09:00' } }), /updated/i)
+  const edited = w.persisted.at(-1).routines[before.id]
+  assert.equal(edited.kind, 'daily')
+  assert.equal(edited.prompt, 'Revised prompt')
+  assert.equal(edited.title, 'Renamed')
+  assert.equal(edited.everySeconds, undefined)
+  assert.match(await call({ action: 'delete', routine_id: before.id }), /deleted/i)
+  assert.deepEqual(w.persisted.at(-1).routines, {})
+  await rt.runDueRoutines(Date.parse(edited.scheduledAt))
+  assert.equal(w.prompts.length, 0)
+})
+
+test('record_routine manually queues one run, preserves the next occurrence and records completion', async t => {
+  const w = routineToolWorld(t)
+  await w.callTool({ title: 'Manual check', prompt: 'Saved instructions', when: { every_seconds: 120 } })
+  const [task] = await w.rt.routines.view()
+  const args = { action: 'run', routine_id: task.id }
+  assert.match(await w.callTool(args, 'mirror'), /No such routine/i)
+  assert.equal(w.prompts.length, 0)
+  const save = w.rt.save
+  w.rt.save = async () => { throw new Error('disk full') }
+  assert.match(await w.callTool(args), /disk full/)
+  assert.equal(w.prompts.length, 0)
+  assert.equal((await w.rt.routines.view())[0].lastRun, undefined)
+  w.rt.save = save
+  const [accepted, duplicate] = await Promise.all([w.callTool(args), w.callTool(args)])
+  assert.match(accepted, /queued/i)
+  assert.match(duplicate, /already queued or running/i)
+  await drain()
+  assert.equal(w.prompts.length, 1)
+  assert.match(w.prompts[0].content[0].text, /Saved instructions/)
+  const persisted = w.persisted.at(-1).routines[task.id]
+  assert.equal(persisted.lastRun.trigger, 'manual')
+  assert.match(accepted, new RegExp(persisted.lastRun.id))
+  assert.equal(persisted.scheduledAt, task.scheduledAt)
+  assert.equal(persisted.status, task.status)
+  w.event('part-1', 'turn/end', { reason: { kind: 'completed' } })
+  await drain()
+  assert.equal(w.persisted.at(-1).routines[task.id].lastRun.status, 'succeeded')
+})
+
+test('a manually triggered joined routine runs on the node without consuming its scheduled occurrence', async t => {
+  const w = routineToolWorld(t)
+  await w.callTool({ title: 'Node check', prompt: 'Check node', when: { at: new Date(Date.now() + 600_000).toISOString() } }, 'mirror')
+  const [task] = await w.rt.routines.view()
+  assert.match(await w.callTool({ action: 'run', routine_id: task.id }, 'mirror'), /queued/i)
+  await drain()
+  assert.equal(w.nodePrompts.length, 1)
+  assert.equal(w.nodePrompts[0].sessionId, 'node-real-session')
+  assert.equal(w.prompts.length, 0)
+  const saved = w.persisted.at(-1).routines[task.id]
+  assert.equal(saved.lastRun.status, 'succeeded')
+  assert.equal(saved.scheduledAt, task.scheduledAt)
+  assert.equal(saved.status, 'active')
 })
 
 test('existing Bot routines stay listed and manageable without the host schedule service', async t => {
@@ -315,13 +406,36 @@ test('the real API, store and prompt wrappers execute and persist a Bot routine'
   assert.equal(w.prompts[0].request.sessionId, w.rt.chatOf(bot.id))
   w.sessionEvent(w.rt.chatOf(bot.id), { type: 'turn/start', data: { turn: 1 } })
   w.sessionEvent(w.rt.chatOf(bot.id), { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  const readRoutine = () => JSON.parse(readFileSync(join(w.home, 'state.json'), 'utf8')).routines[task.id]
+  let completed
   while (Date.now() < deadline) {
-    const saved = JSON.parse(readFileSync(join(w.home, 'state.json'), 'utf8')).routines[task.id]
-    if (saved.lastRun.status === 'succeeded') {
-      assert.equal(saved.runs[0].status, 'succeeded')
-      return
-    }
+    const saved = readRoutine()
+    if (saved.lastRun.status === 'succeeded') { completed = saved; break }
     await new Promise(resolve => setImmediate(resolve))
   }
-  assert.fail('completed routine must be written to the real team store')
+  assert.equal(completed?.runs[0].status, 'succeeded', 'completed routine must be written to the real team store')
+
+  const tool = w.rt.teamTools.find(tool => tool.name === 'record_routine')
+  const call = args => tool.execute({ routine_id: task.id, ...args }, { agent: { id: w.rt.chatOf(bot.id) } })
+  assert.match(await call({ action: 'update', prompt: 'Updated work', when: { every_seconds: 600 } }), /updated/i)
+  const updated = readRoutine()
+  assert.equal(updated.prompt, 'Updated work')
+  assert.equal(updated.everySeconds, 600)
+  assert.equal(updated.target.botId, bot.id)
+  assert.deepEqual(updated.runs, completed.runs)
+  assert.deepEqual(updated.lastRun, completed.lastRun)
+  assert.match(await call({ action: 'run' }), /queued/i)
+  const manual = readRoutine()
+  assert.equal(manual.lastRun.trigger, 'manual')
+  assert.equal(manual.scheduledAt, updated.scheduledAt)
+  const manualDeadline = Date.now() + 3000
+  while (w.prompts.length < 2 && Date.now() < manualDeadline) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(w.prompts.length, 2, 'the manually triggered run reaches the same real prompt wrapper')
+  assert.match(w.prompts[1].request.content[0].text, /Updated work/)
+  w.sessionEvent(w.rt.chatOf(bot.id), { type: 'turn/start', data: { turn: 2 } })
+  w.sessionEvent(w.rt.chatOf(bot.id), { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  while (readRoutine().lastRun.status !== 'succeeded' && Date.now() < manualDeadline) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(readRoutine().lastRun.status, 'succeeded')
+  assert.match(await call({ action: 'delete' }), /deleted/i)
+  assert.equal(readRoutine(), undefined)
 })

@@ -8,6 +8,18 @@ const invalid = message => Object.assign(new Error(message), { code: 'bot/invali
 const unfinished = run => run?.status === 'queued' || run?.status === 'running'
 let timingApi
 const timing = () => (timingApi ??= import('@deepseek-ai/dsh-schedule'))
+const builders = new Map([
+  ['at', 'createAtScheduleRecord'], ['every_seconds', 'createEveryScheduleRecord'],
+  ['daily', 'createDailyScheduleRecord'], ['weekly', 'createWeeklyScheduleRecord'],
+])
+
+function buildSchedule(api, id, prompt, selector, title) {
+  const keys = Object.keys(selector ?? {})
+  const [kind] = keys
+  const build = builders.get(kind)
+  if (keys.length !== 1 || build === undefined) throw invalid('Choose exactly one routine schedule')
+  return api[build](id, prompt, selector[kind], Date.now(), title)
+}
 
 export function installBotRoutines(rt) {
   const { ctx } = rt
@@ -107,11 +119,35 @@ export function installBotRoutines(rt) {
     if (!closed) Object.assign(run, { status: 'succeeded', finishedAt: Date.now() })
   }
 
-  async function finish(task, run, error) {
-    if (error !== undefined) Object.assign(run, { status: 'failed', error: `${error?.code ? `${error.code}: ` : ''}${error?.message ?? error}`, finishedAt: Date.now() })
-    jobs.delete(task.id)
-    await rt.save()
-    arm()
+  async function queueRun(task, scheduledAt, scheduleChange) {
+    const run = {
+      id: randomUUID(), scheduledAt, status: 'queued', queuedAt: Date.now(),
+      ...(scheduleChange === undefined ? { trigger: 'manual' } : {}),
+    }
+    const queued = { ...task, ...scheduleChange, runs: [...(task.runs ?? []).slice(-19), run], lastRun: run }
+    // Reserve before dispatch so restart cannot replay a run with an unknown delivery outcome.
+    await saveRoutine(task.id, queued)
+    if (closed) throw invalid('The routine scheduler stopped before dispatch')
+    const controller = new AbortController()
+    jobs.set(task.id, controller)
+    const finish = async error => {
+      if (jobs.get(task.id) !== controller) return
+      jobs.delete(task.id)
+      if (error !== undefined) Object.assign(run, {
+        status: 'failed', error: `${error?.code ? `${error.code}: ` : ''}${error?.message ?? error}`, finishedAt: Date.now(),
+      })
+      try { await rt.save() } finally { arm() }
+    }
+    const runTurn = async () => {
+      try { await execute(queued, run, controller) }
+      catch (error) { await finish(error); return }
+      await finish()
+    }
+    void rt.sendThreadTurn({
+      botId: task.target.botId, kind: 'send', preview: task.prompt, releaseOn: 'run',
+      signal: controller.signal, run: runTurn, onCancel: () => finish(new Error('Routine was cancelled before it started')),
+    }).catch(error => finish(error).catch(warn))
+    return run
   }
 
   async function drive(now) {
@@ -120,66 +156,102 @@ export function installBotRoutines(rt) {
     const api = tasks().length === 0 ? undefined : await timing()
     for (const task of tasks()) {
       if (task.status !== 'active' || jobs.has(task.id) || Date.parse(task.scheduledAt) > now) continue
-      const previous = structuredClone(task)
       const occurrence = api.isRecurringScheduleRecord(task) ? api.resolveRecurringOccurrence(task, now) : { occurrenceAt: task.scheduledAt }
-      const run = { id: randomUUID(), scheduledAt: occurrence.occurrenceAt, status: 'queued', queuedAt: Date.now() }
-      task.runs = [...(task.runs ?? []).slice(-19), run]
-      task.lastRun = run
-      if (occurrence.nextScheduledAt === undefined) task.status = 'ended'
-      else task.scheduledAt = occurrence.nextScheduledAt
-      // Reserve before sending. An interrupted/uncertain dispatch is recorded on
-      // restart, never blindly replayed into a second real Bot turn.
-      try { await rt.save({ required: true }) } catch (error) { rt.state.routines[task.id] = previous; throw error }
-      const controller = new AbortController()
-      jobs.set(task.id, controller)
-      const runTurn = async () => {
-        try { await execute(task, run, controller); await finish(task, run) }
-        catch (error) { await finish(task, run, error) }
-      }
-      void rt.sendThreadTurn({
-        botId: task.target.botId, kind: 'send', preview: task.prompt, releaseOn: 'run', signal: controller.signal, run: runTurn,
-        onCancel: () => finish(task, run, new Error('Routine was cancelled before it started')),
-      }).catch(error => finish(task, run, error).catch(warn))
+      const scheduleChange = occurrence.nextScheduledAt === undefined
+        ? { status: 'ended' }
+        : { scheduledAt: occurrence.nextScheduledAt }
+      await queueRun(task, occurrence.occurrenceAt, scheduleChange)
     }
     arm()
   }
 
-  function runDueRoutines(now = Date.now()) {
-    const next = driving.then(() => drive(now))
+  function serialize(operation) {
+    const next = driving.then(operation)
     driving = next.catch(() => {})
     return next
   }
 
-  async function create({ target, title, prompt, selector }) {
+  function runDueRoutines(now = Date.now()) {
+    return serialize(() => drive(now))
+  }
+
+  async function saveRoutine(id, replacement) {
+    const change = () => {
+      const previous = rt.state.routines[id]
+      if (replacement === undefined) delete rt.state.routines[id]
+      else rt.state.routines[id] = replacement
+      return () => {
+        if (previous === undefined) delete rt.state.routines[id]
+        else rt.state.routines[id] = previous
+      }
+    }
+    await rt.save({ required: true, stage: change, commit: change })
+  }
+
+  const create = args => serialize(async () => {
+    const { target, title, prompt, selector } = args
     await initialize()
     const bot = target?.kind === 'bot' ? rt.botOf(target.botId) : undefined
     if (bot === undefined) throw invalid('No such Bot')
     if (bot.origin === 'peer') throw invalid('Peer Bot delivery is unavailable')
     const api = await timing()
     const id = `routine-${randomUUID()}`
-    const [kind] = Object.keys(selector)
-    const build = { at: api.createAtScheduleRecord, every_seconds: api.createEveryScheduleRecord, daily: api.createDailyScheduleRecord, weekly: api.createWeeklyScheduleRecord }[kind]
-    const record = build(id, prompt, selector[kind], Date.now(), title)
-    rt.state.routines[id] = { ...record, target: { kind: 'bot', botId: bot.id }, status: 'active', runs: [] }
-    try { await rt.save() } catch (error) { delete rt.state.routines[id]; throw error }
+    const record = buildSchedule(api, id, prompt, selector, title)
+    const task = { ...record, target: { kind: 'bot', botId: bot.id }, status: 'active', runs: [] }
+    await saveRoutine(id, task)
     arm()
-  }
+    return task
+  })
 
   async function view() {
     await initialize()
     return tasks().map(task => ({ ...task, botId: task.target.botId, sessionId: rt.chatOf(task.target.botId), state: task.status === 'active' ? (Date.parse(task.scheduledAt) <= Date.now() ? 'overdue' : 'scheduled') : 'finished' }))
   }
 
-  async function remove({ id, target }) {
-    await initialize()
-    const task = rt.state.routines[id]
+  function ownedTask(id, target) {
+    const task = Object.hasOwn(rt.state.routines, id) ? rt.state.routines[id] : undefined
     if (task === undefined || target?.kind !== 'bot' || target.botId !== task.target.botId) throw invalid('No such task')
-    delete rt.state.routines[id]
-    try { await rt.save() } catch (error) { rt.state.routines[id] = task; throw error }
+    return task
+  }
+
+  const runNow = ({ id, target }) => serialize(async () => {
+    await initialize()
+    if (closed) throw invalid('The routine scheduler has stopped')
+    const task = ownedTask(id, target)
+    if (jobs.has(id)) throw invalid('This routine is already queued or running')
+    const run = await queueRun(task, new Date().toISOString())
+    arm()
+    return run
+  })
+
+  const update = args => serialize(async () => {
+    const { id, target, title, prompt, selector } = args
+    await initialize()
+    const task = ownedTask(id, target)
+    if (jobs.has(id)) throw invalid('Wait for the current routine run to finish before editing')
+    if (title === undefined && prompt === undefined && selector === undefined) throw invalid('Choose what to change')
+    const api = await timing()
+    const nextTitle = api.scheduleTitle(title ?? task.title)
+    const nextPrompt = (prompt ?? task.prompt).trim()
+    if (nextPrompt === '') throw invalid('Write what the Bot should do')
+    // A content-only edit must keep the committed occurrence (including an ended one-time task).
+    const replacement = selector === undefined
+      ? { ...task, title: nextTitle, prompt: nextPrompt }
+      : { ...buildSchedule(api, id, nextPrompt, selector, nextTitle), target: task.target, status: 'active', runs: task.runs, lastRun: task.lastRun }
+    await saveRoutine(id, replacement)
+    arm()
+    return replacement
+  })
+
+  const remove = args => serialize(async () => {
+    const { id, target } = args
+    await initialize()
+    ownedTask(id, target)
+    await saveRoutine(id, undefined)
     jobs.get(id)?.abort()
     jobs.delete(id)
     arm()
-  }
+  })
 
   ctx.effect(() => {
     void Promise.resolve().then(() => { if (!closed) wake() })
@@ -195,5 +267,5 @@ export function installBotRoutines(rt) {
   }, 'ds-bot: Bot routines')
 
   rt.runDueRoutines = runDueRoutines
-  return { create, view, remove }
+  return { create, view, update, remove, runNow }
 }

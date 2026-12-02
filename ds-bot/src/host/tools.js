@@ -2329,15 +2329,16 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'record_routine',
-    description: 'Turn what you just did into a scheduled routine: give the task a name, say what it should do (or confirm the prompt shown), and choose when to repeat it. The Bot runs the prompt on schedule in its own chat without the user needing to ask. Use after completing a task when the user says "do this every day", "run this weekly", or "make this a routine". The prompt should be fully self-contained — the Bot cannot see the original conversation when it runs.',
+    description: 'Manage DS Bot scheduled routines. Create (the default) when the user asks to schedule a task. List to get routine IDs. Update, delete, or run by exact ID only when the user asks. Run queues one manual execution using the saved prompt and preserves the schedule.',
     parameters: {
-      bot: { type: 'string', required: true, description: 'Exact name of the Bot that should run the routine (usually yourself)' },
-      title: { type: 'string', required: true, description: 'Short name for the routine, shown in the schedule list' },
-      prompt: { type: 'string', required: true, description: 'What the Bot should do each time — write as a complete, self-contained instruction' },
+      action: { type: 'string', enum: ['create', 'list', 'update', 'delete', 'run'], description: 'Defaults to create. Use run to trigger the routine once.' },
+      bot: { type: 'string', description: 'Exact Bot name for create or list. Defaults to yourself.' },
+      routine_id: { type: 'string', description: 'Exact routine ID from create or list, required for update, delete, and run' },
+      title: { type: 'string', description: 'Short name for the routine. Required for create, optional for update.' },
+      prompt: { type: 'string', description: 'Self-contained instructions for each run. Required for create, optional for update.' },
       when: {
         type: 'object',
-        required: true,
-        description: 'When to run. Provide exactly one of: daily (HH:mm), weekly ({day:"monday"–"sunday", time:"HH:mm"}), every_seconds (integer), at (ISO 8601 one-time datetime)',
+        description: 'Required for create, optional for update. Select one schedule. Daily and weekly use the host time zone.',
         additionalProperties: false,
         properties: {
           daily: { type: 'string', description: 'Time of day in HH:mm (e.g. "09:00")' },
@@ -2350,37 +2351,77 @@ export function install(rt) {
             },
           },
           every_seconds: { type: 'integer', description: 'Repeat every N seconds (minimum 60)' },
-          at: { type: 'string', description: 'ISO 8601 datetime for a one-time run (e.g. "2026-12-01T09:00:00")' },
+          at: { type: 'string', description: 'Future ISO 8601 datetime with an explicit offset for a one-time run (e.g. "2027-01-01T09:00:00+08:00")' },
         },
       },
     },
     output,
-    async execute(args) {
+    async execute(args, exec) {
       await rt.load()
-      const title = String(args.title ?? '').trim()
-      const prompt = String(args.prompt ?? '').trim()
-      if (title === '') return 'Give the routine a name.'
-      if (prompt === '') return 'Write what the Bot should do.'
-      const bot = rt.findBot(String(args.bot ?? '').trim())
-      if (bot === undefined) return `No Bot named "${args.bot}".`
       if (!rt.routines) return 'Routines are not available on this team.'
-      const when = args.when
-      if (!when || typeof when !== 'object') return 'Say when the routine should run.'
-      const keys = Object.keys(when).filter(k => when[k] !== undefined && when[k] !== null)
-      if (keys.length === 0) return 'Say when the routine should run (daily, weekly, every_seconds, or at).'
-      if (keys.length > 1) return `Specify only one schedule type, not both ${keys.join(' and ')}.`
-      const selector = { [keys[0]]: when[keys[0]] }
-      try {
-        await rt.routines.create({ target: { kind: 'bot', botId: bot.id }, title, prompt, selector })
-      } catch (error) {
-        return `Could not create the routine: ${error?.message ?? error}`
+      const action = args.action ?? 'create'
+      if (!['create', 'list', 'update', 'delete', 'run'].includes(action)) return 'Choose create, list, update, delete, or run.'
+      const caller = callerBot(exec ?? {})
+      const manages = id => caller?.id === id || (caller !== undefined && rt.isMain(caller.id))
+      const botName = String(args.bot ?? '').trim()
+      const bot = botName === '' ? caller : rt.findBot(botName)
+      if (action === 'list') {
+        if (bot === undefined || !manages(bot.id)) return 'No accessible Bot for this routine list.'
+        const tasks = (await rt.routines.view()).filter(task => task.botId === bot.id)
+        if (tasks.length === 0) return `No routines for ${bot.name}.`
+        return tasks.map(task => JSON.stringify({
+          id: task.id, title: task.title, status: task.state, scheduled_at: task.scheduledAt,
+          kind: task.kind, time: task.time, time_zone: task.timeZone, weekdays: task.weekdays, every_seconds: task.everySeconds,
+          last_run: task.lastRun && { id: task.lastRun.id, status: task.lastRun.status, trigger: task.lastRun.trigger },
+        })).join('\n')
       }
-      const kind = keys[0]
-      const desc = kind === 'daily' ? `every day at ${when.daily}`
-        : kind === 'weekly' ? `every ${when.weekly?.day} at ${when.weekly?.time}`
-        : kind === 'every_seconds' ? `every ${when.every_seconds}s`
-        : `once at ${when.at}`
-      return `Routine "${title}" created for ${bot.name}, running ${desc} in its own chat. Find it in DS Bot Settings → Team → Scheduled tasks, not in DSH Automation tasks or schedule_list.`
+      const title = args.title === undefined ? undefined : String(args.title).trim()
+      const prompt = args.prompt === undefined ? undefined : String(args.prompt).trim()
+      if (action === 'create') {
+        if (!title) return 'Give the routine a name.'
+        if (!prompt) return 'Write what the Bot should do.'
+        if (bot === undefined) return botName ? `No Bot named "${botName}".` : 'Name the Bot that should run the routine.'
+      }
+      const routineId = String(args.routine_id ?? '').trim()
+      if (action !== 'create' && !routineId) return 'Provide the exact routine ID from list.'
+      const when = args.when
+      try {
+        const existing = action === 'create' ? undefined : (await rt.routines.view()).find(task => task.id === routineId)
+        if (action !== 'create' && (!existing || !manages(existing.botId) || (botName !== '' && bot?.id !== existing.botId))) {
+          return 'No such routine. Use list to get a routine ID you can manage.'
+        }
+        if (action === 'delete') {
+          await rt.routines.remove({ id: routineId, target: existing.target })
+          return `Routine "${existing.title}" (${routineId}) deleted.`
+        }
+        if (action === 'run') {
+          const run = await rt.routines.runNow({ id: routineId, target: existing.target })
+          return `Routine "${existing.title}" (${routineId}) queued. Run ID: ${run.id}.`
+        }
+        let selector
+        if (action === 'create' || when !== undefined) {
+          const keys = Object.keys(when ?? {}).filter(key => when[key] != null)
+          const [kind] = keys
+          if (keys.length !== 1 || !['daily', 'weekly', 'every_seconds', 'at'].includes(kind)) {
+            return 'Choose exactly one schedule: daily, weekly, every_seconds, or at.'
+          }
+          const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+          const withSeconds = time => typeof time === 'string' && /^\d\d:\d\d$/.test(time) ? `${time}:00` : time
+          if (kind === 'daily') selector = { daily: { time: withSeconds(when.daily), time_zone: zone } }
+          else if (kind === 'weekly') {
+            const weekdays = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+            selector = { weekly: { time: withSeconds(when.weekly?.time), time_zone: zone, weekdays: [weekdays.indexOf(when.weekly?.day) + 1] } }
+          } else selector = { [kind]: when[kind] }
+        }
+        if (action === 'update') {
+          const updated = await rt.routines.update({ id: routineId, target: existing.target, title, prompt, selector })
+          return `Routine "${updated.title}" (${routineId}) updated.`
+        }
+        const created = await rt.routines.create({ target: { kind: 'bot', botId: bot.id }, title, prompt, selector })
+        return `Routine "${created.title}" (${created.id}) created for ${bot.name}. Find it in DS Bot Settings → Team → Scheduled tasks.`
+      } catch (error) {
+        return `Could not ${action} the routine: ${error?.message ?? error}`
+      }
     },
   }))
 
