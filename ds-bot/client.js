@@ -24931,7 +24931,9 @@ function indexRoster(value) {
   const byId = {};
   for (const bot of value.bots ?? []) {
     const tasks = (bot.tasks ?? []).flatMap((task) => [task.sessionId, ...task.parts ?? []]);
-    for (const id of [...bot.parts ?? [], ...tasks, bot.sessionId ?? bot.id, bot.id]) byId[id] = bot;
+    for (const id of [...bot.parts ?? [], ...tasks, bot.sessionId ?? bot.id, bot.id]) {
+      if (typeof id === "string" && id !== "") byId[id] = bot;
+    }
   }
   for (const bot of value.bots) {
     const legacy = bot.legacyMirrorSessionId;
@@ -86394,8 +86396,9 @@ function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, action
   const canBrowse = Boolean(browserOwner && !isJoinedRemote(bot) && roster.browser === true && actions.browserShow);
   const sideChats = bot ? sideChatsOf(roster, bot.id) : [];
   const sideChat = sideChats.find((chat) => chat?.id === pane.side);
-  const taskBot = roster.byId[pane.task?.botId];
-  const taskEntry = isJoinedRemote(taskBot) ? taskBot.tasks?.find((item) => item?.id === pane.task.taskId) : void 0;
+  const taskId = pane.task?.taskId;
+  const taskBot = pane.task ? roster.byId[pane.task.botId] : void 0;
+  const taskEntry = isJoinedRemote(taskBot) ? taskBot.tasks?.find((item) => item?.id === taskId) : void 0;
   const view = pane.view === "browser" && canBrowse ? "browser" : pane.view === "side" && sideChat !== void 0 ? "side" : pane.view === "task" && taskEntry !== void 0 ? "task" : pane.view === "workspace" && (hasWs || leaving) ? "workspace" : hasSubjectDetails ? "details" : hasWs ? "workspace" : "details";
   const tabState = useBrowserTabs((map) => browserOwner ? map[browserOwner] ?? EMPTY_TABS2 : EMPTY_TABS2);
   const active = tabState.active;

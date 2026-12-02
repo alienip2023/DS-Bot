@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { rectsOverlap } from '../src/client/browser-overlap.js'
+import { indexRoster } from '../src/client/sources.js'
 
 const { outputFiles } = await build({
   entryPoints: [fileURLToPath(new URL('../src/client/browser-pane.js', import.meta.url))],
@@ -91,7 +92,10 @@ function createHarness() {
       return {}
     },
     window: fakeWindow,
-    document: { body: {}, querySelectorAll: () => [] },
+    document: {
+      body: {}, head: { appendChild() {} }, querySelectorAll: () => [],
+      createElement: () => ({ dataset: {}, sheet: { cssRules: [{ style: { setProperty() {}, removeProperty() {} } }] } }),
+    },
     MutationObserver: class { observe() {} disconnect() {} },
     ResizeObserver: class { observe() {} disconnect() {} },
     localStorage: { getItem: () => null, setItem() {} },
@@ -148,6 +152,28 @@ const textOf = (node) => {
 }
 
 const { orderImportSources, siteMatchesHost } = createHarness().exports
+
+test('the joined Bot panel opens, reads mirrored work, and returns to details', () => {
+  const h = createHarness()
+  const task = { id: 'work', title: 'Mirrored work', status: 'standing', viewable: true }
+  const bot = { id: 'joined', name: 'Node Bot', sessionId: 'mirror', origin: 'joined', worker: { home: 'remote' }, tasks: [task] }
+  const roster = indexRoster({ bots: [bot], rooms: [] })
+  const pickEmpty = pick => pick({})
+  const props = {
+    roster, overlay: true, room: 1200, actions: {},
+    useBrowserTabs: pickEmpty, useBrowserPages: pickEmpty,
+  }
+  const details = { id: 'mirror', view: 'details', task: null }
+  const panel = h.mount(h.exports.BotPanel, props)
+
+  assert.equal(panel.render({ ...props, pane: details }).props['data-view'], 'details')
+  const reading = panel.render({ ...props, pane: { ...details, view: 'task', task: { botId: bot.id, taskId: task.id } } })
+  assert.equal(reading.props['data-view'], 'task')
+  assert.ok(allNodes(reading, node => node.props?.task === task).length > 0)
+  assert.equal(panel.render({ ...props, pane: details }).props['data-view'], 'details')
+  assert.equal(roster.byId[undefined], undefined)
+  panel.unmount()
+})
 
 test('overlay coverage requires positive rectangle intersection', () => {
   const panel = { left: 10, top: 20, right: 110, bottom: 120, width: 100, height: 100 }

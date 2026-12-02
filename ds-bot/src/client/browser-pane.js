@@ -665,8 +665,9 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
   const canBrowse = Boolean(browserOwner && !isJoinedRemote(bot) && roster.browser === true && actions.browserShow)
   const sideChats = bot ? sideChatsOf(roster, bot.id) : []
   const sideChat = sideChats.find(chat => chat?.id === pane.side)
-  const taskBot = roster.byId[pane.task?.botId]
-  const taskEntry = isJoinedRemote(taskBot) ? taskBot.tasks?.find(item => item?.id === pane.task.taskId) : undefined
+  const taskId = pane.task?.taskId
+  const taskBot = pane.task ? roster.byId[pane.task.botId] : undefined
+  const taskEntry = isJoinedRemote(taskBot) ? taskBot.tasks?.find(item => item?.id === taskId) : undefined
   const view = pane.view === 'browser' && canBrowse ? 'browser'
     : pane.view === 'side' && sideChat !== undefined ? 'side'
       : pane.view === 'task' && taskEntry !== undefined ? 'task'

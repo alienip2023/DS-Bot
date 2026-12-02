@@ -33,7 +33,9 @@ export function indexRoster(value) {
     // Background tasks map back to their Bot so when a busy foreground moves to
     // background, the main view automatically follows the Bot's new foreground sessionId.
     const tasks = (bot.tasks ?? []).flatMap(task => [task.sessionId, ...(task.parts ?? [])])
-    for (const id of [...(bot.parts ?? []), ...tasks, bot.sessionId ?? bot.id, bot.id]) byId[id] = bot
+    for (const id of [...(bot.parts ?? []), ...tasks, bot.sessionId ?? bot.id, bot.id]) {
+      if (typeof id === 'string' && id !== '') byId[id] = bot
+    }
   }
   // A background mirror rebuild leaves the old page open until the sidebar follows
   // the Bot's new Session. It must remain a Bot page during that roster update.
