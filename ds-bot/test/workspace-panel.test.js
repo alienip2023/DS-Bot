@@ -1472,9 +1472,16 @@ test('isGitignored and workspace-search match git check-ignore across negated di
     const { rt } = createRuntime(repo, { dshHome })
     t.after(() => rt.terminalDispose())
     const expectedVisible = tc.files.filter(f => !tc.expectedIgnored[f]).sort()
-    const res = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: '.' })
-    const foundFiles = res.entries.filter(e => e.kind === 'file').map(e => e.path).sort()
-    assert.deepEqual(foundFiles, expectedVisible, `${tc.name}: workspace-search must match non-ignored files`)
+    const foundFiles = []
+    let page = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: '.' })
+    for (let remaining = tc.files.length + 2; remaining > 0; remaining -= 1) {
+      foundFiles.push(...page.entries.filter(e => e.kind === 'file').map(e => e.path))
+      if (page.done) break
+      assert.ok(page.searchId, `${tc.name}: incomplete page must return a cursor`)
+      page = await rt.workspaceEndpoint('search', { sessionId: 'b1', searchId: page.searchId })
+    }
+    assert.equal(page.done, true, `${tc.name}: workspace-search must finish`)
+    assert.deepEqual(foundFiles.sort(), expectedVisible, `${tc.name}: workspace-search must match non-ignored files`)
   }
 })
 
