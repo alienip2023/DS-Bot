@@ -205,7 +205,13 @@ export function installBotRoutines(rt) {
 
   async function view() {
     await initialize()
-    return tasks().map(task => ({ ...task, botId: task.target.botId, sessionId: rt.chatOf(task.target.botId), state: task.status === 'active' ? (Date.parse(task.scheduledAt) <= Date.now() ? 'overdue' : 'scheduled') : 'finished' }))
+    const now = Date.now()
+    return tasks().map(task => {
+      let state = 'finished'
+      if (task.status === 'paused') state = 'paused'
+      if (task.status === 'active') state = Date.parse(task.scheduledAt) <= now ? 'overdue' : 'scheduled'
+      return { ...task, botId: task.target.botId, sessionId: rt.chatOf(task.target.botId), state }
+    })
   }
 
   function ownedTask(id, target) {
@@ -213,6 +219,27 @@ export function installBotRoutines(rt) {
     if (task === undefined || target?.kind !== 'bot' || target.botId !== task.target.botId) throw invalid('No such task')
     return task
   }
+
+  const setActive = ({ id, target, active }) => serialize(async () => {
+    await initialize()
+    if (closed) throw invalid('The routine scheduler has stopped')
+    const task = ownedTask(id, target)
+    if (task.status === 'ended') throw invalid('This routine has finished. Update its schedule first.')
+    const status = active ? 'active' : 'paused'
+    if (task.status === status) return task
+    let scheduledAt = task.scheduledAt
+    const now = Date.now()
+    if (active && Date.parse(scheduledAt) <= now) {
+      const api = await timing()
+      if (!api.isRecurringScheduleRecord(task)) throw invalid('The scheduled time has passed. Update it before resuming.')
+      scheduledAt = api.resolveRecurringOccurrence(task, now).nextScheduledAt
+      if (scheduledAt === undefined) throw invalid('This routine has no future occurrences. Update its schedule first.')
+    }
+    const replacement = { ...task, status, scheduledAt }
+    await saveRoutine(id, replacement)
+    arm()
+    return replacement
+  })
 
   const runNow = ({ id, target }) => serialize(async () => {
     await initialize()
@@ -237,7 +264,7 @@ export function installBotRoutines(rt) {
     // A content-only edit must keep the committed occurrence (including an ended one-time task).
     const replacement = selector === undefined
       ? { ...task, title: nextTitle, prompt: nextPrompt }
-      : { ...buildSchedule(api, id, nextPrompt, selector, nextTitle), target: task.target, status: 'active', runs: task.runs, lastRun: task.lastRun }
+      : { ...buildSchedule(api, id, nextPrompt, selector, nextTitle), target: task.target, status: task.status === 'paused' ? 'paused' : 'active', runs: task.runs, lastRun: task.lastRun }
     await saveRoutine(id, replacement)
     arm()
     return replacement
@@ -267,5 +294,5 @@ export function installBotRoutines(rt) {
   }, 'ds-bot: Bot routines')
 
   rt.runDueRoutines = runDueRoutines
-  return { create, view, update, remove, runNow }
+  return { create, view, update, remove, runNow, setActive }
 }

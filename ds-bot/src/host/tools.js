@@ -2330,11 +2330,11 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'record_routine',
-    description: 'Manage DS Bot scheduled routines. Create (the default) when the user asks to schedule a task. List to get routine IDs. Update, delete, or run by exact ID only when the user asks. Run queues one manual execution using the saved prompt and preserves the schedule.',
+    description: 'Manage DS Bot scheduled routines. Create (the default) when the user asks to schedule a task. List to get routine IDs. Update, pause, resume, delete, or run by exact ID only when the user asks. Pause stops future automatic runs. Resume skips missed occurrences. Run queues one manual execution using the saved prompt and preserves the schedule.',
     parameters: {
-      action: { type: 'string', enum: ['create', 'list', 'update', 'delete', 'run'], description: 'Defaults to create. Use run to trigger the routine once.' },
+      action: { type: 'string', enum: ['create', 'list', 'update', 'pause', 'resume', 'delete', 'run'], description: 'Defaults to create. Use run to trigger the routine once.' },
       bot: { type: 'string', description: 'Exact Bot name for create or list. Defaults to yourself.' },
-      routine_id: { type: 'string', description: 'Exact routine ID from create or list, required for update, delete, and run' },
+      routine_id: { type: 'string', description: 'Exact routine ID from create or list, required for update, pause, resume, delete, and run.' },
       title: { type: 'string', description: 'Short name for the routine. Required for create, optional for update.' },
       prompt: { type: 'string', description: 'Self-contained instructions for each run. Required for create, optional for update.' },
       when: {
@@ -2361,7 +2361,7 @@ export function install(rt) {
       await rt.load()
       if (!rt.routines) return 'Routines are not available on this team.'
       const action = args.action ?? 'create'
-      if (!['create', 'list', 'update', 'delete', 'run'].includes(action)) return 'Choose create, list, update, delete, or run.'
+      if (!['create', 'list', 'update', 'pause', 'resume', 'delete', 'run'].includes(action)) return 'Choose create, list, update, pause, resume, delete, or run.'
       const caller = callerBot(exec ?? {})
       const manages = id => caller?.id === id || (caller !== undefined && rt.isMain(caller.id))
       const botName = String(args.bot ?? '').trim()
@@ -2398,6 +2398,10 @@ export function install(rt) {
         if (action === 'run') {
           const run = await rt.routines.runNow({ id: routineId, target: existing.target })
           return `Routine "${existing.title}" (${routineId}) queued. Run ID: ${run.id}.`
+        }
+        if (action === 'pause' || action === 'resume') {
+          const task = await rt.routines.setActive({ id: routineId, target: existing.target, active: action === 'resume' })
+          return `Routine "${task.title}" (${routineId}) ${action === 'pause' ? 'paused' : `resumed. Next run: ${task.scheduledAt}`}.`
         }
         let selector
         if (action === 'create' || when !== undefined) {
