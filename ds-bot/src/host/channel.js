@@ -31,8 +31,11 @@ import { JOINED_TURN_TIMEOUT_MS } from './joined-turn.js'
 import { createTurnTracker } from './turn-tracker.js'
 import { pickRemoteTasks } from './remote-tasks.js'
 import { validateOnePasswordConfig } from './secret-providers/onepassword.js'
+import { splitRef } from './text.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
+import { listClassicSubagents, readClassicTrace } from './classic-session.js'
+import { windowError } from './session-follow.js'
 
 // Pure helper: map a registry defaultModel (string or {provider,model} object) to a ref string.
 export function mapDefaultModel(dm) {
@@ -131,9 +134,45 @@ export function trackerSweepMs(rt) {
  * @param {{ ctx: object, ownThreadTarget: Function }} deps
  */
 export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forgetOwnerPrompt } = {}) {
-  return async function sendUser({ sessionId: ref, content, requestId: providedRequestId, wait = false, mode = 'queue', queueReceipt = false, keepForeground = false, ownerComposer = false }) {
+  return async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, wait = false, mode = 'queue', queueReceipt = false, keepForeground = false, ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
     const callerSupplied = providedRequestId !== undefined
     const requestId = providedRequestId ?? randomUUID()
+    const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
+    const hasFiles = Array.isArray(files) && files.length > 0
+    const stageAttachments = async (sessionId, joined = false) => {
+      if (!hasFiles) return content
+      const uploads = (ctx ?? rt.ctx)?.get?.('fileUploads')
+      if (!joined && typeof uploads?.uploadStream !== 'function') {
+        throw Object.assign(new Error('File uploads are not available on this host'), { code: 'bot/refused' })
+      }
+      const blocks = Array.isArray(content) ? [...content] : []
+      for (const file of files) {
+        await checkFileDispatch?.()
+        const cached = fileReceipts?.get(file.id)
+        const index = file.contentIndex ?? blocks.length
+        if (!joined && cached !== undefined && cached.sessionId === sessionId) {
+          blocks.splice(index, 0, { type: 'file', receiptId: cached.receiptId })
+          continue
+        }
+        const timeout = AbortSignal.timeout(30_000)
+        const signal = dispatchSignal ? AbortSignal.any([dispatchSignal, timeout]) : timeout
+        const bytes = file.load !== undefined ? await file.load(signal) : file.bytes
+        await checkFileDispatch?.()
+        signal.throwIfAborted()
+        const name = sanitizeFileName(file.name) || 'upload.bin'
+        if (joined) {
+          blocks.splice(index, 0, { type: 'file', name, data: bytes })
+          continue
+        }
+        const receipt = await uploads.uploadStream({
+          sessionId, name, signal, data: (async function* () { yield bytes })(),
+        })
+        await checkFileDispatch?.()
+        fileReceipts?.set(file.id, { sessionId, receiptId: receipt.receiptId })
+        blocks.splice(index, 0, { type: 'file', receiptId: receipt.receiptId })
+      }
+      return blocks
+    }
     // Joined shadow: ensureMirrorSession + startPageTurn (user message on the page first, node answer after)
     const directBot = rt.botOf(ref)
     const joinedBot = joinedShadow(directBot) ? directBot
@@ -145,7 +184,9 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
       // On its way to the node right now counts as taken too (the page shows it only once the node's copy comes back).
       const inFlight = rt.joinedInFlight?.get(joinedBot.id)?.requestId === requestId || [...(rt.joinedSide?.get(joinedBot.id) ?? [])].some(record => record.requestId === requestId)
       if (inFlight || hasPromptRequest(session, requestId) || hasAttachments(requestId) || rt.joinedQueue?.has(joinedBot.id, requestId)) return { accepted: true }
-      const prompt = await collectPrompt(rt, joinedBot, content, { sessionId: joinedBot.sessionId, requestId })
+      const prompt = await collectPrompt(rt, joinedBot, await stageAttachments(joinedBot.sessionId, true), { sessionId: joinedBot.sessionId, requestId })
+      await checkFileDispatch?.()
+      beforePrompt?.()
       const text = prompt.text
       stashAttachments(requestId, prompt.collected)
       if (mode === 'steer' && rt.joinedStopping?.has(joinedBot.id) !== true && (joinedTurnRunning(rt, joinedBot.id) || mirrorTurnOpen(rt, joinedBot.id)) && rt.joinedConcurrent !== false && nodeCan(rt, joinedBot, 'steer')) {
@@ -177,14 +218,16 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
     }
     // Original path for non-joined
     const _ctx = ctx ?? rt.ctx
-    const past = rt.pastOwners.get(ref)
-    const room = rt.roomOf(ref)
-    const ownSession = typeof ownThreadTarget === 'function' ? ownThreadTarget(ref, past)
-      : rt.botOf(ref) ? rt.chatOf(ref)
-        : past !== undefined && past.roomId === undefined
-          ? threadCurrentOfPart(rt.botOf(past.botId), ref) ?? rt.chatOf(past.botId) : undefined
-    let sessionId = ownSession ?? (room !== undefined ? rt.sessionOfRoom(room)
-      : past !== undefined ? rt.sessionOfRoom(rt.roomOf(past.roomId)) : ref)
+    const resolveTarget = () => {
+      const past = rt.pastOwners.get(ref)
+      const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
+      const ownSession = typeof ownThreadTarget === 'function' ? ownThreadTarget(ref, past)
+        : rt.botOf(ref) ? rt.chatOf(ref)
+          : past !== undefined && past.roomId === undefined
+            ? threadCurrentOfPart(rt.botOf(past.botId), ref) ?? rt.chatOf(past.botId) : undefined
+      return ownSession ?? (room !== undefined ? rt.sessionOfRoom(room) : ref)
+    }
+    let sessionId = resolveTarget()
     // Match the composer policy. Only legacy hidden work or an explicit immediate-handoff
     // preference moves the chat before prompt admission.
     const ownerBotId = rt.chatOwners.get(sessionId)
@@ -227,24 +270,39 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
       mode: promptMode,
       // A file that came as bytes (a node Bot's attachment from the hub) is staged for the Session the message goes to
       // now, after any move to a fresh chat above: the core's prompt resolves a receipt against that Session's Agent.
-      content: await stageFileParts(rt, sessionId, content),
+      content: await stageFileParts(rt, sessionId, await stageAttachments(sessionId)),
     }
     // This turn already went through sendThreadTurn above (or is a joined turn); the
     // prompt gate must let it pass instead of queueing it behind itself.
     // Linked clients choose their own idempotency key, which must not claim another channel's ID.
     const registerOwner = ownerComposer && !requestId.startsWith('im:') && !requestId.startsWith('api:')
     if (registerOwner) markOwnerPrompt?.(sessionId, requestId)
-    let accepted = false
-    try {
-      rt.markThreadPromptAdmitted?.(request)
+    const sendPrompt = async (modeToUse) => {
+      await checkFileDispatch?.()
+      if (checkFileDispatch !== undefined && hasFiles && sessionId !== resolveTarget()) {
+        throw Object.assign(new Error('The destination chat changed while staging attachments. Retry with a new Idempotency-Key.'), {
+          status: 409, code: 'api/attachment-target-changed',
+        })
+      }
+      if (beforeGroupPrompt?.(sessionId) === false) return false
+      beforePrompt?.()
+      const prompt = { ...request, mode: modeToUse }
+      rt.markThreadPromptAdmitted?.(prompt)
       try {
-        await _ctx.sessionController.prompt(request, AbortSignal.timeout(30_000))
+        await _ctx.sessionController.prompt(prompt, AbortSignal.timeout(30_000))
+        return true
       } catch (error) {
         if (rt.isCorruptSessionError?.(error)) throw await rt.decorateCorruptSessionError(sessionId, error)
+        throw error
+      }
+    }
+    let accepted = false
+    try {
+      try {
+        if (!await sendPrompt(promptMode)) return { sessionId, deferred: true }
+      } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        const queued = { ...request, mode: 'queue' }
-        rt.markThreadPromptAdmitted?.(queued)
-        await _ctx.sessionController.prompt(queued, AbortSignal.timeout(30_000))
+        if (!await sendPrompt('queue')) return { sessionId, deferred: true }
       }
       rt.clearCorruptSession?.(sessionId)
       accepted = true
@@ -411,7 +469,11 @@ export function install(rt) {
   // Models come from DSH, not state.json, so a provider added on the Models pages of Settings
   // changes the view without a new revision.
   const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}`
-  const publicCards = cards => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, { imOrigin, ...card }]) => [sessionId, card]))
+  const publicCards = (cards, decorate) => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, raw]) => {
+    const { imOrigin: _imOrigin, ...card } = raw
+    const extra = decorate?.(sessionId, raw)
+    return [sessionId, extra === undefined ? card : { ...card, ...extra }]
+  }))
 
   // Secondary (read-only) windows read coordination.sqlite directly in readonly mode
   // (WAL on Unix/macOS; DELETE journal mode on Windows) without taking write locks or scheduling.
@@ -501,12 +563,14 @@ export function install(rt) {
 
       // `baseLive.work.waiting` (`rt.waitingView()`) already reads `rt.coordDb` directly
       // and returns `{ bots, rooms, for, waits }`; keep its exact shape intact.
+      const delegations = rt.roomDelegationsView?.(db) ?? baseLive.work?.delegations ?? {}
       return {
         ...baseLive,
         activity,
         work: {
           ...baseLive.work,
           bots: botsWork,
+          delegations,
           paused,
         },
       }
@@ -515,26 +579,77 @@ export function install(rt) {
     }
   }
 
+  const findUserQuestionWaits = ({ kind, cardId, callId, includeClosed = false, exactCardOnly = false }) => {
+    const db = existingCoord()
+    if (!db || db.readonly || db.isClosed?.()) return { db, matches: [] }
+    const matches = db.findUserQuestionWaitsByCard({
+      cardKind: kind,
+      cardId,
+      callId,
+      includeClosed,
+      exactCardOnly,
+    })
+    return { db, matches }
+  }
+
+  // The card answer is sent as a real user/card reply, not as a coordination relay batch.
+  // Carry the owning work on that reply so the continuation turn can rejoin the delegation
+  // tree; only non-foreground works need lifecycle adoption.
+  const userQuestionReplySource = ({ sessionId, kind, cardId, callId }) => {
+    const found = findUserQuestionWaits({ sessionId, kind, cardId, callId })
+    const { db } = found
+    if (!db) return {}
+    let { matches } = found
+    const foregroundSource = () => {
+      const botId = rt.chatOwners?.get?.(sessionId) ?? rt.selfOf?.(sessionId)
+      const work = botId === undefined ? undefined : (db.getForegroundWork?.(botId) ?? rt.ensureForegroundWorkForBot?.(botId))
+      return work === undefined ? {} : { coordWorkId: work.workId }
+    }
+    if (matches.length === 0 && typeof cardId === 'string' && cardId !== '') {
+      // Cancellation closes the wait before the user necessarily closes the card. The wait row
+      // is still the durable card→work binding: use it to route the late answer into the
+      // terminal discard path instead of falling back to the foreground work.
+      matches = findUserQuestionWaits({ kind, cardId, includeClosed: true, exactCardOnly: true }).matches
+        .filter(wait => wait.status !== 'open')
+    }
+    if (matches.length === 0) return foregroundSource()
+    let fallback
+    let terminal
+    for (const wait of matches) {
+      const work = db.getWork(wait.workId)
+      if (!work) continue
+      const base = { coordWorkId: work.workId, coordWaitTarget: wait.targetId }
+      if (work.status === 'done' || work.status === 'failed' || work.status === 'stopped' || wait.status === 'cancelled') {
+        if (work.kind !== 'foreground') {
+          terminal ??= {
+            ...base,
+            coordDirectContinuation: true,
+            coordDiscardContinuation: true,
+            idempotencyKey: `coord-direct:${work.workId}:${kind}:${cardId}:${randomUUID()}`,
+          }
+        }
+        continue
+      }
+      if (work.kind === 'foreground') {
+        fallback ??= base
+        continue
+      }
+      return {
+        ...base,
+        coordDirectContinuation: true,
+        idempotencyKey: `coord-direct:${work.workId}:${kind}:${cardId}:${randomUUID()}`,
+      }
+    }
+    return terminal ?? fallback ?? foregroundSource()
+  }
+
   // Closes any open `waits(kind='user_question')` matching a question or view card when the
   // user submits or dismisses it. Runs only on the writable lock-holding host.
-  const resolveUserQuestionWait = ({ sessionId, kind, cardId, status = 'resolved', resolution }) => {
-    const db = existingCoord()
-    if (!db || db.readonly || db.isClosed?.()) return
+  const resolveUserQuestionWait = ({ sessionId, kind, cardId, callId, status = 'resolved', resolution }) => {
+    const { db, matches } = findUserQuestionWaits({ sessionId, kind, cardId, callId })
+    if (!db || db.readonly || db.isClosed?.()) return undefined
     try {
-      const candidateTargets = new Set([
-        ...(cardId ? [String(cardId), `${kind}:${cardId}`] : []),
-        ...(sessionId ? [`${kind}:${sessionId}`, `question:${sessionId}`, `view:${sessionId}`] : []),
-      ])
-      const workBySession = sessionId ? db.getWorkBySessionId(sessionId) : undefined
-      const open = db.listWaits({ kind: 'user_question', status: 'open', limit: 200 })
-      const matches = open.filter((w) => {
-        if (candidateTargets.has(w.targetId)) return true
-        if (cardId !== undefined && (w.meta?.cardId === cardId || w.meta?.questionId === cardId || w.meta?.viewId === cardId)) return true
-        if (sessionId && w.meta?.sessionId === sessionId && w.targetId.startsWith(`${kind}:`)) return true
-        if (workBySession && w.workId === workBySession.workId && w.targetId.startsWith(`${kind}:`)) return true
-        return false
-      })
-      if (matches.length === 0) return
+      if (matches.length === 0) return { matches: [], resolvedWorkIds: [] }
       const realWokenWorkIds = []
       db.transaction(() => {
         for (const w of matches) {
@@ -565,8 +680,10 @@ export function install(rt) {
       for (const workId of realWokenWorkIds) {
         void Promise.resolve(rt.kickScheduler?.({ workId })).catch(() => {})
       }
+      return { matches, resolvedWorkIds: matches.map(w => w.workId) }
     } catch (error) {
       rt.warn?.('ds-bot: resolving user_question wait (%s) failed: %s', cardId ?? sessionId, error?.message ?? error)
+      return undefined
     }
   }
 
@@ -581,6 +698,10 @@ export function install(rt) {
       ...(tail ? { lastAt: tail.lastAt, preview: tail.preview, ...(tail.lastBotAt !== undefined ? { lastBotAt: tail.lastBotAt } : {}) } : {}),
       ...(latestTurn !== undefined ? { latestTurn } : {}),
     }
+  }
+  const cleanPartsView = segments => {
+    const cleanParts = segments.filter(segment => segment.cleanPart === true).map(segment => segment.sessionId)
+    return cleanParts.length > 0 ? { cleanParts } : {}
   }
   const view = () => ({
     revision: state.revision,
@@ -603,6 +724,7 @@ export function install(rt) {
       const botTasks = joinedShadow(bot) ? remoteTasksOf(bot, nodeTasks, state.replicas?.[bot.id]?.tasks) : readOnlyTasksForBot(state.bots[bot.id])
       return {
         ...bot, sessionId: own, parts: (peer ? [] : segments ?? []).map(segment => segment.sessionId),
+        ...cleanPartsView(peer ? [] : segments ?? []),
         ...(botTasks.length > 0 ? { tasks: botTasks } : {}), ...compatOf(rt, bot),
         ...(kickoff && !peer ? { waiting: true } : {}),
         // `engine` is the Bot's local-agent route, present only on abots.
@@ -614,15 +736,19 @@ export function install(rt) {
     // ones; `parts` the members' hidden group Sessions and their earlier segments,
     // for usage.
     rooms: Object.values(state.rooms).map(({ log, seen, paused, sessions, segments, parts: ownParts, ...room }) => {
-      const parts = [...Object.values(sessions ?? {}), ...Object.values(segments ?? {}).flat().map(segment => segment.sessionId), ...(ownParts ?? []).map(segment => segment.sessionId)]
+      const archived = [...Object.values(segments ?? {}).flat(), ...(ownParts ?? [])]
+      const parts = [...Object.values(sessions ?? {}), ...archived.map(segment => segment.sessionId)]
       const last = (log ?? []).filter(line => line.kind === undefined).at(-1)
       const lastBody = last ? (last.text || (Array.isArray(last.presented) ? last.presented.map(file => presentedFileName(file.path)).join(', ') : '')) : ''
-      return { ...room, sessionId: rt.sessionOfRoom(room), ownParts: (ownParts ?? []).map(segment => segment.sessionId), parts, ...(last ? { lastAt: last.time, preview: last.who === 'User' ? lastBody : `${last.who}：${lastBody}` } : {}) }
+      return { ...room, sessionId: rt.sessionOfRoom(room), ownParts: (ownParts ?? []).map(segment => segment.sessionId), parts, ...cleanPartsView(archived), ...(last ? { lastAt: last.time, preview: last.who === 'User' ? lastBody : `${last.who}：${lastBody}` } : {}) }
     }),
     // Deleted private Bots whose folder, memory and chats stay closed to the others.
     privateArchives: rt.archivesView(),
     exchangeTurns: state.exchangeTurns,
-    questions: publicCards({ ...state.questions, ...rt.nodeQuestionsView?.() }),
+    questions: publicCards({ ...state.questions, ...rt.nodeQuestionsView?.() }, (sessionId, card) => {
+      const imWithheld = rt.questionImWithheld?.(sessionId, card)
+      return imWithheld === undefined ? undefined : { imWithheld }
+    }),
     views: publicCards({ ...state.views, ...rt.nodeViewsView?.() }),
     closedCards: state.closedCards ?? {},
     // Aside answers of each Bot's current part, newest first. Not part of the
@@ -674,6 +800,8 @@ export function install(rt) {
     // This machine's side of federated memory: whether its Bots may choose that
     // backend (a node), and whether it has machines to show (a hub).
     memoryFederation: rt.memoryFederationView?.() ?? { nodeId: null, canFederate: false, hub: false },
+    memoryReview: rt.memoryReviewEnabled?.() === true,
+    memoryReviewAvailable: rt.memoryEnabled === true && rt.config?.memoryReview !== false,
     // Set while another dsh host holds the team (store.js): why this one cannot change it.
     readOnly: rt.readOnly() ?? null,
     // IM connections (settings → IM): one per chat-app bot the user added.
@@ -692,7 +820,7 @@ export function install(rt) {
     secretStore: rt.secretStoreStatus(),
     secrets: rt.secretsView(),
     activity: rt.activityView(),
-    work: { bots: rt.workView(), agents: rt.agentWorkView?.() ?? {}, rooms: rt.roomWorkView(), activeRooms: Object.values(state.rooms ?? {}).filter(room => rt.roomActive?.(room.id) === true).map(room => room.id), approvals: rt.approvalsView(), waiting: rt.waitingView?.() ?? {}, paused: rt.pausedWorksView?.() ?? [], turns: rt.turnsView?.() ?? {}, steered: rt.steeredView?.() ?? {}, canBackground: rt.canBackgroundView?.() ?? {} },
+    work: { bots: rt.workView(), agents: rt.agentWorkView?.() ?? {}, rooms: rt.roomWorkView(), delegations: rt.roomDelegationsView?.() ?? {}, activeRooms: Object.values(state.rooms ?? {}).filter(room => rt.roomActive?.(room.id) === true).map(room => room.id), approvals: rt.approvalsView(), waiting: rt.waitingView?.() ?? {}, paused: rt.pausedWorksView?.() ?? [], turns: rt.turnsView?.() ?? {}, steered: rt.steeredView?.() ?? {}, canBackground: rt.canBackgroundView?.() ?? {} },
     memoryNews: rt.memoryNews(),
     memoryReviews: rt.memoryReviews(),
     learning: rt.learningView(),
@@ -761,9 +889,11 @@ export function install(rt) {
   // What a host that only reads the team may still answer.
   // Updates change the dsh profile, not the team, so a reading host may run them too.
   const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-detail', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'telemetry-status', 'telemetry-client-error', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'session-mentions', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-search', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'terminal-shells', 'engine-settings-list', 'engine-account-state', 'engine-account-running-tasks', 'engine-plugins-list', 'engine-plugins-inventory', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-credentials-describe', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail', 'changes-summary', 'changes-diff', 'threads', 'thread-queue', 'thread-owner', 'remote-tasks'])
+  READS.add('engine-inactive-sessions')
   READS.add('chatgpt')
+  READS.add('local-agent-quota')
 
-  const modelRequests = { approvalModel: 0, defaultBotModel: 0 }
+  const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
 
   // A change is all or nothing: one field the host refuses leaves every other field of it
   // unsaved too, so a refused change never shows up later with the next save.
@@ -777,6 +907,12 @@ export function install(rt) {
       }
     }
     const model = await defaultModelOf(body)
+    const reviewRef = body.memoryReviewModel
+    let memoryReviewModel
+    if (reviewRef !== undefined && reviewRef !== null) {
+      if (!splitRef(reviewRef)?.model || rt.isLocalAgentRef?.(reviewRef)) throw invalid('Choose a model API for automatic memory review')
+      memoryReviewModel = await rt.resolveModel(reviewRef)
+    }
     let approvalModel
     if (body.approvalModel !== undefined) {
       const ref = body.approvalModel
@@ -787,12 +923,13 @@ export function install(rt) {
     const before = structuredClone(state.prefs)
     let secretChanges
     try {
-      secretChanges = applyPrefs(body, model, approvalModel, requests)
+      secretChanges = applyPrefs(body, model, approvalModel, memoryReviewModel, requests)
     } catch (error) {
       for (const key of Object.keys(state.prefs)) delete state.prefs[key]
       Object.assign(state.prefs, before)
       throw error
     }
+    if (before.memoryReview !== state.prefs.memoryReview) rt.memoryReviewChanged?.()
     // The appearance and the user themes (appearance.js); a picture a change stops using is removed later.
     await rt.save()
     if (secretChanges.secretShellModeChanged || secretChanges.secretProvidersChanged) {
@@ -814,7 +951,7 @@ export function install(rt) {
     return rt.resolveModel(ref)
   }
 
-  function applyPrefs(body, model, approvalModel, requests = {}) {
+  function applyPrefs(body, model, approvalModel, memoryReviewModel, requests) {
     if (body.theme !== undefined) {
       if (typeof body.theme !== 'string' || !/^[a-z][\w-]{0,31}$/.test(body.theme)) throw invalid('Unknown theme')
       state.prefs.theme = body.theme
@@ -884,6 +1021,15 @@ export function install(rt) {
     if (body.memoryAutoRecall !== undefined) {
       if (body.memoryAutoRecall === false) state.prefs.memoryAutoRecall = false
       else delete state.prefs.memoryAutoRecall
+    }
+    if (body.memoryReview !== undefined) {
+      if (body.memoryReview === false) state.prefs.memoryReview = false
+      else if (body.memoryReview === true) delete state.prefs.memoryReview
+      else throw invalid('Automatic memory review must be on or off')
+    }
+    if (body.memoryReviewModel !== undefined && requests.memoryReviewModel === modelRequests.memoryReviewModel) {
+      if (memoryReviewModel === undefined) delete state.prefs.memoryReviewModel
+      else state.prefs.memoryReviewModel = memoryReviewModel
     }
     if (body.memoryLimits !== undefined) {
       const sizes = Object.entries(body.memoryLimits ?? {}).filter(([scope, size]) => MEMORY_LIMIT_SCOPES.has(scope) && Number.isInteger(size) && size >= MEMORY_LIMIT_MIN && size <= MEMORY_LIMIT_MAX)
@@ -984,7 +1130,7 @@ export function install(rt) {
       const readOnly = rt.readOnly()
       if (readOnly !== undefined) {
         rt.refreshCoordDb?.()
-        if (!READS.has(endpoint)) return fail(readOnly, 'bot/read-only')
+        if (!READS.has(endpoint) && endpoint !== 'session-trace' && endpoint !== 'session-subagents') return fail(readOnly, 'bot/read-only')
       }
       const nodeOnly = joinedRouteRefusal(rt, endpoint, body)
       if (nodeOnly !== undefined) return fail(nodeOnly, 'bot/refused')
@@ -1031,10 +1177,14 @@ export function install(rt) {
             if (joinedShadow(bot)) {
               const remote = await rt.joinedUpdateBot(bot.id, { listAgentPresets: true })
               if (!remote.ok) return fail(remote.error, 'bot/refused')
-              return ok({ presets: remote.agentPresets, agentPreset: remote.agentPreset })
+              return ok({
+                presets: remote.agentPresets,
+                agentPreset: remote.agentPreset,
+                ...(remote.dsBotDefault !== undefined ? { dsBotDefault: remote.dsBotDefault } : {}),
+              })
             }
           }
-          return ok({ presets: await rt.agentPresetRows({ fit: true }) })
+          return ok(await rt.agentPresetCatalog())
         }
         case 'efforts':
           return ok(await rt.reasoningOf(String(body.ref ?? '')) ?? { efforts: [] })
@@ -1116,6 +1266,22 @@ export function install(rt) {
         case 'earlier':
           await rt.load()
           return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true))
+        case 'session-trace':
+        case 'session-subagents': {
+          const deadline = AbortSignal.timeout(30_000)
+          const readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
+          try {
+            return ok(await (endpoint === 'session-trace'
+              ? readClassicTrace(rt, body, readSignal)
+              : listClassicSubagents(rt, body.sessionId, readSignal)))
+          } catch (error) {
+            if (readSignal.aborted) return fail('The Classic session read was cancelled or timed out', 'bot/unavailable')
+            if (error?.code === 'SESSION_QUERY_CORRUPT_SESSION' || error?.code === 'SESSION_QUERY_SOURCE_CONFLICT') {
+              return fail('The Classic session journal could not be read', 'bot/unavailable')
+            }
+            throw windowError(error)
+          }
+        }
         case 'session-mentions': {
           const { sessionId, seqs } = body
           if (typeof sessionId !== 'string' || !/^[\w-]{1,128}$/.test(sessionId)
@@ -1324,12 +1490,12 @@ export function install(rt) {
           await rt.resumeBot(bot)
           return ok(true)
         }
-        // Recovery escape hatch when continuous context overflow prevents auto-switching.
+        // Recovery after an unrecoverable overflow or recognized input-content block.
         case 'new-part': {
           await rt.load()
           const botId = String(body.botId ?? '')
           const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : undefined
-          return ok(await rt.recoverOverflowPart(botId, sessionId))
+          return ok(await rt.recoverNewPart(botId, sessionId))
         }
         // Recovery when a Bot's foreground Session is gone from the Session library (#1929).
         case 'recover-session': {
@@ -1889,8 +2055,8 @@ export function install(rt) {
           staged.set(id, { mediaType, data, byteLength, ...(name ? { name } : {}), at: now })
           return ok({ id })
         }
-        // A file for the next `send`: held here until `sendUser` resolves the receiving
-        // Session (after any foreground rollover) and uploads it through DSH's fileUploads.
+        // Hold a file for the next `send` until `sendUser` resolves the receiving
+        // Session and stages it through DSH's fileUploads.
         case 'stage-file': {
           if (typeof ctx.get?.('fileUploads')?.uploadStream !== 'function') {
             return fail('File uploads are not available on this host', 'bot/refused')
@@ -2111,6 +2277,7 @@ export function install(rt) {
           return ok(await rt.imEndpoint(endpoint, body))
         case 'local-agents':
         case 'local-agent-models':
+        case 'local-agent-quota':
         case 'local-agent-refresh':
         case 'local-agent-add':
         case 'local-agent-update':
@@ -2397,13 +2564,27 @@ export function install(rt) {
     if (question === undefined || question.id !== questionId) throw Object.assign(new Error('This question is no longer open'), { code: 'bot/stale' })
     const reply = questionReply(question, answer)
     if (reply === undefined) throw Object.assign(new Error('Nothing to send'), { code: 'bot/invalid' })
+    const coordinationSource = userQuestionReplySource({ sessionId, kind: 'question', cardId: questionId, callId: question.callId })
     // Claim the question before queueing so a second answer is refused.
     delete state.questions[sessionId]
     try {
-      await rt.ensureCapabilities(sessionId)
-      const agent = await rt.resolveAgent(sessionId)
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
-      await ctx.sessions.flush(agent.session)
+      const content = [{ type: 'text', text: reply.text }]
+      const source = { ...reply.source, ...coordinationSource, ...(requestId === undefined ? {} : { rpcId: requestId }) }
+      if (coordinationSource.coordDirectContinuation === true && typeof rt.sendDirectContinuation === 'function') {
+        await rt.sendDirectContinuation({
+          sessionId,
+          workId: coordinationSource.coordWorkId,
+          coordWaitTarget: coordinationSource.coordWaitTarget,
+          idempotencyKey: coordinationSource.idempotencyKey,
+          content,
+          source,
+        })
+      } else {
+        await rt.ensureCapabilities(sessionId)
+        const agent = await rt.resolveAgent(sessionId)
+        agent.followup(createUserMessage({ content, source }))
+        await ctx.sessions.flush(agent.session)
+      }
     } catch (error) {
       state.questions[sessionId] ??= question
       throw error
@@ -2412,6 +2593,7 @@ export function install(rt) {
       sessionId,
       kind: 'question',
       cardId: questionId,
+      callId: question.callId,
       status: 'resolved',
       resolution: { answer },
     })
@@ -2427,6 +2609,7 @@ export function install(rt) {
     if (checked.error !== undefined) throw Object.assign(new Error(checked.error), { code: 'bot/invalid' })
     const reply = viewReply(pending, action, values)
     if (reply === undefined) throw Object.assign(new Error('Nothing to send'), { code: 'bot/invalid' })
+    const coordinationSource = userQuestionReplySource({ sessionId, kind: 'view', cardId: viewId, callId: pending.callId })
     // Claim the view before queueing so a second answer is refused.
     delete state.views[sessionId]
     let consumed = false
@@ -2441,8 +2624,21 @@ export function install(rt) {
         issueReportResult = await rt.settleIssueReport(sessionId, pending.issueDraft)
         reply.text = JSON.stringify({ ...JSON.parse(reply.text), issueReportResult })
       }
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
-      await ctx.sessions.flush(agent.session)
+      const content = [{ type: 'text', text: reply.text }]
+      const source = { ...reply.source, ...coordinationSource, ...(requestId === undefined ? {} : { rpcId: requestId }) }
+      if (coordinationSource.coordDirectContinuation === true && typeof rt.sendDirectContinuation === 'function') {
+        await rt.sendDirectContinuation({
+          sessionId,
+          workId: coordinationSource.coordWorkId,
+          coordWaitTarget: coordinationSource.coordWaitTarget,
+          idempotencyKey: coordinationSource.idempotencyKey,
+          content,
+          source,
+        })
+      } else {
+        agent.followup(createUserMessage({ content, source }))
+        await ctx.sessions.flush(agent.session)
+      }
     } catch (error) {
       if (!consumed) state.views[sessionId] ??= pending
       throw error
@@ -2451,6 +2647,7 @@ export function install(rt) {
       sessionId,
       kind: 'view',
       cardId: viewId,
+      callId: pending.callId,
       status: 'resolved',
       resolution: { action, ...(values !== undefined ? { values } : {}) },
     })
@@ -2478,8 +2675,11 @@ export function install(rt) {
         try { body = await request.json() } catch { body = {} }
         let requestOrigin
         try { requestOrigin = new URL(request.url).origin } catch { requestOrigin = undefined }
-        const result = await handle(String(body?.endpoint ?? ''), body?.payload, request.signal, { requestOrigin })
-        return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } })
+        const endpoint = String(body?.endpoint ?? '')
+        const result = await handle(endpoint, body?.payload, request.signal, { requestOrigin })
+        const headers = { 'content-type': 'application/json' }
+        if (endpoint === 'session-trace' || endpoint === 'session-subagents') headers['cache-control'] = 'no-store'
+        return new Response(JSON.stringify(result), { status: 200, headers })
       },
     })
     return () => {

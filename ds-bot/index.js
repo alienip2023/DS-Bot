@@ -22,6 +22,7 @@ import * as turns from './src/host/turns.js'
 import * as steer from './src/host/steer.js'
 import * as handoffs from './src/host/handoffs.js'
 import * as requests from './src/host/requests.js'
+import * as sessionPool from './src/host/session-pool.js'
 import * as delivery from './src/host/delivery.js'
 import * as roster from './src/host/roster.js'
 import * as folders from './src/host/folders.js'
@@ -136,7 +137,7 @@ const coordinationStores = {
 
 export const MODULES = [
   diagnostics, branding, store, sessionRecovery, sessionLifecycle, contextRuntime, coordinationStores, ledger, mentions, dshAdapter, models, providers,
-  permissions, turns, steer, steerLatency, handoffs, requests, delivery, remoteTasks,
+  permissions, turns, steer, steerLatency, handoffs, requests, sessionPool, delivery, remoteTasks,
   workerBridge, rosterJoin, roster, federation, folders, privacy, agents, prompt, timeContext,
   hostContext, tools, issueReport, deepseekServices, chatIndex, groups, goals, agentCommands,
   tasks, approvals, extraFolders, resume, memory, memoryFederation, parts, botTasks, changes,

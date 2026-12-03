@@ -146,6 +146,16 @@ export function install(rt) {
   }
   /** @type {Map<string, {id:string, sessionId:string, botId:string, roomId?:string, tool:string, reason:string, detail:{text?:string, code?:string}, at:number, fingerprint:string, answer?:(outcome:string, marker?:string, actor?:string)=>void}>} */
   const pending = new Map()
+  // Bounded in-process record of privacy approval IDs so post-settlement lookups
+  // (e.g. scrubbing legacy IM `a:` cards on settle) stay fail-closed even without coordDb.
+  const recentPrivacyIds = new Set()
+  const rememberPrivacyId = (id) => {
+    if (recentPrivacyIds.size >= 256) {
+      const oldest = recentPrivacyIds.values().next().value
+      if (oldest !== undefined) recentPrivacyIds.delete(oldest)
+    }
+    recentPrivacyIds.add(id)
+  }
   const executions = new Map()
   const actionScope = new AsyncLocalStorage()
   const approvalListeners = new Set()
@@ -419,6 +429,8 @@ export function install(rt) {
     const at = Date.now()
     const toolName = String(request.toolName ?? '')
     const displayReason = cleanDisplayReason(request.displayReason)
+    const privacy = request.privacy === true || explicit?.kind === 'privacy'
+    if (privacy) rememberPrivacyId(id)
     const entry = {
       id, sessionId: owner.sessionId, ownerSessionId: owner.ownerSessionId, lineageSessionIds: owner.lineageSessionIds,
       ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
@@ -426,7 +438,7 @@ export function install(rt) {
       ...(owner.taskId ? { taskId: owner.taskId, ...(owner.taskTitle ? { taskTitle: owner.taskTitle } : {}) } : {}),
       tool: toolName, reason: String(request.reason ?? '').slice(0, 500),
       ...(displayReason ? { displayReason } : {}),
-      ...(request.privacy === true ? { privacy: true } : {}),
+      ...(privacy ? { privacy: true } : {}),
       detail: rt.callDetail?.(owner.sessionId, request.callId) ?? {}, at,
       fingerprint: approvalFingerprint(owner.sessionId, toolName, request.callId, at),
     }
@@ -565,7 +577,7 @@ export function install(rt) {
       // classic sessions, and subagent child sessions stay strictly one-time.
       if (canPersist() && owner.botId !== undefined
         && owner.sessionId === owner.ownerSessionId
-        && request.privacy !== true
+        && !privacy
         && !explicit
         && !entry.alwaysAllow
         && FILE_ESCALATION_TOOLS.has(entry.tool)
@@ -700,9 +712,14 @@ export function install(rt) {
   const approvalById = id => pending.get(String(id ?? ''))
   const approvalReviewsView = () => rt.state.approvalReviews ?? []
   const waitsForApproval = (sessionId) => {
-    if ([...pending.values()].some(entry => entry.sessionId === sessionId)) return true
-    return coordApprovals().some(entry => entry.sessionId === sessionId)
+    if ([...pending.values()].some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))) return true
+    return coordApprovals().some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))
   }
+  const hasPendingApproval = sessionId => [...pending.values()].some(
+    entry => entry.sessionId === sessionId
+      || entry.ownerSessionId === sessionId
+      || entry.lineageSessionIds?.includes(sessionId),
+  )
   const checkBinding = (entry, binding, sessionId) => {
     if (binding !== undefined && binding !== null
       && (typeof binding.sessionId !== 'string' || typeof binding.fingerprint !== 'string'
@@ -885,11 +902,14 @@ export function install(rt) {
   const onApproval = listener => { approvalListeners.add(listener); return () => approvalListeners.delete(listener) }
   const isPrivacyApproval = (id) => {
     const key = String(id ?? '')
-    if (pending.get(key)?.privacy === true) return true
+    if (key === '') return false
+    if (pending.get(key)?.privacy === true || recentPrivacyIds.has(key)) return true
     const db = readableCoordDb()
     if (!db) return false
     try {
-      const wait = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${key}`, limit: 1 })[0]
+      // Check all wait statuses (open, resolved, cancelled) so legacy IM `a:` cards
+      // settled on desktop or before upgrade are still recognized and scrubbed.
+      const wait = db.listWaits({ kind: 'approval', targetId: `approval:${key}`, limit: 1 })[0]
       return wait?.meta?.privacy === true
     } catch {
       return false
@@ -900,5 +920,5 @@ export function install(rt) {
   // opens or settles so the hub shows it (and drops it) without that wait.
   onApproval(() => { void Promise.resolve(rt.publishSkillRoster?.()).catch(() => {}) })
 
-  Object.assign(rt, { approvalsView, approvalById, approvalReviewsView, waitsForApproval, answerApproval, cancelApprovals, cancelApprovalReviews, onApproval, requestActionApproval, isPrivacyApproval })
+  Object.assign(rt, { approvalsView, approvalById, approvalReviewsView, waitsForApproval, hasPendingApproval, answerApproval, cancelApprovals, cancelApprovalReviews, onApproval, requestActionApproval, isPrivacyApproval })
 }

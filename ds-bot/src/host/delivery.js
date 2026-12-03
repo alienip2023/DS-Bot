@@ -31,19 +31,24 @@ export function install(rt) {
   ctx.effect?.(() => () => { disposed = true }, 'ds-bot: visible delivery turns')
 
   const resolveAgent = async (sessionId) => {
-    if (ctx.fiber?.uid === null || ctx.sessionController === undefined) {
-      throw Object.assign(new Error('Plugin context is inactive'), { code: 'plugin/disposed' })
-    }
-    const resolved = await ctx.sessionController.resolveAgent(sessionId)
-    if ('error' in resolved) {
-      if (rt.isCorruptSessionError?.(resolved.error)) {
-        throw await rt.decorateCorruptSessionError(sessionId, resolved.error)
+    try {
+      if (typeof rt.resolveAgent === 'function') return await rt.resolveAgent(sessionId)
+      if (ctx.fiber?.uid === null || ctx.sessionController === undefined) {
+        throw Object.assign(new Error('Plugin context is inactive'), { code: 'plugin/disposed' })
       }
-      throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
+      const resolved = await ctx.sessionController.resolveAgent(sessionId)
+      if ('error' in resolved) {
+        throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
+      }
+      rt.clearCorruptSession?.(sessionId)
+      rt.hideBotUnusedTools?.(resolved.agent)
+      return resolved.agent
+    } catch (error) {
+      if (rt.isCorruptSessionError?.(error)) {
+        throw await rt.decorateCorruptSessionError(sessionId, error)
+      }
+      throw error
     }
-    rt.clearCorruptSession?.(sessionId)
-    rt.hideBotUnusedTools?.(resolved.agent)
-    return resolved.agent
   }
 
   // Has DSH written the Session's system head? True when that cannot be told (a stand-in Session without a log).
@@ -125,16 +130,19 @@ export function install(rt) {
           bodyPreview: renderedText.slice(0, 400), payload: { renderedText, role, exchangeId },
           ...(coordWorkId !== undefined ? { workId: coordWorkId } : {}),
         })
-        return admission?.delivered === true || admission?.queuedInDb === true
+        if (admission?.archived === true) return 'archived'
+        return admission === undefined || admission === true || admission?.delivered === true || admission?.queuedInDb === true
       }
       if (persistOnly) return false
-      await rt.ensureCapabilities?.(sessionId)
-      const agent = await resolveAgent(sessionId)
-      if (typeof agent.appendNote !== 'function') return false
-      agent.appendNote(message, { idempotencyKey: idemKey })
-      accepted = true
-      await ctx.sessions.flush(agent.session)
-      return true
+      return await (rt.withSessionLease ?? ((_id, fn) => fn()))(sessionId, async () => {
+        await rt.ensureCapabilities?.(sessionId)
+        const agent = await resolveAgent(sessionId)
+        if (typeof agent.appendNote !== 'function') return false
+        agent.appendNote(message, { idempotencyKey: idemKey })
+        accepted = true
+        await ctx.sessions.flush(agent.session)
+        return true
+      })
     } catch (error) {
       throw withAdmission(error, error?.delivered ?? accepted)
     }
@@ -162,8 +170,8 @@ export function install(rt) {
           const admitted = await deliverNote(target, targetSessionId, message, textOf(message.content), {
             idemKey: idempotencyKey ?? exchangeId ?? message.id, fromId, role, exchangeId, persistOnly,
           })
-          if (admitted) await markLedgerDelivered(ledger, targetSessionId)
-          else failed.push(entry)
+          if (admitted === true) await markLedgerDelivered(ledger, targetSessionId)
+          else if (admitted !== 'archived') failed.push(entry)
         } catch (error) {
           failed.push(entry)
           rt.warn('ds-bot: could not restore silent note for %s: %s', sessionId, error)
@@ -451,6 +459,7 @@ export function install(rt) {
     follows,
     batchKey,
     resumedUpstream = false,
+    userOriginated = false,
     fromRoomId,
     fromPart,
     images = [],
@@ -473,6 +482,8 @@ export function install(rt) {
     resultFrom,
     workArtifacts,
     stillWanted,
+    coordClaimToken,
+    coordDeliveryKey,
     shouldEnqueue,
   }) {
     const from = rt.botOf(fromId)
@@ -571,6 +582,7 @@ export function install(rt) {
       ...(follows ? { follows } : {}),
       ...(batchKey ? { batchKey } : {}),
       ...(resumedUpstream ? { resumedUpstream: true } : {}),
+      ...(userOriginated ? { userOriginated: true } : {}),
       ...(fromRoomId ? { senderRoomId: fromRoomId } : {}),
       ...(joinedTurn ? { joinedTurn: true } : {}),
       ...(abandoned ? { abandoned: true } : {}),
@@ -581,6 +593,8 @@ export function install(rt) {
       ...(coordWorkId ? { coordWorkId } : {}),
       ...(Number.isInteger(coordThroughSeq) ? { coordThroughSeq } : {}),
       ...(Number.isInteger(coordExactSeq) ? { coordExactSeq } : {}),
+      ...(typeof coordClaimToken === 'string' && coordClaimToken !== '' ? { coordClaimToken } : {}),
+      ...(typeof coordDeliveryKey === 'string' && coordDeliveryKey !== '' ? { coordDeliveryKey } : {}),
     }
     const targetSessionId = address
       ? (addressedSession(rt, toId, address) ?? (['reply', 'report'].includes(role) ? rt.chatOf(toId) : undefined))
@@ -622,19 +636,23 @@ export function install(rt) {
     if (wake === false) {
       const noteTarget = logicalAddress ?? (targetSessionId === rt.chatOf(toId) ? "fg:" + toId : targetSessionId)
       const admitted = await deliverNote(noteTarget, targetSessionId, message, renderedText, { idemKey, fromId, role, exchangeId, coordWorkId })
+      if (admitted === 'archived') return exchangeId
       if (!admitted) {
         throw Object.assign(new Error('The silent notice could not be added to the inbox'), { code: 'bot/note-not-admitted', delivered: false })
       }
       await markDelivered()
       return exchangeId
     }
-    let agent
-    try {
-      await rt.ensureCapabilities?.(targetSessionId)
-      agent = await resolveAgent(targetSessionId)
-    } catch (error) {
-      throw withAdmission(error, false)
+    const withLease = fn => rt.withSessionLease === undefined ? fn() : rt.withSessionLease(targetSessionId, fn)
+    const getReadyAgent = async () => {
+      try {
+        await rt.ensureCapabilities?.(targetSessionId)
+        return await resolveAgent(targetSessionId)
+      } catch (error) {
+        throw withAdmission(error, false)
+      }
     }
+    const agent = await withLease(getReadyAgent)
     const admitWhileBusy = mainRequest && steer && isBusyAgent(agent, targetSessionId)
     // A message between Bots is an event line ("Reply from X", opened for the whole text), as it is
     // between Bots on one machine: it keeps `kind: 'bot'`, so it is not drawn as something the
@@ -643,30 +661,34 @@ export function install(rt) {
     // Not while the Session has no system head yet: DSH writes it inside the Session's first turn and needs it first on the
     // timeline, so a message written ahead of it leaves a Session that cannot be opened again. Such a message goes in
     // with the first turn instead.
-    const visible = classify(role) === 'visible' && !EXCHANGE_ROLES.has(role) && !TASK_ROLES.has(role) && !RESULT_ROLES.has(role) && typeof agent.session?.append === 'function'
+    const visible = shouldEnqueue === undefined && classify(role) === 'visible' && !EXCHANGE_ROLES.has(role) && !TASK_ROLES.has(role) && !RESULT_ROLES.has(role) && typeof agent.session?.append === 'function'
       && hasSystemHead(agent.session)
     if (visible) {
       // The chat projector renders user sources verbatim; relay sources show only an
       // exchange link. Keep the relay metadata on the wake that owns the next turn.
-      agent.session.append('user/message', { ...message, source: { ...source, kind: 'user' } }, { surfaceOp: 'append' })
-      await ctx.sessions.flush(agent.session)
+      await withLease(async () => {
+        agent.session.append('user/message', { ...message, source: { ...source, kind: 'user' } }, { surfaceOp: 'append' })
+        await ctx.sessions.flush(agent.session)
+      })
     }
     // A teammate's answer never steers into a running turn (work model, docs/plans/2026-11-24-work-model.md):
     // it waits for that conversation to be idle, behind the serial gate below.
-    const send = async () => {
+    const send = () => withLease(async () => {
+      const currentAgent = visible ? agent : await getReadyAgent()
       if (visible) {
         // The content is already in model history. An empty, deferred relay wakes the
         // agent without rendering or admitting that content a second time. Never wait
         // for the sender's active turn here: it may itself be awaiting this delivery.
         const wake = createUserMessage({ content: [], source: { ...source, deferred: true } })
         const previous = visibleTurns.get(agent) ?? Promise.resolve()
-        const pending = previous.catch(() => {}).then(async () => {
-          await agent.whenIdle()
+        const pending = previous.catch(() => {}).then(() => withLease(async () => {
+          const wakeAgent = await getReadyAgent()
+          await wakeAgent.whenIdle()
           if (disposed) return
-          agent.followup(wake, { idempotencyKey: idemKey })
-          await agent.whenIdle()
-          await ctx.sessions.flush(agent.session)
-        })
+          wakeAgent.followup(wake, { idempotencyKey: idemKey })
+          await wakeAgent.whenIdle()
+          await ctx.sessions.flush(wakeAgent.session)
+        }))
         visibleTurns.set(agent, pending)
         void pending.catch(error => rt.warn('ds-bot: visible delivery turn failed: %s', error)).finally(() => {
           if (visibleTurns.get(agent) === pending) visibleTurns.delete(agent)
@@ -677,21 +699,21 @@ export function install(rt) {
           // Bot relays do not trigger the user-only interruption path.
           const task = role === 'request' && steer ? rt.taskBySession?.(targetSessionId)?.task : undefined
           const samePair = task?.origin === 'bot-work' && task.workFor?.botId === fromId && task.workFor?.part === rt.partKeyOf?.(fromPart)
-          if (steer && !mainRequest && (role !== 'request' || samePair || !isBusyAgent(agent, targetSessionId))) agent.steer(message, { idempotencyKey: idemKey })
-          else agent.followup(message, { idempotencyKey: idemKey })
+          if (steer && !mainRequest && (role !== 'request' || samePair || !isBusyAgent(currentAgent, targetSessionId))) currentAgent.steer(message, { idempotencyKey: idemKey })
+          else currentAgent.followup(message, { idempotencyKey: idemKey })
         } catch (error) {
           throw withAdmission(error, error?.delivered ?? false)
         }
         rt.notePendingDelivery?.(targetSessionId, { exchangeId, transferId: resolvedTransferId, role, work, replyTo, ...(taskId ? { taskId } : {}) })
       }
       try {
-        await ctx.sessions.flush(agent.session)
+        await ctx.sessions.flush(currentAgent.session)
         if (book !== undefined) await markDelivered()
       } catch (error) {
         // Admission happened; whether it was flushed is for recovery to verify.
         throw withAdmission(error, true)
       }
-    }
+    })
     // Admit a busy Main's assignment directly into the next-turn inbox. If the body
     // reaches the active model step it can execute before the dedicated work turn.
     if (admitWhileBusy || (steer && !mainRequest)) {
@@ -878,7 +900,6 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    resolveAgent,
     deliver,
     restoreSilentNotes,
     dropBotLedgers,

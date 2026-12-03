@@ -187,7 +187,7 @@ const DELEGATION_REFUSAL = 'Bots do not start subagents, teammates or workflows.
 const MODE_PARAM = {
   type: 'string',
   enum: ROOM_MODES,
-  description: '"everyone": every member answers a plain message in turn, admin first. "admin" (the default): a plain message goes to the admin, who calls others with @Name. @mentions always choose who answers.',
+  description: '"everyone" invites every member to answer a plain user message in turn, with the admin first. "admin" (the default) sends a plain user message to the admin, who can assign work with delegate_work. The user can address members with @Name in either mode.',
 }
 // Roster storage cuts a longer role label, so the tools refuse one rather than save it cut.
 function roleProblem(role) {
@@ -1108,7 +1108,7 @@ export function install(rt) {
       const text = absoluteLinks(String(args.message), rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
       const taskRoomId = rt.taskOwners?.get(exec.agent?.id)?.roomId
       if (taskRoomId !== undefined) {
-        refuse('Background tasks in a group chat cannot call message_bot directly. Finish your work and mention @Name in your final reply so it goes to the group.')
+        refuse('Group background task sessions have been retired. Use delegate_work from the active group chat to assign work to a member.')
       }
       const room = rt.roomOf(rt.groupOwners.get(exec.agent?.id)?.roomId)
       const when = args.when === 'queue' ? 'queue' : 'now'
@@ -1374,7 +1374,7 @@ export function install(rt) {
   const { to, follow_up_to, when, request_id } = messageBot.parameters
   rt.teamTools.push(defineTool({
     name: 'delegate_work',
-    description: 'Delegate a distinct task to a teammate and receive a tracked work reference. Use message_bot for updates to existing work and note_bot for silent notices.',
+    description: 'Delegate a distinct task to a teammate and receive a tracked work reference. In a group chat, set the "to" parameter to the exact name of one group member. Mentions in your group replies are for display only. Use message_bot for updates to existing work and note_bot for silent notices.',
     parameters: {
       to,
       goal: { type: 'string', required: true, description: 'Self-contained task or specific question.' },
@@ -1677,6 +1677,7 @@ export function install(rt) {
       const sender = callerBot(exec)
       if (sender === undefined) return 'Only Bots on the team can use note_bot.'
       const room = rt.roomOf(rt.groupOwners.get(exec.agent?.id)?.roomId)
+      if (room !== undefined) refuse('In a group chat, write a normal reply to share an update with members. Mentions in that reply are for display only.')
       const target = rt.findBot(args.to)
       if (target === undefined) return `No Bot named ${args.to}. Team: ${Object.values(state.bots).map(bot => bot.name).join(', ')}`
       if (target.id === sender.id) return 'You cannot leave a note for yourself.'
@@ -1775,7 +1776,7 @@ export function install(rt) {
         places.push(`${activeTasks.length} background task${activeTasks.length === 1 ? '' : 's'}`)
       }
       for (const sessionId of nonTaskRunning) {
-        const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+        const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
         agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })
       }
       if (places.length === 0 && openWorks.length > 0) {
@@ -2444,7 +2445,7 @@ export function install(rt) {
       if (error) return error
       const member = !rt.isMain(self) && !rt.isAdminOf(room, self)
       const info = rt.live.get(exec.agent?.id)?.info
-      if (info?.role === 'room' && info.roomId === room.id) return `You are speaking in "${room.name}" right now. Write your message as your reply instead.`
+      if (info?.role === 'room' && info.roomId === room.id) return `You are speaking in "${room.name}" right now. Write your message as your reply. Mentions in your reply are for display only. Use delegate_work to assign work to group members.`
       const folder = rt.sessionFolder?.(exec.agent?.session ?? exec.agent)
       const text = absoluteLinks(String(args.message ?? '').trim(), folder)
       if (text === '') return 'Write a message to post.'
@@ -2796,6 +2797,11 @@ export function install(rt) {
       try { dispose() } catch (error) { rt.warn('ds-bot: a scoped tool of %s was not removed: %s', id, error) }
     }
   }
+  const isAgentInactive = (agent) => agent === undefined
+    || agent.ctx?.fiber?.uid === null
+    || agent.ctx?.fiber?.disposed === true
+    || (agent.session?.id !== undefined && rt.isSessionDisposing?.(agent.session.id) === true)
+
   const syncScopedSession = (id) => {
     if (id === undefined) return
     const held = scoped.get(id)
@@ -2805,13 +2811,19 @@ export function install(rt) {
     for (const id of scoped.keys()) {
       if (!rt.isBotSession(id) && rt.roomOf(id) === undefined) unscope(id)
     }
+    const agents = ctx.get?.('agents')
     const seen = new Set()
-    for (const agent of ctx.get?.('agents')?.list?.() ?? []) {
+    for (const agent of agents?.list?.() ?? []) {
       if (agent?.session?.id !== undefined) seen.add(agent.session.id)
       hideBotUnusedTools(agent)
     }
-    for (const [id, held] of scoped) {
-      if (!seen.has(id) && held.agent !== undefined) hideBotUnusedTools(held.agent)
+    for (const [id, held] of Array.from(scoped.entries())) {
+      if (seen.has(id) || held.agent === undefined) continue
+      if (isAgentInactive(held.agent)) {
+        unscope(id)
+        continue
+      }
+      hideBotUnusedTools(held.agent)
     }
   }
   ctx.effect(() => () => { for (const id of scoped.keys()) unscope(id) }, 'ds-bot: scoped team tools')
@@ -2829,7 +2841,7 @@ export function install(rt) {
 
   const registerless = new WeakSet()
   const shareBotTools = (agent) => {
-    if (agent === undefined) return
+    if (isAgentInactive(agent)) return
     const id = agent.session?.id
     const owns = rt.isBotSession(id)
     const relayOnly = !owns && rt.roomOf(id) !== undefined
@@ -3371,13 +3383,17 @@ export function install(rt) {
   let scopeDepth = 0
   let toolsChangedDuringScope = false
   const scopeBotTools = (agent) => {
+    const id = agent?.session?.id
+    if (isAgentInactive(agent)) {
+      if (id !== undefined && scoped.get(id)?.agent === agent) unscope(id)
+      return
+    }
     try {
       rt.scopeCodeMode?.(agent)
     } catch (error) {
-      rt.warn?.('ds-bot: scoping code-mode for %s failed: %s', agent?.session?.id, error)
+      rt.warn?.('ds-bot: scoping code-mode for %s failed: %s', id, error)
     }
     shareBotTools(agent)
-    const id = agent?.session?.id
     const shadows = rt.shadowShells?.(agent) ?? []
     if (shadows.length > 0) {
       const held = scoped.get(id) ?? { relay: false, tools: false, hiddenChecked: false, hiddenDenied: new Set(), hiddenPending: new Set(), disposers: [], unlisted: new Set() }
@@ -3616,8 +3632,9 @@ export function install(rt) {
     setTimeout(() => void blockGoal(id), 0)
   })
   ctx.on?.('agent/disposed', ({ agent }) => {
-    const id = agent?.id
+    const id = agent?.id ?? agent?.session?.id
     if (id === undefined) return
+    if (scoped.get(id)?.agent === agent) unscope(id)
     calledInPosts.delete(id)
     keptUp.delete(id)
   })
@@ -3637,7 +3654,7 @@ export function install(rt) {
       const self = rt.selfOf(exec.agent?.id)
       const bot = rt.botOf(self)
       if (!bot) return 'Only Bots on the team can use list_capabilities.'
-      const items = Object.values(state.capabilities?.items ?? {})
+      const items = rt.capabilityLibraryView()
       // Keys the user shared with the nodes (fork.132): names for a Main Bot, a count for anyone else; never a value.
       const keysOut = rt.sharedSecretNames?.() ?? []
       const keysIn = rt.hubSecretNames?.() ?? []
@@ -3653,15 +3670,16 @@ export function install(rt) {
         const extra = item.kind === 'pack' ? `; includes ${(item.items ?? []).join(', ') || 'nothing'}`
           : item.kind === 'mcp' && item.transport === 'stdio' ? `; ${item.approved ? 'allowed' : 'needs user approval'}` : ''
         const itemStatus = statuses[item.name]
-        const state = itemStatus ? ` (${itemStatus.state}${itemStatus.error ? `: ${itemStatus.error}` : ''})` : ''
+        const attachedState = itemStatus ? ` (${itemStatus.state}${itemStatus.error ? `: ${itemStatus.error}` : ''})` : ''
         const shared = item.sharedFrom?.startsWith('hub:') ? '; shared by the hub' : ''
         const mcpToNodes = item.kind === 'mcp' && !item.sharedFrom && typeof rt.sharedMcp?.sync === 'function'
           ? (item.share === false ? '; not shared with the nodes (turned off)' : item.transport === 'stdio' && !item.approved ? '; not shared with the nodes (not approved yet)' : '; shared with every node, called through the hub')
           : ''
         const toNodes = sharing.has(item.name) ? (sharing.get(item.name).shared ? '; goes to every node' : `; not shared with the nodes: ${sharing.get(item.name).reason}`) : ''
         const on = shared !== '' && !(bot.capabilityOff ?? []).includes(item.name) ? '; on for you' : ''
-        const status = bot.capabilities?.includes(item.name) ? `; attached to you${state}` : ''
-        return `- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${shared}${toNodes}${mcpToNodes}${on}${status}`
+        const status = bot.capabilities?.includes(item.name) ? `; attached to you${attachedState}` : bot.packs?.includes(item.name) ? '; in your catalog' : ''
+        const builtin = item.builtin ? '; built in, catalog only' : ''
+        return `- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${builtin}${shared}${toNodes}${mcpToNodes}${on}${status}`
       })
       return ['Shared capabilities:', ...lines, ...keyLines].join('\n')
     },

@@ -252,3 +252,8 @@ export const MEMORY_BACKENDS = ['auto', 'mneme', 'file', 'federation', 'none']
 // How many hands one piece of work may be passed through, Bot to Bot, from the turn that started it (OpenMausBot's
 // depth limit, fork.125). Deeper is refused: with no clock on a wait, a chain that loops would wait forever.
 export const WORK_DEPTH_MAX = 4
+
+// Inactive Bot, group, task, and DSH Agent Sessions unload from V8 memory after
+// this idle grace period and resume transparently from disk on next use.
+export const SESSION_IDLE_UNLOAD_MS = 5 * 60_000
+export const SESSION_IDLE_SWEEP_MS = 60_000

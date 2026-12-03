@@ -2337,7 +2337,6 @@ export function install(rt) {
       await recoverObligations(keepTaskSessions).catch(error => rt.warn('ds-bot: replaying pending obligations failed: %s', error))
       await Promise.resolve(recoverScheduler({ keepTaskSessions })).catch(error => rt.warn('ds-bot: reconciling background tasks failed: %s', error))
       // What a group's members were asked for and will not pick up is settled now.
-      recoverWaitingResults()
       await rt.settleRoomBatches?.({ startup: true })
       await rt.settleRoomReports?.(undefined, { startup: true })
       await reconcileStartupOrphanWorks(keptWorks).catch(error => rt.warn('ds-bot: reconciling orphan works failed: %s', error))
@@ -2346,12 +2345,6 @@ export function install(rt) {
     }
   }
 
-
-  function recoverWaitingResults() {
-    if (rt.readOnly() !== undefined) return
-    const queued = rt.existingCoordDb?.()?.sweepStarvedWaitingWorks()
-    if (queued?.length) void rt.kickScheduler?.().catch(error => rt.warn('ds-bot: delivering recovered results failed: %s', error))
-  }
 
   ctx.effect(() => {
     const pending = Object.keys(interrupted.turns).length > 0
@@ -2381,7 +2374,6 @@ export function install(rt) {
               ? reconcileTerminalMarkers().then(() => recoverObligations()).then(() => recoverScheduler({ lazy: true }))
               : recoverScheduler({ lazy: true })
           })
-          .then(() => recoverWaitingResults())
           .then(() => rt.settleRoomBatches?.({ startup: true }))
           .then(() => rt.settleRoomReports?.(undefined, { startup: true }))
           .catch(error => rt.warn('ds-bot: settling group batches failed: %s', error))

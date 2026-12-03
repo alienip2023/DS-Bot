@@ -42,7 +42,7 @@ import { linesFor } from './steward.js'
 import { estimateTokens, splitRef, textOf, unquote } from './text.js'
 import { EMPTY_MAIN, GONE, DENIED, MAIN, MEMORY_LIMITS, NO_MATCH, RECENT_REMOVAL, REFUSED, ROUTED, SNAPSHOT_TRUNCATED, addLink, bodySize, cleanDay, cleanEntry, cleanTopic, entryId, fitWindow, formatEntry, insertEntry, isEmptyTopic, isExpired, isPinned, joinLines, looksSecret, matchEntries, newEntryId, parseAsk, parseMemory, promptEntry, readdMatch, TEAM_SHARED, removeLink, splitMeta, squash, topicAbout, WINDOW_SHARE, wordsOf } from './memory-entries.js'
 import { entryWords, pickRecalled, rankEntries } from './memory-search.js'
-import { GROUP_HEADING, GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE, RECALL_HEADING, RECALL_NOTE, SUMMARY_SYSTEM, UPDATE_HEADING, UPDATE_NOTE, askRequest, askSystem, groupNote, groupSummaryRequest, memoryRules, summaryRequest, teamRule } from './memory-copy.js'
+import { GROUP_HEADING, GROUP_MEMORY_SOURCE, GROUP_REVIEW_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE, RECALL_HEADING, RECALL_NOTE, SUMMARY_SYSTEM, UPDATE_HEADING, UPDATE_NOTE, askRequest, askSystem, groupNote, groupSummaryRequest, memoryRules, summaryRequest, teamRule } from './memory-copy.js'
 import { install as ensureContextRuntime } from './context-runtime.js'
 import { installReview } from './memory-review.js'
 import { installTidy } from './memory-tidy.js'
@@ -236,7 +236,7 @@ export function install(rt) {
     return
   }
 
-  const reviewOn = config.memoryReview !== false
+  const reviewOn = () => config.memoryReview !== false && state.prefs.memoryReview !== false
   const root = join(home, 'memory')
   const journalPath = join(root, 'journal.jsonl')
   // The half-written row of the change log, kept beside it as the evidence it is.
@@ -517,14 +517,21 @@ export function install(rt) {
   const mainLimit = scope => state.prefs.memoryLimits?.[scope.kind] ?? MEMORY_LIMITS[scope.kind]
   const fileName = file => (file.topic === undefined ? MAIN : `topic [[${file.topic}]]`)
 
-  async function writeText(path, text) {
+  async function writeText(path, text, check) {
     await mkdir(dirname(path), { recursive: true })
     // The temporary name sits next to the file and stays short however long the
     // file's own name is: a legal name near the system's per-name limit must
     // still write, and one made of the whole path would not.
     const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
     await writeFile(temp, text, 'utf8')
-    await replaceFile(temp, path)
+    if (check === undefined) return replaceFile(temp, path)
+    try {
+      check()
+      await replaceFile(temp, path, check)
+    } catch (error) {
+      await unlink(temp).catch(() => {})
+      throw error
+    }
   }
   let writing = Promise.resolve()
   const queued = (job) => {
@@ -1151,7 +1158,7 @@ export function install(rt) {
     return changes
   }
 
-  async function publish({ op, scope, steps, row }) {
+  async function publish({ op, scope, steps, row, signal }) {
     const id = randomUUID()
     const time = nextRowTime()
     const key = scope ?? row.scope
@@ -1159,7 +1166,10 @@ export function install(rt) {
     // The record has to be readable back, so its size is checked before the change
     // is accepted: a record that cannot be read would stop the memory for good.
     const text = serializePending(record)
-    await writeText(pendingPath(root), text)
+    await writeText(pendingPath(root), text, signal === undefined ? undefined : () => {
+      signal.throwIfAborted()
+      if (!reviewOn()) throw new DOMException('Automatic memory review is off', 'AbortError')
+    })
     try {
       await applySteps(steps)
       await journalRow(record.row)
@@ -1426,7 +1436,7 @@ export function install(rt) {
     return { written, room, steps: [...steps, ...room.steps] }
   }
 
-  async function addEntryNow({ scope, topic, text, meta, actor, label, moving = false }) {
+  async function addEntryNow({ scope, topic, text, meta, actor, label, moving = false, signal }) {
     writable(scope, actor)
     const files = await loadScopeAsync(scope)
     const entries = allEntries(files)
@@ -1458,7 +1468,7 @@ export function install(rt) {
     const fresh = target === undefined
     if (fresh) target = { topic: name, file: `${name}.md`, path: join(dirOf(scope), `${name}.md`), content: '', ...parseMemory(`# ${name}\n`) }
     const { written, room, steps } = insertWithRoom(files, scope, target, line)
-    await publish({ op: 'add', scope: scopeKey(scope), steps, row: { op: 'add', scope: logKeyOf(scope), ...logPlaceOf(scope), file: target.file, ...actorOf(actor), after: line, ...movedRow(room) } })
+    await publish({ op: 'add', scope: scopeKey(scope), steps, row: { op: 'add', scope: logKeyOf(scope), ...logPlaceOf(scope), file: target.file, ...actorOf(actor), after: line, ...movedRow(room) }, signal })
     noteNews(scope, actor, 'add', line)
     const where = target === main ? MAIN : fresh ? `the new topic [[${name}]], linked from MEMORY.md` : `topic [[${name}]]`
     const after = target === main ? room.lines : written
@@ -1507,7 +1517,7 @@ export function install(rt) {
   }
 
   // The entry keeps its place; `topic` only narrows where to look.
-  function replaceEntry({ scope, topic, match, text, meta, actor, label, topicOnly = false }) {
+  function replaceEntry({ scope, topic, match, text, meta, actor, label, topicOnly = false, signal }) {
     return queued(async () => {
       await recoverPending()
       writable(scope, actor)
@@ -1540,13 +1550,14 @@ export function install(rt) {
         scope: scopeKey(scope),
         steps: [writeStep(old.file.path, joinLines(room.lines)), ...room.steps],
         row: { op: 'replace', scope: logKeyOf(scope), ...logPlaceOf(scope), file: old.file.file, ...actorOf(actor), before, after: line, ...movedRow(room) },
+        signal,
       })
       noteNews(scope, actor, 'replace', line)
       return { changed: true, file: old.file, message: `Updated in ${label} (${fileName(old.file)}): "${old.text}" is now "${text}".${movedNote(room)}` }
     })
   }
 
-  function removeEntry({ scope, topic, match, actor, label, topicOnly = false }) {
+  function removeEntry({ scope, topic, match, actor, label, topicOnly = false, signal }) {
     return queued(async () => {
       await recoverPending()
       writable(scope, actor)
@@ -1555,11 +1566,11 @@ export function install(rt) {
       if (topicOnly && old.file.topic === undefined) {
         throw Object.assign(new Error('Removing a team entry that every conversation reads requires always: true. Pass always: true only if you intend to delete an always-loaded entry from team MEMORY.md.'), { code: DENIED })
       }
-      return removeEntryNow({ scope, files, old, actor, label })
+      return removeEntryNow({ scope, files, old, actor, label, signal })
     })
   }
 
-  async function removeEntryNow({ scope, files, old, actor, label }) {
+  async function removeEntryNow({ scope, files, old, actor, label, signal }) {
     const before = old.file.lines[old.line]
     const lines = old.file.lines.filter((_line, index) => index !== old.line)
     // A topic left with nothing but its title (or `> about` note) goes, and so does its link.
@@ -1577,6 +1588,7 @@ export function install(rt) {
       scope: scopeKey(scope),
       steps,
       row: { op: 'remove', scope: logKeyOf(scope), ...logPlaceOf(scope), file: old.file.file, ...actorOf(actor), before, ...(empty ? { removedTopic: true } : {}) },
+      signal,
     })
     noteNews(scope, actor, 'remove', before)
     return { changed: true, file: old.file, message: `Removed from ${label} (${fileName(old.file)}): "${old.text}", all of it, so save again with bot_remember any part that is still true. The change log keeps a copy.${empty ? ` The topic [[${old.file.topic}]] was empty, so it is gone too.` : ''}` }
@@ -1838,7 +1850,7 @@ export function install(rt) {
   function memoryRulesSection(bot) {
     return [
       '# Your memory',
-      memoryRules(reviewOn),
+      memoryRules(reviewOn()),
       teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id)),
     ].join('\n')
   }
@@ -1847,7 +1859,7 @@ export function install(rt) {
     const groupRead = sectionRead(join(dirOf(group), MAIN))
     const groupTopics = sectionTopics(group)
     return {
-      text: [GROUP_HEADING, groupNote(reviewOn), '', ...sectionEntries(groupRead, groupTopics.lines, bot)].join('\n'),
+      text: [GROUP_HEADING, groupNote(reviewOn()), '', ...sectionEntries(groupRead, groupTopics.lines, bot)].join('\n'),
       failed: groupRead.failed !== undefined || groupTopics.failed === true,
     }
   }
@@ -1858,7 +1870,7 @@ export function install(rt) {
       sectionTopicsAsync(group),
     ])
     return {
-      text: [GROUP_HEADING, groupNote(reviewOn), '', ...sectionEntries(groupRead, groupTopics.lines, bot)].join('\n'),
+      entries: sectionEntries(groupRead, groupTopics.lines, bot),
       failed: groupRead.failed !== undefined || groupTopics.failed === true,
     }
   }
@@ -2126,7 +2138,7 @@ export function install(rt) {
     // (ownSnapshot in agent/pre-step), matching groupSnapshot and refreshing when
     // the context epoch advances after compaction. Legacy sessions that already
     // froze entries in snapshots/<sessionId>.md keep them there until renewed.
-    const marks = [memoryRules(reviewOn), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
+    const marks = [memoryRules(reviewOn()), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
     const holds = text => marks.every(mark => text.includes(mark))
     const kept = frozen.get(sessionId)
     if (kept !== undefined && (kept.includes(OWN_HEADING) || kept.includes(GROUP_HEADING)) && holds(kept)) return kept
@@ -2155,7 +2167,7 @@ export function install(rt) {
     if (sessionId === undefined) return ''
     const bot = rt.botOf(rt.selfOf(sessionId))
     if (bot === undefined) return ''
-    const marks = [memoryRules(reviewOn), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
+    const marks = [memoryRules(reviewOn()), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
     const holds = text => marks.every(mark => text.includes(mark))
     const kept = frozen.get(sessionId)
     if (kept !== undefined && (kept.includes(OWN_HEADING) || kept.includes(GROUP_HEADING)) && holds(kept)) return kept
@@ -2301,7 +2313,7 @@ export function install(rt) {
     if (pending.pending === true || pending.failed === true) return undefined
     const path = snapshotPath(sessionId)
     const legacy = frozen.get(sessionId) ?? (existsSync(path) ? sectionRead(path).text : '')
-    const marks = [memoryRules(reviewOn), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
+    const marks = [memoryRules(reviewOn()), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
     const hasLegacySystemEntries = legacy.includes(OWN_HEADING) && marks.every(mark => legacy.includes(mark))
     const roomId = roomIdOf(sessionId)
     const member = roomId !== undefined && rt.roomOf(roomId)?.members.includes(bot.id) === true
@@ -2360,6 +2372,7 @@ export function install(rt) {
   // froze entries in their system prompt keep them there.
   const isOwnMemory = message => message?.source?.kind === OWN_MEMORY_SOURCE
   const isGroupMemory = message => message?.source?.kind === GROUP_MEMORY_SOURCE
+  const isGroupReviewNote = message => message?.source?.kind === GROUP_REVIEW_SOURCE
   const isCommittedInEpoch = (message, epoch) => message?.source?.pending !== true
     && message?.source?.failed !== true
     && (epoch === 0 ? true : (message.source?.epoch ?? 0) >= epoch)
@@ -2396,7 +2409,7 @@ export function install(rt) {
     const update = ownUnavailable
       ? undefined
       : await memoryUpdateAsync(agent, bot, member ? roomId : undefined, {
-          groupRefreshed: snapshot !== undefined,
+          groupRefreshed: isGroupMemory(snapshot),
           historyOf,
         })
     if (update !== undefined) front.push(update)
@@ -2617,11 +2630,31 @@ export function install(rt) {
 
   async function groupSnapshotAsync(agent, roomId, bot, decision, historyOf) {
     const epoch = contextRuntime.epochOf(agent.id)
-    if ((await sectionForAsync(agent.id)).includes(GROUP_HEADING) || decision.messages.some(message => isGroupMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
+    if ((await sectionForAsync(agent.id)).includes(GROUP_HEADING)) return undefined
     const history = historyOf !== undefined
       ? historyOf()
       : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
-    if (history.some(message => isGroupMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
+    const latest = predicate => {
+      const current = message => predicate(message) && isCommittedInEpoch(message, epoch)
+      return decision.messages.findLast(current) ?? history.findLast(current)
+    }
+    if (latest(isGroupMemory) !== undefined) {
+      const note = latest(message => isGroupMemory(message) || isGroupReviewNote(message))
+      const previousReview = note.source.memoryReview ?? textOf(note.content).includes(groupNote(true))
+      const memoryReview = reviewOn()
+      if (previousReview === memoryReview) return undefined
+      const text = groupNote(memoryReview)
+      return createUserMessage({
+        content: [{ type: 'text', text }],
+        source: {
+          kind: GROUP_REVIEW_SOURCE,
+          form: 'snapshot',
+          epoch,
+          memoryReview,
+          sections: [{ name: GROUP_REVIEW_SOURCE, text }],
+        },
+      })
+    }
     const result = await queued(async () => {
       const groupMainPath = join(dirOf(groupScope(roomId)), MAIN)
       const groupKeys = new Set([scopeKey(groupScope(roomId))])
@@ -2646,16 +2679,19 @@ export function install(rt) {
       return undefined
     }
     const { groupCursor, group } = result
+    const review = reviewOn()
     if (group.failed) return undefined
+    const text = [GROUP_HEADING, groupNote(review), '', ...group.entries].join('\n')
     groupSeen.set(agent.id, groupCursor)
     return createUserMessage({
-      content: [{ type: 'text', text: group.text }],
+      content: [{ type: 'text', text }],
       source: {
         kind: GROUP_MEMORY_SOURCE,
         form: 'snapshot',
         epoch,
+        memoryReview: review,
         watermark: { time: groupCursor.time, ids: [...groupCursor.ids] },
-        sections: [{ name: GROUP_MEMORY_SOURCE, text: group.text }],
+        sections: [{ name: GROUP_MEMORY_SOURCE, text }],
       },
     })
   }
@@ -3280,8 +3316,9 @@ export function install(rt) {
 
   // A Bot's memory calls run on what the Bot runs on: a local agent Bot's on its own
   // CLI and model (see botShot).
-  async function modelFor(bot) {
+  async function modelFor(bot, reviewRoute) {
     const desired = await rt.desiredModel(bot)
+    if (reviewRoute !== undefined && !rt.isLocalAgentRoute?.(splitRef(desired)?.provider)) return reviewRoute
     // The team default a joined shadow falls back to is a model this machine serves,
     // never a local agent route: a local agent Bot's own calls go through botShot.
     const team = rt.isLocalAgentRef?.(state.prefs.defaultBotModel) === true ? undefined : state.prefs.defaultBotModel
@@ -3302,7 +3339,12 @@ export function install(rt) {
   // without the tag the meter would file them under "other". Auxiliary memory calls
   // can pass a dedicated `cacheKey` so their prompt_cache_key / session-id does not
   // collide with the Bot's main chat session while usage still bills under `tag.sessionId`.
-  async function oneShot(route, system, text, tag) {
+  const shotSignal = (signal) => {
+    const timeout = AbortSignal.timeout(modelTimeoutMs)
+    return signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+  }
+  async function oneShot(route, system, text, tag, signal) {
+    signal?.throwIfAborted()
     const info = await ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined)
     const efforts = info?.reasoning?.efforts ?? []
     // Thinking counts against the same output budget as the answer, so ask for
@@ -3318,6 +3360,7 @@ export function install(rt) {
     const cacheSessionId = stableCacheKey(tag?.cacheKey) ?? tag?.sessionId
     let lastKind = 'stop'
     for (let attempt = 0; attempt < budgets.length; attempt += 1) {
+      signal?.throwIfAborted()
       const maxTokens = budgets[attempt]
       const callOptions = {
         provider: route.provider,
@@ -3327,9 +3370,10 @@ export function install(rt) {
         system,
         messages,
         maxTokens,
-        signal: AbortSignal.timeout(modelTimeoutMs),
+        signal: shotSignal(signal),
       }
       const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      signal?.throwIfAborted()
       const finish = assembler.finish
       // The only signal here is the time limit; the provider reports it as a bare
       // "Request was aborted", which tells nobody that the model was too slow (#2026).
@@ -3359,28 +3403,38 @@ export function install(rt) {
   // A served model can still refuse the call (a key without access, say), and
   // desiredModel only falls back for models that are not served; so a failed call
   // is tried once more on the profile default.
-  async function botShot(bot, system, text, tag) {
-    const own = await modelFor(bot)
+  async function botShot(bot, system, text, tag, { reviewRoute, signal } = {}) {
+    const route = await modelFor(bot, reviewRoute)
+    signal?.throwIfAborted()
     // A local agent CLI answers in a one-off read-only session; a fallback never
     // leaves the Bot's run mode.
-    if (rt.isLocalAgentRoute?.(own.provider) === true) {
-      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, { route: own.provider, model: own.model, system, prompt: text, kind: tag?.kind ?? 'memory', signal: AbortSignal.timeout(modelTimeoutMs) }) ?? '').trim()
+    if (rt.isLocalAgentRoute?.(route.provider) === true) {
+      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, { route: route.provider, model: route.model, system, prompt: text, kind: tag?.kind ?? 'memory', signal: shotSignal(signal) }) ?? '').trim()
       // As on a model: an empty answer is no answer, so nothing saved is replaced by it.
-      if (reply === '') throw new Error(`${own.provider}/${own.model} wrote nothing; no answer was written`)
+      if (reply === '') throw new Error(`${route.provider}/${route.model} wrote nothing; no answer was written`)
       return reply
     }
+    if (reviewRoute !== undefined) return oneShot(route, system, text, tag, signal)
     try {
-      return await oneShot(own, system, text, tag)
+      return await oneShot(route, system, text, tag, signal)
     } catch (error) {
+      signal?.throwIfAborted()
       const fallback = splitRef(await rt.defaultModel())
-      if (fallback === undefined || (fallback.provider === own.provider && fallback.model === own.model)) throw error
+      if (fallback === undefined || (fallback.provider === route.provider && fallback.model === route.model)) throw error
       try {
-        return await oneShot(fallback, system, text, tag)
+        return await oneShot(fallback, system, text, tag, signal)
       } catch (again) {
+        signal?.throwIfAborted()
         const said = failure => failure?.message ?? String(failure)
-        throw new Error(`${own.provider}/${own.model}: ${said(error)}; ${fallback.provider}/${fallback.model}: ${said(again)}`)
+        throw new Error(`${route.provider}/${route.model}: ${said(error)}; ${fallback.provider}/${fallback.model}: ${said(again)}`)
       }
     }
+  }
+
+  const reviewShot = (bot, system, text, tag, signal) => {
+    const route = splitRef(state.prefs.memoryReviewModel)
+    const reviewRoute = route?.model && !rt.isLocalAgentRoute?.(route.provider) ? route : undefined
+    return botShot(bot, system, text, tag, { reviewRoute, signal })
   }
 
   /** @type {Map<string, {hash:string, text:string, at:number}>} */
@@ -4048,7 +4102,7 @@ export function install(rt) {
     return await memoryView(panelBody(panel))
   }
 
-  const { memoryReviews, forgetBotReview, forgetGroupReview } = installReview(rt, { backendOf, root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, loadScopeAsync, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, botShot, languageNow, taskOwnerOf })
+  const { memoryReviews, memoryReviewChanged, forgetBotReview, forgetGroupReview } = installReview(rt, { backendOf, root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, loadScopeAsync, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, reviewShot, languageNow, taskOwnerOf })
 
   const { tidyViewAsync, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, USER, changedSince, changedSinceAsync, noteWindow, windowUsable, readdGuarded: readdGuardedAsync })
 
@@ -4075,6 +4129,7 @@ export function install(rt) {
 
   Object.assign(rt, {
     memoryEnabled: true, renewMemory, freshMemoryView, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryEdit, memoryAdd, memoryReviews,
+    memoryReviewEnabled: reviewOn, memoryReviewChanged,
     memoryNews: () => Object.fromEntries(news), botShot, tidyMemoryNow: tidyNow, tidyMemoryTick: tidyTick, pruneMemorySnapshots: pruneSnapshotsAsync,
     memoryHost: Object.freeze({
       TEAM, ownScope, groupScope, dirOf, mainLimit, loadScope,

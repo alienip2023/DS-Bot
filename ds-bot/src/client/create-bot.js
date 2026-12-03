@@ -8,7 +8,7 @@ import { ChevronLeftIcon, CloseIcon } from './icons.js'
 import { useEscape } from './overlay-hooks.js'
 import { createPayload, freshBotName, startModel } from './bot-draft.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
-import { presetState } from './agent-preset.js'
+import { defaultPreset, presetState } from './agent-preset.js'
 import { ModelMenu, useAgentModels } from './model-menu.js'
 import { CliList, ReadingModels, RunModeSwitch, useLocalAgents } from './agent-cards.js'
 import { agentAvatar, modelsFor, routeOf } from './agent-routes.js'
@@ -61,7 +61,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const local = mode === 'local' && canRunLocal
   const localAgents = useLocalAgents(local)
   const presetAvailable = !local && canRunLocal
-  const { presets, error: presetError, refresh: refreshPresets } = useAgentPresets(presetAvailable ? actions : undefined)
+  const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(presetAvailable ? actions : undefined)
   const [reading, readModels] = useAgentModels(actions)
   const chosen = local ? agentModel : model
   const chosenEffort = local ? agentEffort : effort
@@ -128,6 +128,15 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
     }
     readModels(agent.route)
   }
+  const defaultInfo = defaultPreset(presets, dsBotDefault)
+  const createPresetError = Boolean(presetError) || (agentPreset === null && defaultInfo.error)
+  const createPresetNote = presetError
+    ? t('The preset list could not be loaded.')
+    : agentPreset
+      ? t('The Bot runs on the {name} agent preset.', { name: presetState(agentPreset, presets, dsBotDefault).name })
+      : (defaultInfo.fallback || defaultInfo.error)
+        ? defaultInfo.description
+        : t('The Bot runs on the default agent preset.')
   const worn = local && chosen !== '' && !ownLook ? agentAvatar(routeOf(chosen))?.image : undefined
   const previewLook = image ? { ...look, image } : worn ? { ...look, image: worn } : look
   // Group templates by category for the optgroup selector.
@@ -287,12 +296,8 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
         h('span', { className: 'bt-note' }, t('Enrollment token for pairing this worker.')))) : null,
     presetAvailable ? h('div', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Agent preset')),
-      h(AgentPresetMenu, { value: agentPreset, presets, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true, portalRef }),
-      h('span', { className: presetError ? 'bt-note bt-danger' : 'bt-note' }, presetError
-        ? t('The preset list could not be loaded.')
-        : agentPreset
-          ? t('The Bot runs on the {name} agent preset.', { name: presetState(agentPreset, presets).name })
-          : t('The Bot runs on the default agent preset.'))) : null,
+      h(AgentPresetMenu, { value: agentPreset, presets, dsBotDefault, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true, portalRef }),
+      h('span', { className: createPresetError ? 'bt-note bt-danger' : 'bt-note', role: createPresetError ? 'alert' : undefined }, createPresetNote)) : null,
     error ? h('div', { className: 'bt-error', role: 'alert', style: { padding: 0 } }, error) : null,
     h('div', { className: 'bt-create-foot' },
       h('button', { type: 'button', className: 'bt-soft', onClick: onBack }, canGoBack ? t('Back') : t('Cancel')),

@@ -16,9 +16,10 @@
 // activity items first: a test can then tell whether the one text event reached
 // the client. `--record <file>` appends the params of thread/start and thread/resume,
 // so a test can check the shape the client sent without a model call.
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync } from 'node:fs'
+import { JsonRpcPeer, wireProcess } from '../../src/host/local-agents/jsonrpc.js'
 const exitAfterTurn = process.argv.includes('--exit-after-turn')
 const textOnly = process.argv.includes('--text-only')
 const parityCompletion = process.argv.includes('--parity-completion')
@@ -46,6 +47,8 @@ const threadResult = (id, requestedSandbox) => {
   const sandbox = resolvedSandboxAt === -1 && type !== undefined ? { type } : resolvedSandbox
   return { thread: { id, ...(sandbox === undefined ? {} : { sandbox }) } }
 }
+const threadStartGateAt = process.argv.indexOf('--thread-start-gate')
+const threadStartGate = threadStartGateAt === -1 ? undefined : process.argv[threadStartGateAt + 1]
 const record = (method, params) => {
   if (recordPath !== undefined) appendFileSync(recordPath, `${JSON.stringify({ method, params })}\n`)
 }
@@ -88,35 +91,51 @@ async function elicitTurn(thread, turnId, text) {
   notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
 }
 
-// Mirrors real codex-cli 0.171.0: POST /mcp initialize -> notifications/initialized
-// -> tools/list once per loaded thread, with 0 GET /mcp SSE streams opened.
+const mcpPeers = new Map()
+process.stdin.on('end', () => {
+  for (const child of mcpPeers.values()) child.stdin.end()
+})
+
+async function mcpRpc(server, id, method, params = {}) {
+  if (server.command !== undefined) {
+    let child = mcpPeers.get(server)
+    if (child === undefined) {
+      child = spawn(server.command, server.args, { env: { ...process.env, ...server.env }, stdio: ['pipe', 'pipe', 'inherit'] })
+      const peer = child.peer = new JsonRpcPeer(message => child.stdin.write(`${JSON.stringify(message)}\n`))
+      wireProcess(child, peer)
+      child.on('error', error => peer.close(error))
+      child.on('exit', () => peer.close())
+      mcpPeers.set(server, child)
+    }
+    if (id === undefined) { child.peer.notify(method, params); return undefined }
+    return { result: await child.peer.request(method, params, { timeout: 5_000 }) }
+  }
+  const response = await fetch(server.url, {
+    method: 'POST',
+    headers: { ...server.http_headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+    signal: AbortSignal.timeout(5_000),
+  })
+  if (!response.ok) throw new Error(`MCP HTTP ${response.status}`)
+  if (id === undefined) return undefined
+  if (!response.headers.get('content-type')?.includes('text/event-stream')) return response.json()
+  const raw = await response.text()
+  const lines = raw.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
+  return lines.find(item => item.id === id)
+}
+
 async function fetchMcpToolsOnce(params) {
   const server = params?.config?.mcp_servers?.dsbot
   if (server === undefined) return []
-  const headers = { ...server.http_headers, 'content-type': 'application/json' }
-  const post = (body) => fetch(server.url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(5_000),
-  })
-  await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fake-codex', version: '1' } } })
-  await post({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })
-  const listed = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }).then(r => r.json())
+  await mcpRpc(server, 1, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fake-codex', version: '1' } })
+  await mcpRpc(server, undefined, 'notifications/initialized')
+  const listed = await mcpRpc(server, 2, 'tools/list')
   return (listed.result?.tools ?? []).map(tool => tool.name)
 }
 
 async function callMcpTool(params, name, args = {}) {
   const server = params?.config?.mcp_servers?.dsbot
-  const response = await fetch(server.url, {
-    method: 'POST',
-    headers: { ...server.http_headers, 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: args } }),
-    signal: AbortSignal.timeout(5_000),
-  })
-  const raw = await response.text()
-  const lines = raw.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
-  const replyMsg = lines.find(item => item.id === 3)
+  const replyMsg = await mcpRpc(server, 3, 'tools/call', { name, arguments: args })
   return replyMsg?.result?.content?.map(block => block.text ?? '').join('') ?? ''
 }
 
@@ -142,12 +161,7 @@ function runTurn(thread, turnId, text, effort, images = []) {
     const folder = text.match(/move-work-dir ([^\r\n]+)/)?.[1]
     const server = thread?.params?.config?.mcp_servers?.dsbot
     if (folder !== undefined && server !== undefined) {
-      void fetch(server.url, {
-        method: 'POST',
-        headers: { ...server.http_headers, 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'update_bot', arguments: { work_dir: folder } } }),
-        signal: AbortSignal.timeout(5000),
-      }).then(response => response.text()).catch(error => finish(error.message))
+      void callMcpTool(thread.params, 'update_bot', { work_dir: folder }).catch(error => finish(error.message))
       return
     }
   }
@@ -184,12 +198,7 @@ function runTurn(thread, turnId, text, effort, images = []) {
       notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
     }
     const server = thread.params.config.mcp_servers.dsbot
-    void fetch(server.url, {
-      method: 'POST',
-      headers: { ...server.http_headers, 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
-      signal: AbortSignal.timeout(5000),
-    }).then(response => response.json()).then(
+    void mcpRpc(server, 1, 'tools/list').then(
       result => finish(result.result?.tools.map(tool => tool.name).join(', ') ?? 'MCP error'),
       () => finish('MCP transport error'),
     )
@@ -400,6 +409,11 @@ process.stdin.on('data', (chunk) => {
     switch (method) {
       case 'initialize': reply(id, { userAgent: 'fake-codex' }); break
       case 'initialized': break
+      case 'mcpServerStatus/list': {
+        const thread = threads.get(params.threadId)
+        void Promise.resolve(thread?.cachedTools ?? []).then(names => reply(id, { tools: names }))
+        break
+      }
       case 'model/list':
         reply(id, {
           data: [{
@@ -422,7 +436,15 @@ process.stdin.on('data', (chunk) => {
         const thread = { id: randomUUID(), params }
         if (cacheMcpTools) thread.cachedTools = fetchMcpToolsOnce(params).catch(() => [])
         threads.set(thread.id, thread)
-        reply(id, threadResult(thread.id, params.sandbox))
+        if (threadStartGate === undefined) reply(id, threadResult(thread.id, params.sandbox))
+        else {
+          const timer = setInterval(() => {
+            if (!existsSync(threadStartGate)) return
+            clearInterval(timer)
+            reply(id, threadResult(thread.id, params.sandbox))
+            record('thread/start:replied', {})
+          }, 10)
+        }
         break
       }
       case 'thread/resume': {

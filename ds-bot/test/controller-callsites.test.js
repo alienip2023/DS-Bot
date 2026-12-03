@@ -47,13 +47,13 @@ function scan() {
 // Upstream dev (merged at fork.128) adds a second changes.js page read (the announced turn of a
 // given turn number, on a cache miss, has its own read beside the latest-turn one) and channel.js's second prompt: a steer the
 // Session cannot take is sent again as a queued turn, through the same wrapped prompt.
+// v0.4.6 centralizes session creation and live-agent resolution in the pool. The channel
+// also shares one wrapped prompt helper across direct sends and queued fallback.
 const DIRECT = {
-  'src/host/agents.js create': 1,
   'src/host/changes.js page': 2,
   'src/host/channel.js page': 1,
-  'src/host/channel.js prompt': 2,
+  'src/host/channel.js prompt': 1,
   'src/host/chat-index.js page': 3,
-  'src/host/delivery.js resolveAgent': 1,
   'src/host/dsh-adapter.js deliveryStatus': 1,
   'src/host/dsh-adapter.js page': 1,
   'src/host/engine-settings.js list': 1,
@@ -64,8 +64,10 @@ const DIRECT = {
   'src/host/parts.js page': 3,
   'src/host/parts.js page (history seed)': 1,
   'src/host/parts.js projections': 1,
-  'src/host/roster.js create': 1,
   'src/host/session-controls.js list': 1,
+  'src/host/session-pool.js create': 2,
+  'src/host/session-pool.js fork': 1,
+  'src/host/session-pool.js resolveAgent': 1,
   'src/host/usage.js list': 2,
   'src/host/usage.js page': 1,
   'src/host/usage.js projections': 1,

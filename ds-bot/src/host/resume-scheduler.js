@@ -5,6 +5,7 @@ import { reconcileCancelledRemoteWorks } from './bot-link.js'
 import { HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, SOURCE_KIND } from './constants.js'
 import { resumeText } from './resume.js'
 import { isActiveTask } from './threads.js'
+import { terminalWorkResultText } from './work-result.js'
 
 const isHostInterrupted = status => status.status === 'aborted'
   && (status.turnEndKind === 'interrupted' || status.cancelCause === 'interrupted' || status.cancelCause === 'disposed')
@@ -703,22 +704,77 @@ export function install(rt) {
           deliveryStatus = await rt.queryDeliveryStatus(sessionId, query)
         } catch (error) {
           if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-          rt.warn?.('ds-bot: delivery status check for %s failed: %s', work.workId, error?.message ?? error)
-          coordDb.pauseWork(work.workId, {
-            status: 'needs_verification',
-            reason: 'delivery_status_unreadable',
-            detail: {
-              sessionId,
-              query,
-              code: error?.code ?? null,
-              message: String(error?.message ?? error),
-            },
+          const corrupt = rt.isCorruptSessionError?.(error)
+            ? await rt.noteCorruptSession?.(sessionId, error)
+            : undefined
+          if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+          if (corrupt === undefined) rt.warn?.('ds-bot: delivery status check for %s failed: %s', work.workId, error?.message ?? error)
+          coordDb.transaction(() => {
+            const current = coordDb.getWork(work.workId)
+            if (!current || current.status !== work.status || current.claimToken !== work.claimToken || current.activeDeliveryKey !== work.activeDeliveryKey) return
+            coordDb.pauseWork(work.workId, {
+              status: 'needs_verification',
+              reason: corrupt !== undefined ? 'session_log_corrupt' : 'delivery_status_unreadable',
+              detail: {
+                sessionId,
+                query,
+                ...(corrupt === undefined ? {} : { logPath: corrupt.logPath, recoveryCommand: corrupt.recoveryCommand, violations: corrupt.violationSummary }),
+                code: error?.code ?? null,
+                message: String(error?.message ?? error),
+              },
+            })
           })
           continue
         }
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
         const reconciled = coordDb.transaction(() => {
-          const result = coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus, autoSettle: true })
+          // Re-verify inside the write transaction that the work still holds the exact
+          // status + claimToken + activeDeliveryKey snapshot we queried before `await queryDeliveryStatus`.
+          // Otherwise a slow D2 query for an earlier completed turn could overwrite and
+          // prematurely settle a newer running claim/turn on the same work.
+          const current = coordDb.getWork(work.workId)
+          if (!current || current.status !== work.status
+            || current.claimToken !== work.claimToken
+            || current.activeDeliveryKey !== work.activeDeliveryKey) {
+            return { action: 'stale_snapshot', work: current ?? work }
+          }
+          let reconcileResultMeta
+          if (work.kind !== 'foreground' && (deliveryStatus?.status === 'completed' || deliveryStatus?.status === 'failed')) {
+            const senderName = rt.botOf?.(work.botId)?.name ?? 'The other Bot'
+            const parentWork = work.parentWorkId ? coordDb.getWork(work.parentWorkId) : undefined
+            const grandAsker = parentWork && parentWork.kind !== 'foreground'
+              ? rt.botOf?.(coordDb.listCalls({ childWorkId: parentWork.workId, status: 'open', limit: 1 })[0]?.callerBotId)?.name
+              : undefined
+            const renderedText = terminalWorkResultText({
+              outcome: deliveryStatus.status === 'completed' ? 'done' : 'failed',
+              workRef: work.workRef,
+              senderName,
+              grandAsker,
+              body: typeof deliveryStatus.assistantText === 'string' ? deliveryStatus.assistantText : '',
+              failure: deliveryStatus.error,
+              includeBody: deliveryStatus.status === 'completed',
+            })
+            reconcileResultMeta = {
+              role: 'reply',
+              replyTo: work.workId,
+              ...(work.workRef ? { workRef: work.workRef } : {}),
+              senderName,
+              renderedText,
+              source: {
+                replyTo: work.workId,
+                ...(work.workRef ? { workRef: work.workRef } : {}),
+                senderName,
+              },
+            }
+          }
+          const result = coordDb.reconcileDeliveryStatus({
+            workId: work.workId,
+            deliveryStatus,
+            autoSettle: true,
+            expectedClaimToken: work.claimToken,
+            expectedDeliveryKey: work.activeDeliveryKey,
+            ...(reconcileResultMeta !== undefined ? { resultMeta: reconcileResultMeta } : {}),
+          })
           // A direct task turn can have consumed its entire inbox before shutdown.
           // Commit its continuation with the requeue so startup sees a runnable task —
           // unless that interrupted turn was already a restart continuation, in which
@@ -747,6 +803,7 @@ export function install(rt) {
           }
           return result
         })
+        if (reconciled.action === 'stale_snapshot') continue
         if (deliveryStatus.consumed === true && !['already_terminal', 'keep_paused'].includes(reconciled.action) && work.status !== 'stopping') {
           rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? 0, sessionId, {
             deliveryKey: deliveryStatus.idempotencyKey ?? work.activeDeliveryKey,
@@ -799,7 +856,24 @@ export function install(rt) {
           coordDb.noteForegroundTurn(botId, sessionId, turn, { ended: true })
         })
       }
-      coordDb.reconcileRuntimeInvariants?.({ startup: true })
+      try {
+        const busySessionIds = new Set()
+        const agents = rt.ctx?.get?.('agents')
+        for (const work of coordDb.listWorks({ statuses: ['running', 'waiting', 'idle'], limit: null })) {
+          const sid = work.sessionId
+          if (!sid || busySessionIds.has(sid)) continue
+          const agentStatus = agents?.get?.(sid)?.status
+          if ((agentStatus !== undefined && agentStatus !== 'idle')
+            || (rt.runningJobs?.(sid)?.length ?? 0) > 0
+            || rt.hasSubagents?.(sid) === true
+            || rt.waitsForApproval?.(sid) === true) {
+            busySessionIds.add(sid)
+          }
+        }
+        coordDb.sweepStarvedWaitingWorks?.({ busySessionIds })
+      } catch (error) {
+        rt.warn?.('ds-bot: starved-waiter invariant sweep failed: %s', error?.message ?? error)
+      }
       await rt.reconcileTasksAfterRestart?.(liveTaskSessions, { schedulerOnly: rt.coordination !== undefined })
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.settleRoomBatches?.({ startup: true })
@@ -854,14 +928,21 @@ export function install(rt) {
 
   // Compatibility helpers backed by `rt.coordDb` + process-local pending direct deliveries (zero `inflight.json`).
   const existingCoordDb = () => (typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : (rt.coordDb && !rt.coordDb.isClosed?.() ? rt.coordDb : null))
+  const activeWorksForSession = (coordDb, sessionId) => {
+    if (typeof coordDb.listWorksBySessionId === 'function') {
+      return coordDb.listWorksBySessionId(sessionId, { activeOnly: true, limit: null })
+    }
+    const single = coordDb.getWorkBySessionId?.(sessionId)
+    return single && !['done', 'failed', 'stopped'].includes(single.status) ? [single] : []
+  }
   const hasPendingRecovery = (sessionId) => {
     if (!sessionId) return false
     if ((pendingDirectBySession.get(sessionId)?.size ?? 0) > 0) return true
     const coordDb = existingCoordDb()
     if (!coordDb || coordDb.isClosed()) return false
-    const work = coordDb.getWorkBySessionId(sessionId)
-    if (!work) return false
-    return work.status === 'queued' || work.status === 'running' || work.activeDeliveryKey !== null
+    return activeWorksForSession(coordDb, sessionId).some(
+      work => work.status === 'queued' || work.status === 'running' || work.activeDeliveryKey !== null,
+    )
   }
   const hasPendingTaskReport = (taskId) => {
     if (!taskId) return false
@@ -887,8 +968,7 @@ export function install(rt) {
     }
     const coordDb = existingCoordDb()
     if (coordDb && !coordDb.isClosed()) {
-      const work = coordDb.getWorkBySessionId(sessionId)
-      if (work && !['done', 'failed', 'stopped'].includes(work.status)) {
+      for (const work of activeWorksForSession(coordDb, sessionId)) {
         for (const msg of coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false })) {
           out.push({
             ...msg,

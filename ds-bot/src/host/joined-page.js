@@ -246,7 +246,10 @@ export async function joinedUpdateBot(rt, botId, patch) {
   if (!result?.ok) return { ok: false, error: result?.error ?? 'bot-update-failed' }
   if (listAgentPresets) {
     if (!Array.isArray(result.agentPresets)) return { ok: false, error: 'bot-agent-preset-unsupported' }
-    return { ok: true, agentPresets: result.agentPresets, agentPreset: result.agentPreset || null }
+    return {
+      ok: true, agentPresets: result.agentPresets, agentPreset: result.agentPreset || null,
+      ...(result.dsBotDefault !== undefined ? { dsBotDefault: result.dsBotDefault } : {}),
+    }
   }
   if (setAgentPreset && result.agentPreset === undefined) return { ok: false, error: 'bot-agent-preset-unsupported' }
 
@@ -305,7 +308,13 @@ export function createBotUpdateReceiver(rt) {
       await rt.load?.()
       const bot = rt.botOf(remoteBotId)
       if (bot === undefined || bot.origin === 'joined' || bot.origin === 'peer') return { ok: false, error: 'bot-update-not-found' }
-      return { ok: true, agentPreset: bot.agentPreset ?? null, agentPresets: await rt.agentPresetRows({ fit: true }) }
+      const catalog = await rt.agentPresetCatalog?.()
+      return {
+        ok: true,
+        agentPreset: bot.agentPreset ?? null,
+        agentPresets: catalog?.presets ?? await rt.agentPresetRows({ fit: true }),
+        ...(catalog?.dsBotDefault !== undefined ? { dsBotDefault: catalog.dsBotDefault } : {}),
+      }
     }
 
     const workDir = spec.workDir ?? null

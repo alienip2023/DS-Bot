@@ -7,10 +7,10 @@ import { lookOf, BotMark } from './mark.js'
 import { modelOf } from './model-menu.js'
 import { BotModelMenu } from './node-models.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
-import { presetHint, presetUpdate } from './agent-preset.js'
+import { presetHint, presetState, presetUpdate } from './agent-preset.js'
 import { RunModeCard } from './agent-cards.js'
 import { isJoinedRemote, nodeOnlyReason } from './joined-errors.js'
-import { ExtraFolders, FolderMenu } from './folder-menu.js'
+import { ExtraFolders, WorkingFolders } from './folder-menu.js'
 import { BotSchedules } from './schedules.js'
 import { BotCapabilitiesCard } from './capability-settings.js'
 import { BotComputerCard } from './computer.js'
@@ -237,8 +237,9 @@ export function BotSettingsForm({ bot: savedBot, roster, actions, run }) {
   const [editorShown, editorLeaving] = useLinger(editing && !readOnly, 120)
   const [confirming, setConfirming] = useState(false)
   const presetAvailable = !bot.engine && (joined || bot.type !== 'remote-worker')
-  const { presets, agentPreset, error: presetError, refresh: refreshPresets } = useAgentPresets(presetAvailable ? actions : undefined, joined ? bot.id : undefined)
+  const { presets, agentPreset, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(presetAvailable ? actions : undefined, joined ? bot.id : undefined)
   const selectedPreset = joined && agentPreset !== undefined ? agentPreset : bot.agentPreset
+  const presetProblem = presetError || presetState(selectedPreset, presets, dsBotDefault).error
   const [savingPreset, setSavingPreset] = useState(false)
   const closeEditor = useCallback(() => setEditing(false), [])
   useEffect(() => {
@@ -316,18 +317,32 @@ export function BotSettingsForm({ bot: savedBot, roster, actions, run }) {
         h(BotModelMenu, { bot, roster, actions, run, disabled: readOnly }))),
     presetAvailable ? h(Card, { title: t('Agent preset') },
       h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Agent preset')), h('span', { className: 'bt-set-hint' }, presetHint({ ...bot, agentPreset: selectedPreset }, presets, presetError))),
+        h('span', { className: 'bt-set-copy' },
+          h('span', { className: 'bt-bs-label' }, t('Agent preset')),
+          h('span', {
+            className: 'bt-set-hint',
+            'data-error': presetProblem || undefined,
+            role: presetProblem ? 'alert' : undefined,
+          }, presetHint({ ...bot, agentPreset: selectedPreset }, presets, presetError, dsBotDefault))),
         h(AgentPresetMenu, {
-          value: selectedPreset, presets, error: presetError, onRefresh: refreshPresets,
+          value: selectedPreset, presets, dsBotDefault, error: presetError, onRefresh: refreshPresets,
           disabled: readOnly || savingPreset, onPick: savePreset,
         }))) : null,
     h(Card, { title: t('Working folder') },
-      h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
-        h(FolderMenu, { value: savedBot.workDir ?? bot.workDir, node: joined, actions, run, disabled: readOnly, onPick: workDir => save({ workDir }) })),
-      // A private Bot works in its own folder only; a local agent keeps its own file permissions.
-      // A node Bot's folders are on its node, which this machine cannot browse.
-      bot.private === true || bot.engine !== undefined || (joined && settings === undefined) ? null : h(ExtraFolders, { value: bot.extraDirs, node: joined, actions, run, disabled: readOnly || (joined && offline), onSave: extraDirs => save({ extraDirs }) })),
+      h(WorkingFolders, {
+        workDir: bot.workDir,
+        extraDirs: bot.extraDirs,
+        multiple: !joined && bot.private !== true,
+        node: joined,
+        actions,
+        run,
+        disabled: readOnly || (joined && offline),
+        onChange: save,
+      }),
+      // Node working and extra folders use separate host operations.
+      joined && !bot.private && bot.engine === undefined && settings !== undefined
+        ? h(ExtraFolders, { value: bot.extraDirs, node: true, actions, run, disabled: readOnly || offline, onSave: extraDirs => save({ extraDirs }) })
+        : null),
     bot.type === 'remote-worker' || bot.type === undefined
       ? h(Card, { title: joined ? t('Memory Backend') : t('Bot Type') },
           // A node Bot is what its node says it is: its type, hub URL and token are not this machine's to edit.

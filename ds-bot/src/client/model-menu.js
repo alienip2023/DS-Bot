@@ -314,6 +314,7 @@ export function ModelGroupList({ groups, current, currentId, defaultModel, onPic
         onClick: () => onPick(model.ref),
       },
       h('span', { className: 'bt-menu-label' }, nameOf(model)),
+      model.needsKey ? h('span', { className: 'bt-menu-hint' }, t('Needs an API key')) : null,
       model.ref === defaultModel ? h('span', { className: 'bt-menu-hint' }, t('Default')) : null,
       h('span', { className: 'bt-model-tick', 'aria-hidden': true }, model.ref === current ? h(CheckIcon) : null))) : null)
   })
@@ -365,7 +366,7 @@ export function makePick({ bot, current, actions, run, onPick, close }) {
 // by provider, then `unavailable` — models the picker's source lists but the Bot's host cannot run
 // (a remote Bot's node has not synced them). Those are greyed out and cannot be picked; each row
 // says why in `reason`.
-export function ModelChoices({ roster, current, onPick, unavailable = [], notice, opening = 0, bare = false, query = '' }) {
+function modelChoices({ roster, current, onPick, unavailable = [], notice, opening = 0, bare = false, query = '' }) {
   const models = roster.models ?? []
   return h(Fragment, null,
     notice ? h('div', { className: 'bt-model-notice', role: 'note' }, notice) : null,
@@ -384,20 +385,26 @@ export const Caret = () => h('svg', { className: 'bt-model-caret', width: 12, he
 
 // A menu that opens under its trigger, or above when the window has no room below. A
 // click outside, Escape, or scrolling the page or a trigger ancestor closes it.
-export function useAnchoredMenu(minWidth = 240, align = 'right') {
+export function useAnchoredMenu(minWidth = 240, align = 'right', onDismiss) {
   const [anchor, setAnchor] = useState(null)
   const [place, setPlace] = useState(null)
   const [shownPlace, leaving] = useLinger(place, MENU_EXIT_MS)
   const button = useRef(null)
   const menu = useRef(null)
+  const dismissRef = useRef(onDismiss)
+  dismissRef.current = onDismiss
   useLayoutEffect(() => registerPopupOwner(button, menu), [button, menu])
   const tick = useViewport(anchor !== null || Boolean(shownPlace))
   const close = () => { setAnchor(null); setPlace(null) }
+  const dismiss = (reason) => {
+    close()
+    dismissRef.current?.(reason)
+  }
   useEffect(() => {
     if (place === null) return undefined
     const onDown = (event) => {
       if (menu.current?.contains(event.target) || button.current?.contains(event.target)) return
-      close()
+      dismiss('outside')
     }
     const onKey = (event) => {
       stepMenuFocus(menu.current, event, button.current)
@@ -405,7 +412,7 @@ export function useAnchoredMenu(minWidth = 240, align = 'right') {
     const onScroll = ({ target }) => {
       if (target !== document && !(target instanceof Element)) return
       if (menu.current?.contains(target)) return
-      if (target === document || target === document.scrollingElement || target.contains(button.current)) close()
+      if (target === document || target === document.scrollingElement || target.contains(button.current)) dismiss('scroll')
     }
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey, true)
@@ -416,7 +423,7 @@ export function useAnchoredMenu(minWidth = 240, align = 'right') {
       window.removeEventListener('scroll', onScroll, true)
     }
   }, [place])
-  useEscape(() => { close(); button.current?.focus() }, place !== null, { priority: ESCAPE_PRIORITY.MENU })
+  useEscape(() => { dismiss('escape'); button.current?.focus() }, place !== null, { priority: ESCAPE_PRIORITY.MENU })
   const open = () => setAnchor({})
   // Re-reads the trigger's rect whenever the visible viewport moves: the menu
   // tracks its anchor through the on-screen keyboard, not past it.
@@ -535,8 +542,10 @@ function useModelPicker({ bot, roster, actions, run, onPick, onPickEffort, withE
   }
 }
 
-const modelTrigger = (picker, { wide, compact, disabled, button, isOpen, onClick }) => {
+const modelTrigger = (picker, { wide, compact, disabled, button, isOpen, onClick, unsetLabel }) => {
   const { shown, models, withEfforts, effortLabel, inherited, availabilityKnown } = picker
+  const emptyLabel = unsetLabel ?? t('Choose a model')
+  const accessibleName = unsetLabel !== undefined ? `${picker.bot.name}: ${shown?.name ?? unsetLabel}` : t('Model: {model}', { model: shown?.name ?? t('none') })
   const missing = availabilityKnown && shown !== undefined && !shown.served && models.length > 0
   if (compact) {
     const sub = withEfforts && effortLabel !== undefined ? effortLabel : null
@@ -544,26 +553,26 @@ const modelTrigger = (picker, { wide, compact, disabled, button, isOpen, onClick
       ref: button, type: 'button', className: 'bt-model-trigger bt-model-trigger-compact',
       disabled,
       'aria-haspopup': 'menu', 'aria-expanded': isOpen,
-      'aria-label': t('Model: {model}', { model: shown?.name ?? t('none') }),
-      title: shown ? (sub ? `${shown.name} · ${sub}` : shown.name) : t('Choose a model'),
+      'aria-label': accessibleName,
+      title: shown ? (sub ? `${shown.name} · ${sub}` : shown.name) : emptyLabel,
       'data-missing': missing ? '' : undefined,
       'data-empty': !shown || undefined,
       onClick,
     },
-    h('span', { className: 'bt-model-name' }, shown?.name ?? t('Choose a model')),
+    h('span', { className: 'bt-model-name' }, shown?.name ?? emptyLabel),
     sub ? h('span', { className: 'bt-model-compact-effort' }, sub) : null,
     h(Caret))
   }
   return h('button', {
     ref: button, type: 'button', className: 'bt-model-trigger', 'data-wide': wide || undefined,
     disabled,
-    'aria-haspopup': 'menu', 'aria-expanded': isOpen, 'aria-label': t('Model: {model}', { model: shown?.name ?? t('none') }),
+    'aria-haspopup': 'menu', 'aria-expanded': isOpen, 'aria-label': accessibleName,
     'data-missing': missing ? '' : undefined, onClick,
     'data-empty': !shown || undefined,
   },
   h('span', { className: 'bt-model-copy' },
     h(wide ? 'span' : Fragment, wide ? { className: 'bt-model-label' } : null,
-    h('span', { className: 'bt-model-name' }, shown?.name ?? t('Choose a model')),
+    h('span', { className: 'bt-model-name' }, shown?.name ?? emptyLabel),
     shown ? h('span', { className: 'bt-model-provider' }, !missing
       ? (!withEfforts || effortLabel === undefined ? shown.provider : `${shown.provider} · ${effortLabel}`)
       : t('{provider} · not available', { provider: shown.provider })) : null),
@@ -589,8 +598,11 @@ const modelSearch = ({ models, query, setQuery }, menu) => {
     })) : null
 }
 
-const modelScroll = ({ roster, models, current, local, reading, opening, query, unavailable, notice }, pick) => h('div', { className: 'bt-model-scroll' },
-  h(ModelChoices, { roster: { ...roster, models }, current, onPick: pick, opening, query, unavailable, notice, bare: local }),
+const modelScroll = ({ roster, models, current, local, reading, opening, query, unavailable, notice }, pick, unsetLabel) => h('div', { className: 'bt-model-scroll' },
+  unsetLabel !== undefined ? h('button', { type: 'button', role: 'menuitemradio', 'aria-checked': current === undefined, onClick: () => pick(null) },
+    h('span', { className: 'bt-menu-label' }, unsetLabel),
+    h('span', { className: 'bt-model-tick', 'aria-hidden': true }, current === undefined ? h(CheckIcon) : null)) : null,
+  modelChoices({ roster: { ...roster, models }, current, onPick: pick, opening, query, unavailable, notice, bare: local }),
   reading ? h('div', { className: 'bt-model-none' }, t('Reading models…')) : null)
 
 const manageButton = (manage, close) => h('button', { type: 'button', role: 'menuitem', onClick: () => { close(); manage() } },
@@ -607,7 +619,7 @@ export function ModelMenu(props) {
 }
 
 // A Thinking section at the foot of the menu lists the levels of the shown model when it has them.
-function PopupModelMenu({ bot, roster, actions, run, wide = false, compact = false, disabled = false, align = 'right', onPick, onPickEffort, withEfforts = true, fallbackModel, unavailable, notice, availabilityKnown = true, portalRef }) {
+function PopupModelMenu({ bot, roster, actions, run, wide = false, compact = false, disabled = false, align = 'right', onPick, onPickEffort, withEfforts = true, fallbackModel, unavailable, notice, availabilityKnown = true, unsetLabel, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240, align)
   const picker = useModelPicker({ bot, roster, actions, run, onPick, onPickEffort, withEfforts, fallbackModel, unavailable, notice, availabilityKnown })
   const { manage, hasEfforts } = picker
@@ -630,13 +642,13 @@ function PopupModelMenu({ bot, roster, actions, run, wide = false, compact = fal
   }
   const pick = (ref) => {
     close()
-    picker.choose(ref)
+    if (!disabled) picker.choose(ref)
   }
   return h(Fragment, null,
-    modelTrigger(picker, { wide, compact, disabled, button, isOpen, onClick: toggle }),
+    modelTrigger(picker, { wide, compact, disabled, button, isOpen, onClick: toggle, unsetLabel }),
     shownPlace ? createPortal(h('div', { ref: menu, className: `bt-menu bt-model-menu${shownPlace.bottom !== undefined ? ' bt-menu-up' : ''}`, 'data-wide': wide || undefined, role: 'menu', 'aria-label': modelMenuLabel(bot), style: shownPlace, 'data-leaving': leaving || undefined },
       modelSearch(picker, menu),
-      modelScroll(picker, pick),
+      modelScroll(picker, pick, unsetLabel),
       hasEfforts || manage ? h('div', { className: 'bt-model-foot' },
         hasEfforts ? h(EffortBar, { reasoning: picker.reasoning, current: picker.picked, onPick: picker.chooseEffort }) : null,
         hasEfforts && manage ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,

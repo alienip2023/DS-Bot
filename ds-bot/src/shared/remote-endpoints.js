@@ -71,6 +71,7 @@ export const COMPUTER_ONLY_ENDPOINTS = new Set([
   'release-notes-claim',
   // Enables the host's DSH schedule plugin via pluginManager; engine plugin changes stay on this computer.
   'schedule-enable',
+  'local-agent-quota',
   // Fork host surfaces: no remote device contract has been defined for these routes.
   'remote-tasks', 'bot-create-targets', 'node-config', 'federation', 'joined-ensure', 'joined-settings',
   'threads', 'thread-owner', 'thread-create', 'thread-rename', 'thread-archive', 'thread-queue', 'thread-queue-cancel',

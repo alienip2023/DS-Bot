@@ -1104,7 +1104,11 @@ export function install(rt) {
     const entryFor = botId => (view[botId] ??= { bots: [], rooms: [], for: [], waits: [], batches: [] })
     const addWait = (entry, id, child) => {
       add(child.room ? entry.rooms : entry.bots, child.room ?? child.to)
-      entry.waits.push({ id, ...(child.room ? { room: child.room, name: rt.roomOf(child.room)?.name } : { to: child.to, name: nameOf(child.to) ?? child.name }) })
+      entry.waits.push({
+        id,
+        ...(child.room ? { room: child.room, name: rt.roomOf(child.room)?.name } : { to: child.to, name: nameOf(child.to) ?? child.name }),
+        ...(Number.isFinite(child.at) ? { at: child.at } : {}),
+      })
     }
     for (const { id, work, out } of held(busyWith([...rt.live.keys()]))) {
       if (out.length === 0) continue

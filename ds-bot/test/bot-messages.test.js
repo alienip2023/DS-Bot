@@ -768,6 +768,7 @@ test('a Bot\'s answer waits for the work it handed on, and carries what came bac
   t.after(team.stop)
   const { agents, tool, call } = team
   const shown = async () => { const { value } = await call('state', {}); return [value.activity.b === 'waiting', value.work.waiting] }
+  const before = Date.now()
   const { take, end, handed } = await handedOn(team)
   // Chief's own turn (the user's) handed the work on: Chief waits for Writer, under a root work of its own.
   const [, rootWaiting] = await shown()
@@ -780,11 +781,15 @@ test('a Bot\'s answer waits for the work it handed on, and carries what came bac
   assert.deepEqual(Object.values(await worksIn(team)).map(work => [work.from, work.to, work.open.length, work.held, work.origin]), [[undefined, 'a', 1, 'asked Writer', 'person'], ['a', 'b', 1, 'handed it to Tester', undefined], ['b', 'c', 0, undefined, undefined]])
   assert.deepEqual(callsOf(agents, 'a'), [])
   // Its mark shows it waits, its row whom for, and the menu names the wait to give up.
-  const [, waitingWork] = await shown()
+  const [isWaiting, waitingWork] = await shown()
+  assert.equal(isWaiting, true)
   const waits = waitingWork.b.waits
   assert.equal(waits.length, 1)
   assert.equal(typeof waits[0].id, 'string')
   assert.deepEqual([waits[0].to, waits[0].name], ['c', 'Tester'])
+  // The menu can tell how long the wait has run: from when the wait was opened.
+  assert.equal(typeof waits[0].at, 'number')
+  assert.ok(waits[0].at >= before && waits[0].at <= Date.now())
   const { a, b } = waitingWork
   assert.deepEqual([a.bots, a.rooms, a.for, b.bots, b.rooms, b.for], [['b'], [], [], ['c'], [], ['a']])
   assert.deepEqual([a.batches[0].pending.length, b.batches[0].pending.length], [1, 1])
