@@ -115,19 +115,20 @@ test("T2-team delivery waits for the running thread's turn/end", async () => {
   const bot = await makeBot(w, 'Alpha')
   const other = await makeBot(w, 'Beta')
   await running(w, bot, 'first')
+  const flushesBeforeDelivery = w.flushes.length
   const exchangeId = await w.rt.deliver({
     fromId: other.id, fromName: 'Beta', toId: bot.id, text: 'team message', role: 'request',
   })
   assert.equal(typeof exchangeId, 'string')
   assert.equal(w.followups.length, 0, 'a queued delivery must not write to the Session yet')
-  assert.equal(w.flushes.length, 0)
+  assert.equal(w.flushes.length, flushesBeforeDelivery)
   assert.equal(w.rt.state.exchanges.length, 0)
   assert.equal(bookOf(w, bot.id, other.id).filter(record => record.id === exchangeId && record.event === undefined).length, 1, 'the message is in the book before it goes out')
   w.sessionEvent(bot.id, { type: 'turn/start', data: { turn: 1 }, time: Date.now() })
   w.sessionEvent(bot.id, { type: 'turn/end', data: { turn: 1 }, time: Date.now() })
   await tick()
   assert.equal(w.followups.length, 1)
-  assert.equal(w.flushes.length, 1)
+  assert.equal(w.flushes.length, flushesBeforeDelivery + 1)
   assert.equal(w.rt.state.exchanges.length, 0)
   const delivered = bookOf(w, bot.id, other.id).filter(record => record.event === 'delivered' && record.id === exchangeId)
   assert.equal(delivered.length, 1, 'the delivery is marked in the book')

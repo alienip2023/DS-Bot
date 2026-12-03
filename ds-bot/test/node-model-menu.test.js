@@ -593,13 +593,15 @@ test('the drawer of a node Bot gives the reason where Permissions, Connectors, B
   assert.ok(titles.includes('Permissions') && titles.includes('Browser, computer use and connectors'))
   const tabs = find(tree, n => n.props?.role === 'tab').map(n => textOf(n))
   assert.ok(!tabs.includes('Browser') && !tabs.includes('Computer'), `no Browser or Computer tab for a node Bot, got ${tabs}`)
-  const [folder] = find(tree, n => n.type?.name === 'FolderMenu')
+  const [folder] = find(tree, n => n.type?.name === 'WorkingFolders')
   assert.equal(folder.props.node, true, 'the folder is typed as a path on the node, not browsed on this disk')
+  assert.equal(folder.props.multiple, false)
   // A hub Bot keeps all of them.
   const local = await drawn('bot-local')
   assert.equal(find(local, n => n.type?.name === 'PermissionPicker').length, 1)
-  const [localFolder] = find(local, n => n.type?.name === 'FolderMenu')
+  const [localFolder] = find(local, n => n.type?.name === 'WorkingFolders')
   assert.equal(localFolder.props.node, false)
+  assert.equal(localFolder.props.multiple, true)
 })
 
 test('the settings of a node Bot: no Private switch, Type, Hub URL or Token, Capabilities, Control or Duplicate that would only edit the shadow row', async () => {
@@ -619,8 +621,9 @@ test('the settings of a node Bot: no Private switch, Type, Hub URL or Token, Cap
   const duplicate = find(tree, n => n.type === 'button' && textOf(n).includes('Duplicate'))
   assert.equal(duplicate.length, 0, 'Duplicate is not a button for a node Bot')
   assert.match(all, /A node Bot cannot be copied here/)
-  const [folder] = find(tree, n => n.type?.name === 'FolderMenu')
+  const [folder] = find(tree, n => n.type?.name === 'WorkingFolders')
   assert.equal(folder.props.node, true)
+  assert.equal(folder.props.multiple, false)
 })
 
 test('a node Bot\'s folder trigger names the node\'s default, not this machine\'s team workspace', async () => {

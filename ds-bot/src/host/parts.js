@@ -2631,17 +2631,15 @@ export function install(rt) {
   const toolHistoryRecovered = new Map()
   const isToolHistoryResetSource = (source) => {
     if (source == null || source.handoff === true) return false
-    if (source.kind === 'user') return true
-    if (source.kind !== SOURCE_KIND) return false
-    if (source.role === 'continue') return true
-    if (source.role === 'room') {
+    // Visible room relays keep their relay metadata but are stored as user text.
+    if (source.role === 'room' && (source.kind === SOURCE_KIND || source.form === 'relay')) {
       return source.userOriginated === true
         && source.deferred !== true
         && source.retried !== true
         && source.resumed !== true
         && source.resumedUpstream !== true
     }
-    return false
+    return source.kind === 'user' || (source.kind === SOURCE_KIND && source.role === 'continue')
   }
   const addToolHistoryRecoveryKeys = (keys, message) => {
     if (!message) return

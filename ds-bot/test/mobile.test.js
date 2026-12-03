@@ -59,7 +59,10 @@ function start(config = {}) {
       },
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { flush: async () => {} },
+    sessions: {
+      get: id => sent.some(entry => entry.prompt?.sessionId === id) ? { id } : undefined,
+      flush: async session => sent.some(entry => entry.prompt?.sessionId === session?.id),
+    },
   })
   const routes = {}
   const register = ctx.connection.fetch.register
