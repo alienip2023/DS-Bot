@@ -1,11 +1,14 @@
 // Step 1: a remote DS-Bot roster becomes shadow rows in the controller sidebar.
 // No turn is started here, and no local session is created.
+import { readFileSync } from 'node:fs'
 import { isColor } from './text.js'
 import { ensureMainThread, mainThreadOf } from './bot-store.js'
 import { mirrorTurnOpen } from './joined-mirror-writer.js'
 import { applyBotIdentity } from './team-directory.js'
 import { hasHistoryIdentity, syncJoinedHistory } from './joined-history.js'
 import { applySharedSkills, sharedSkillSnapshot } from './skill-share.js'
+
+const dsBotVersion = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version
 
 export function joinedShadow(bot) {
   return Boolean(bot && bot.origin === 'joined' && bot.worker && bot.worker.home === 'remote')
@@ -577,7 +580,7 @@ export function install(rt) {
     sweepStale()
     await rt.loadSecrets?.()
     if (stopped) return
-    report({ bots: reportableBots(rt.state?.bots, rt.taskViewOf, rt.nodeCardsOf), skills: sharedSkillSnapshot(rt) })
+    report({ dsBotVersion, bots: reportableBots(rt.state?.bots, rt.taskViewOf, rt.nodeCardsOf), skills: sharedSkillSnapshot(rt) })
   }
   rt.publishSkillRoster = publish
   // Backfill homeNodeId for joined bots written before this field was introduced.

@@ -1777,6 +1777,14 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
           lines.push(`waiting for ${names.join(' and ')} to hand back work${blockedHint}`)
         }
       }
+      if (lines.length === 0) {
+        for (const work of activeWorks) {
+          if (work.status === 'queued' && work.kind !== 'foreground' && work.originKind !== 'request_dedup'
+            && work.apiRunId === null && !(work.kind === 'room_work' && work.originKind === 'group')) {
+            lines.push(`queued work ${work.workRef ?? work.workId} (waiting to run)`)
+          }
+        }
+      }
     }
     if (lines.length === 0) lines.push('idle')
     for (const [kind, card] of [['question', state.questions?.[chat]], ['view', state.views?.[chat]]]) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -12,6 +12,7 @@ import { fakeContext } from './fake-ctx.js'
 const skill = { name: 'release-checks', kind: 'skill', description: 'Use for release checks.', content: 'Run the checks before delivering the result.' }
 const proposal = { ...skill, id: 'proposal', kind: 'skill', action: 'create', botId: 'worker', at: 1, why: 'A repeated check was missed.' }
 const tick = () => new Promise(resolve => setImmediate(resolve))
+const pluginVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
 
 async function world(t, { privateBot = false, proposals = { proposal } } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-skill-share-'))
@@ -96,6 +97,12 @@ test('SHARE-2 a Bot turns a shared skill off and on again; the others keep it', 
   assert.deepEqual(node.rt.state.bots.helper.capabilityOff, [])
   await node.rt.ensureCapabilities('helper')
   assert.equal(node.skills.get('helper').has(name), true, 'on again')
+})
+
+test('the node roster reports the version of the running DS Bot plugin', async t => {
+  const node = await world(t)
+  await node.rt.publishSkillRoster()
+  assert.equal(node.reports.at(-1).dsBotVersion, pluginVersion)
 })
 
 test('SHARE-3 the hub\'s own Bots are not given what came from nodes by default, and nothing implied there', async t => {

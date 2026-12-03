@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { test } from 'node:test'
 import { createBotOnNode } from '../src/host/joined-create.js'
-import { joinedChatPage, joinedDeleteBot, joinedUpdateBot } from '../src/host/joined-page.js'
+import { createBotUpdateReceiver, joinedChatPage, joinedDeleteBot, joinedUpdateBot } from '../src/host/joined-page.js'
 import { sendBotAction } from '../src/host/node-cards.js'
 import { nodeCardsOf } from '../src/host/node-cards.js'
 import { reportableBots } from '../src/host/roster-join.js'
@@ -118,6 +118,35 @@ test('bot/create, bot/update, bot/delete, bot/history keep every field', { skip 
     const kept = checked[field] ?? checked.delete ?? Object.values(checked).find(value => value && typeof value === 'object')
     survives(type, byType[type], kept)
   }
+})
+
+test('a joined Bot receives the node default preset through AC', { skip }, async () => {
+  const { NodeRegistry } = await load('hub/node-registry.js')
+  const { handleBotUpdateFrame } = await load('bot-update.js')
+  const { rt, bot } = recorder()
+  const registry = new NodeRegistry({ log() {} })
+  const agentPresets = [{ id: 'local', name: 'Local' }]
+  const dsBotDefault = { id: 'standard', name: 'Standard', effective: null, fallbackReason: 'No usable preset' }
+  const receive = createBotUpdateReceiver({
+    botOf: () => ({ id: 'b1' }),
+    updateBot: () => assert.fail('listing must never edit the Bot'),
+    agentPresetCatalog: async () => ({ presets: agentPresets, dsBotDefault }),
+  })
+  registry.nodes.set('n1', { nodeId: 'n1', online: true, hello: { caps: ['bot-agent-preset/1'] } })
+  let dispatched
+  registry.send = (id, type, data) => {
+    assert.equal(type, 'bot/update')
+    dispatched = handleBotUpdateFrame({
+      frame: { id: 'f1' }, data, ctx: { get: () => receive },
+      send: (t, d) => registry.handleFrameFor(id, { t, d }),
+      sendError: (_id, error) => assert.fail(error),
+    })
+    return true
+  }
+  rt.ctx = { get: () => registry }
+  const result = joinedUpdateBot(rt, bot.id, { listAgentPresets: true })
+  await dispatched
+  assert.deepEqual(await result, { ok: true, agentPreset: null, agentPresets, dsBotDefault })
 })
 
 // The pairing itself: the real AC's node hello advertises every capability ds-bot reads (NODE_FEATURES), carries its
