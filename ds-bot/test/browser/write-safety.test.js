@@ -72,6 +72,8 @@ async function fixtureServer() {
     }
     if (path === '/') {
       html('Write safety', pageHtml())
+    } else if (path === '/framed-form') {
+      html('Framed form', '<iframe title="Write safety fixture" src="/"></iframe>')
     } else if (path === '/stop-form') {
       html('Stop form', `<form method="post" action="/hang">
         <button type="submit">Publish stopped</button>
@@ -81,7 +83,7 @@ async function fixtureServer() {
       html('Superseded form', `<form method="post" action="/hang">
         <button type="submit">Publish superseded</button>
       </form>
-      <script>document.querySelector('form').addEventListener('submit', () => setTimeout(() => { window.location.href = '/' }, 300))</script>`)
+      <script>document.querySelector('form').addEventListener('submit', () => setTimeout(() => { window.location.href = '/link' }, 300))</script>`)
     } else if (path === '/iframe-form') {
       html('Iframe form', `<iframe name="hidden" style="display:none"></iframe>
       <form method="post" action="/hang" target="hidden">
@@ -324,7 +326,7 @@ async function setup(t, timeoutOrOptions = {}, rootsOrOptions) {
       await fixture.close()
     } finally {
       await session?.close().catch(() => {})
-      if (profileRoot) await rm(profileRoot, { recursive: true, force: true })
+      if (profileRoot) await rm(profileRoot, { recursive: true, force: true, maxRetries: 10 })
     }
   })
   profileRoot = await mkdtemp(join(tmpdir(), 'browser-write-safety-'))
@@ -676,9 +678,11 @@ test('unknown POST results block repeats until the page is observed', { timeout:
 test('a bare numeric ref resolves its frame-qualified form after navigation', async (t) => {
   const { fixture, session } = await setup(t)
   const gate = () => {}
-  let snapshot = await session.open(fixture.url)
-  snapshot = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Read link')))
-  snapshot = await session.open(fixture.url)
+  const framed = new URL('framed-form', fixture.url).href
+  const initial = await session.open(framed)
+  await gateScope.run(gate, () => session.click(findRef(initial, 'Read link')))
+  await session.open(fixture.url)
+  const snapshot = await session.open(framed)
   const qualified = findRef(snapshot, 'Publish')
   assert.match(qualified, /^f\d+e\d+$/)
   const bare = qualified.match(/e(\d+)$/)[1]
@@ -1011,6 +1015,7 @@ test('a truncated snapshot only resolves refs the model can see', { timeout: 15_
   const truncated = await session.open(new URL('bigform?pad=50000', fixture.url).href)
   assert.match(truncated, /snapshot cut at 40000 characters/)
   assert.doesNotMatch(truncated, /Read more/)
+  await assert.rejects(session.click(qualifiedSmall), /No element (?:f\d+)?e\d+\./)
   await assert.rejects(session.click(bare), /No element e\d+\./)
   // The page itself is unaffected: a ref visible inside the cut still resolves
   // through the same bare-number fallback.

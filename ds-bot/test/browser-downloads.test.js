@@ -65,6 +65,7 @@ async function fixture(t, options = {}) {
     await session.close()
     await rm(directory, { recursive: true, force: true })
   })
+  await session.snapshotText()
   const files = async () => (await readdir(directory)).filter(name => name.endsWith('.csv')).sort()
   return { session, context, primary, other, directory, files }
 }

@@ -278,7 +278,11 @@ test('a silent ready socket is probed, then reported once when it stays dead', a
   assert.equal(socket.readyState, 3)
 })
 
-test('a pong after the probe keeps the link alive', async () => {
+test('a pong after the probe keeps the link alive', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 1_000 })
+  const advance = (ms: number) => {
+    for (let elapsed = 0; elapsed < ms; elapsed += 10) t.mock.timers.tick(10)
+  }
   const sockets: FakeSocket[] = []
   const transport = new RelayTransport('ws://unused', {
     deviceId: 'd-phone', identityKey: 'k', accessToken: 't', targetDeviceId: 'd-host',
@@ -293,18 +297,18 @@ test('a pong after the probe keeps the link alive', async () => {
   socket.onopen?.()
   ;(transport as unknown as { connectionId?: string }).connectionId = 'conn-1'
   ;(transport as unknown as { finishConnection(): void }).finishConnection()
-  await new Promise(r => setTimeout(r, 75))
+  advance(70)
   assert.equal(socket.sent.length, 2)
   socket.onmessage?.({ data: JSON.stringify(createControlFrame('pong', { nonce: 1 })) })
-  await new Promise(r => setTimeout(r, 50))
+  advance(50)
   assert.equal(closes, 0, 'a heard frame after the probe keeps the socket even past probeTimeoutMs')
   assert.equal(socket.sent.length, 2, 'probe clears after the answer and waits a fresh silence window')
-  await new Promise(r => setTimeout(r, 25))
+  advance(20)
   assert.equal(socket.sent.length, 3, 'a fresh silence window probes again instead of dying unprobed')
   socket.onmessage?.({ data: JSON.stringify(createControlFrame('pong', { nonce: 2 })) })
-  await new Promise(r => setTimeout(r, 50))
+  advance(50)
   assert.equal(closes, 0)
-  void transport.close()
+  await transport.close()
 })
 
 test('probe(timeoutMs) closes an unresponsive half-open socket within its own budget and ends a closed socket at once', async () => {

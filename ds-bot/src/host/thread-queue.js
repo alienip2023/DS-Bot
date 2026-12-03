@@ -249,6 +249,7 @@ export function install(rt) {
         }
       }
       if (unloaded() || disposed) {
+        notifyCancelled(entry)
         release(entry)
         return
       }
@@ -283,6 +284,7 @@ export function install(rt) {
    */
   async function enqueueThreadTurn(spec, restored) {
     if (restored === undefined && ready !== undefined) await ready
+    if (unloaded() || disposed) throw abortError()
     const run = spec?.run
     if (typeof run !== 'function') throw new Error('enqueueThreadTurn needs run()')
     const signal = spec?.signal
@@ -537,9 +539,13 @@ export function install(rt) {
     return false
   }
 
+  const notifyCancelled = entry => {
+    void Promise.resolve().then(() => entry.onCancel?.()).catch(error => rt.warn?.('ds-bot: queued cancellation failed: %s', error))
+  }
+
   const cancelled = entry => {
     if (!removePending(entry)) return false
-    void Promise.resolve().then(() => entry.onCancel?.()).catch(error => rt.warn?.('ds-bot: queued cancellation failed: %s', error))
+    notifyCancelled(entry)
     return true
   }
 
@@ -557,9 +563,15 @@ export function install(rt) {
       if (slot.entry !== null) {
         clearWatch(slot.entry)
         clearAbort(slot.entry)
+        if (slot.entry.startedAt === undefined) notifyCancelled(slot.entry)
       }
-      for (const entry of slot.queue) clearAbort(entry)
+      // Persisted user sends still belong to the next runtime. Only settle the callbacks here.
+      for (const entry of slot.queue) {
+        clearAbort(entry)
+        notifyCancelled(entry)
+      }
     }
+    slots.clear()
   }, 'ds-bot: thread queue')
   if (path !== undefined) {
     ready = Promise.resolve().then(restoreQueue)

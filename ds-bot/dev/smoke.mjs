@@ -164,6 +164,16 @@ const saidText = (calls, pattern) => calls.some(call => (call.out ?? []).some(bl
 const send = (sessionId, text) => api('send', { sessionId, text })
 const chief = () => botNamed('Chief')
 
+async function waitForCondition(check, message) {
+  const deadline = Date.now() + STEP_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    const value = await check()
+    if (value) return value
+    await sleep(400)
+  }
+  throw new Error(message)
+}
+
 let models = []
 await step('bootstrap: Chief waits for a model', () => api('state'), (value, calls) => {
   const current = state()
@@ -203,31 +213,40 @@ await step('a Bot is not offered dsh\'s blocking question tool', () => send(botN
 
 // show_view: an options card waits in state.views. The key is the chat's Session
 // id — the Bot id until its chat first moves to a fresh part (chatOf).
-await step('Writer shows an options view', () => send(botNamed('Writer').id, '视图选项'), () => {
-  const chat = botNamed('Writer').sessionId ?? botNamed('Writer').id
-  const view = state().views?.[chat]
-  return expect(view?.title === 'Pick a lane' && typeof view.id === 'string', `no pending view (${JSON.stringify(state().views)})`)
+const writerView = () => state().views?.[botNamed('Writer').sessionId ?? botNamed('Writer').id]
+await step('Writer shows an options view', async () => {
+  await send(botNamed('Writer').id, '视图选项')
+  return waitForCondition(writerView, 'Writer did not save its pending view')
+}, view => {
+  return expect(view.title === 'Pick a lane' && typeof view.id === 'string', 'unexpected pending view')
     ?? expect(view.callId !== undefined, 'the view does not carry its call')
 })
-await step('the view answer reaches Writer and clears the card', () => {
+await step('the view answer reaches Writer and clears the card', async () => {
   const chat = botNamed('Writer').sessionId ?? botNamed('Writer').id
-  return api('view-reply', {
+  const view = state().views[chat]
+  const since = mockLog().length
+  await api('view-reply', {
     sessionId: chat,
-    viewId: state().views[chat].id,
+    viewId: view.id,
     action: 'lane',
     values: { selected: ['Ship now'] },
   })
-}, (_value, calls) => {
+  // DSH may prepend whitespace to the reply payload.
+  await waitForCondition(() => mockLog().slice(since).some(call => call.last?.trimStart().startsWith('{"kind":"answer_to_pending_view"')
+    && call.last.includes(`"callId":${JSON.stringify(view.callId)}`)), 'the answer did not arrive as the Bot’s next message')
+}, () => {
   const chat = botNamed('Writer').sessionId ?? botNamed('Writer').id
   return expect(state().views?.[chat] === undefined, 'the view is still open')
-    // DSH may prepend whitespace to the reply payload.
-    ?? expect(calls.some(call => call.last?.trimStart().startsWith('{"kind":"answer_to_pending_view"')), 'the answer did not arrive as the Bot\'s next message')
 })
 
 // A display-only view just under the byte limit lives on the recorded call; re-reading
 // the part brings it back with its arguments.
-await step('Writer shows a view just under the byte limit', () => send(botNamed('Writer').id, '大视图'), (_value, calls) => {
-  return expect(calls.some(call => (call.out ?? []).some(block => block.type === 'tool_use' && block.name === 'show_view')), 'Writer did not call show_view')
+await step('Writer shows a view just under the byte limit', async () => {
+  await send(botNamed('Writer').id, '大视图')
+  await waitForCondition(async () => {
+    const page = await api('chat', { botId: botNamed('Writer').id })
+    return page?.items?.some(item => item.kind === 'view' && item.title === 'A long note')
+  }, 'Writer did not save its large view')
 })
 await step('the big view survives a re-read of the part', () => api('chat', { botId: botNamed('Writer').id }), (page) => {
   const found = (page?.items ?? []).find(item => item.kind === 'view' && item.title === 'A long note')
@@ -278,7 +297,7 @@ await step('group request returns once; mentions in the goal, result and receipt
   })
 
 await step('a private completion rejects a fresh acknowledgement delegation without waking the worker',
-  () => send(chief().id, '转告 Writer: route-contract: check backup'), async (_value, calls) => {
+  () => send(chief().id, '派单 Writer: route-contract: check backup'), async (_value, calls) => {
     const messages = await api('exchange', { a: chief().id, b: botNamed('Writer').id })
     const marked = messages.filter(entry => entry.roomId === undefined && entry.text?.includes('route-contract:'))
     return expect(calls.some(call => call.out?.some(block => block.name === 'delegate_work' && block.input?.goal === 'route-contract: acknowledgement')), 'the model never attempted the bounce')
@@ -349,7 +368,7 @@ const writerParts = () => (botNamed('Writer').segments ?? []).length
 const partsBeforeWork = writerParts()
 const workMark = mockLog().length
 for (const round of [1, 2, 3]) {
-  await step(`Writer keeps working ${round}`, () => send(botNamed('Writer').id, `长文 30 阶段未完 第${round}节`))
+  await step(`Writer keeps working ${round}`, () => send(botNamed('Writer').id, `长文 18 阶段未完 第${round}节`))
 }
 await step('Writer condensed in place, not switched', () => api('state'), () => {
   const calls = mockLog().slice(workMark)
@@ -373,7 +392,7 @@ await step('exchange log between Chief and Writer', () => api('exchange', { a: c
 // Writer hands Chief's work on to Coder and waits, and the team view shows it; Coder's
 // result goes up to Chief with Writer's answer.
 await step('Writer waits for the work it handed on, then answers with it', async () => {
-  await send(chief().id, '转告 Writer: 转告 Coder: 慢慢做 3')
+  await send(chief().id, '派单 Writer: 派单 Coder: 慢慢做 15')
   const writer = botNamed('Writer').id
   for (const deadline = Date.now() + STEP_TIMEOUT_MS; Date.now() < deadline; await sleep(200)) {
     const { activity = {}, work = {} } = await api('state')
@@ -439,8 +458,9 @@ await step('delete the copy', async () => {
 }, id => expect(state().bots[id] === undefined, 'copy still there'))
 
 // The mock answers 查能力 with the mcp__ tools and catalog skills it sees in the request.
-const echoName = 'smoke-echo'
-const skillName = 'smoke-guide'
+const capabilityPrefix = 'dsbot-cap-smoke'
+const echoName = `${capabilityPrefix}-echo`
+const skillName = `${capabilityPrefix}-guide`
 const skillDescription = 'Smoke test skill'
 const echoServer = join(ROOT, 'ds-bot', 'dev', 'mcp-echo-server.mjs')
 const sees = `工具 mcp__${echoName}__echo；技能 ${skillName}（${skillDescription}）`
@@ -452,25 +472,25 @@ await api('capability-save', { name: skillName, kind: 'skill', description: skil
 await attach(chief(), echoName, true)
 await attach(chief(), skillName, true)
 
-await step('Chief sees its attached MCP and skill', () => send(chief().id, '查能力 smoke'), (_value, calls) => {
+await step('Chief sees its attached MCP and skill', () => send(chief().id, `查能力 ${capabilityPrefix}`), (_value, calls) => {
   const report = reportOf(calls, 'Chief')
   return expect(report?.endsWith(sees), `Chief reported ${report}`)
 })
 
 const capabilityRoom = await api('create-room', { name: 'Capability smoke', members: [chief().id, botNamed('Coder').id], admin: chief().id })
-await step('Chief first group turn sees its attached MCP and skill', () => send(capabilityRoom.id, '查能力 smoke'), (_value, calls) => {
+await step('Chief first group turn sees its attached MCP and skill', () => send(capabilityRoom.id, `查能力 ${capabilityPrefix}`), (_value, calls) => {
   const report = reportOf(calls, 'Chief')
   return expect(report?.endsWith(sees), `Chief reported ${report} in the group`)
 })
 
-await step('Coder does not inherit Chief capabilities', () => send(botNamed('Coder').id, '查能力 smoke'), (_value, calls) => {
+await step('Coder does not inherit Chief capabilities', () => send(botNamed('Coder').id, `查能力 ${capabilityPrefix}`), (_value, calls) => {
   const report = reportOf(calls, 'Coder')
   return expect(report?.endsWith(seesNothing), `Coder reported ${report}`)
 })
 
 await attach(chief(), echoName, false)
 await attach(chief(), skillName, false)
-await step('detached capabilities disappear from Chief', () => send(chief().id, '查能力 smoke'), (_value, calls) => {
+await step('detached capabilities disappear from Chief', () => send(chief().id, `查能力 ${capabilityPrefix}`), (_value, calls) => {
   const report = reportOf(calls, 'Chief')
   return expect(report?.endsWith(seesNothing), `Chief reported ${report}`)
 })
@@ -482,22 +502,18 @@ await step('peer delegation waits for busy Chief, then runs in the same chat', a
   const coderId = botNamed('Coder').id
   const chat = chief().sessionId ?? chiefId
   const mark = mockLog().length
-  await send(chiefId, '慢活 10')
+  await send(chiefId, '慢活 30')
 
   const pendingReply = call => call.out?.some(block => block.type === 'text' && block.text.startsWith('慢活已完成'))
-  let slowCall
-  for (const deadline = Date.now() + 5_000; Date.now() < deadline; await sleep(100)) {
-    slowCall = mockLog().slice(mark).find(pendingReply)
-    if (slowCall) break
-  }
+  const slowCall = await waitForCondition(() => mockLog().slice(mark).find(pendingReply), 'Chief did not start the slow reply in its chat')
   if (!slowCall?.session) throw new Error('Chief did not start the slow reply in its chat')
 
   const busySince = (await api('state')).work?.turns?.[chat]
   if (busySince === undefined) throw new Error('Chief was not busy before delegation')
-  await send(coderId, `转告 Chief: ${peerGoal}`)
+  await send(coderId, `派单 Chief: ${peerGoal}`)
 
   let queued = false
-  for (const deadline = Date.now() + 5_000; Date.now() < deadline; await sleep(100)) {
+  for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(100)) {
     const { work } = await api('state')
     const calls = mockLog().slice(mark)
     if (work?.turns?.[chat] !== busySince || calls.some(peerDelivery)) break

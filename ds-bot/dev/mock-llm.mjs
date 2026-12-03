@@ -582,6 +582,9 @@ function decide(body) {
   if ((order = /^转告\s*(\S+?)\s*[:：]\s*([\s\S]+)$/.exec(userText))) {
     return [tool('message_bot', { to: order[1], message: order[2] })]
   }
+  if ((order = /^派单\s*(\S+?)\s*[:：]\s*(.+)$/.exec(userText))) {
+    return [tool('delegate_work', { to: order[1], goal: order[2] })]
+  }
   if ((order = /^插话\s*(\S+?)\s*[:：]\s*(.+)$/.exec(userText))) return [tool('message_bot', { to: order[1], message: order[2], when: 'now' })]
   if ((order = /^排队\s*(\S+?)\s*[:：]\s*(.+)$/.exec(userText))) return [tool('message_bot', { to: order[1], message: order[2], when: 'queue' })]
   if ((order = /^叫停\s*(\S+?)\s*[:：]\s*(.+)$/.exec(userText))) return [tool('stop_bot', { bot: order[1], reason: order[2] })]
@@ -616,6 +619,13 @@ function decide(body) {
     return [text(all.includes(order[1]) ? `上下文里有「${order[1]}」。` : `上下文里没有「${order[1]}」。`)]
   }
   let match
+  if ((match = /^\[Work #W\d+ from ([^\]·]+?)(?: · [^\]]*)?\]\n(?:派单\s*(\S+?)\s*[:：]\s*(.+)|慢慢做\s*(\d+))/.exec(userText))) {
+    if (match[2]) return [tool('delegate_work', { to: match[2], goal: match[3] })]
+    return Object.assign([text(`给 ${match[1]} 的回复：做完了，用了 ${match[4]} 秒。`)], { delay: Number(match[4]) * 1000 })
+  }
+  if ((match = /^\[Work handed back to you · from (\S+) · [^\]]*for the work (\S+) asked you for/.exec(userText))) {
+    return [text(`${match[1]} 交回了，我把结果交给 ${match[2]}。`)]
+  }
   if (/^\[Work #W\d+ from [^\n]+\]\nroute-contract: check backup/.test(userText)) return [text('route-contract: backup complete')]
   if ((match = /^\[Work #W\d+ completed by (.+?) · [^\n]+\]\nroute-contract: backup complete/.exec(userText))) {
     return [tool('delegate_work', { to: match[1], goal: 'route-contract: acknowledgement' })]

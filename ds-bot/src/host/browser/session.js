@@ -396,16 +396,15 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
     await settle()
     const normalized = normalizedRef(ref)
     const target = activePage()
-    let resolved = normalized
-    let locator = target.locator(`aria-ref=${resolved}`)
-    if (await bounded(locator.count()) === 0 && /^\d+$/.test(String(ref ?? '').trim()) && /^e\d+$/.test(normalized)) {
-      const candidates = [...snapshotRefs.get(target) ?? []]
+    const shown = snapshotRefs.get(target)
+    let resolved = shown?.has(normalized) ? normalized : undefined
+    if (resolved === undefined && /^\d+$/.test(String(ref ?? '').trim())) {
+      const candidates = [...shown ?? []]
         .filter(candidate => candidate.endsWith(normalized))
-      if (candidates.length === 1) {
-        resolved = candidates[0]
-        locator = target.locator(`aria-ref=${resolved}`)
-      }
+      if (candidates.length === 1) resolved = candidates[0]
     }
+    if (resolved === undefined) throw missingRef(normalized)
+    const locator = target.locator(`aria-ref=${resolved}`)
     if (await bounded(locator.count()) === 0) throw missingRef(normalized)
     return { target, locator, ref: resolved }
   }

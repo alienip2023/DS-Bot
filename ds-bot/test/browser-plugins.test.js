@@ -313,6 +313,7 @@ test('browserDownloadGraceMs from the config reaches the browser session', async
         name: 'browser_probe',
         needsBrowser: true,
         async execute(args, { session }) {
+          await session.snapshotText()
           const click = await session.click('e1')
           return { click, session }
         },

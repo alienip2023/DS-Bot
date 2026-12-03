@@ -35,6 +35,7 @@ function joinedWorld(t, { sendResult = true, noRegistry = false } = {}) {
     ctx: fakeContext({ services: { 'remote-agent:registry': noRegistry ? undefined : registry } }),
     state: { bots, exchanges: [], threads: {} },
     botOf: id => bots[id], chatOf: id => bots[id]?.sessionId,
+    resolveAgent: async () => ({ session }),
     hideBotUnusedTools() {},
     closeWork: (...args) => closed.push(args),
     ledger: {
@@ -42,7 +43,6 @@ function joinedWorld(t, { sendResult = true, noRegistry = false } = {}) {
       append(book, record) { records.set(book, [...(records.get(book) ?? []), record]) },
     },
   }
-  rt.ctx.sessionController = { resolveAgent: async () => ({ agent: { session } }) }
   installDelivery(rt)
   const deliver = rt.deliver
   rt.deliver = msg => msg.role === 'reply' ? (replies.push(msg), Promise.resolve(msg.exchangeId)) : deliver(msg)

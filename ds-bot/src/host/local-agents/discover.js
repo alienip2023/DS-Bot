@@ -20,6 +20,7 @@ export const PROBE_FORCE_KILL_AFTER_MS = 1_000
 const DEFAULT_FORCE_KILL_AFTER_MS = 5_000
 const MAX_PROBE_OUTPUT_BYTES = 1024 * 1024
 const POST_KILL_CLOSE_MS = 250
+const WINDOWS_TREE_CLOSE_MS = 5_000
 
 function isFile(path) {
   try { return statSync(path).isFile() } catch { return false }
@@ -233,7 +234,7 @@ export function runProbeCommand(file, args, {
         child.stdout?.destroy()
         child.stderr?.destroy()
         finish({ code: child.exitCode, sig: child.signalCode ?? fallbackSig })
-      }, POST_KILL_CLOSE_MS)
+      }, processGroup ? POST_KILL_CLOSE_MS : WINDOWS_TREE_CLOSE_MS)
       postKillTimer.unref?.()
     }
 

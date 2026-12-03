@@ -2089,7 +2089,8 @@ export function install(rt) {
             if (thread === undefined) return fail('Unknown thread', 'bot/not-found')
             sessionId = thread.id === mainThreadId(thread.botId) ? rt.chatOf(thread.botId) : thread.sessionId
           } else {
-            sessionId = body.sessionId
+            const ref = body.sessionId
+            sessionId = typeof ref === 'string' && rt.botOf(ref) !== undefined ? rt.chatOf(ref) : ref
             const full = rt.bySessionIdFull?.(sessionId)
             thread = full === undefined ? undefined : threadOf(state, full.threadId)
           }

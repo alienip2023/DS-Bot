@@ -91,6 +91,15 @@ async function bootRealDshBot(t, {
     }
     async *stream(req) {
       const sys = req.system ?? ''
+      if (sys.startsWith('You keep the long-term memory of ')) {
+        calls.push({ kind: 'memory' })
+        const text = '{"changes":[]}'
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
       if (['compaction', 'handoff', 'steward'].includes(req.purpose)) {
         const lastText = (req.messages?.at(-1)?.content ?? []).map(b => b.text ?? '').join('\n')
         const isSteward = sys.includes('context steward')

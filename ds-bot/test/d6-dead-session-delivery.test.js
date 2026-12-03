@@ -22,11 +22,11 @@ async function until(check, label, ms = 3000) {
 }
 const bot = (id, sessionId, extra = {}) => ({ id, sessionId, name: id, role: 'Bot', instructions: '', createdAt: 1, ...extra })
 
-async function world(t) {
+async function world(t, oldPart = OLD) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-d6-'))
   // As on the hub: the Bot is in its current part, an earlier part ended, and the Main thread row still names it.
-  const chief = bot(BOT, CURRENT, { segments: [{ sessionId: OLD, startedAt: 1, endedAt: 2 }] })
-  const main = { ...newMainThread(chief), sessionId: OLD }
+  const chief = bot(BOT, CURRENT, { segments: [{ sessionId: oldPart, startedAt: 1, endedAt: 2 }] })
+  const main = { ...newMainThread(chief), sessionId: oldPart }
   writeFileSync(join(home, 'state.json'), JSON.stringify({
     version: 2, whaleStored: true, mainBotIds: [], revision: 1,
     bots: { [BOT]: chief, [PEER]: bot(PEER, PEER) }, threads: { [main.id]: main }, rooms: {}, exchanges: [], exchangeTurns: {}, questions: {},
@@ -72,6 +72,12 @@ test('T1 a turn for an ended part fails at once with E_SESSION_ENDED: nothing ru
   assert.equal(warnings.mock.callCount(), 0, 'no accept wait was armed')
   assert.deepEqual(failures.mock.calls.map(call => call.arguments[0].code), ['E_SESSION_ENDED'])
   assert.deepEqual(rt.threadQueueLive(BOT), { running: null, queued: [] })
+})
+
+test('sending to a stable Bot id still works after its first conversation part ends', async t => {
+  const { call, prompts } = await world(t, BOT)
+  assert.deepEqual(await call('send', { sessionId: BOT, text: 'after rollover' }), { ok: true, value: true })
+  assert.deepEqual(prompts.map(entry => entry.request.sessionId), [CURRENT])
 })
 
 test('T2 the same hand-back sent twice while the Bot is busy is queued once and delivered once', async t => {
@@ -143,4 +149,18 @@ test('T6 with untilSent, a delivery that waited for its turn and then failed to 
   await until(() => rt.threadQueueLive(BOT).queued.length === 1, 'waits')
   turn(CURRENT, 'end')
   await assert.rejects(delivered, /refused/)
+})
+
+test('a queued delivery awaiting admission rejects when the plugin unloads', async t => {
+  const { ctx, rt, turn, followups } = await world(t)
+  await rt.sendThreadTurn({ botId: BOT, sessionId: CURRENT, kind: 'send', releaseOn: 'turn-end', run: async () => turn(CURRENT, 'start') })
+  const delivered = rt.deliver({ fromId: PEER, toId: BOT, text: 'result', role: 'reply', exchangeId: 'unloaded', untilSent: true })
+  let outcome
+  void delivered.then(() => { outcome = true }, error => { outcome = error })
+  await until(() => rt.threadQueueLive(BOT).queued.length === 1, 'waits before unload')
+  await ctx.dispose()
+  await until(() => outcome !== undefined, 'the waiting caller learns the delivery was cancelled')
+  assert.match(outcome.message, /withdrawn before it went out/)
+  assert.equal(outcome.delivered, false)
+  assert.equal(followups.length, 0)
 })
