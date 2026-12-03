@@ -29,7 +29,7 @@ append(type: string, data: object, opts?: { sourceEventSeqs?: number[], surfaceO
 **文件**: `dsh-api-session-controller/lib/index.js`
 
 - `createSession`（SC:252）调用 `inOrder(named, async () => this.created(await this.claim(named, request)))`，先 `claim` 再 `created`。
-- `create()`（SC:703）解析 workspace/cwd → 调 `agents.createSession()` → 选模型 → 触发事件 → 返回 `{ sessionId, title?, workspace? }`。
+- `create()`（SC:703）解析 workspace 和 cwd → 调 `agents.createSession()` → 选模型 → 触发事件 → 返回 `{ sessionId, title?, workspace? }`。
 - `createAgent()`（SC:461）调 `ctx.agents.create(...)`，用 `retainHandle(handle)`（SC:195–197）把 agent 注册到 handles map。
 - **结论**：`createSession` 完成后，agent 已 live；`liveAgent(sessionId)` 立即可用，`resolveAgent(sessionId)` → `resolve()`（SC:209）先查 `liveAgent`，直接返回，无需额外 `resume`。
 - **镜像拿 Session 对象的路径**：`createSession` 返回 `sessionId` → `resolveAgent(sessionId)` 返回 live agent → `agent.session` 即 Session 实例 → `agent.session.append(...)` 即可写入。

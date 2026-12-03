@@ -9,8 +9,8 @@ import { join } from 'node:path'
 import { format } from 'node:util'
 import { install } from '../src/host/config-source.js'
 
-const KEY_A = 'sk-AAAA-secret-value-1111'
-const KEY_B = 'sk-BBBB-secret-value-2222'
+const KEY_A = 'sk-test-AAAA-secret-value-1111'
+const KEY_B = 'sk-test-BBBB-secret-value-2222'
 const PROFILES = {
   alpha: { api: 'openai-completions', baseURL: 'https://a.example/v1', apiKeyEnv: 'ALPHA_KEY', models: [{ id: 'm1', name: 'Model 1' }, { id: 'm2' }] },
   beta: { api: 'anthropic-messages', apiKeyEnv: 'BETA_KEY', models: [{ id: 'b1', name: 'B One' }] },

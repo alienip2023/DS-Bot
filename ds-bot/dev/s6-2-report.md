@@ -73,7 +73,7 @@ byte equality as well as matching SHA-256. The new test remained installed.
 The knife used a temporary `DSH_HOME` and `DS_BOT_GATEWAY_PORT=0`.
 
 ```sh
-DSH_HARNESS=/Users/kjclaw/dsh-dev/deepseek-harness \
+DSH_HARNESS=~/dsh-dev/deepseek-harness \
 DSH_HOME=<temporary knife directory> DS_BOT_GATEWAY_PORT=0 \
 node --import ./test/harness-resolve.mjs \
   --test --test-force-exit --test-timeout=120000 \
@@ -105,7 +105,7 @@ issue. No running service was restarted.
 Exact requested regression command, cwd `/private/tmp/wt-s6-2/ds-bot`:
 
 ```sh
-DSH_HARNESS=/Users/kjclaw/dsh-dev/deepseek-harness \
+DSH_HARNESS=~/dsh-dev/deepseek-harness \
 DSH_HOME=/var/folders/k0/m_n2yph11pdc7q6sp0366ws80000gn/T/ds-bot-s6-2-isolated-smfmuptr \
 DS_BOT_GATEWAY_PORT=0 \
 node --import ./test/harness-resolve.mjs \
@@ -126,7 +126,7 @@ fifth file. It was not created or replaced.
 Additional command, same cwd and isolated environment:
 
 ```sh
-DSH_HARNESS=/Users/kjclaw/dsh-dev/deepseek-harness \
+DSH_HARNESS=~/dsh-dev/deepseek-harness \
 DSH_HOME=/var/folders/k0/m_n2yph11pdc7q6sp0366ws80000gn/T/ds-bot-s6-2-isolated-smfmuptr \
 DS_BOT_GATEWAY_PORT=0 \
 node --import ./test/harness-resolve.mjs \
@@ -143,12 +143,12 @@ also passed **6/6** before the knife.
 Other verification, same cwd:
 
 - `git diff --check`: passed, exit 0.
-- `DSH_HARNESS=/Users/kjclaw/dsh-dev/deepseek-harness npm run lint`: failed,
+- `DSH_HARNESS=~/dsh-dev/deepseek-harness npm run lint`: failed,
   exit 1, with 90 existing error diagnostics. Examples include unused `asked`
   in `test/config-source-quiet.test.js:144` and unused imports in
   `src/client/memory-hub-panel.js`. The sole diagnostic in the changed files is
   the pre-existing unused `classify` import at `src/host/bot-network.js:2`.
-- `node /Users/kjclaw/dsh-dev/deepseek-harness/node_modules/oxlint/bin/oxlint -c .oxlintrc.json src/host/bot-network.js src/host/tools.js test/hub-online.test.js`:
+- `node ~/dsh-dev/deepseek-harness/node_modules/oxlint/bin/oxlint -c .oxlintrc.json src/host/bot-network.js src/host/tools.js test/hub-online.test.js`:
   failed only for that same unused import. Linting temporary copies of both
   source files from `4d77b7f1` reproduced the identical unused-import error.
   Linting `test/hub-online.test.js` alone passed, exit 0.

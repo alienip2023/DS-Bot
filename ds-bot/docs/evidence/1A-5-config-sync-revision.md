@@ -34,7 +34,7 @@ node --test test/gateway/gateway.test.js test/gateway/proxy.test.js test/gateway
 
 命令：
 ```
-cd /Users/kjclaw/Library/Application\ Support/dsh-desktop/harness/bot/workspace/roster-join-3/dsh-remote-agent
+cd ~/Library/Application\ Support/dsh-desktop/harness/bot/workspace/roster-join-3/dsh-remote-agent
 node --test test/config-sync.test.js test/config-sync-request.test.js
 ```
 

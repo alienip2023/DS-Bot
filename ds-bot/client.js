@@ -24589,7 +24589,7 @@ var init_de = __esm({
       "Hub URL": "Hub-URL",
       "Remote Port": "Entfernter Port",
       "Token": "Token",
-      "Enrollment token": "Registrierungs-Token",
+      "Enrollment token": "Anmeldetoken",
       "Memory Backend": "Speicher-Backend",
       "This node's remote-agent is too old for federated memory.": "Der remote-agent dieses Knotens ist zu alt für den föderierten Speicher.",
       "Memory backend": "Speicher-Backend",

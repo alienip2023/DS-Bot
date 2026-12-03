@@ -113,7 +113,7 @@ test('SHARE-3 the hub\'s own Bots are not given what came from nodes by default,
 test('SHARE-4 an absolute path is allowed between the owner\'s own machines; a secret never is; a private Bot\'s skill stays home', async t => {
   const hub = await world(t)
   const node = await world(t)
-  addSkill(hub.rt, 'uses-path', 'Open /Users/example/project/notes.md and summarise it.')
+  addSkill(hub.rt, 'uses-path', 'Open /Users/Shared/project/notes.md and summarise it.')
   addSkill(hub.rt, 'has-secret', 'Call it with $DSH_SECRET_EXAMPLE as the key.')
   addSkill(hub.rt, 'private-one', 'Keep this to yourself.', { createdBy: 'worker' })
   hub.rt.isPrivate = id => id === 'worker'
@@ -131,7 +131,7 @@ test('SHARE-4 an absolute path is allowed between the owner\'s own machines; a s
 test('SHARE-5 between people nothing changed: an unmarked skill, or one with a path, is not in the ordinary snapshot', async t => {
   const w = await world(t)
   addSkill(w.rt, 'unmarked')
-  addSkill(w.rt, 'marked', 'Open /Users/example/x.', { teamReusable: true, sharedId: '00000000-0000-4000-8000-000000000002' })
+  addSkill(w.rt, 'marked', 'Open /Users/Shared/x.', { teamReusable: true, sharedId: '00000000-0000-4000-8000-000000000002' })
   assert.deepEqual(sharedSkillSnapshot(w.rt).items, [], 'without toNodes only an approved, clean skill goes')
   assert.equal(sharedSkillSnapshot(w.rt, { toNodes: true }).items.length, 2)
 })

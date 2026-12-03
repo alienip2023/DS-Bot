@@ -4,7 +4,7 @@
 // Runtime: node >=18, ESM
 
 import { Session, SessionId } from '/tmp/dsh-asar/node_modules/@deepseek-ai/dsh-session/lib/index.js'
-import { createUserMessage, createAssistantMessage } from '/Users/kjclaw/Library/Application Support/dsh-desktop/harness/bot/workspace/roster-join-3/ds-bot/ds-bot/node_modules/@deepseek-ai/dsh-llm/lib/index.js'
+import { createUserMessage, createAssistantMessage } from '@deepseek-ai/dsh-llm'
 
 // ── helpers ────────────────────────────────────────────────────────────────
 function makeSessionId() { return SessionId('spike-' + Math.random().toString(36).slice(2, 10)) }

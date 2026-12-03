@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { format } from 'node:util'
 import { install } from '../src/host/config-source.js'
 
-const KEY = 'sk-AAAA-secret-value-1111'
+const KEY = 'sk-test-AAAA-secret-value-1111'
 const flush = () => new Promise(resolve => setImmediate(resolve))
 
 const reads = new Map()

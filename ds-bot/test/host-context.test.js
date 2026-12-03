@@ -115,7 +115,7 @@ describe('N-1 host environment text', { skip }, () => {
 
   it('I0-config: a bad mode or field name never stops the plugin: one warning without the value, and the text is off', async () => {
     const bad = [
-      'maybe', 'sk-live-secret-value-1234', 7, true, ['on'], { mode: 'sometimes' }, { fields: ['home'] }, { fields: 'os' }, { mode: 'on', fields: ['os', 'password'] },
+      'maybe', 'sk-test-live-secret-value-1234', 7, true, ['on'], { mode: 'sometimes' }, { fields: ['home'] }, { fields: 'os' }, { mode: 'on', fields: ['os', 'password'] },
     ]
     for (const value of bad) {
       const w = await world({ policy: { roots: ['/root/work'] }, doInstall: false })
@@ -193,7 +193,7 @@ describe('N-1 I1/I2: collected on this machine only, hub never mixes in', { skip
   })
 
   it('I1-purity: nothing from the Bot records, frames or config reaches the text (no field of the hub is read)', async () => {
-    const config = { mainName: 'hub-secret-instructions', home: '/Users/x/.dsh/bot', botName: 'hub-node-77' }
+    const config = { mainName: 'hub-secret-instructions', home: '/Users/Shared/.dsh/bot', botName: 'hub-node-77' }
     const w = await world({ policy: { roots: ['/root/work'] }, config, rt: hubRt() })
     try {
       const text = (await w.sections()).find(section => section.name === CONTEXT_NAME).text
@@ -214,7 +214,7 @@ describe('N-1 I1/I2: collected on this machine only, hub never mixes in', { skip
   it('I2-no-leak: driving a node install with the hub\'s environment never shows a hub string', async () => {
     const savedHome = process.env.HOME
     process.env.HOME = '/Users/x'
-    const w = await world({ policy: { roots: ['/root/work'] }, config: { home: '/Users/x/.dsh/bot', timeZone: 'Asia/Shanghai' }, rt: hubRt() })
+    const w = await world({ policy: { roots: ['/root/work'] }, config: { home: '/Users/Shared/.dsh/bot', timeZone: 'Asia/Shanghai' }, rt: hubRt() })
     try {
       const text = (await w.sections()).find(section => section.name === CONTEXT_NAME).text
       for (const secret of HUB_STRINGS) assert.equal(text.includes(secret), false, `hub string ${secret} leaked: ${text}`)
@@ -238,7 +238,7 @@ describe('N-1 I3: nothing secret or identifying beyond the machine', { skip }, (
   it('I3-denylist: the real machine\'s text has no home, DSH home, state dir, env value, address or credential name', async () => {
     const savedEnv = { ...process.env }
     process.env.DSH_REMOTE_TOKEN = 'tok-value-12345678901234567890'
-    process.env.API_KEY_X = 'sk-live-aaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    process.env.API_KEY_X = 'sk-test-live-aaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     const w = await world({ policy: { roots: ['/root/.dsh/bot', '/root/.dsh-remote-agent', '/root/work'] }, probe: realProbe })
     try {
       const text = (await w.sections()).find(section => section.name === CONTEXT_NAME)?.text ?? ''

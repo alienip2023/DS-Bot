@@ -47,7 +47,7 @@ Quarantining is appropriate because selecting a model cannot repair an invalid s
 
 ## 3. Red knife and green output
 
-Both runs used Node v24.16.0 and the same test file. Existing repository conventions require the harness resolver; it finds the already installed checkout at `/Users/kjclaw/dsh-dev/deepseek-harness`. Nothing was installed.
+Both runs used Node v24.16.0 and the same test file. Existing repository conventions require the harness resolver; it finds the already installed checkout at `~/dsh-dev/deepseek-harness`. Nothing was installed.
 
 Exact command, cwd `/private/tmp/ds-up038/ds-bot`:
 
@@ -405,8 +405,8 @@ Additional checks:
 - `node scripts/build-client.mjs --check`: passed.
 - `git diff --check`: passed.
 - `npm run lint`: initially could not locate oxlint without an explicit harness path.
-- `DSH_HARNESS=/Users/kjclaw/dsh-dev/deepseek-harness npm run lint`: executed; failed with 90 errors and 128 warnings, all in untouched files. Examples: unused variables in `test/mirror-list-core.test.js:172`, unused imports in `src/client/memory-hub-panel.js:5`, and unused variables in `dev/spikes/mirror-spike.mjs:74`.
-- `node /Users/kjclaw/dsh-dev/deepseek-harness/node_modules/oxlint/bin/oxlint -c .oxlintrc.json src/host/models.js test/room-session-retry.test.js`: passed, no diagnostics.
+- `DSH_HARNESS=~/dsh-dev/deepseek-harness npm run lint`: executed; failed with 90 errors and 128 warnings, all in untouched files. Examples: unused variables in `test/mirror-list-core.test.js:172`, unused imports in `src/client/memory-hub-panel.js:5`, and unused variables in `dev/spikes/mirror-spike.mjs:74`.
+- `node ~/dsh-dev/deepseek-harness/node_modules/oxlint/bin/oxlint -c .oxlintrc.json src/host/models.js test/room-session-retry.test.js`: passed, no diagnostics.
 - No smoke bench was started: the task prohibits DSH restarts and installs, while `dev/bench.sh` starts DSH, may install a profile and writes bench data outside this plugin directory.
 
 ## 5. Review risks and work not performed
@@ -460,7 +460,7 @@ Every command below ran in `/private/tmp/ds-up038/ds-bot`:
    ```sh
    node scripts/build-client.mjs --check
    git diff --check
-   node /Users/kjclaw/dsh-dev/deepseek-harness/node_modules/oxlint/bin/oxlint -c .oxlintrc.json src/host/models.js test/room-session-retry.test.js
+   node ~/dsh-dev/deepseek-harness/node_modules/oxlint/bin/oxlint -c .oxlintrc.json src/host/models.js test/room-session-retry.test.js
    ```
 
    **All three checks passed, exit 0; oxlint produced no diagnostics.** The existing harness-provided oxlint was used without installing anything.

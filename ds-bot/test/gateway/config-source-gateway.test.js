@@ -7,8 +7,8 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
-const KEY_A = 'sk-AAAA-secret-value-1111'
-const KEY_B = 'sk-BBBB-secret-value-2222'
+const KEY_A = 'sk-test-AAAA-secret-value-1111'
+const KEY_B = 'sk-test-BBBB-secret-value-2222'
 
 function makeRt({ profiles, entries, refs } = {}) {
   const warns = []

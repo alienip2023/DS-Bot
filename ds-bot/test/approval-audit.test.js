@@ -10,7 +10,7 @@ import { install as installStore } from '../src/host/store.js'
 import { install as installApprovals, approvalFingerprint, APPROVAL_OUTCOME_VALUES } from '../src/host/approvals.js'
 import { auditRecord, createAuditWriter, readAudit, AUDIT_DIR, AUDIT_FILE } from '../src/host/approval-audit.js'
 
-const SECRET = { reason: 'REASON-sk-live-9f8e7d', detail: 'DETAIL-rm -rf /Users/x/secret.txt', path: '/Users/x/secret.txt', token: 'ghp_TOKENabcdef123456', callId: 'CALLID-raw-77', tool: 'TOOLNAME-shellx' }
+const SECRET = { reason: 'REASON-sk-live-9f8e7d', detail: 'DETAIL-rm -rf /Users/Shared/secret.txt', path: '/Users/Shared/secret.txt', token: 'ghp_TOKENabcdef123456-test', callId: 'CALLID-raw-77', tool: 'TOOLNAME-shellx' }
 
 function host(t, { home = fs.mkdtempSync(join(tmpdir(), 'ds-bot-audit-')), lockedBy } = {}) {
   const statePath = join(home, 'state.json')

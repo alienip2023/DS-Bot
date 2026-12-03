@@ -168,7 +168,7 @@ async function resolveReceipts(rt, parts, sessionId) {
 }
 
 
-// ── files the user mentioned by path (`@/Users/me/report.txt`) ─────────────────────────────────────────────
+// ── files the user mentioned by path (`@/home/user/report.txt`) ─────────────────────────────────────────────
 //
 // The desktop composer turns a file dragged in from the disk into a path mention in the words (`@/abs/path`, or
 // `@"/abs/path with spaces"`), not into an upload. For a local Bot that is enough, it reads the path itself; a node

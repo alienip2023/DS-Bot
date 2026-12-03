@@ -639,7 +639,7 @@ Cwd: `/private/tmp/wt-s6-3/ds-bot`.
 Exact command run:
 
 ```sh
-DSH_HARNESS=/Users/kjclaw/dsh-dev/deepseek-harness node --import 'data:text/javascript,import os from "node:os";import {syncBuiltinESMExports} from "node:module";import {mkdtempSync,rmSync} from "node:fs";const home=mkdtempSync(os.tmpdir()+"/ds-bot-s6-3-r2-");os.homedir=()=>home;syncBuiltinESMExports();process.env.DSH_HOME=home;process.env.DS_BOT_GATEWAY_PORT="0";process.on("exit",()=>rmSync(home,{recursive:true,force:true}));' --import ./test/harness-resolve.mjs --test --test-force-exit --test-timeout=120000 test/memory-*.test.js
+DSH_HARNESS=~/dsh-dev/deepseek-harness node --import 'data:text/javascript,import os from "node:os";import {syncBuiltinESMExports} from "node:module";import {mkdtempSync,rmSync} from "node:fs";const home=mkdtempSync(os.tmpdir()+"/ds-bot-s6-3-r2-");os.homedir=()=>home;syncBuiltinESMExports();process.env.DSH_HOME=home;process.env.DS_BOT_GATEWAY_PORT="0";process.on("exit",()=>rmSync(home,{recursive:true,force:true}));' --import ./test/harness-resolve.mjs --test --test-force-exit --test-timeout=120000 test/memory-*.test.js
 ```
 
 The extra first CLI import isolates `os.homedir()` and `DSH_HOME` to a temporary test home and uses ephemeral gateway ports. This prevents the runtime fakes from falling back to the user's DSH settings. Both imports are CLI arguments; no `NODE_OPTIONS` dependency. `DSH_HARNESS` uses the required existing checkout; no packages were installed. Temporary homes are removed at process exit and test runtime disposers close their gateways.

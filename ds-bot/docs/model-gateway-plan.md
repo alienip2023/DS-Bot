@@ -603,7 +603,7 @@ curl -s -H "Authorization: Bearer $GATEWAY_TOKEN" \
 ### T2：流式请求（一次推理）
 ```bash
 # 先跑 T1，取 data[0].id 作为完整 model id（上游 MLX 路径，如
-# /Users/kjclaw/.lmstudio/models/froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit）
+# ~/.lmstudio/models/froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit）
 MODEL_ID=$(curl -s -H "Authorization: Bearer $GATEWAY_TOKEN" \
   http://100.64.0.3:4387/gw/piion/v1/models | jq -r '.data[0].id')
 

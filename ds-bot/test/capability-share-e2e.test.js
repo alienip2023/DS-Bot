@@ -30,7 +30,7 @@ async function until(check, label, ms = 3000) {
   assert.fail(`timed out: ${label}`)
 }
 
-const SECRET = 'erp-key-9f8e7d6c5b4a'
+const SECRET = 'erp-key-9f8e7d6c5b4a-test'
 const bot = (id, name) => ({ id, sessionId: id, name, role: 'Exec', instructions: '', createdAt: 1 })
 const joined = (nodeId, id, name) => ({ ...bot(`joined:${nodeId}:${id}`, name), type: 'remote-worker', origin: 'joined', worker: { home: 'remote', online: true, nodeId, remoteBotId: id, hostname: `box-${nodeId}` } })
 const team = (bots, mainBotIds = []) => ({ version: 1, mainBotIds, revision: 1, whaleStored: true, capabilities: { items: {} }, bots: Object.fromEntries(bots.map(b => [b.id, b])), rooms: {}, exchanges: [], exchangeTurns: {}, questions: {}, works: {}, prefs: {} })

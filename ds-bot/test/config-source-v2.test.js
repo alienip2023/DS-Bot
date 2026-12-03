@@ -15,8 +15,8 @@ import { spawnSync } from 'node:child_process'
 import { buildConfigPayload, install } from '../src/host/config-source.js'
 import { isLoopback, nodeSpeaksV2 } from '../src/host/config-v2.js'
 
-const DS_KEY = 'sk-DEEPSEEK-secret-value-9999'
-const PI_KEY = 'sk-PIAI-secret-value-7777'
+const DS_KEY = 'sk-test-DEEPSEEK-secret-value-9999'
+const PI_KEY = 'sk-test-PIAI-secret-value-7777'
 
 const DS_ENTRY = { provider: 'deepseek-official', settingsNs: 'llm-deepseek-api-key', settingsPath: [] }
 const PI_ENTRY = { provider: 'alpha', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'alpha'] }
@@ -40,7 +40,7 @@ const DS_SECTION = {
 }
 const PI_PROFILE = {
   api: 'openai-completions', baseURL: 'https://a.example/v1', apiKeyEnv: 'ALPHA_KEY', displayName: 'Alpha', streamIdleTimeoutMs: 90000,
-  compat: { supportsStore: false, maxTokensField: 'max_tokens' }, headers: { 'X-Secret': 'must-never-travel' },
+  compat: { supportsStore: false, maxTokensField: 'max_tokens' }, headers: { 'X-Secret': 'must-never-travel-test' },
   models: [{ id: 'm1', name: 'Model 1', contextWindow: 128000, maxTokens: 8192, input: ['text', 'image'], reasoningEfforts: { low: 'low', high: 'high' } }, { id: 'm2' }],
 }
 
@@ -89,7 +89,7 @@ test('P1b1-v2-shape: schema:2 carries plugins[] (whitelisted deepseek config + k
   assert.equal(alpha.streamIdleTimeoutMs, 90000)
   assert.deepEqual(alpha.compat, { supportsStore: false, maxTokensField: 'max_tokens' })
   assert.equal('headers' in alpha, false, 'custom headers can hold a secret: never synced')
-  assert.equal(JSON.stringify(payload).includes('must-never-travel'), false)
+  assert.equal(JSON.stringify(payload).includes('must-never-travel-test'), false)
 })
 
 test('P1b1-v2-trim: tuning knobs and unknown keys stay on the main; the official baseURL is not sent, a custom reachable one is', () => {
@@ -258,7 +258,7 @@ test('P1b1-e2e: real source → real hub revision → real node apply: the key l
 // ═══ P1b-2 prestage (acceptance round 2) ═══
 
 const PI_DEEPSEEK_ENTRY = { provider: 'deepseek', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'deepseek'], defaultBaseURL: 'https://api.deepseek.com/v1', nativeAuth: { env: ['DEEPSEEK_API_KEY'] } }
-const PI_DS_KEY = 'sk-PIAI-DEEPSEEK-route-value-5555'
+const PI_DS_KEY = 'sk-test-PIAI-DEEPSEEK-route-value-5555'
 
 function clash({ sameValue = false } = {}) {
   return makeRt({
@@ -325,7 +325,7 @@ test('P1b2-log-fields: provider/model fields the node cannot take (and headers, 
   buildConfigPayload(rt, { readRefs, schema: 2 })
   // displayName, streamIdleTimeoutMs, headers (3) + contextWindow, maxTokens, input, reasoningEfforts (4)
   assert.ok(warns.some(w => /left out 7 provider\/model field\(s\)/.test(w)), warns.join('|'))
-  for (const w of warns) { assert.equal(w.includes('must-never-travel'), false); assert.equal(w.includes('12345'), false) }
+  for (const w of warns) { assert.equal(w.includes('must-never-travel-test'), false); assert.equal(w.includes('12345'), false) }
 })
 
 test('P1b2-D8: a key with a control character is not sent from the main (the node would refuse the whole push) and is never logged', () => {

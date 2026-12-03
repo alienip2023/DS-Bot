@@ -8,8 +8,8 @@ import { join } from 'node:path'
 import { format } from 'node:util'
 import { buildConfigPayload, install, parseCredentialRefs, CATALOG_API, PROVIDER_ID } from '../src/host/config-source.js'
 
-const KEY_A = 'sk-AAAA-secret-value-1111'
-const KEY_B = 'sk-BBBB-secret-value-2222'
+const KEY_A = 'sk-test-AAAA-secret-value-1111'
+const KEY_B = 'sk-test-BBBB-secret-value-2222'
 
 function makeRt({ profiles, entries, refs, defaultBotModel } = {}) {
   const warns = []

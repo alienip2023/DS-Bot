@@ -10,8 +10,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildConfigPayload, listGatewayProviders } from '../src/host/config-source.js'
 
-const KEY_A = 'sk-AAAA-secret-value-1111'
-const KEY_B = 'sk-BBBB-secret-value-2222'
+const KEY_A = 'sk-test-AAAA-secret-value-1111'
+const KEY_B = 'sk-test-BBBB-secret-value-2222'
 
 function makeRt({ profiles, entries, refs }) {
   const warns = []
@@ -46,8 +46,8 @@ const bytes = (ids, opts = {}) => {
 
 // What fork.76 produced for the two ordinary providers, byte for byte. Computed once on fa93fd30 and written
 // down here: a change of key order, a new field or a different filter shows up as a diff.
-const GOLDEN_V1 = "{\"providers\":[{\"id\":\"alpha\",\"api\":\"openai-completions\",\"baseURL\":\"https://a.example/v1\",\"apiKeyEnv\":\"ALPHA_KEY\",\"apiKey\":\"sk-AAAA-secret-value-1111\",\"models\":[{\"id\":\"m1\",\"name\":\"Model 1\"},{\"id\":\"m2\",\"name\":\"m2\"}]},{\"id\":\"beta\",\"api\":\"anthropic-messages\",\"apiKeyEnv\":\"BETA_KEY\",\"apiKey\":\"sk-BBBB-secret-value-2222\",\"models\":[{\"id\":\"b1\",\"name\":\"B One\"}]}],\"defaultModel\":null}"
-const GOLDEN_V2 = "{\"schema\":2,\"providers\":[{\"id\":\"alpha\",\"api\":\"openai-completions\",\"baseURL\":\"https://a.example/v1\",\"apiKeyEnv\":\"ALPHA_KEY\",\"apiKey\":\"sk-AAAA-secret-value-1111\",\"models\":[{\"id\":\"m1\",\"name\":\"Model 1\"},{\"id\":\"m2\",\"name\":\"m2\"}]},{\"id\":\"beta\",\"api\":\"anthropic-messages\",\"apiKeyEnv\":\"BETA_KEY\",\"apiKey\":\"sk-BBBB-secret-value-2222\",\"models\":[{\"id\":\"b1\",\"name\":\"B One\"}]}],\"defaultModel\":null,\"plugins\":[],\"cliExpect\":[]}"
+const GOLDEN_V1 = "{\"providers\":[{\"id\":\"alpha\",\"api\":\"openai-completions\",\"baseURL\":\"https://a.example/v1\",\"apiKeyEnv\":\"ALPHA_KEY\",\"apiKey\":\"sk-test-AAAA-secret-value-1111\",\"models\":[{\"id\":\"m1\",\"name\":\"Model 1\"},{\"id\":\"m2\",\"name\":\"m2\"}]},{\"id\":\"beta\",\"api\":\"anthropic-messages\",\"apiKeyEnv\":\"BETA_KEY\",\"apiKey\":\"sk-test-BBBB-secret-value-2222\",\"models\":[{\"id\":\"b1\",\"name\":\"B One\"}]}],\"defaultModel\":null}"
+const GOLDEN_V2 = "{\"schema\":2,\"providers\":[{\"id\":\"alpha\",\"api\":\"openai-completions\",\"baseURL\":\"https://a.example/v1\",\"apiKeyEnv\":\"ALPHA_KEY\",\"apiKey\":\"sk-test-AAAA-secret-value-1111\",\"models\":[{\"id\":\"m1\",\"name\":\"Model 1\"},{\"id\":\"m2\",\"name\":\"m2\"}]},{\"id\":\"beta\",\"api\":\"anthropic-messages\",\"apiKeyEnv\":\"BETA_KEY\",\"apiKey\":\"sk-test-BBBB-secret-value-2222\",\"models\":[{\"id\":\"b1\",\"name\":\"B One\"}]}],\"defaultModel\":null,\"plugins\":[],\"cliExpect\":[]}"
 
 test('M-golden-v1: the v1 payload of fork.76 is reproduced byte for byte (old-name CLI routes present and filtered)', () => {
   assert.equal(bytes(OLD_CLI), GOLDEN_V1)

@@ -28,7 +28,7 @@ test('the hub\'s model capabilities survive the push and satisfy pi-ai\'s own co
     ],
   }
   const provider = {
-    id: 'vision-co', api: 'openai-completions', baseURL: 'https://example.test/v1', apiKeyEnv: 'VISION_API_KEY', apiKey: 'sk-secret-0123456789',
+    id: 'vision-co', api: 'openai-completions', baseURL: 'https://example.test/v1', apiKeyEnv: 'VISION_API_KEY', apiKey: 'sk-secret-0123456789-test',
     models: profile.models.map(model => modelV2(model, tally)), ...providerExtrasV2(profile, tally),
   }
   assert.deepEqual(provider.models[0].input, ['text', 'image'], 'the hub side already carries it')
