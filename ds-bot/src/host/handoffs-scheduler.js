@@ -1317,7 +1317,7 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
     if (!writableCoordDb()) return
     const work = findDbWork(id)
     if (work === undefined || TERMINAL_STATUSES.has(work.status)) return
-    rt.coordDb.stopWork(work.workId, { reason: 'dropped', cascadeChildren: false })
+    rt.coordDb.stopWork(work.workId, { reason: 'dropped', cascadeChildren: false, notifyParents: false })
     whole.delete(work.workId)
   }
 
@@ -2163,7 +2163,7 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
             },
           }
         }
-        rt.coordDb.receiveMessage({
+        const received = rt.coordDb.receiveMessage({
           workId: fgWorkId,
           kind: 'request',
           dedupKey,
@@ -2178,7 +2178,11 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
           priority: 'foreground',
           wake: true,
         })
-        return { admitted: true }
+        return {
+          admitted: true,
+          deduplicated: received.deduplicated === true,
+          seq: received.message?.seq,
+        }
       })
       if (outcome?.duplicate !== undefined) {
         if (outcome.duplicate.pairRecord !== undefined) {
