@@ -154,6 +154,17 @@ export function install(rt) {
     return undefined
   }
 
+  function retargetThreadSend(fromSessionId, sessionId, requestId) {
+    if (fromSessionId === sessionId) return
+    const entry = runningEntryOf(fromSessionId)
+    if (entry === undefined || entry.requestId !== requestId || entry.sawStart === true) return
+    const owner = ownerOf({ sessionId })
+    if (owner?.botId !== entry.botId || owner.threadId !== entry.threadId) return
+    const slot = slots.get(entry.botId)
+    entry.sessionId = sessionId
+    slot.running.sessionId = sessionId
+  }
+
   // Desktop or an inbox admission can start a turn without reserving a slot here.
   function holdRunningTurn(slot, threadId, sessionId) {
     const entry = { queueId: randomUUID(), botId: slot.botId, threadId, sessionId, kind: 'send', startedAt: Date.now(), sawStart: true }
@@ -326,6 +337,13 @@ export function install(rt) {
       onCancel: spec.onCancel,
     }
     const slot = slotOf(owner.botId)
+    if (spec.kind === 'send' && spec.durableReceipt === true) {
+      for (const saved of pending.values()) {
+        if (saved.requestId === entry.requestId && saved.threadId === entry.threadId && saved.botId === entry.botId) {
+          return { queued: true, queueId: saved.queueId, durable: true, alreadyAdmitted: true }
+        }
+      }
+    }
     if (slot.running === null && owner.sessionId === spec.sessionId && spec.waitForActiveTurn?.() === true) {
       holdRunningTurn(slot, owner.threadId, owner.sessionId)
     }
@@ -356,7 +374,10 @@ export function install(rt) {
       }
       signal.addEventListener('abort', entry.onAbort, { once: true })
     }
-    return { queued: true, queueId: entry.queueId, position: slot.queue.length }
+    return {
+      queued: true, queueId: entry.queueId, position: slot.queue.length,
+      ...(spec.durableReceipt === true ? { durable: pending.has(entry.queueId) } : {}),
+    }
   }
 
   /** `sendThreadTurn` is the name the rest of the host calls; same gate. */
@@ -554,6 +575,7 @@ export function install(rt) {
     enqueueThreadTurn,
     threadQueueLive: liveOf,
     threadQueueCancel: dropCancelled,
+    retargetThreadSend,
     dropThreadQueue: forget,
     dropThreadQueueSession: dropSession,
   })

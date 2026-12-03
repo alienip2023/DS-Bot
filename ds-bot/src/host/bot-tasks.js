@@ -382,6 +382,9 @@ export function install(rt) {
           noteAdmittedRpc(sid, requestId)
           return { admitted: true, sessionId: sid, durable: false }
         }
+        if (includeClaims && isClaimedInTurn(agent, requestId)) {
+          return { admitted: true, sessionId: sid, durable: false }
+        }
         if (!includeClaims) continue
       }
       const session = ctx.sessions?.get?.(sid)
@@ -405,18 +408,16 @@ export function install(rt) {
         }
         continue
       }
-      const read = await rt.readSessionEvidence?.(sid, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
+      const read = await rt.readSessionEvidence?.(sid, AbortSignal.timeout(HISTORY_TIMEOUT_MS), { preferPersisted: true })
       if (!read || read.status === 'unavailable') return { admitted: false }
       if (read.status === 'error') {
         readFailure ??= read.error
         continue
       }
-      // The shared reader can prefer a newer live snapshot. When this path
-      // includes loaded sessions, require a flush before retiring the outbox.
-      const durable = !includeClaims || (!agents?.get(sid) && !ctx.sessions?.get?.(sid))
+      const durable = read.persisted === true
       const claimed = includeClaims ? new Set() : undefined
       const foundIds = collectAdmittedIdsFromEvents(read.events, claimed)
-      if (!includeClaims && meta.immutable && read.status === 'ok') {
+      if (!includeClaims && meta.immutable && read.status === 'ok' && durable) {
         inspectedSettledSessionRpcIds.set(sid, foundIds)
         while (inspectedSettledSessionRpcIds.size > MAX_INSPECTED_SESSIONS) {
           inspectedSettledSessionRpcIds.delete(inspectedSettledSessionRpcIds.keys().next().value)
@@ -430,6 +431,15 @@ export function install(rt) {
         // A non-cancelled inbox removal proves admission, but does not prove that
         // the action ran. Never replay the claim automatically.
         return { admitted: true, sessionId: sid, durable }
+      }
+      if (!durable) {
+        const liveAgent = agents?.get?.(sid)
+        const liveSession = liveAgent?.session ?? ctx.sessions?.get?.(sid)
+        if ((liveAgent !== undefined && (isAdmittedOn(liveAgent, requestId) || isClaimedInTurn(liveAgent, requestId)))
+          || collectAdmittedIdsFromEvents(liveSession?.snapshotEvents?.()).has(requestId)) {
+          noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
       }
     }
     if (readFailure !== undefined) throw readFailure

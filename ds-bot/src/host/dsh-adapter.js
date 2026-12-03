@@ -3406,7 +3406,7 @@ export function install(rt) {
   // Works on official DSH `0.2.2-rc.5` (`sessionQuery.inspectSession` / `readSession`,
   // `sessionController.page`), live loaded sessions, and test `inspect` hooks,
   // distinguishing missing sessions from I/O failures so recovery fails closed on errors.
-  async function readSessionEvidence(sessionId, signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)) {
+  async function readSessionEvidence(sessionId, signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS), { preferPersisted = false } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '') return { status: 'not_found', events: [] }
     const agentsSvc = serviceOf(ctx, 'agents')
     const sessionsSvc = serviceOf(ctx, 'sessions')
@@ -3415,7 +3415,7 @@ export function install(rt) {
     const liveEvents = typeof liveSession?.snapshotEvents === 'function' ? liveSession.snapshotEvents() : undefined
 
     const preferLiveIfNewer = (result) => {
-      if (Array.isArray(liveEvents) && liveEvents.length > 0) {
+      if (!preferPersisted && Array.isArray(liveEvents) && liveEvents.length > 0) {
         if (result.status === 'not_found') return { status: 'ok', events: liveEvents }
         if (result.status === 'ok' && liveEvents.length > result.events.length) {
           return { status: 'ok', events: liveEvents }
@@ -3425,7 +3425,7 @@ export function install(rt) {
     }
 
     const query = serviceOf(ctx, 'sessionQuery')
-    if (typeof query?.inspectSession === 'function') {
+    if (typeof query?.inspectSession === 'function' && !(preferPersisted && typeof query?.observeSession === 'function')) {
       try {
         const events = await query.inspectSession(sessionId, session => session?.snapshotEvents?.() ?? [], signal)
         return preferLiveIfNewer({ status: 'ok', events: Array.isArray(events) ? events : [] })
@@ -3441,7 +3441,7 @@ export function install(rt) {
       try {
         obs = await query.observeSession(sessionId, { projectionMode: 'none', signal })
         const events = Array.isArray(obs?.events) ? [...obs.events] : []
-        return preferLiveIfNewer({ status: 'ok', events })
+        return preferLiveIfNewer({ status: 'ok', events, ...(obs?.source === 'prepared' ? { persisted: true } : {}) })
       } catch (error) {
         if (isMissingSessionError(error) || isNotFoundSessionError(error)) return preferLiveIfNewer({ status: 'not_found', events: [] })
         return { status: 'error', error }

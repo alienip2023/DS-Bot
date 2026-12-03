@@ -134,7 +134,7 @@ export function trackerSweepMs(rt) {
  * @param {{ ctx: object, ownThreadTarget: Function }} deps
  */
 export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forgetOwnerPrompt } = {}) {
-  return async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, wait = false, mode = 'queue', queueReceipt = false, keepForeground = false, ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
+  return async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, wait = false, mode = 'queue', queueReceipt = false, keepForeground = false, ownerComposer = false, confirmAdmission = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
     const callerSupplied = providedRequestId !== undefined
     const requestId = providedRequestId ?? randomUUID()
     const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
@@ -259,6 +259,15 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
       if (admittedAfter !== undefined) return admittedAfter
     }
     await rt.ensureCapabilities(sessionId)
+    if (confirmAdmission) {
+      const current = resolveTarget()
+      if (current !== sessionId) {
+        sessionId = current
+        const admittedAfterSwitch = await findAdmission()
+        if (admittedAfterSwitch !== undefined) return admittedAfterSwitch
+        await rt.ensureCapabilities(sessionId)
+      }
+    }
     const liveEntry = owner === undefined ? undefined : rt.live?.get(sessionId)
     const activeInfo = liveEntry?.info ?? liveEntry?.claimed?.find(item => item?.silent !== true)
     const hiddenPeerTurn = owner !== undefined && rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo) === true
@@ -287,6 +296,7 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
       if (beforeGroupPrompt?.(sessionId) === false) return false
       beforePrompt?.()
       const prompt = { ...request, mode: modeToUse }
+      if (confirmAdmission) rt.retargetThreadSend?.(ref, sessionId, requestId)
       rt.markThreadPromptAdmitted?.(prompt)
       try {
         await _ctx.sessionController.prompt(prompt, AbortSignal.timeout(30_000))
@@ -2096,42 +2106,45 @@ export function install(rt) {
           }
           if (thread?.archived === true) return fail('This thread is archived', 'bot/thread-archived')
           if (typeof sessionId !== 'string' || sessionId === '') return fail('No session to send to', 'bot/invalid')
+          const owner = thread === undefined ? ownerOfSession(rt, sessionId) : { botId: thread.botId, threadId: thread.id }
+          const recipient = rt.botOf(owner?.botId)
+          const requireDurable = meta?.http === true && recipient !== undefined
+            && !joinedShadow(recipient) && recipient.origin !== 'peer' && recipient.worker?.home !== 'remote'
+            && !rt.groupOwners.has(sessionId) && !rt.roomOf(sessionId)
+          const suppliedId = typeof body.requestId === 'string' ? body.requestId.trim() : ''
+          const requestId = suppliedId || randomUUID()
+          const unavailable = () => fail('The message could not be confirmed saved. Retry with the same requestId.', 'bot/unavailable', { requestId })
+          const confirm = async (result) => {
+            if (result?.durable === true) return true
+            try {
+              if (result?.sessionId !== undefined && await rt.confirmSessionFlushed?.(result.sessionId, requestId) === true) return true
+              const found = await rt.findAdmittedForSend?.({ ref: body.sessionId, sessionId, requestId, includeClaims: true })
+              if (found?.durable === true) return true
+              return found?.admitted === true && found.sessionId !== undefined && found.sessionId !== result?.sessionId
+                && await rt.confirmSessionFlushed?.(found.sessionId, requestId) === true
+            } catch {
+              return false
+            }
+          }
+          if (requireDurable && suppliedId !== '') {
+            const found = await rt.findAdmittedForSend?.({ ref: body.sessionId, sessionId, requestId, includeClaims: true })
+            if (found?.admitted === true) return await confirm(found) ? ok(true) : unavailable()
+          }
           sweepStaged(Date.now())
           const images = ids.map(id => staged.get(id))
-          if (images.some(entry => entry === undefined)) return fail('A photo did not arrive. Send it again.', 'bot/stale')
+          const missingImage = images.some(entry => entry === undefined)
           const files = fileIds.map(id => stagedFiles.get(id))
-          if (files.some(entry => entry === undefined)) return fail('A file did not arrive. Send it again.', 'bot/stale')
+          const missingFile = files.some(entry => entry === undefined)
+          if (missingImage || missingFile) {
+            return fail(missingImage ? 'A photo did not arrive. Send it again.' : 'A file did not arrive. Send it again.', 'bot/stale')
+          }
           // Claim entries before awaiting so concurrent duplicate sends cannot replay them.
           const claimedImages = ids.map((id, i) => [id, images[i]])
           const claimedFiles = fileIds.map((id, i) => [id, files[i]])
           for (const id of ids) staged.delete(id)
           for (const id of fileIds) stagedFiles.delete(id)
-          const requestId = typeof body.requestId === 'string' && body.requestId.trim() !== '' ? body.requestId.trim() : randomUUID()
           const mode = body.mode === 'steer' ? 'steer' : 'queue'
-          try {
-            const owner = thread === undefined ? ownerOfSession(rt, sessionId) : { botId: thread.botId, threadId: thread.id }
-            const content = [
-              ...(text === '' ? [] : [{ type: 'text', text }]),
-              ...images.map(({ mediaType, data, name }) => ({ type: 'image', mediaType, data, ...(name ? { name } : {}) })),
-              ...files.map(({ name, bytes }) => ({ type: 'file', name, data: bytes })),
-            ]
-            const run = (_, queueReceipt) => rt.sendUser({
-              sessionId, requestId, mode, content, queueReceipt,
-              ownerComposer: meta?.ownerComposer === true,
-            })
-            const recipient = rt.botOf(owner?.botId)
-            const steerRunning = mode === 'steer' && (joinedShadow(recipient)
-              || (owner?.botId !== undefined && rt.threadQueueLive?.(owner.botId)?.running?.sessionId === sessionId))
-            if (typeof rt.sendThreadTurn === 'function' && !steerRunning) {
-              await rt.sendThreadTurn({
-                botId: owner?.botId, threadId: owner?.threadId, sessionId, requestId,
-                kind: 'send', preview: text, text: ids.length === 0 && fileIds.length === 0 ? text : '', run,
-              })
-            } else {
-              await run()
-            }
-            return ok(true)
-          } catch (error) {
+          const restoreClaimed = () => {
             const now = Date.now()
             for (const [id, entry] of claimedImages) {
               if (entry.at >= now - STAGED_MS && !staged.has(id)) {
@@ -2145,6 +2158,59 @@ export function install(rt) {
                 stagedFiles.set(id, entry)
               }
             }
+          }
+          try {
+            const content = [
+              ...(text === '' ? [] : [{ type: 'text', text }]),
+              ...images.map(({ mediaType, data, name }) => ({ type: 'image', mediaType, data, ...(name ? { name } : {}) })),
+              ...files.map(({ name, bytes }) => ({ type: 'file', name, data: bytes })),
+            ]
+            const admitted = requireDurable ? Promise.withResolvers() : undefined
+            const hasAttachments = ids.length > 0 || fileIds.length > 0
+            let result
+            const run = async (_, queueReceipt) => {
+              try {
+                result = await rt.sendUser({
+                  sessionId, requestId, mode, content, queueReceipt, ownerComposer: meta?.ownerComposer === true, confirmAdmission: requireDurable,
+                })
+                admitted?.resolve({})
+                return result
+              } catch (error) {
+                admitted?.resolve({ error })
+                throw error
+              }
+            }
+            const steerRunning = mode === 'steer' && (joinedShadow(recipient)
+              || (owner?.botId !== undefined && rt.threadQueueLive?.(owner.botId)?.running?.sessionId === sessionId))
+            let queued
+            if (typeof rt.sendThreadTurn === 'function' && !steerRunning) {
+              const attachmentTimeout = requireDurable && hasAttachments ? AbortSignal.timeout(30_000) : undefined
+              const queueSignal = attachmentTimeout !== undefined && signal !== undefined
+                ? AbortSignal.any([signal, attachmentTimeout]) : attachmentTimeout
+              queued = await rt.sendThreadTurn({
+                botId: owner?.botId, threadId: owner?.threadId, sessionId, requestId,
+                kind: 'send', preview: text, text: hasAttachments ? '' : text, run,
+                durableReceipt: requireDurable, signal: queueSignal, onCancel: () => admitted?.resolve({ cancelled: true }),
+              })
+            } else {
+              await run()
+            }
+            if (!requireDurable) return ok(true)
+            if (queued?.alreadyAdmitted === true) restoreClaimed()
+            if (queued?.durable === true) return ok(true)
+            if (queued?.queued === true) {
+              const outcome = await admitted.promise
+              if (outcome.error !== undefined) throw outcome.error
+              if (outcome.cancelled === true) {
+                restoreClaimed()
+                return unavailable()
+              }
+            }
+            if (result?.alreadyAdmitted === true || result?.deferred === true) restoreClaimed()
+            if (!await confirm(result)) return unavailable()
+            return ok(true)
+          } catch (error) {
+            restoreClaimed()
             throw error
           }
         }
@@ -2677,7 +2743,7 @@ export function install(rt) {
         let requestOrigin
         try { requestOrigin = new URL(request.url).origin } catch { requestOrigin = undefined }
         const endpoint = String(body?.endpoint ?? '')
-        const result = await handle(endpoint, body?.payload, request.signal, { requestOrigin })
+        const result = await handle(endpoint, body?.payload, request.signal, { requestOrigin, http: true })
         const headers = { 'content-type': 'application/json' }
         if (endpoint === 'session-trace' || endpoint === 'session-subagents') headers['cache-control'] = 'no-store'
         return new Response(JSON.stringify(result), { status: 200, headers })

@@ -41,7 +41,11 @@ export function threadWorld({ home: givenHome, services } = {}) {
       selections.push(request)
       return { selected: { provider: request.provider, model: request.model, ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }) } }
     },
-    async prompt(request, signal) { prompts.push({ request, signal }); return { accepted: true } },
+    async prompt(request, signal) {
+      agentOf(request.sessionId)
+      prompts.push({ request, signal })
+      return { accepted: true }
+    },
     async page(request) { pageCalls.push(request); return { records: [], hasMore: false } },
     async list() { return { items: [] } },
     async cancel() { return { accepted: true } },
