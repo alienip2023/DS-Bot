@@ -14,6 +14,8 @@ import { avatarAfter, createPayload, runModeNotes, startModel } from '../src/cli
 import { fakeContext } from './fake-ctx.js'
 
 const FIXTURE = name => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))
+// Windows retires the process tree asynchronously through taskkill.
+const WORKER_EXIT_TIMEOUT_MS = process.platform === 'win32' ? 30_000 : 5_000
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
 const until = async (check, what = 'the condition') => {
   const end = Date.now() + 4000
@@ -759,7 +761,7 @@ test('closing a Session answers what its CLI waits on and lets the process go', 
       await Promise.race([
         exited,
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('child process did not exit after closeSession')), 5_000)
+          timer = setTimeout(() => reject(new Error('child process did not exit after closeSession')), WORKER_EXIT_TIMEOUT_MS)
           timer.unref?.()
         }),
       ])
