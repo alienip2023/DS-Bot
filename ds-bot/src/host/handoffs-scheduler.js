@@ -1579,6 +1579,7 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
       const owner = ownerWork.botId
       const targetWork = wait.targetWorkId ? db.getWork(wait.targetWorkId) : undefined
       if (targetWork === undefined || TERMINAL_STATUSES.has(targetWork.status)) continue
+      if (wait.kind === 'call' && TERMINAL_STATUSES.has(db.getCall(wait.targetId)?.status)) continue
       const since = wait.createdAt ?? targetWork.createdAt
       const entry = view[owner] ??= { bots: [], rooms: [], for: [], waits: [] }
       if (targetWork.roomId) {
@@ -1733,7 +1734,7 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
         }
         const openWaits = db.listWaits({ workId: work.workId, status: 'open', limit: 20 })
         const askWaits = openWaits.filter(w => w.kind === 'ask')
-        const callWaits = openWaits.filter(w => w.kind === 'call')
+        const callWaits = openWaits.filter(w => w.kind === 'call' && !TERMINAL_STATUSES.has(db.getCall(w.targetId)?.status))
         if (askWaits.length > 0) {
           const target = askWaits[0].targetWorkId ? db.getWork(askWaits[0].targetWorkId) : undefined
           lines.push(`waiting for ${nameOf(target?.botId) ?? 'the caller'} to answer a question on ${work.workRef ?? work.workId}`)
