@@ -3264,6 +3264,7 @@ export function install(rt) {
       }
       return true
     }
+    if (!snapshotStillMatches()) return { adopted: false, woken: false, reconciled: { action: 'stale_snapshot' } }
 
     const activeDelivery = work.meta?.activeDelivery && typeof work.meta.activeDelivery === 'object'
       && work.meta.activeDelivery.idempotencyKey === work.activeDeliveryKey

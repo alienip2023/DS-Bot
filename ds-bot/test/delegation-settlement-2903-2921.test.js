@@ -3633,11 +3633,14 @@ describe('PR #2951 concurrency review regressions', () => {
       assert.equal(afterRecheck.status, 'running', 'stale adoptActiveDelivery recheck must never settle gen2 done')
       assert.equal(afterRecheck.claimToken, gen2Claim.claimToken)
 
-      // 2b) Delayed adoptActiveDelivery recheck error for gen1 must NOT delete gen2's activeWorkClaims index.
+      // 2b) An already stale snapshot must leave the current in-memory claim intact.
       host.rt.hasActiveWorkClaim = origHasActive
       const gen2Live = host.rt.coordDb.getWork(work.workId)
       await host.rt.adoptActiveDelivery(gen2Live, sessionId, { status: 'running', turn: 2, consumed: true })
+      assert.equal((await host.rt.adoptActiveDelivery(gen1, sessionId, { status: 'running', turn: 1, consumed: true })).reconciled?.action, 'stale_snapshot')
       assert.equal(host.rt.hasActiveWorkClaim(work.workId, gen2Claim.claimToken), true)
+
+      // 2c) A recheck that was current when it started can fail after a newer claim takes over.
       const errRecheckHold = Promise.withResolvers()
       let errRecheckStarted = false
       const origDeliveryStatus = host.ctx.sessionController.deliveryStatus
@@ -3647,14 +3650,24 @@ describe('PR #2951 concurrency review regressions', () => {
         throw new Error('delayed recheck boom')
       }
       try {
-        const staleAdoptErrP = host.rt.adoptActiveDelivery(gen1, sessionId, { status: 'queued' })
+        const staleAdoptErrP = host.rt.adoptActiveDelivery(gen2Live, sessionId, { status: 'queued' })
         await waitUntil(() => errRecheckStarted, 2_000)
-        // Re-install gen2's live claim while gen1's recheck is in flight (mirroring a newer claim replacing gen1 before gen1 throws).
-        await host.rt.adoptActiveDelivery(gen2Live, sessionId, { status: 'running', turn: 2, consumed: true })
+        host.rt.coordDb.pauseWork(work.workId, { reason: 'manual_pause' })
+        host.rt.coordDb.resumeWork(work.workId, { resumeChain: false })
+        host.rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'turn 3', wake: true })
+        const gen3Claim = host.rt.coordDb.claimReady({ owner: 'test', sessionId, workId: work.workId })
+        host.rt.coordDb.beginDeliveryAttempt({
+          workId: work.workId,
+          claimToken: gen3Claim.claimToken,
+          throughSeq: gen3Claim.claimedInboxSeq,
+          sessionId,
+        })
+        const gen3Live = host.rt.coordDb.getWork(work.workId)
+        await host.rt.adoptActiveDelivery(gen3Live, sessionId, { status: 'running', turn: 3, consumed: true })
         errRecheckHold.resolve()
         await staleAdoptErrP
         assert.equal(
-          host.rt.hasActiveWorkClaim(work.workId, gen2Claim.claimToken),
+          host.rt.hasActiveWorkClaim(work.workId, gen3Claim.claimToken),
           true,
           'stale adoptActiveDelivery catch must never delete the newer claim activeWorkClaims index',
         )
