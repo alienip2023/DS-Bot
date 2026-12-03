@@ -108,6 +108,19 @@ test('a Bot message hands work on with 转告 and takes its time with 慢慢做'
   assert.deepEqual([back.text, back.tools], ['Coder 交回了，我把结果交给 Chief。', []])
 })
 
+test('a nested work result still reaches the mock when memory precedes it in a text block', async (t) => {
+  const url = await startMock(t)
+  const result = '[Work #W3 completed by Coder · closed · for the work Chief asked you for; your answer goes to Chief once everything you handed on is back]\n做完了'
+  const out = await call(url, [{
+    role: 'user',
+    content: [
+      { type: 'text', text: '## Your memory (MEMORY.md)\n(nothing saved yet)\n' + result },
+      { type: 'text', text: 'Time sampled while preparing turn 2, step 1: 2026-01-01T12:00:00Z' },
+    ],
+  }])
+  assert.deepEqual(out, { text: 'Coder 交回了，我把结果交给 Chief。', tools: [] })
+})
+
 test('mock-llm strips conversation-layer memory blocks and reads latest group Members line across turns', async (t) => {
   const url = await startMock(t)
 

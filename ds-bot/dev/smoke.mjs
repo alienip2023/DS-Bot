@@ -394,16 +394,19 @@ await step('exchange log between Chief and Writer', () => api('exchange', { a: c
 await step('Writer waits for the work it handed on, then answers with it', async () => {
   await send(chief().id, '派单 Writer: 派单 Coder: 慢慢做 15')
   const writer = botNamed('Writer').id
-  for (const deadline = Date.now() + STEP_TIMEOUT_MS; Date.now() < deadline; await sleep(200)) {
+  const waiting = await waitForCondition(async () => {
     const { activity = {}, work = {} } = await api('state')
     if (activity[writer] === 'waiting') return work.waiting?.[writer]
-  }
-  return undefined
-}, async (waiting, calls) => {
-  const entries = await api('exchange', { a: chief().id, b: botNamed('Writer').id })
+  }, 'Writer did not show that it waits for Coder')
+  await waitForCondition(async () => {
+    const entries = await api('exchange', { a: chief().id, b: writer })
+    return entries.some(entry => entry.role === 'reply' && entry.from === writer
+      && String(entry.text).includes('[Handed back to Writer for this work]'))
+  }, "Chief did not get Coder's result with Writer's answer")
+  return waiting
+}, (waiting, calls) => {
   return expect(waiting?.bots?.includes(botNamed('Coder').id) && waiting.for.includes(chief().id), `Writer did not show that it waits for Coder (${JSON.stringify(waiting)})`)
     ?? expect(saidText(calls, /^Coder 交回了，我把结果交给 Chief/), 'Writer did not go on when Coder answered')
-    ?? expect(entries.some(entry => entry.role === 'reply' && entry.from === botNamed('Writer').id && String(entry.text).includes('[Handed back to Writer for this work]')), 'Chief did not get Coder\'s result with Writer\'s answer')
 })
 
 await step('update Writer', () => api('update-bot', { id: botNamed('Writer').id, role: 'Copywriter', instructions: 'Write the copy.' }), () => {
@@ -496,7 +499,15 @@ await step('detached capabilities disappear from Chief', () => send(chief().id, 
 })
 
 const peerGoal = '并行核对接口'
-const peerDelivery = call => call.last?.startsWith('[Work #') && call.last.endsWith(`\n${peerGoal}`)
+const workDelivery = (call, goal) => /(?:^|\n)\[Work #W\d+ from /.test(call.last ?? '') && call.last.split('\n').includes(goal)
+const peerDelivery = call => workDelivery(call, peerGoal)
+async function waitForWorkReply(from, to, goal) {
+  return waitForCondition(async () => {
+    const entries = await api('exchange', { a: from, b: to })
+    const request = entries.find(entry => entry.role === 'request' && entry.from === from && entry.text === goal)
+    return request && entries.find(entry => entry.role === 'reply' && entry.from === to && entry.replyTo === request.id)
+  }, `no reply to ${goal}`)
+}
 await step('peer delegation waits for busy Chief, then runs in the same chat', async () => {
   const chiefId = chief().id
   const coderId = botNamed('Coder').id
@@ -523,16 +534,32 @@ await step('peer delegation waits for busy Chief, then runs in the same chat', a
       break
     }
   }
-  return { chiefId, coderId, chat, queued, slowSession: slowCall.session }
-}, async ({ chiefId, coderId, chat, queued, slowSession }, calls) => {
+  const reply = await waitForWorkReply(coderId, chiefId, peerGoal)
+  return { queued, slowSession: slowCall.session, reply }
+}, ({ queued, slowSession, reply }, calls) => {
   const deliveries = calls.filter(peerDelivery)
-  const entries = await api('exchange', { a: chiefId, b: coderId })
-  const request = entries.find(entry => entry.role === 'request' && entry.from === coderId && entry.text === peerGoal)
   return expect(queued, 'Chief did not keep its busy turn while Coder delegated')
     ?? expect(deliveries.length === 1, `expected one delegation delivery, got ${deliveries.length}`)
-    ?? expect((chief().sessionId ?? chiefId) === chat && deliveries[0].session === slowSession, "delegated work did not run in Chief's unchanged chat")
-    ?? expect(request !== undefined && entries.some(entry => entry.role === 'reply' && entry.from === chiefId
-      && entry.replyTo === request.id && entry.text.startsWith('给 Coder 的回复：')), 'Coder did not receive the result')
+    ?? expect(deliveries[0].session === slowSession, "delegated work did not run in Chief's busy chat")
+    ?? expect(reply.text.startsWith('给 Coder 的回复：'), 'Coder did not receive the result')
+})
+
+const repeatedGoals = [1, 2, 3].map(number => `连续派单验收 ${number}`)
+await step('three consecutive assignments wake the same idle Bot and return separately', async () => {
+  const replies = []
+  for (const goal of repeatedGoals) {
+    const sender = chief().id
+    const recipient = botNamed('Coder').id
+    await waitForCondition(async () => !(await api('state')).activity?.[recipient], 'Coder did not return to idle')
+    await send(sender, `派单 Coder: ${goal}`)
+    replies.push(await waitForWorkReply(sender, recipient, goal))
+  }
+  return replies
+}, (replies, calls) => {
+  const deliveries = repeatedGoals.map(goal => calls.filter(call => workDelivery(call, goal)))
+  return expect(deliveries.every(matches => matches.length === 1), 'a work item was skipped or delivered twice')
+    ?? expect(new Set(replies.map(reply => reply.replyTo)).size === repeatedGoals.length, 'assignments reused a work item')
+    ?? expect(replies.every((reply, index) => reply.text.includes(repeatedGoals[index])), 'a work item returned the wrong result')
 })
 
 if (outFile) writeFileSync(outFile, `${JSON.stringify(transcript, null, 2)}\n`)

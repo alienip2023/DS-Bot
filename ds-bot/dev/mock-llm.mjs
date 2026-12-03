@@ -147,8 +147,15 @@ function decide(body) {
       || value.startsWith('## Your memory (MEMORY.md)')
       || value.startsWith('## Memory update')
       || value.startsWith('## Possibly relevant memory')
-    const content = typeof message.content === 'string' ? (isContext(message.content) ? '' : message.content)
-      : message.content.filter(block => block.type !== 'text' || !isContext(block.text))
+    const withoutContext = value => {
+      if (!isContext(value)) return value
+      // Harness can join an injected memory snapshot and a delivery into one text block.
+      const delivery = value.search(/^\[Work #W\d+ (?:from|completed by) /m)
+      return delivery === -1 ? '' : value.slice(delivery)
+    }
+    const content = typeof message.content === 'string' ? withoutContext(message.content)
+      : message.content.map(block => block.type === 'text' ? { ...block, text: withoutContext(block.text) } : block)
+        .filter(block => block.type !== 'text' || block.text !== '')
     return { ...message, content }
   }).filter(message => message.role !== 'user' || message.content.length > 0)
   const last = messages.at(-1)
@@ -623,8 +630,11 @@ function decide(body) {
     if (match[2]) return [tool('delegate_work', { to: match[2], goal: match[3] })]
     return Object.assign([text(`给 ${match[1]} 的回复：做完了，用了 ${match[4]} 秒。`)], { delay: Number(match[4]) * 1000 })
   }
-  if ((match = /^\[Work handed back to you · from (\S+) · [^\]]*for the work (\S+) asked you for/.exec(userText))) {
+  if ((match = /^\[Work (?:handed back to you · from |#W\d+ completed by )([^\]·]+?) · [^\]\n]*for the work ([^\]\n]+?) asked you for/.exec(userText))) {
     return [text(`${match[1]} 交回了，我把结果交给 ${match[2]}。`)]
+  }
+  if ((match = /^\[Work #W\d+ from ([^\]·]+?) · [^\]\n]+\]\n(并行核对接口|连续派单验收 \d+)/.exec(userText))) {
+    return [text(`给 ${match[1]} 的回复：${match[2]}完成。`)]
   }
   if (/^\[Work #W\d+ from [^\n]+\]\nroute-contract: check backup/.test(userText)) return [text('route-contract: backup complete')]
   if ((match = /^\[Work #W\d+ completed by (.+?) · [^\n]+\]\nroute-contract: backup complete/.exec(userText))) {
