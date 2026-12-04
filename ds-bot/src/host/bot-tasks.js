@@ -914,6 +914,9 @@ export function install(rt) {
     }
     const now = Date.now()
     let retiredStateTasks = 0
+    // Scheduler startup can get here before legacy result replay restores the committed status.
+    const committedTasks = new Set((rt.coordination?.listTerminalMarkers?.() ?? [])
+      .filter(marker => marker.kind === 'task').map(marker => marker.ownerId))
     const legacyTaskIds = new Set()
     const legacyTaskSessionIds = new Set()
     // Build the set of real non-task live sessions (Bot foreground chats + Room/group sessions)
@@ -942,7 +945,7 @@ export function install(rt) {
         if (typeof task?.id === 'string' && task.id !== '') legacyTaskIds.add(task.id)
         const owned = ownedTaskSessionIds(task).filter(sid => !liveNonTaskSessions.has(sid) && !isInherited(sid))
         for (const sid of owned) legacyTaskSessionIds.add(sid)
-        if (!task || TERMINAL_TASK_STATUSES.has(task.status)) continue
+        if (!task || TERMINAL_TASK_STATUSES.has(task.status) || committedTasks.has(task.id)) continue
         task.status = 'stopped'
         task.retired = true
         task.finishedAt ??= now

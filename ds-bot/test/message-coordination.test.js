@@ -1161,6 +1161,8 @@ test('bot-handoff crash after commitTaskTerminal replays peer_result obligation 
   await dsh2.open('dm-b')
   const host2 = attachRuntime(t, dsh2, home, base)
   await host2.rt.load()
+  await host2.rt.reconcileTasksAfterRestart()
+  assert.notEqual(host2.rt.botOf('b').tasks.find(item => item.id === 'task-ho-1')?.status, 'stopped')
   await sleepUntil(
     () => host2.rt.coordination.listPendingObligations().length === 0
       && dsh2.root.agents.get('dm-a').session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.exchangeId === replyExchangeId),

@@ -1058,7 +1058,10 @@ test('tool masks read definition names without projecting model schemas', async 
   const name = 'mcp__notion__search'
   host.ctx.tools.definitions = () => [{ name }]
   let schemaReads = 0
-  host.ctx.tools.schemas = () => { schemaReads++; return [{ name }] }
+  delete host.ctx.tools.schemas
+  Object.setPrototypeOf(host.ctx.tools, {
+    schemas() { schemaReads++; return [{ name }] },
+  })
   rt.connectorOffFor = () => ['mcp__notion__']
   rt.reapplyToolMasks()
   assert.ok(host.restricted.some(entry => entry.sessionId === 'a' && entry.deny.includes(name)))
