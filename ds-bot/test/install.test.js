@@ -95,6 +95,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
   assert.deepEqual(ctx.calls, [
     'effect ds-bot: diagnostics log',
     'effect ds-bot: state lock',
+    'provide dsBotRoster',
     'effect ds-bot: session recovery',
     'on workspace/session-archived',
     'on workspace/session-unarchiving',

@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -1222,11 +1223,12 @@ test('routes and modes', () => {
   assert.equal(cliMode('acp', 'workspace-write'), undefined)
 })
 
-test('ACP selects full_access only for the full-access preset', () => {
+test('ACP keeps the approval flow for the full-access preset', () => {
   const modes = [{ id: 'full_access' }]
   assert.equal(acpMode('read-only', modes), undefined)
   assert.equal(acpMode('workspace-write', modes), undefined)
-  assert.equal(acpMode('danger-full-access', modes), 'full_access')
+  assert.equal(acpMode('danger-full-access', modes), undefined)
+  assert.equal(acpMode('danger-full-access', [...modes, { id: 'ask' }]), 'ask')
 })
 
 test('acp: a resumed session that lists no modes keeps the ones its CLI listed', async (t) => {
@@ -3280,7 +3282,7 @@ test('Antigravity retires per-session and ephemeral workers and reconnects its o
   const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--agy-modes', '--keep-loaded-mcp'] })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    await rm(cwd, { recursive: true, force: true, maxRetries: 25, retryDelay: 100 })
   })
   const send = (id, messages) => collect(adapter.stream(options(id, messages, { provider: 'local-antigravity' })))
   const first = [user('m1', 'call-tool')]
@@ -3309,7 +3311,7 @@ test('Antigravity retires per-session and ephemeral workers and reconnects its o
   const sideChild = sideWorker.child
   await engine.closeSession(side)
   assert.equal(engine.workers.size, 2)
-  if (sideChild.exitCode === null && sideChild.signalCode === null) await once(sideChild, 'exit', { signal: AbortSignal.timeout(2000) })
+  if (sideChild.exitCode === null && sideChild.signalCode === null) await once(sideChild, 'exit', { signal: AbortSignal.timeout(WORKER_EXIT_TIMEOUT_MS) })
 
   const probes = [workerA, workerB].map(worker => worker.probeOnOwnPeer)
   for (const worker of [workerA, workerB]) worker.probeOnOwnPeer = () => { throw new Error('probe reused a conversation worker') }
@@ -3325,7 +3327,7 @@ test('Antigravity retires per-session and ephemeral workers and reconnects its o
   const oldUrl = a.mcp.url
   const childA = workerA.child
   await adapter.closeLive(a, { idle: true })
-  if (childA.exitCode === null && childA.signalCode === null) await once(childA, 'exit', { signal: AbortSignal.timeout(2000) })
+  if (childA.exitCode === null && childA.signalCode === null) await once(childA, 'exit', { signal: AbortSignal.timeout(WORKER_EXIT_TIMEOUT_MS) })
   assert.equal(engine.workers.size, 1)
   const resumedMessages = [...first, toolResult('m2', callA.calls[0].id, 'result A'), user('m3', 'call-tool')]
   const again = await send('a', resumedMessages)
@@ -5196,7 +5198,7 @@ test('ClaudeEngine forwards extraDirs via --add-dir, deduplicates cwd, and falls
   const engines = []
   t.after(async () => {
     await Promise.allSettled(engines.map(e => e.close()))
-    rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    await rm(base, { recursive: true, force: true, maxRetries: 25, retryDelay: 100 })
   })
   const mainDir = join(base, 'main')
   const projA = join(base, 'proj-a')
