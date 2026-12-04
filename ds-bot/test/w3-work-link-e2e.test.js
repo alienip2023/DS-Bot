@@ -744,6 +744,76 @@ test('remote children of a SQLite task wake its original session once, after bot
   assert.equal(delivered(hub).length, 1)
 })
 
+test('scheduler recovery waits for the real remote result without publishing a local failure', { skip }, async t => {
+  const { hub, n10 } = await cluster(t)
+  const db = hub.rt.coordDb
+  const parentId = db.ensureForegroundWork({ botId: 'chief', sessionId: 'chief' }).work.workId
+  const dispatch = await hub.rt.link.handoff({
+    sender: hub.rt.botOf('chief'),
+    target: hub.rt.botOf('joined:node010:e10'),
+    text: 'check the build on the node',
+    parent: parentId,
+    fromPart: 'chief',
+  })
+  assert.equal(dispatch.ok, true)
+  db.parkWaiting(parentId)
+  await until(() => delivered(n10.w).length === 1, 'the remote node received the request')
+  const [delivery] = delivered(n10.w)
+  assert.equal(delivery.sessionId, 'e10')
+  assert.equal(delivery.message.source.exchangeId, dispatch.id)
+
+  db.reconcileRuntimeInvariants()
+  await hub.rt.kickScheduler({ workId: dispatch.id })
+  assert.equal(db.getWork(dispatch.id).status, 'waiting')
+  assert.deepEqual(db.listInbox(parentId, { unreadOnly: true }), [])
+  assert.equal(delivered(hub).length, 0)
+  const before = (await hub.call('exchange', { a: 'chief', b: 'joined:node010:e10' })).value
+  assert.equal(before.some(entry => entry.role === 'reply'), false)
+
+  // Simulate a ready token persisted by the older host before it restarted.
+  db.requeueInterruptedWork(dispatch.id)
+  assert.equal(db.getWork(dispatch.id).status, 'queued')
+  await hub.rt.kickScheduler({ workId: dispatch.id })
+  assert.equal(db.getWork(dispatch.id).status, 'waiting')
+  assert.deepEqual(db.peekReady().filter(entry => entry.workId === dispatch.id), [])
+  assert.deepEqual(db.listInbox(parentId, { unreadOnly: true }), [])
+
+  db.createWork({ workId: 'old-remote-claim', botId: 'joined:node010:e10', status: 'running', originKind: 'remote_handoff' })
+  await hub.rt.adoptLiveWork()
+  assert.equal(db.getWork('old-remote-claim').status, 'waiting')
+
+  runTurn(n10.w, 'e10', delivery.message, 'verified build result')
+  await until(() => delivered(hub).length === 1, 'the real result reached the caller')
+  assert.equal(db.getWork(dispatch.id).status, 'done')
+  assert.match(textOf(delivered(hub)[0].message), /verified build result/)
+  const book = (await hub.call('exchange', { a: 'chief', b: 'joined:node010:e10' })).value
+  assert.deepEqual(book.map(entry => [entry.role, entry.text]), [
+    ['request', 'check the build on the node'],
+    ['reply', 'verified build result'],
+  ])
+})
+
+test('a remote refusal keeps its failure outcome in the exchange log', { skip }, async t => {
+  const { hub, n10 } = await cluster(t)
+  n10.w.rt.botOf('e10').private = true
+  const dispatch = await hub.rt.link.handoff({
+    sender: hub.rt.botOf('chief'),
+    target: hub.rt.botOf('joined:node010:e10'),
+    text: 'request for a private node Bot',
+    parent: hub.rt.coordDb.ensureForegroundWork({ botId: 'chief', sessionId: 'chief' }).work.workId,
+    fromPart: 'chief',
+  })
+  assert.equal(dispatch.ok, true)
+  await until(() => hub.rt.coordDb.getWork(dispatch.id)?.status === 'failed', 'the node refused the request')
+  const book = (await hub.call('exchange', { a: 'chief', b: 'joined:node010:e10' })).value
+  const replies = book.filter(entry => entry.role === 'reply')
+  assert.equal(replies.length, 1)
+  assert.equal(replies[0].replyTo, dispatch.id)
+  assert.equal(replies[0].outcome, 'failed')
+  assert.match(replies[0].text, /this Bot is private/i)
+  assert.equal(delivered(n10.w).length, 0)
+})
+
 test('a background task receives a cancellation receipt if its only remote child was cancelled', { skip }, async t => {
   const { hub, n10 } = await cluster(t)
   const db = hub.rt.coordDb

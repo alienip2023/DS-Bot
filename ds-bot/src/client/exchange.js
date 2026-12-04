@@ -13,12 +13,15 @@ const SHEET_EXIT_MS = 220
 const EMPTY = []
 const useNullWork = () => EMPTY
 
-const roleTagOf = (role) => {
+const roleTagOf = ({ role, outcome }) => {
   switch (role) {
     case 'note': return t('Silent note')
     case 'ask_back': return t('Question')
     case 'answer': return t('Answer')
-    case 'reply': return t('Completed')
+    case 'reply':
+      if (outcome === 'failed') return t('Failed')
+      if (outcome === 'stopped') return t('Stopped')
+      return t('Completed')
     default: return null
   }
 }
@@ -91,7 +94,7 @@ export function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
                 // A long message comes with its start only; the rest is read on request.
                 const whole = entry.length === undefined ? undefined : { length: entry.length, load: () => actions.exchangeText(entry.id, entry.from, entry.to) }
                 const lead = h('span', { className: 'bt-lead' }, h(BotMark, { bot: bot, size: 22 }))
-                const tag = roleTagOf(entry.role)
+                const tag = roleTagOf(entry)
                 const knownBot = roster.byId[entry.from]
                 const exchangeSessionId = knownBot?.sessionId ?? knownBot?.id
                 return h(Fragment, { key: entry.id },

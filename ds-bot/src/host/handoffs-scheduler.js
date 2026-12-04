@@ -1863,6 +1863,7 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
     length,
     files,
     replyTo,
+    outcome,
     audience,
     roomId,
     work,
@@ -1885,6 +1886,7 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
       ...(follows ? { follows } : {}),
       ...(length !== undefined ? { length, ...(Array.isArray(files) ? { files } : {}) } : {}),
       ...(replyTo ? { replyTo } : {}),
+      ...(role === 'reply' && (outcome === 'failed' || outcome === 'stopped') ? { outcome } : {}),
       ...(audience === 'user' ? { audience } : {}),
       ...(roomId ? { roomId } : {}),
     })
@@ -1993,6 +1995,7 @@ export function install(rt, { sharedLegacyResultFiles } = {}) {
         from: call.calleeBotId,
         to: call.callerBotId,
         role: 'reply',
+        outcome,
         text: replyText,
         sessionId: rt.resolveLogicalSession?.(call.returnAddress) ?? rt.chatOf?.(call.callerBotId),
         workRef: work.workRef ?? undefined,

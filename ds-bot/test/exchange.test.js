@@ -93,6 +93,7 @@ function rig(initial) {
   render()
   return {
     scroller, settle,
+    tags: () => find(tree, node => node.props.className === 'bt-tag').map(node => node.children[0]),
     scroll: (value) => {
       scroller.scrollTop = value
       find(tree, node => node.props.role === 'log')[0].props.onScroll?.({ currentTarget: scroller })
@@ -107,6 +108,16 @@ function rig(initial) {
     changePair: (pair, value) => { props.pair = pair; next = value; dirty = true; render() },
   }
 }
+
+test('exchange badges distinguish a successful reply, a failure and stopped work', async () => {
+  const r = rig(messages(4).map((entry, index) => ({
+    ...entry,
+    role: 'reply',
+    outcome: ['done', 'failed', 'stopped', undefined][index],
+  })))
+  await r.settle()
+  assert.deepEqual(r.tags(), ['Completed', 'Failed', 'Stopped', 'Completed'])
+})
 
 test('opening an exchange shows its latest message after the transcript loads', async () => {
   let resolve

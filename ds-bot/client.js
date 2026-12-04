@@ -85154,7 +85154,7 @@ var import_react105 = require("react");
 var SHEET_EXIT_MS = 220;
 var EMPTY3 = [];
 var useNullWork = () => EMPTY3;
-var roleTagOf = (role) => {
+var roleTagOf = ({ role, outcome }) => {
   switch (role) {
     case "note":
       return t("Silent note");
@@ -85163,6 +85163,8 @@ var roleTagOf = (role) => {
     case "answer":
       return t("Answer");
     case "reply":
+      if (outcome === "failed") return t("Failed");
+      if (outcome === "stopped") return t("Stopped");
       return t("Completed");
     default:
       return null;
@@ -85251,7 +85253,7 @@ function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
             }
             const whole2 = entry.length === void 0 ? void 0 : { length: entry.length, load: () => actions.exchangeText(entry.id, entry.from, entry.to) };
             const lead = (0, import_react105.createElement)("span", { className: "bt-lead" }, (0, import_react105.createElement)(BotMark, { bot, size: 22 }));
-            const tag = roleTagOf(entry.role);
+            const tag = roleTagOf(entry);
             const knownBot = roster.byId[entry.from];
             const exchangeSessionId = knownBot?.sessionId ?? knownBot?.id;
             return (0, import_react105.createElement)(

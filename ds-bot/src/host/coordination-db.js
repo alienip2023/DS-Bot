@@ -767,7 +767,10 @@ export function openCoordinationDb({
       "SELECT * FROM works WHERE logical_address = ? ORDER BY CASE WHEN status NOT IN ('done', 'failed', 'stopped') THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
     ),
     listInterruptedWorks: db.prepare(
-      "SELECT * FROM works WHERE status = 'running' OR (status <> 'stopped' AND active_delivery_key IS NOT NULL) ORDER BY updated_at ASC",
+      `SELECT * FROM works
+       WHERE COALESCE(origin_kind, '') <> 'remote_handoff'
+         AND (status = 'running' OR (status <> 'stopped' AND active_delivery_key IS NOT NULL))
+       ORDER BY updated_at ASC`,
     ),
     listStoppedDeliveries: db.prepare(
       "SELECT * FROM works WHERE status = 'stopped' AND active_delivery_key IS NOT NULL ORDER BY updated_at ASC",
@@ -1095,6 +1098,7 @@ export function openCoordinationDb({
   // on yield, or `undefined` when held/terminal.
   function wakeWorkIfSchedulable(workRow, { priority, reason, ts }) {
     if (!workRow || TERMINAL_WORK_STATUSES.has(workRow.status)) return undefined
+    if (workRow.origin_kind === 'remote_handoff') return undefined
     if (workRow.status === 'waiting' || workRow.status === 'idle' || workRow.status === 'queued') {
       if (workRow.status !== 'queued') {
         db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, workRow.work_id)
@@ -1976,6 +1980,11 @@ export function openCoordinationDb({
       for (const candidate of candidates) {
         if (excluded?.has(candidate.work_id)) continue
         const work = stmt.getWork.get(candidate.work_id)
+        if (work?.origin_kind === 'remote_handoff') {
+          stmt.deleteReady.run(candidate.work_id)
+          parkWaiting(candidate.work_id)
+          continue
+        }
         if (!work || TERMINAL_WORK_STATUSES.has(work.status) || work.status === 'running' || work.status === 'paused' || work.status === 'needs_verification' || work.status === 'stopping') {
           if (!work || TERMINAL_WORK_STATUSES.has(work.status) || work.status === 'paused' || work.status === 'needs_verification' || work.status === 'stopping') {
             stmt.deleteReady.run(candidate.work_id)
@@ -3676,6 +3685,10 @@ export function openCoordinationDb({
     if (work.status !== 'waiting') {
       return { action: 'untouched', reason: 'not_waiting', work: mapWork(work) }
     }
+    // This row represents a turn owned by another node. Only the work link can return its result.
+    if (work.origin_kind === 'remote_handoff') {
+      return { action: 'untouched', reason: 'remote_handoff', work: mapWork(work) }
+    }
     // Group-relay-managed works (room batch members, room report trackers) are driven by
     // the relay watching the room Session, never by a coordDb dispatch turn of their own.
     // Requeueing one would dispatch a contentless fake turn into the member's Session and
@@ -3755,6 +3768,15 @@ export function openCoordinationDb({
       const archivedCalls = stmt.archiveOrphanedOpenCalls.run(ts, ts).changes
 
       const results = []
+      // Older versions could put these remote tracking rows in the local ready queue.
+      const remoteLocallyScheduled = db.prepare(`
+        SELECT work_id FROM works
+        WHERE origin_kind = 'remote_handoff' AND status IN ('idle', 'queued', 'running')
+      `).all()
+      for (const { work_id: workId } of remoteLocallyScheduled) {
+        parkWaiting(workId)
+        results.push({ workId, action: 'parked_remote_handoff', reason })
+      }
       if (includeStrandedIdleChildren) {
         // Clear any leftover `pendingSessionBind` reservations from a crashed process on boot.
         const stalePendingBinds = db.prepare(`
@@ -3781,7 +3803,7 @@ export function openCoordinationDb({
           AND w.kind <> 'foreground'
           AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
           AND w.api_run_id IS NULL
-          AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+          AND COALESCE(w.origin_kind, '') NOT IN ('request_dedup', 'remote_handoff')
           ${pendingBindClause}
           AND (
             w.last_consumed_seq > 0
@@ -3839,7 +3861,7 @@ export function openCoordinationDb({
         WHERE w.status = 'queued'
           AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
           AND w.api_run_id IS NULL
-          AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+          AND COALESCE(w.origin_kind, '') NOT IN ('request_dedup', 'remote_handoff')
           ${pendingBindClause}
           AND NOT EXISTS (SELECT 1 FROM ready r WHERE r.work_id = w.work_id)
       `).all()
@@ -3856,7 +3878,7 @@ export function openCoordinationDb({
         WHERE w.status = 'waiting'
           AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
           AND w.api_run_id IS NULL
-          AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+          AND COALESCE(w.origin_kind, '') NOT IN ('request_dedup', 'remote_handoff')
           ${pendingBindClause}
           AND NOT EXISTS (SELECT 1 FROM waits WHERE waits.work_id = w.work_id AND waits.status = 'open' AND waits.required = 1)
       `).all()
@@ -3877,7 +3899,7 @@ export function openCoordinationDb({
         WHERE w.status IN ('idle', 'waiting')
           AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
           AND w.api_run_id IS NULL
-          AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+          AND COALESCE(w.origin_kind, '') NOT IN ('request_dedup', 'remote_handoff')
           ${pendingBindClause}
           AND w.active_delivery_key IS NULL
           AND EXISTS (

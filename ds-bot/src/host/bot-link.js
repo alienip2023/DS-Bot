@@ -124,9 +124,7 @@ function copyToHub(rt, nodeId, pair) {
   if (own === undefined || own === HUB || nodeId === HUB) return
   try { post(rt, HUB, 'team/pair', pair) } catch (error) { rt.warn?.('ds-bot: the hub copy of a message was not sent: %s', error?.message ?? error) }
 }
-const notePair = async (rt, { from, to, id, role, text, replyTo }) => {
-  await rt.recordPairMessage?.({ from, to, id, role, text, ...(replyTo ? { replyTo } : {}) })
-}
+const notePair = async (rt, pair) => rt.recordPairMessage?.(pair)
 
 /**
  * Hand work to a Bot of another machine. Opens the child work under `parent` and sends `work/handoff`.
@@ -260,10 +258,10 @@ async function sendPendingResult(rt, id, work) {
     await rt.save({ required: true })
     if (rt.state.works?.[id] !== work || rt.isStoppedWork?.(id)) return false
     if (!post(rt, link.nodeId, 'work/result', { id, outcome, text, ...(artifacts !== undefined ? { artifacts } : {}) }, { rid })) return false
-    await notePair(rt, { from: work.to, to: work.from, id: rid, role: 'reply', text, replyTo: id })
+    await notePair(rt, { from: work.to, to: work.from, id: rid, role: 'reply', text, replyTo: id, outcome })
     await rt.markPairDelivered?.(work.to, work.from, rid)
     const me = rt.botOf(work.to)
-    if (me !== undefined && link.from !== undefined) copyToHub(rt, link.nodeId, { from: refOf(rt, me), to: link.from, id: rid, role: 'reply', text, replyTo: id })
+    if (me !== undefined && link.from !== undefined) copyToHub(rt, link.nodeId, { from: refOf(rt, me), to: link.from, id: rid, role: 'reply', text, replyTo: id, outcome })
     if (rt.state.works?.[id] === work) rt.closeWork(id, me?.name ?? 'the other Bot', text)
     return true
   } finally {
@@ -600,7 +598,7 @@ async function onResult(rt, msg) {
   const wanted = () => rt.state.works?.[data.id] === work && !rt.isStoppedWork?.(data.id)
   const name = rt.botOf(work.to)?.name ?? 'the other Bot'
   const replyId = `work-result:${data.id}`
-  await notePair(rt, { from: work.to, to: work.from, id: replyId, role: 'reply', text, replyTo: data.id })
+  await notePair(rt, { from: work.to, to: work.from, id: replyId, role: 'reply', text, replyTo: data.id, outcome: data.outcome })
   await rt.markPairDelivered?.(work.to, work.from, replyId)
   if (!wanted()) {
     if (pendingCancel()) await rt.save({ required: true })
@@ -718,7 +716,7 @@ async function onPair(rt, msg) {
   const from = botOfRef(rt, data.from)
   const to = botOfRef(rt, data.to)
   if (from === undefined || to === undefined || typeof data.id !== 'string') return
-  await rt.recordPairMessage?.({ from: from.id, to: to.id, id: data.id, role: data.role === 'reply' ? 'reply' : 'request', text: String(data.text ?? ''), ...(typeof data.replyTo === 'string' ? { replyTo: data.replyTo } : {}) })
+  await rt.recordPairMessage?.({ from: from.id, to: to.id, id: data.id, role: data.role === 'reply' ? 'reply' : 'request', text: String(data.text ?? ''), ...(typeof data.replyTo === 'string' ? { replyTo: data.replyTo } : {}), outcome: data.outcome })
   await rt.markPairDelivered?.(from.id, to.id, data.id)
 }
 

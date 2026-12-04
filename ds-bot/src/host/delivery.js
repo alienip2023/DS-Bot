@@ -250,11 +250,12 @@ export function install(rt) {
 
   // A message between two Bots of other machines that this hub carried (bot/assign relay): kept in their
   // pair's book here too, so the hub's exchange view shows node-to-node conversations.
-  rt.recordPairMessage = async ({ from, to, id, role, text, replyTo }) => {
+  rt.recordPairMessage = async ({ from, to, id, role, text, replyTo, outcome }) => {
     if (typeof id !== 'string' || id === '' || rt.botOf(from) === undefined || rt.botOf(to) === undefined) return
     const book = pairBook(from, to)
     if (rt.ledger.records(book).some(record => record.event === undefined && record.id === id)) return
-    rt.ledger.append(book, { id, from, to, role, text, time: Date.now(), ...(replyTo ? { replyTo } : {}) })
+    rt.ledger.append(book, { id, from, to, role, text, time: Date.now(), ...(replyTo ? { replyTo } : {}),
+      ...(role === 'reply' && (outcome === 'failed' || outcome === 'stopped') ? { outcome } : {}) })
     await rt.ledger.written(book).catch(() => {})
   }
 
