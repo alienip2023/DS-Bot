@@ -228,11 +228,12 @@ async function answerChief(host, result, t) {
 for (const restart of [false, true]) {
   test(`Chief receives the whole result after a busy rename ${restart ? 'with' : 'without'} a restart`, async (t) => {
     const { home, start } = bench(t)
-    const attempts = busyRename(t, join(home, 'handoff-results'))
+    const resultsDir = legacyResultsDir(home)
+    const attempts = busyRename(t, resultsDir)
     const { first, result } = await handedOn({ start, t }, LONG)
-    const [work] = Object.values(await worksIn(first))
+    const work = Object.values(await worksIn(first)).find(entry => entry.to === 'b')
     assert.equal(work.results[0].file, `${work.results[0].id}.txt`)
-    assert.equal(readFileSync(join(home, 'handoff-results', work.results[0].file), 'utf8'), LONG)
+    assert.equal(readFileSync(join(resultsDir, work.results[0].file), 'utf8'), LONG)
     assert.ok(attempts() >= 2)
     let host = first
     if (restart) {
@@ -245,9 +246,9 @@ for (const restart of [false, true]) {
 
 test('Chief receives the whole result while its file stays busy', async (t) => {
   const { home, start } = bench(t)
-  const attempts = busyRename(t, join(home, 'handoff-results'), Infinity)
+  const attempts = busyRename(t, legacyResultsDir(home), Infinity)
   const { first, result } = await handedOn({ start, t }, LONG)
-  const [work] = Object.values(await worksIn(first))
+  const work = Object.values(await worksIn(first)).find(entry => entry.to === 'b')
   assert.ok(attempts() > 0)
   assert.equal(work.results[0].file, undefined)
   assert.ok((await answerChief(first, result, t)).includes(LONG))
