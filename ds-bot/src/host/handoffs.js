@@ -6,10 +6,11 @@
 // themselves, so no Bot needs to message one that waits for it, and that is the one
 // hand-off refused. The open works are kept in state.json so a restart waits on.
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isAckLikeText, LATE_ANSWER, MESSAGE_INLINE_MAX, PAIR_LOOP_TTL_MS, TEXT_KEPT, WORK_ASK_BACK_LIMIT } from './constants.js'
+import { replaceFileSync } from './files.js'
 import { normalizeImOrigin, sameImOrigin } from './im/origin.js'
 import { headOf } from './text.js'
 import { addressedSession, isActiveTask, legacyReturnAddress, ownChatSessions, sessionRoomId, threadCurrentOfPart, threadOfPart } from './threads.js'
@@ -142,14 +143,16 @@ export function install(rt) {
   // The result of a work, whole, in a file of its own. The file is written before the
   // team file names it, so a result that is claimed to exist is there.
   function keepResult(id, text) {
-    if (text.length <= TEXT_KEPT || !writes()) return undefined
+    const body = String(text ?? '')
+    if (body.length <= TEXT_KEPT || !writes()) return undefined
+    whole.set(id, body)
     const name = resultName(id)
     const path = resultPath(name)
     const temp = `${path}.${process.pid}.tmp`
     try {
       mkdirSync(resultsDir, { recursive: true })
-      writeFileSync(temp, text, 'utf8')
-      renameSync(temp, path)
+      writeFileSync(temp, body, 'utf8')
+      replaceFileSync(temp, path)
       if (!startupSweepDone) createdBeforeStartupSweep.add(name)
       return name
     } catch (error) {
@@ -784,7 +787,6 @@ export function install(rt) {
       const file = keepResult(id, text)
       const { artifacts: _artifacts, ...result } = extra
       above.results.push({ id, name, ...(work.to ? { from: work.to } : {}), text: headOf(text, TEXT_KEPT), ...(work.child ? { child: work.child } : {}), ...(text.length > TEXT_KEPT ? { length: text.length } : {}), ...(file ? { file } : {}), ...(above.progressiveReports && artifacts.length ? { artifacts } : {}), at: Date.now(), ...result })
-      whole.set(id, text)
     }
     for (const result of work.results ?? []) whole.delete(result.id)
     log(extra.abandoned === true ? 'abandoned' : 'done', id, above === undefined ? {} : { parent: work.parent })

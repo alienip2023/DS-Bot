@@ -3,6 +3,7 @@ import { createServer, request } from 'node:http'
 import { test } from 'node:test'
 import { createChatGPTRelay, previewRequest } from '../src/chatgpt-relay.mjs'
 import { createChatGPTBridge } from '../src/chatgpt-bridge.mjs'
+import { listenForFetch } from '../src/fetch-loopback.mjs'
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const bounded = promise => Promise.race([promise, new Promise((_, reject) => { const timer = setTimeout(() => reject(new Error('Streaming deadline exceeded')), 2000); timer.unref() })])
@@ -18,7 +19,7 @@ async function fixture(t, behavior = {}) {
     res.writeHead(200, { 'content-type': 'text/event-stream' })
     res.end('data: synthetic-event\n\ndata: [DONE]\n\n')
   })
-  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  const upstreamPort = await listenForFetch(upstream)
   const signIn = {
     status: () => ({ state: 'connected' }),
     getAccessToken: async () => { if (behavior.error) throw behavior.error; return refreshes ? 'synthetic-renewed' : 'synthetic-access' },
@@ -27,7 +28,7 @@ async function fixture(t, behavior = {}) {
     ...(behavior.isReasoningModel ? { isReasoningModel: behavior.isReasoningModel } : {}),
   }
   const relay = await createChatGPTRelay({ signIn, maxBytes: behavior.maxBytes,
-    responsesUrl: `http://127.0.0.1:${upstream.address().port}/v1/responses`,
+    responsesUrl: `http://127.0.0.1:${upstreamPort}/v1/responses`,
     fetch: (url, init) => { assert.equal(init.redirect, 'manual'); return fetch(url, init) },
   })
   t.after(async () => { await relay.close(); upstream.closeAllConnections(); await new Promise(resolve => upstream.close(resolve)) })

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
 import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
-import { CONSECUTIVE_TOOL_ERROR_PAUSE, HANDOFF_ACK, isSilentTurnText, isWorkTool, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPEAT_TOOL_CALL_PAUSE, REPEAT_TOOL_CYCLE_PAUSE, REPLY_KIND, SOURCE_KIND, STEER_CUT, USER_UI_TOOLS } from './constants.js'
+import { CONSECUTIVE_TOOL_ERROR_PAUSE, HANDOFF_ACK, isSilentTurnText, isWorkTool, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPEAT_TOOL_CALL_PAUSE, REPEAT_TOOL_CYCLE_PAUSE, REPLY_KIND, SOURCE_KIND, STEER_CUT, USER_UI_TOOLS, VAULT_SHELL_TOOL } from './constants.js'
 import { cleanText } from './diagnostics.js'
 import { wrapControllerMethod } from './controller-wrap.js'
 import { joinedShadow } from './roster-join.js'
@@ -22,7 +22,7 @@ import { usageChunk } from './usage.js'
 import { classifyLlmFailure, retryDecision, nextRequestAttempt } from './failure-policy.js'
 import { detectDeferral } from './deferral-guard.js'
 import { presentationLocators, rememberWorkPresentations } from './work-artifacts.js'
-import { INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf } from './overload.js'
+import { httpStatusOfError, INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf, REQUEST_TOO_LARGE } from './overload.js'
 import { serviceOf } from './services.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
@@ -50,21 +50,18 @@ const requestIdOf = (message) => {
 // implementations live in `overload.js`, which the local-agent adapter uses too.
 export { isOverloadFailure, normalizeFailureCode }
 
-const CONTENT_POLICY = /content[\s_-]?polic|content[\s_-]?violation|content[\s_-]?filter|内容审计|内容安全|风险规则/i
-
 export function turnFailure(error) {
-  const rawCode = normalizeFailureCode(error)
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
-  const contentPolicy = rawCode === 'AUTH' && error?.status === 403 && CONTENT_POLICY.test(raw)
-  const rateLimited = classifyLlmFailure(error).kind === 'rate_limit'
-  const code = rateLimited ? 'RATE_LIMIT' : contentPolicy ? 'CONTENT_POLICY' : rawCode
-  const message = (rawCode === 'AUTH' && !contentPolicy) || raw === '' ? '' : cleanText(raw).slice(0, 500)
+  const code = classifyLlmFailure(error).kind === 'rate_limit' ? 'RATE_LIMIT' : normalizeFailureCode(error)
+  const status = httpStatusOfError(error, raw)
+  const authLike = code === 'AUTH' || (code !== 'CONTENT_POLICY' && code !== 'CONTENT_REFUSED' && (status === 401 || status === 403))
+  const message = authLike || raw === '' ? '' : cleanText(raw).slice(0, 500)
   const requestId = typeof error?.requestId === 'string' && error.requestId !== '' ? error.requestId : requestIdOf(raw)
   const providerRetryAfterMs = providerRetryAfterMsOf(error)
   return {
     code,
     message,
-    ...(typeof error?.status === 'number' ? { status: error.status } : {}),
+    ...(status === undefined ? {} : { status }),
     ...(requestId === undefined ? {} : { requestId }),
     ...(providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs }),
   }
@@ -629,13 +626,13 @@ export function install(rt) {
     if (set.size > STOPPED_KEPT) set.delete(set.values().next().value)
   }
 
-  const subagentLabelFromCall = (entry) => {
+  const subagentLabelFromCall = (entry, redact) => {
     const call = [...(entry?.calls?.values() ?? [])].findLast(item => item.name === 'subagent')
     if (call === undefined) return undefined
     try {
       const args = JSON.parse(call.args || '{}')
       const raw = [args.description, args.label, args.prompt, args.task].find(value => typeof value === 'string' && value.trim() !== '')
-      return raw?.replace(/\s+/g, ' ').trim().slice(0, 120)
+      return redact(raw)?.replace(/\s+/g, ' ').trim().slice(0, 120)
     } catch {
       return undefined
     }
@@ -649,6 +646,7 @@ export function install(rt) {
     if (map === undefined) subagentsByParent.set(parentId, map = new Map())
     const existing = map.get(childId)
     const parentEntry = live.get(parentId)
+    const redact = rt.groupVaultMask?.(parentId) ?? (value => value)
     const entryWorkId = parentEntry?.info !== undefined
       ? (parentEntry.info.coordWorkId ?? rt.workOf?.(parentEntry.info))
       : undefined
@@ -661,7 +659,7 @@ export function install(rt) {
       ?? rt.subWorkRun?.(childId, new Set())?.parent
     map.set(childId, {
       childId,
-      label: label || existing?.label || subagentLabelFromCall(parentEntry),
+      label: redact(label) || existing?.label || subagentLabelFromCall(parentEntry, redact),
       since: existing?.since ?? since,
       ...(typeof workId === 'string' && workId !== '' ? { workId } : {}),
     })
@@ -704,7 +702,8 @@ export function install(rt) {
   const noteSubagentFailure = (parentId, childId, { stopReason, helper, closing }) => {
     if (typeof childId !== 'string' || childId === '' || notedSubagentFailures.has(childId)) return
     rememberStopped(notedSubagentFailures, childId)
-    void rt.subagentFailureNotice(parentId, { stopReason, helper, closing })
+    const redact = rt.groupVaultMask?.(parentId) ?? (value => value)
+    void rt.subagentFailureNotice(parentId, { stopReason, helper: redact(helper), closing: redact(closing) })
       .catch(error => rt.warn('ds-bot: background helper failure not posted: %s', error))
   }
 
@@ -1090,6 +1089,56 @@ export function install(rt) {
     return agents
   }
 
+  // Stop a single subagent session (used when viewing a continuable subagent and clicking Stop).
+  async function stopSubagent(childSessionId, parentSessionId) {
+    await rt.load()
+    if (typeof childSessionId !== 'string' || childSessionId === '') return false
+    const liveAgent = serviceOf(ctx, 'agents')?.get?.(childSessionId)
+    // Derive parentage strictly from trusted host state; never trust caller-supplied parentSessionId alone.
+    const parentOf = (id) => {
+      const fromMap = subagentParent.get(id) ?? subagentJobParents.get(id)
+      if (typeof fromMap === 'string' && fromMap !== '') return fromMap
+      const ag = id === childSessionId ? liveAgent : serviceOf(ctx, 'agents')?.get?.(id)
+      const hdr = ag?.session?.header
+      if (hdr?.origin === 'subagent' && typeof hdr.parentSession === 'string' && hdr.parentSession !== '') {
+        return hdr.parentSession
+      }
+      return undefined
+    }
+    const knownParent = parentOf(childSessionId)
+    if (!knownParent) return false
+    const isDirectOwned = (id) => typeof id === 'string' && id !== '' && (
+      rt.agentOf?.(id) !== undefined
+      || rt.botOf?.(id) !== undefined
+      || rt.roomOf?.(id) !== undefined
+      || rt.chatOwners?.has?.(id) === true
+    )
+    // Walk the trusted ancestor chain to verify both root ownership and optional caller-claimed parentSessionId.
+    const seen = new Set([childSessionId])
+    let cursor = knownParent
+    let ownedRoot = false
+    let matchedClaim = typeof parentSessionId !== 'string' || parentSessionId === ''
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      if (cursor === parentSessionId) matchedClaim = true
+      if (isDirectOwned(cursor)) ownedRoot = true
+      cursor = parentOf(cursor)
+    }
+    if (!ownedRoot || !matchedClaim) return false
+    let stopped = false
+    try {
+      const interrupted = await serviceOf(ctx, 'subagents')?.interrupt?.(childSessionId, { kind: 'user', parentSessionId: knownParent })
+      if (interrupted) stopped = true
+    } catch { /* ignore */ }
+    if (liveAgent && typeof liveAgent.cancel === 'function') {
+      try {
+        liveAgent.cancel({ kind: 'user' })
+        stopped = true
+      } catch { /* ignore */ }
+    }
+    return stopped
+  }
+
   // Stop for a DSH Agent: cancels only `sessionId` when specified (and owned by this Agent),
   // or ends every running Session of the Agent when omitted (e.g. phone-wide Stop).
   async function stopAgent(agentId, sessionId) {
@@ -1401,13 +1450,15 @@ export function install(rt) {
     return merged
   }
 
-  const doingOf = (entry) => {
+  const doingOf = (entry, groupSessionId) => {
     const call = [...(entry.calls?.values() ?? [])].at(-1)
-    if (call === undefined) return entry.localDoing ?? {}
-    const said = entry.step?.replace(/\s+/g, ' ').trim().slice(0, 160)
+    const sanitize = value => rt.redactGroupVault?.(groupSessionId, value) ?? value
+    if (call === undefined) return sanitize(entry.localDoing ?? {})
+    if (groupSessionId !== undefined && (call.name === 'request_secret' || call.name === VAULT_SHELL_TOOL)) return { tool: call.name }
+    const said = sanitize(entry.step)?.replace(/\s+/g, ' ').trim().slice(0, 160)
     let args
     try { args = JSON.parse(call.args || '{}') } catch { args = {} }
-    const first = keys => keys.map(key => args?.[key]).find(value => typeof value === 'string' && value.trim() !== '')?.replace(/\s+/g, ' ').trim()
+    const first = keys => sanitize(keys.map(key => args?.[key]).find(value => typeof value === 'string' && value.trim() !== ''))?.replace(/\s+/g, ' ').trim()
     const note = first(['description', 'justification'])
     const path = first(['file_path', 'path'])
     const url = first(['url'])
@@ -1424,7 +1475,7 @@ export function install(rt) {
       const owner = rt.groupOwners.get(id)
       const botId = owner?.botId ?? rt.chatOwners.get(id)
       if (botId === undefined || (owner !== undefined && bots[botId] !== undefined)) continue
-      bots[botId] = { since: entry.since, ...doingOf(entry), ...(owner ? { roomId: owner.roomId } : {}) }
+      bots[botId] = { since: entry.since, ...doingOf(entry, owner === undefined ? undefined : id), ...(owner ? { roomId: owner.roomId } : {}) }
     }
     for (const [id] of subagentsByParent) {
       const sub = subagentDoingOf(id)
@@ -1461,7 +1512,7 @@ export function install(rt) {
     }
     for (const [id, entry] of live) {
       const owner = rt.groupOwners.get(id)
-      if (entry.turn !== undefined && owner !== undefined) add(owner.roomId, owner.botId, { since: entry.since, ...doingOf(entry) })
+      if (entry.turn !== undefined && owner !== undefined) add(owner.roomId, owner.botId, { since: entry.since, ...doingOf(entry, id) })
     }
     for (const [id] of subagentsByParent) {
       const owner = rt.groupOwners.get(id)
@@ -1477,12 +1528,13 @@ export function install(rt) {
     return rooms
   }
 
-  const callDetail = (sessionId, callId) => {
+  const callDetail = (sessionId, callId, ownerSessionId = sessionId) => {
     let args
     try { args = JSON.parse(live.get(sessionId)?.calls?.get(callId)?.args ?? '{}') } catch { args = {} }
     const first = keys => keys.map(key => args?.[key]).find(value => typeof value === 'string' && value.trim() !== '')
-    const text = first(['description', 'justification'])
-    const code = first(['command', 'cmd', 'file_path', 'path', 'url', 'query'])
+    const redact = rt.groupVaultMask?.(ownerSessionId) ?? (value => value)
+    const text = redact(first(['description', 'justification']))
+    const code = redact(first(['command', 'cmd', 'file_path', 'path', 'url', 'query']))
     return { ...(text ? { text: text.trim().slice(0, 300) } : {}), ...(code ? { code: code.trim().slice(0, 400) } : {}) }
   }
 
@@ -1528,7 +1580,9 @@ export function install(rt) {
     const provider = session?.requestHeader?.()?.config?.provider
     const message = failure.message ? cleanText(failure.message, { redact: rt.redactSecrets }).slice(0, 500) : ''
     const failures = bot.failures ??= {}
-    failures[id] = { turn, ...failure, message, ...(provider ? { provider } : {}), at: Date.now() }
+    const prev = failures[id]
+    const consecutive = prev !== undefined && prev.turn !== turn ? (prev.consecutive ?? 1) + 1 : (prev?.consecutive ?? 1)
+    failures[id] = { turn, ...failure, message, consecutive, ...(provider ? { provider } : {}), at: Date.now() }
     const keys = Object.keys(failures)
     if (keys.length > 6) {
       for (const key of keys.sort((a, b) => (failures[a].at ?? 0) - (failures[b].at ?? 0)).slice(0, keys.length - 6)) delete failures[key]
@@ -1661,14 +1715,93 @@ export function install(rt) {
     const code = info?.code
     return typeof code === 'string' && NON_RUNAWAY_TOOL_ERROR_CODES.has(code)
   }
+  const rawContentText = (content) => (Array.isArray(content) ? content : [])
+    .map(part => (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))
+    .join('\n')
+  // Decide whether an outer `run_code` CODE_RUN_FAILED result is an uncaught echo of a
+  // non-runaway child tool refusal rather than an independent script failure (e.g. the
+  // script caught the refusal and then threw ReferenceError or hit a timeout).
+  const ptcCodeRunEchoesChildRefusal = (content, childEntry) => {
+    const childMessage = typeof childEntry === 'string' ? childEntry : (childEntry?.message ?? '')
+    const childTool = typeof childEntry === 'string' ? '' : (childEntry?.tool ?? '')
+    const raw = rawContentText(content).trim().replace(/^error:\s*/i, '')
+    // `@deepseek-ai/dsh-tool-executor-ptc` formats program failures as:
+    // `code run failed (<kind>): <failureText>[\nCaptured output:...][\nFile sandbox:...]`
+    const match = /^code run failed \(([^)]+)\):\s*([\s\S]*)$/i.exec(raw)
+    if (!match) return false
+    const kind = match[1].toLowerCase()
+    if (kind !== 'exception' && kind !== 'error') return false
+    // Strip captured logs, sandbox footers, and code-mode middle truncation markers
+    // (`\n[code-mode: <N> characters omitted...]`) so a caught refusal printed to stdout
+    // cannot disguise an independent error, while genuine `maxResultChars` head prefixes
+    // remain recognizable.
+    let failure = match[2]
+    const codeModeCapIdx = failure.indexOf('\n[code-mode: ')
+    const cappedByCodeMode = codeModeCapIdx !== -1 && /characters omitted/.test(failure.slice(codeModeCapIdx))
+    if (cappedByCodeMode) failure = failure.slice(0, codeModeCapIdx)
+    const logsIdx = failure.indexOf('\nCaptured output:\n')
+    if (logsIdx !== -1) failure = failure.slice(0, logsIdx)
+    const sandboxIdx = failure.indexOf('\nFile sandbox:')
+    if (sandboxIdx !== -1) failure = failure.slice(0, sandboxIdx)
+    failure = failure.trim()
+    if (failure === '') return false
+    // Extract the error headline: terminal line for Python tracebacks, or everything
+    // before the first JS stack frame (`\n    at ...`).
+    let headline
+    if (/^Traceback \(most recent call last\):/i.test(failure)) {
+      const lines = failure.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+      headline = lines.at(-1) ?? ''
+    } else {
+      const stackIdx = failure.search(/\r?\n\s+at\s+/)
+      headline = (stackIdx === -1 ? failure : failure.slice(0, stackIdx)).replace(/\s+/g, ' ').trim()
+    }
+    if (headline === '') return false
+    const probe = childMessage.slice(0, 80)
+    const matchesToolCallBody = (body) => {
+      if (body === '') return false
+      if (probe === '' || body.startsWith(probe) || body.includes(probe)) return true
+      if (!cappedByCodeMode) return false
+      if (childMessage.startsWith(body)) return true
+      const colonIdx = body.indexOf(':')
+      if (colonIdx !== -1) {
+        const prefix = body.slice(0, colonIdx).trim()
+        const afterColon = body.slice(colonIdx + 1).trim()
+        if (afterColon !== '') return childMessage.startsWith(afterColon)
+        return childTool !== '' && (prefix === childTool || prefix.endsWith(`"${childTool}" failed`) || prefix.endsWith(childTool))
+      }
+      // Cut off before the colon inside a very long tool name.
+      if (childTool !== '') {
+        if (`${childTool}: ${childMessage}`.startsWith(body)) return true
+        if (`tool "${childTool}" failed: ${childMessage}`.startsWith(body)) return true
+      }
+      return false
+    }
+    const toolCallErr = /^ToolCallError:\s*([\s\S]*)$/.exec(headline)
+    if (toolCallErr) {
+      return matchesToolCallBody(toolCallErr[1].trim())
+    }
+    // Without a `ToolCallError:` wrapper, only accept a bare echo whose headline starts
+    // with the child refusal message itself (rejecting ReferenceError/TypeError/etc.).
+    if (probe !== '' && headline.startsWith(probe)) return true
+    if (cappedByCodeMode && probe !== '' && childMessage.startsWith(headline)) return true
+    return false
+  }
   // One concise line describing why a tool call errored: the durable error info's
   // message is not persisted, so the content text is the only source. It goes into the
   // pause's failure message (logs, diagnostics uploads) and the Continue prompt, so it
   // gets the same credential/path cleaning as turn failure messages.
   const toolErrorReasonOf = (content) => {
-    const text = (Array.isArray(content) ? content : []).map(part => part?.type === 'text' ? part.text : '').join(' ')
-    const squashed = text.trim().replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
-    return squashed === '' ? undefined : cleanText(squashed, { redact: rt.redactSecrets, maxLength: 100 })
+    const raw = rawContentText(content)
+    if (raw.trim() === '') return undefined
+    // Redact secrets BOTH before AND after whitespace collapse: the raw pass catches
+    // secrets with consecutive spaces/line breaks, and the post-collapse pass catches
+    // space-containing secrets split across adjacent text blocks joined by `\n`.
+    const cleaned = cleanText(raw, { redact: rt.redactSecrets, maxLength: Infinity })
+    const squashed = cleaned.trim().replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
+    if (squashed === '') return undefined
+    const reRedacted = cleanText(squashed, { redact: rt.redactSecrets, maxLength: Infinity }).trim()
+    if (reRedacted === '') return undefined
+    return reRedacted.length > 100 ? `${reRedacted.slice(0, 100)}…` : reRedacted
   }
   const noteGuardError = (guard, tool, reason) => {
     guard.errorNotes.push({ tool, ...(reason === undefined ? {} : { reason }) })
@@ -1954,14 +2087,25 @@ export function install(rt) {
         if (meta !== undefined) {
           guard.pendingArgs.delete(subCallId)
           const isError = event.data?.isError === true || event.data?.ok === false || event.data?.error !== undefined
-          // A user refusal is neutral for the streak, including when PTC wraps it in CODE_RUN_FAILED.
+          // User-driven refusals, aborts and the host's own recovery envelopes are
+          // neutral for the error streak: they neither count as failures nor reset it.
           const nonRunaway = isError && isNonRunawayToolError(event.data?.error)
+          // The real dsh-tool-executor-ptc rethrows a child's refusal into the script,
+          // so the parent `run_code` then fails with a generic CODE_RUN_FAILED. Track
+          // per-parent child outcomes so the outer result can tell a failure the user
+          // caused from one the program caused (#3003).
           const parentCallId = event.data?.parentCallId
           if (isError && typeof parentCallId === 'string') {
             let children = guard.ptcChildren.get(parentCallId)
-            if (children === undefined) guard.ptcChildren.set(parentCallId, children = { realError: false, lastFailingNonRunaway: false })
+            if (children === undefined) {
+              guard.ptcChildren.set(parentCallId, children = { realError: false, lastFailingNonRunaway: false, nonRunawayMessages: [] })
+            }
             if (!nonRunaway) children.realError = true
             children.lastFailingNonRunaway = nonRunaway
+            if (nonRunaway) {
+              const childMsg = rawContentText(event.data?.content).trim().replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
+              children.nonRunawayMessages.push({ message: childMsg, tool: meta.name ?? '' })
+            }
           }
           if (!nonRunaway) {
             guard.stepTotal += 1
@@ -2010,6 +2154,7 @@ export function install(rt) {
             const neutralProgramFailure = isError && !nonRunaway
               && event.data?.error?.code === 'CODE_RUN_FAILED'
               && children !== undefined && children.realError === false && children.lastFailingNonRunaway === true
+              && children.nonRunawayMessages.some(msg => ptcCodeRunEchoesChildRefusal(message?.content, msg))
             if (isError && !nonRunaway && !neutralProgramFailure) {
               guard.stepTotal += 1
               guard.stepErrors += 1
@@ -2565,7 +2710,7 @@ export function install(rt) {
         // route from the mapped code would stop marking it — the next turn would then be a
         // plain route failure again instead of the refusal it is.
         const raw = reason?.kind === 'error' && !switched ? turnFailure(reason.error) : undefined
-        const failure = raw === undefined ? undefined : managedFailure(id, overflowFailure ? { ...raw, code: 'CONTEXT_WINDOW_EXCEEDED' } : raw)
+        const failure = raw === undefined ? undefined : managedFailure(id, overflowFailure ? { ...raw, code: raw.code === REQUEST_TOO_LARGE ? REQUEST_TOO_LARGE : 'CONTEXT_WINDOW_EXCEEDED' } : raw)
         if (failure !== undefined) noteTurnFailure(id, failure)
         // A route that is not a model endpoint refuses every generation; the failed
         // Session's own request names it, so it is refused everywhere from now on.
@@ -2657,6 +2802,7 @@ export function install(rt) {
           const guard = runawayGuards.get(id)
           if (guard !== undefined) {
             guard.pendingArgs.clear()
+            guard.ptcChildren.clear()
             if (reason?.kind === 'aborted') {
               guard.stepTotal = 0
               guard.stepErrors = 0
@@ -3220,7 +3366,7 @@ export function install(rt) {
 
   const callSeq = (sessionId, callId) => live.get(sessionId)?.calls?.get(callId)?.seq
 
-  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, stopWorkTurns, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, rootWorkOf, busyWithWork, workTurnSessionOf, resumeTargetOf: laterTarget, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
+  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, stopSubagent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, stopWorkTurns, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, rootWorkOf, busyWithWork, workTurnSessionOf, resumeTargetOf: laterTarget, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
 
   // ── Worker Bot 路由（Phase4 融合）────────────────────────────────────────
   // 拦截发往 remote-worker 类型 Bot 的 deliver 调用，转交 worker-bridge 处理。

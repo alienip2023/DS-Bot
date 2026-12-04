@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { listenForFetch } from './fetch-loopback.mjs'
 
 const OMIT = ['background', 'conversation', 'max_output_tokens', 'max_tool_calls', 'metadata', 'moderation', 'multi_agent', 'prompt', 'prompt_cache_options', 'prompt_cache_retention', 'safety_identifier', 'temperature', 'top_logprobs', 'top_p', 'truncation', 'user', 'previous_response_id']
 const STATES = new Set(['unsupported', 'signed-out', 'signing-in', 'connected', 'plan-usage-off', 'needs-sign-in', 'temporarily-unavailable'])
@@ -271,8 +272,7 @@ export async function createChatGPTRelay({ signIn, fetch: fetcher = globalThis.f
       localError(res, ['needs-sign-in', 'plan-usage-off', 'signing-in'].includes(state) ? 401 : 503, `chatgpt_${state}`)
     }).finally(() => active.delete(controller))
   })
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
-  authority = `127.0.0.1:${server.address().port}`
+  authority = `127.0.0.1:${await listenForFetch(server)}`
   return {
     route: () => ({ baseURL: `http://${authority}/v1`, secret }),
     close: () => { for (const controller of active) controller.abort(); server.closeAllConnections(); return new Promise(resolve => server.close(resolve)) },

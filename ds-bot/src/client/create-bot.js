@@ -5,7 +5,7 @@ import { CharacterGrid } from './bot-settings.js'
 import { AvatarLibraryPanel, avatarImage } from './avatar-library.js'
 import { DEFAULT_SHAPES, DEFAULT_COLORS } from './characters.js'
 import { ChevronLeftIcon, CloseIcon } from './icons.js'
-import { useEscape } from './overlay-hooks.js'
+import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { createPayload, freshBotName, startModel } from './bot-draft.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
 import { defaultPreset, presetState } from './agent-preset.js'
@@ -42,7 +42,9 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const [remotePort, setRemotePort] = useState('19387')
   const [workerToken, setWorkerToken] = useState('')
   const [agentEffort, setAgentEffort] = useState(undefined)
-  const [agentPreset, setAgentPreset] = useState(null)
+  const [pickedPreset, setPickedPreset] = useState(undefined)
+  const [role, setRole] = useState(start?.role ?? '')
+  const [instructions, setInstructions] = useState(start?.instructions ?? '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   // Remote node selection: '' = this machine, a nodeId = create on that node
@@ -63,6 +65,9 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const presetAvailable = !local && canRunLocal
   const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(presetAvailable ? actions : undefined)
   const [reading, readModels] = useAgentModels(actions)
+  const inheritedPreset = presetState(roster.prefs?.defaultBotPreset, presets, dsBotDefault)
+  const usableInheritedPreset = !inheritedPreset.pending && !inheritedPreset.missing && inheritedPreset.broken === undefined
+  const agentPreset = pickedPreset === undefined ? (usableInheritedPreset ? inheritedPreset.id : null) : pickedPreset
   const chosen = local ? agentModel : model
   const chosenEffort = local ? agentEffort : effort
   useEscape(onBack)
@@ -84,6 +89,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
       if (Array.isArray(res?.templates)) setTemplates(res.templates)
     }).catch(() => {})
   }, [])
+  useCloseLayer(onBack)
   const fallbackName = freshBotName(roster, t('New Bot'))
   const finalName = name.trim() || fallbackName
   const clash = roster.bots.some(bot => bot.name.toLowerCase() === finalName.toLowerCase())
@@ -108,13 +114,14 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
       const extra = botType === 'remote-worker'
         ? { type: 'remote-worker', worker: { hubUrl: hubUrl.trim() || undefined, remotePort: remotePort ? Number(remotePort) : undefined, token: workerToken.trim() || undefined } }
         : {}
-      const bot = await actions.createBot({ ...createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, agentPreset: presetAvailable ? agentPreset : undefined, ownLook, sectionId: start?.sectionId }), ...(role.trim() ? { role: role.trim() } : {}), ...(instructions.trim() ? { instructions: instructions.trim() } : {}), memoryConfig: { backend: memoryBackend }, ...extra })
+      const bot = await actions.createBot({ ...createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, role, instructions, agentPreset: presetAvailable ? pickedPreset : undefined, ownLook, sectionId: start?.sectionId }), memoryConfig: { backend: memoryBackend }, ...extra })
       await onCreated(bot)
     } catch (failure) {
       setError(failureText(failure))
       setBusy(false)
     }
   }
+  const createOnEnter = (event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void create() } }
   const upload = (file) => {
     if (!file) return
     setError('')
@@ -132,11 +139,13 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const createPresetError = Boolean(presetError) || (agentPreset === null && defaultInfo.error)
   const createPresetNote = presetError
     ? t('The preset list could not be loaded.')
-    : agentPreset
-      ? t('The Bot runs on the {name} agent preset.', { name: presetState(agentPreset, presets, dsBotDefault).name })
-      : (defaultInfo.fallback || defaultInfo.error)
-        ? defaultInfo.description
-        : t('The Bot runs on the default agent preset.')
+    : pickedPreset === undefined && inheritedPreset.pending
+      ? t('Loading…')
+      : agentPreset
+        ? t('The Bot runs on the {name} agent preset.', { name: presetState(agentPreset, presets, dsBotDefault).name })
+        : (defaultInfo.fallback || defaultInfo.error)
+          ? defaultInfo.description
+          : t('The Bot runs on the default agent preset.')
   const worn = local && chosen !== '' && !ownLook ? agentAvatar(routeOf(chosen))?.image : undefined
   const previewLook = image ? { ...look, image } : worn ? { ...look, image: worn } : look
   // Group templates by category for the optgroup selector.
@@ -145,9 +154,8 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
     ;(acc[cat] ??= []).push(tmpl)
     return acc
   }, {})
-  const [role, setRole] = useState(start?.role ?? '')
-  const [instructions, setInstructions] = useState(start?.instructions ?? '')
   const [templateKey, setTemplateKey] = useState(0)
+  const showProfileFields = inline || isRemoteNode || templateKey > 0
   const onPickTemplate = (e) => {
     const id = e.target.value
     if (!id) return
@@ -203,17 +211,17 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
       h('input', {
         className: 'bt-input', autoFocus: !inline, value: name, placeholder: fallbackName, maxLength: 40, 'aria-label': t('Name'),
         onChange: event => setName(event.target.value),
-        onKeyDown: (event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void create() } },
+        onKeyDown: createOnEnter,
       }),
       problem ? h('span', { className: 'bt-note bt-danger' }, hostText(problem))
         : clash ? h('span', { className: 'bt-note bt-danger' }, t('A Bot named {name} already exists', { name: finalName })) : null),
-    h('label', { className: 'bt-field' },
-      h('span', { className: 'bt-field-label' }, t('Role')),
-      h('input', { className: 'bt-input', value: role, placeholder: t('e.g. Engineer, Planner, Reviewer'), maxLength: 40, 'aria-label': t('Role'), onChange: e => setRole(e.target.value) })),
-    h('label', { className: 'bt-field' },
+    // New chat shows the profile fields when creating on a node or applying a template.
+    showProfileFields ? h('label', { className: 'bt-field' },
+      h('span', { className: 'bt-field-label' }, t('Label')),
+      h('input', { className: 'bt-input', value: role, placeholder: t('Research, admin…'), maxLength: 24, 'aria-label': t('Label'), onChange: event => setRole(event.target.value), onKeyDown: createOnEnter })) : null,
+    showProfileFields ? h('label', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Instructions')),
-      h('textarea', { className: 'bt-input', value: instructions, rows: 4, placeholder: t('What this Bot does and how it should behave'), 'aria-label': t('Instructions'), onChange: e => setInstructions(e.target.value) }),
-      h('span', { className: 'bt-note' }, t('Optional. The Bot reads this at the start of every turn.'))),
+      h('textarea', { className: 'bt-input bt-input-area', value: instructions, placeholder: t('What this Bot is responsible for…'), 'aria-label': t('Instructions'), onChange: event => setInstructions(event.target.value) })) : null,
     local ? h('div', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Local agent')),
       h(CliList, { ...localAgents, selected: routeOf(chosen), onPick: pickAgent, actions })) : null,
@@ -296,7 +304,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
         h('span', { className: 'bt-note' }, t('Enrollment token for pairing this worker.')))) : null,
     presetAvailable ? h('div', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Agent preset')),
-      h(AgentPresetMenu, { value: agentPreset, presets, dsBotDefault, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true, portalRef }),
+      h(AgentPresetMenu, { value: agentPreset, presets, dsBotDefault, error: presetError, onPick: setPickedPreset, onRefresh: refreshPresets, allowReselect: true, wide: true, portalRef }),
       h('span', { className: createPresetError ? 'bt-note bt-danger' : 'bt-note', role: createPresetError ? 'alert' : undefined }, createPresetNote)) : null,
     error ? h('div', { className: 'bt-error', role: 'alert', style: { padding: 0 } }, error) : null,
     h('div', { className: 'bt-create-foot' },

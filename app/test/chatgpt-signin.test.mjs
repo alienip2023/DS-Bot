@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { ChatGPTSignInError, createChatGPTSignIn } from '../src/chatgpt-signin.mjs'
 import { createChatGPTStore } from '../src/chatgpt-store.mjs'
+import { listenForFetch } from '../src/fetch-loopback.mjs'
 
 const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
 const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'test-key', use: 'sig', alg: 'RS256' }
@@ -85,8 +86,7 @@ async function fixture(t, options = {}) {
     }
     send({}, 404)
   })
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  const base = `http://127.0.0.1:${server.address().port}`
+  const base = `http://127.0.0.1:${await listenForFetch(server)}`
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await fs.rm(userData, { recursive: true, force: true }) })
   const clientOptions = { userData, safeStorage, platform: 'darwin', discoveryUrl: `${base}/discovery`, endpoints: { models_endpoint: `${base}/models` },
     now: () => clock, fetch: async (url, init) => {

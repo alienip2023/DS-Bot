@@ -72,6 +72,7 @@ const PLUGIN_HOOK_ALLOWLIST = {
   useSessions: 'Provided by DSH’s own sessions slot injection in plugin mode.',
   useSessionStatus: 'Provided by DSH’s own session-status slot injection in plugin mode.',
   useSessionRetainInfo: 'Provided by DSH’s own session-retain slot injection in plugin mode.',
+  useConnection: 'Desktop-only connection state hook for ConnectionIslandPod in DynamicIsland; plugin mode uses DSH ConnectionIndicator in SettingsShell.',
 }
 
 function walkJsFiles(dir, out = []) {
@@ -107,6 +108,9 @@ function isNamedRef(node, targetName, aliases = null) {
   }
   if (node.type === 'MemberExpression' && !node.computed && node.property?.type === 'Identifier' && node.property.name === targetName) {
     return true
+  }
+  if (node.type === 'MemberExpression' && !node.computed && node.property?.name === 'current' && node.object?.type === 'Identifier') {
+    return Boolean(aliases?.has(node.object.name + '.current'))
   }
   return false
 }
@@ -153,13 +157,19 @@ function collectSourceReferences(source, rel, actions, hooks) {
   const recordHook = (name, r, line) => record(hooks, name, r, line)
   const ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', locations: true })
 
-  // Pass 1: collect simple identifier aliases (e.g. `const a = actions`, `const h = hooks`).
+  // Pass 1: collect aliases, including the current value of a useRef holding actions or hooks.
   const actionAliases = new Set()
   const hookAliases = new Set()
   walkAst(ast, (node) => {
     if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && node.init) {
       if (isNamedRef(node.init, 'actions', actionAliases)) actionAliases.add(node.id.name)
       if (isNamedRef(node.init, 'hooks', hookAliases)) hookAliases.add(node.id.name)
+      if (node.init.type === 'CallExpression' && node.init.callee.type === 'Identifier' && node.init.callee.name === 'useRef') {
+        const [initial] = node.init.arguments
+        const current = node.id.name + '.current'
+        if (isNamedRef(initial, 'actions', actionAliases)) actionAliases.add(current)
+        if (isNamedRef(initial, 'hooks', hookAliases)) hookAliases.add(current)
+      }
     }
   })
 
@@ -973,6 +983,10 @@ test('AST collector detects computed indexing, memo/arrow components, hooks dest
       const { fallbackAct } = actions ?? {}
       const a = actions
       a.aliasAct()
+      const actionsRef = useRef(a)
+      actionsRef.current?.refAct?.()
+      const unrelatedRef = useRef(null)
+      unrelatedRef.current?.notAnAction?.()
       actions['literalAct']()
       for (const name of ['loopActOne', 'loopActTwo']) {
         if (actions[name]) actions[name]()
@@ -984,7 +998,7 @@ test('AST collector detects computed indexing, memo/arrow components, hooks dest
   const actions = new Map()
   const hooks = new Map()
   collectSourceReferences(sample, 'sample.js', actions, hooks)
-  assert.deepEqual([...actions.keys()].sort(), ['aliasAct', 'fallbackAct', 'literalAct', 'loopActOne', 'loopActTwo', 'nestedAct'])
+  assert.deepEqual([...actions.keys()].sort(), ['aliasAct', 'fallbackAct', 'literalAct', 'loopActOne', 'loopActTwo', 'nestedAct', 'refAct'])
   assert.deepEqual([...hooks.keys()].sort(), ['useAlpha', 'useBeta', 'useDelta', 'useGamma'])
 })
 

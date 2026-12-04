@@ -308,7 +308,7 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
         h('span', { className: 'bt-subhead-title' }, bot ? t('Settings') : t('Group settings')),
         hasStrip ? null : h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Close details'), onClick: close }, h(CloseIcon))),
       h('div', { key: 'set-body', className: 'bt-drawer-body bt-set-body', 'data-move': move }, errorLine,
-        bot ? h(BotSettingsForm, { bot, roster, actions, run }) : h(GroupSettingsForm, { room, roster, actions, run, onDeleted: close })),
+        bot ? h(BotSettingsForm, { key: bot.id, bot, roster, actions, run }) : h(GroupSettingsForm, { room, roster, actions, run, onDeleted: close })),
     ]
   }
   // The `+` button opens Browser, a new side chat, and workspace tabs; it hides
@@ -386,7 +386,7 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
           ? h('div', { key: 'node-only', className: 'bt-drawer-model' },
               h('div', { className: 'bt-section-title' }, t('Browser, computer use and connectors')),
               h('div', { className: 'bt-note' }, nodeOnlyReason()))
-          : h(BotConnectors, { key: 'connectors', bot, roster, actions, run }),
+          : h(BotConnectors, { key: 'connectors', bot, roster, actions, run, disabled: Boolean(roster?.readOnly) }),
         h('div', { key: 'folder', className: 'bt-drawer-model' },
           h('div', { className: 'bt-section-title' }, t('Working folder')),
           h(WorkingFolders, {

@@ -2,6 +2,26 @@
 
 English | [中文](known-issues.zh.md)
 
+## Kiro CLI models are missing behind a local proxy (macOS)
+
+If `kiro-cli chat --list-models` shows the expected models only when you set a proxy in the terminal, configure DS Bot to start Kiro with that same proxy ([#3032](https://github.com/Fei-Craft/DS-Bot/issues/3032)).
+
+1. Open **Settings → Models → Local agents → Custom agents → Add agent**.
+2. Enter the following values. Replace `7890` with your local HTTP proxy's port. Arguments are saved in the agent settings, so use a local proxy URL without credentials.
+
+   | Field | Value |
+   | --- | --- |
+   | Name | Kiro (local proxy) |
+   | Command | `/usr/bin/env` |
+   | Arguments | `HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=127.0.0.1,localhost,::1 kiro-cli acp` |
+
+   `NO_PROXY` lets Kiro reach DS Bot's local team tools directly.
+   If your proxy bypass list already includes other hosts, keep them in the comma-separated list alongside the three loopback addresses.
+   If your environment uses lowercase variables, add `http_proxy=http://127.0.0.1:7890`, `https_proxy=http://127.0.0.1:7890`, and `no_proxy=127.0.0.1,localhost,::1` before `kiro-cli`, matching your port and full bypass list in both cases.
+
+3. Save the agent and select **Kiro (local proxy)** for the Bot. The built-in **Kiro CLI** entry uses its own launch settings.
+4. Pick a model from the custom agent's list and send a message to check model access. Then ask the Bot to call `list_bots` and confirm the tool returns the team roster.
+
 ## A Bot session will not open (`tool/result is outside an open turn` or out-of-step orphan `tool/result`)
 
 When the error affects a joined Bot's main conversation on the Hub, try opening the Bot again. DS Bot attempts to recover a repairable mirror on open or when the next node event arrives. It checks the new mirror through the DSH reader before switching to it, preserves the original log and the conversation on the node, and resumes replication from the saved node event position. When the step boundaries are ambiguous or validation fails, the original log stays available for offline diagnosis. If the mirror needs to be rebuilt, check the node history first and verify the history range and a new reply on the replacement.

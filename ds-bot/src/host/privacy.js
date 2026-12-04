@@ -7,6 +7,7 @@ import { accessSync, constants as fsConstants, lstatSync, opendirSync, readFileS
 import { homedir, userInfo } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { sideChatFiles } from './files.js'
+import { VAULT_SHELL_TOOL } from './constants.js'
 import { manualDirectory } from './manual-skills.js'
 import { within } from './folders.js'
 import { unquote } from './text.js'
@@ -19,13 +20,14 @@ const { parsePatch } = await import('@deepseek-ai/dsh-fs-patch').catch(() => ({}
 const FILE_TOOLS = { read: 'file_path', write: 'file_path', edit: 'file_path', read_image: 'file_path', str_replace_editor: 'path', read_document: 'path' }
 const WRITE_TOOLS = ['write', 'edit', 'str_replace_editor']
 const SEARCH_TOOLS = ['glob', 'grep']
-const SHELL_TOOLS = ['bash', 'pwsh', 'terminal_open', 'terminal_send', 'run_code']
+const SHELL_TOOLS = ['bash', 'pwsh', 'terminal_open', 'terminal_send', 'run_code', VAULT_SHELL_TOOL]
 const SHELL_EXEC_FIELDS = {
   bash: ['command', 'cmd', 'script', 'args'],
   pwsh: ['command', 'cmd', 'script', 'args'],
   terminal_open: ['command', 'cmd', 'script', 'args'],
   terminal_send: ['text', 'input', 'command', 'cmd'],
   run_code: ['code', 'script'],
+  [VAULT_SHELL_TOOL]: ['command'],
 }
 const SHELL_METADATA_FIELDS = new Set([
   'description', 'justification', 'title', 'name', 'label', 'reason',

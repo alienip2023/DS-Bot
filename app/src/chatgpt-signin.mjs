@@ -1,6 +1,7 @@
 import { createHash, createPublicKey, randomBytes, randomUUID, timingSafeEqual, verify } from 'node:crypto'
 import { createServer } from 'node:http'
 import { createChatGPTStore } from './chatgpt-store.mjs'
+import { listenForFetch } from './fetch-loopback.mjs'
 
 const RESOURCE = 'https://api.openai.com/v1'
 const PLAN_SCOPE = 'chatgpt.tokens.use.direct'
@@ -270,8 +271,7 @@ export async function createChatGPTSignIn({ userData, safeStorage, fs, platform 
           respond(200)
           settle(params.has('error') ? { error: 'authorization-declined' } : { code: params.get('code'), clientId: params.get('client_id') })
         })
-        await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
-        const redirectUri = `http://127.0.0.1:${server.address().port}/auth/callback`
+        const redirectUri = `http://127.0.0.1:${await listenForFetch(server)}/auth/callback`
         const authorization = new URL(config.authorization_endpoint)
         const params = { response_type: 'code', client_id: record.clientId ?? 'dynamic_agent_client', scope: SCOPES,
           resource: RESOURCE, redirect_uri: redirectUri, state: stateValue, nonce,

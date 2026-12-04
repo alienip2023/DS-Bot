@@ -166,8 +166,8 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       if (splitProfileRoute(route)?.baseRoute === baseRoute) clearProfileProbe(route)
     }
   }
-  async function scanOnce() {
-    const paths = await discoverEngineExecutables(ENGINES, { signal: scanAbort.signal })
+  async function scanOnce({ force } = {}) {
+    const paths = await discoverEngineExecutables(ENGINES, { signal: scanAbort.signal, force })
     if (disposed) return []
     const previousRoutes = registeredRoutes
     for (const [route, spec] of Object.entries(ENGINES)) {
@@ -190,8 +190,9 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     }
     return [...found.values()]
   }
-  function scan() {
-    scanning ??= scanOnce().finally(() => { scanning = undefined })
+  function scan(options) {
+    if (scanning !== undefined && options?.force === true) return scanning.then(() => scan(options))
+    scanning ??= scanOnce(options).finally(() => { scanning = undefined })
     return scanning
   }
   async function probeEntryVersion(entry, { force = false } = {}) {
@@ -716,7 +717,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       }
       case 'local-agent-refresh': {
         adapter.dropModelCache()
-        await scan()
+        await scan({ force: true })
         await rt.catalog?.({ fresh: true })
         return freshList({ forceSignIn: true, forceVersion: true })
       }

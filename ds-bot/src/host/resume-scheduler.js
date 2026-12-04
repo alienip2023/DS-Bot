@@ -727,6 +727,24 @@ export function install(rt) {
           continue
         }
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+        if (deliveryStatus?.status === 'not_found' && !deliveryStatus.truncated) {
+          // A part switch can park the original input on an earlier part for retry.
+          let held = false
+          try {
+            held = await rt.hasHeldPartDelivery?.(sessionId, work) === true
+          } catch (error) {
+            rt.warn?.('ds-bot: checking earlier parts for %s failed: %s', work.workId, error?.message ?? error)
+          }
+          if (held || rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
+            liveTaskSessions.add(sessionId)
+            if (held) {
+              await rt.heldBack().catch(error => {
+                rt.warn?.('ds-bot: handing on input kept in earlier parts failed: %s', error?.message ?? error)
+              })
+            }
+            continue
+          }
+        }
         const reconciled = coordDb.transaction(() => {
           // Re-verify inside the write transaction that the work still holds the exact
           // status + claimToken + activeDeliveryKey snapshot we queried before `await queryDeliveryStatus`.

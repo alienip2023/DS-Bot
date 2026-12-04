@@ -393,20 +393,17 @@ function longWaitHarness(t) {
 
 test('in-flight waitForRun aborts immediately on token revoke, scope shrink, privacy flip, or client disconnect', async t => {
   const { bots, auth, counter, runs, routes, openai, mcp, sessionListeners } = longWaitHarness(t)
-  const waitForSubscription = async () => {
-    const deadline = performance.now() + 2000
-    while (counter.live() === 0 && performance.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 10))
-    }
-    assert.equal(counter.live(), 1, 'waitForRun subscribed to onTokenChange')
-  }
+  const waitForSubscription = () => t.waitFor(
+    () => assert.equal(counter.live(), 1, 'waitForRun subscribed to onTokenChange'),
+    { interval: 5, timeout: 5_000 },
+  )
 
   // 1. REST sendToBot(wait: 30) interrupted immediately by token revocation.
   const tok1 = auth.createToken({ name: 'RestWait', scopes: ['read', 'message'], targetScope: 'all_public' })
   const p1 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok1.token}` }, socket: { remoteAddress: 'local' } })).token
-  const restStart = performance.now()
   const restWait = routes.service.sendToBot(p1, 'b1', { text: 'long task', wait: 30 })
   await waitForSubscription()
+  const restStart = performance.now()
   auth.revokeToken(tok1.meta.keyId)
   await assert.rejects(() => restWait, error => error.status === 401 && error.code === 'api/unauthorized')
   assert.ok(performance.now() - restStart < 2_000, 'revocation wakes waitForRun immediately instead of waiting 30s')

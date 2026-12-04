@@ -82,6 +82,11 @@ let seq = 0
 
 const textOf = content => typeof content === 'string' ? content
   : Array.isArray(content) ? content.map(block => (block.type === 'text' ? block.text : '')).join('\n') : ''
+function commandText(content) {
+  const value = textOf(content).trim()
+  // Each non-waking group notice has a header and one body line. It can precede the next command.
+  return value.replace(/^(?:\[Group chat "[^\n]*" · body @Name woke nobody · no reply needed\]\r?\n[^\n]*(?:\n\s*|$))+/, '') || value
+}
 const systemText = system => typeof system === 'string' ? system
   : Array.isArray(system) ? system.map(block => block.text ?? '').join('\n') : ''
 
@@ -222,7 +227,8 @@ function decide(body) {
     const reply = [text(`Desktop check: ${desktopCheck}`)]
     return textOf(last.content).includes('codex-hold-first') ? Object.assign(reply, { gate: process.env.MOCK_JOINED_GATE }) : reply
   }
-  if (last?.role === 'user' && textOf(last.content).trim() === '代码模式烟测') {
+  const userText = commandText(last?.content)
+  if (last?.role === 'user' && userText === '代码模式烟测') {
     return tools.has('run_code')
       ? [tool('run_code', { code: 'console.log((await tools.bash({command: "printf CODE_MODE_OK", description: "Code-mode smoke"})).stdout.text)', description: 'Code-mode smoke' })]
       : [text('Code-mode is off.')]
@@ -300,9 +306,9 @@ function decide(body) {
     const used = call?.content.find(b => b.type === 'tool_use' && b.id === result.tool_use_id) ?? call?.content.find(b => b.type === 'tool_use')
     if (used?.name === 'run_code') return [text(`Code-mode ${result.is_error ? 'failed' : 'ok'}: ${resultText}`)]
     // "长任务 N [K]": N steps in one turn, each adding about K thousand characters (default 4).
-    const openerAt = messages.findLastIndex(m => m.role === 'user' && !isResults(m) && /^长任务\s*\d+/.test(textOf(m.content).trimStart()))
+    const openerAt = messages.findLastIndex(m => m.role === 'user' && !isResults(m) && /^长任务\s*\d+/.test(commandText(m.content)))
     if (openerAt !== -1 && used?.name === 'list_bots') {
-      const task = /^长任务\s*(\d+)(?:\s+(\d+))?/.exec(textOf(messages[openerAt].content).trimStart())
+      const task = /^长任务\s*(\d+)(?:\s+(\d+))?/.exec(commandText(messages[openerAt].content))
       const steps = Number(task[1])
       const size = Number(task[2] ?? 4)
       const done = messages.slice(openerAt + 1).filter(isResults).length
@@ -310,14 +316,14 @@ function decide(body) {
       return [text(`长任务做完了，一共 ${done} 步。`)]
     }
     // "慢活 N": runs list_bots, then waits N seconds before replying.
-    const slowAsked = messages.map(m => (m.role === 'user' ? textOf(m.content).trim() : '')).filter(Boolean).at(-1) ?? ''
+    const slowAsked = messages.map(m => (m.role === 'user' ? commandText(m.content) : '')).filter(Boolean).at(-1) ?? ''
     const slowJob = /^慢活\s+(\d+)/.exec(slowAsked)
     if (slowJob && used?.name === 'list_bots') {
       return Object.assign([text(`慢活已完成，耗时 ${slowJob[1]} 秒。`)], { delay: Number(slowJob[1]) * 1000 })
     }
     // "看网页结构 [N]": answer with the first N lines (default 40) of what read_browser
     // returned, fenced so the chat shows the Markdown as text.
-    const asked = messages.map(m => (m.role === 'user' ? textOf(m.content).trim() : '')).filter(Boolean).at(-1) ?? ''
+    const asked = messages.map(m => (m.role === 'user' ? commandText(m.content) : '')).filter(Boolean).at(-1) ?? ''
     const structure = /^看网页结构(?:\s+(\d+))?/.exec(asked)
     if (structure && used?.name === 'read_browser') {
       return [text(`读到的结果（前 ${Number(structure[1] ?? 40)} 行）：\n\n~~~~text\n${resultText.split('\n').slice(0, Number(structure[1] ?? 40)).join('\n')}\n~~~~`)]
@@ -394,7 +400,6 @@ function decide(body) {
     }
   }
 
-  const userText = textOf(last?.content).trim()
   // "撑爆": the provider rejects the request as past its window.
   if (userText.startsWith('撑爆')) return 'overflow'
   // A file in the message (a long Bot message, a file the user sent): DSH gives its saved
@@ -404,9 +409,9 @@ function decide(body) {
   // "长任务" keeps stepping when a Bot message splices into its turn (a relayed
   // note); only a fresh opener or "[Stopped by" ends it. A spliced "[Message
   // from X]" is taken into account there; it is answered in a turn of its own.
-  const longOpener = messages.findLastIndex(m => m.role === 'user' && !isResults(m) && /^长任务\s*\d+/.test(textOf(m.content).trimStart()))
-  if (longOpener !== -1 && /^\[(?:Message|Reply) from /.test(userText)) {
-    const task = /^长任务\s*(\d+)(?:\s+(\d+))?/.exec(textOf(messages[longOpener].content).trimStart())
+  const longOpener = messages.findLastIndex(m => m.role === 'user' && !isResults(m) && /^长任务\s*\d+/.test(commandText(m.content)))
+  if (longOpener !== -1 && /^\[(?:Message|Reply|Work(?:\s+#W\d+)?(?:\s+completed\s+by|\s+from)) /.test(userText)) {
+    const task = /^长任务\s*(\d+)(?:\s+(\d+))?/.exec(commandText(messages[longOpener].content))
     const steps = Number(task[1])
     const size = Number(task[2] ?? 4)
     const done = messages.slice(longOpener + 1).filter(isResults).length
@@ -587,6 +592,9 @@ function decide(body) {
   }
   if ((order = /^删群\s*(\S+)$/.exec(userText))) return [tool('delete_group', { group: order[1] })]
   if ((order = /^转告\s*(\S+?)\s*[:：]\s*([\s\S]+)$/.exec(userText))) {
+    if (!tools.has('message_bot') && tools.has('delegate_work')) {
+      return [tool('delegate_work', { to: order[1], goal: order[2] })]
+    }
     return [tool('message_bot', { to: order[1], message: order[2] })]
   }
   if ((order = /^派单\s*(\S+?)\s*[:：]\s*(.+)$/.exec(userText))) {

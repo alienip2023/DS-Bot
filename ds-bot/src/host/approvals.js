@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { isAbsolute, join, sep } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { cleanText } from './diagnostics.js'
-import { REFERENCE_KIND, REPLY_KIND } from './constants.js'
+import { REFERENCE_KIND, REPLY_KIND, VAULT_SHELL_TOOL } from './constants.js'
 import { ReviewError, copyFor, reviewApproval, reviewContext, reviewError, reviewSessionIds, reverifyInspections, REVIEW_TIMEOUT_MS } from './approval-review.js'
 import { AUDIT_DIR, createAuditWriter } from './approval-audit.js'
 import { isFileTool, resolveFileTargets } from './native-targets.js'
@@ -60,7 +60,7 @@ async function nativeEvidence(ctx, exec) {
     const cwd = typeof sessionCwd === 'string' && isAbsolute(sessionCwd) ? sessionCwd : undefined
     return { ...evidence, ...(targets === undefined ? {} : { targets }), ...(cwd === undefined ? {} : { sessionCwd: cwd, cwd }) }
   }
-  if (!['bash', 'pwsh'].includes(exec.name)) return evidence
+  if (!['bash', 'pwsh', VAULT_SHELL_TOOL].includes(exec.name)) return evidence
   const directories = ctx.get?.('workingDirectory')
   const shell = ctx.get?.('shell')
   const fs = ctx.get?.('fs')
@@ -388,9 +388,10 @@ export function install(rt) {
   // rewrite it. Cancellation, a human answering first, or a late model reply
   // therefore cannot overwrite the terminal state the audit shows.
   async function record(entry, decision) {
+    const vaultShell = entry.roomId !== undefined && entry.tool === VAULT_SHELL_TOOL
     const item = {
       id: entry.id, botId: entry.botId, ...(entry.roomId ? { roomId: entry.roomId } : {}),
-      tool: entry.tool, at: Date.now(), outcome: decision.decision, reason: clean(decision.reason ?? copyFor(decision.reasonCode)),
+      tool: entry.tool, at: Date.now(), outcome: decision.decision, reason: clean((vaultShell ? undefined : rt.redactGroupVault?.(entry.ownerSessionId, decision.reason) ?? decision.reason) ?? copyFor(decision.reasonCode)),
       ...(decision.reasonCode ? { reasonCode: decision.reasonCode } : {}),
       ...(decision.riskLevel ? { riskLevel: decision.riskLevel } : {}),
       ...(decision.authorization ? { authorization: decision.authorization } : {}),
@@ -413,7 +414,7 @@ export function install(rt) {
     if (request.signal?.aborted) return 'cancelled'
     const captured = executions.get(keyOf(request.agent, request.callId))
     const execution = captured?.evidence.tool === request.toolName ? captured.evidence : undefined
-    const nativeShell = ['bash', 'pwsh'].includes(request.toolName)
+    const nativeShell = ['bash', 'pwsh', VAULT_SHELL_TOOL].includes(request.toolName)
     // Privacy guards can ask before the shell itself; their payload still needs its execution scope.
     const evidence = explicit && nativeShell ? { ...explicit, execution } : explicit ?? execution
     // The drift re-check exists only where the capture kept its producer: the
@@ -428,7 +429,9 @@ export function install(rt) {
     const reviewer = new AbortController()
     const at = Date.now()
     const toolName = String(request.toolName ?? '')
-    const displayReason = cleanDisplayReason(request.displayReason)
+    const vaultShell = owner.roomId !== undefined && toolName === VAULT_SHELL_TOOL
+    const sanitize = value => rt.redactGroupVault?.(owner.ownerSessionId, value) ?? value
+    const displayReason = vaultShell ? undefined : cleanDisplayReason(sanitize(request.displayReason))
     const privacy = request.privacy === true || explicit?.kind === 'privacy'
     if (privacy) rememberPrivacyId(id)
     const entry = {
@@ -436,10 +439,10 @@ export function install(rt) {
       ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
       ...(owner.roomId ? { roomId: owner.roomId } : {}),
       ...(owner.taskId ? { taskId: owner.taskId, ...(owner.taskTitle ? { taskTitle: owner.taskTitle } : {}) } : {}),
-      tool: toolName, reason: String(request.reason ?? '').slice(0, 500),
+      tool: toolName, reason: vaultShell ? 'Run a vault command with approval.' : sanitize(String(request.reason ?? '')).slice(0, 500),
       ...(displayReason ? { displayReason } : {}),
       ...(privacy ? { privacy: true } : {}),
-      detail: rt.callDetail?.(owner.sessionId, request.callId) ?? {}, at,
+      detail: vaultShell ? {} : sanitize(rt.callDetail?.(owner.sessionId, request.callId, owner.ownerSessionId)) ?? {}, at,
       fingerprint: approvalFingerprint(owner.sessionId, toolName, request.callId, at),
     }
     const automatic = enabled(owner)

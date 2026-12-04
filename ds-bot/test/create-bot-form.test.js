@@ -331,3 +331,60 @@ test('inline Settings subpage does not autoFocus Name below the avatar picker', 
   render({ models: MODELS }, { inline: false })
   assert.equal(collect(n => n.type === 'input' && n.props['aria-label'] === 'Name')[0].props.autoFocus, true)
 })
+
+test('the Settings form shows Label and Instructions directly without helper notes and sends them on Create', async () => {
+  const created = []
+  render({ models: MODELS }, { inline: true })
+  props.actions = { createBot: async payload => { created.push(payload); return { id: 'new' } } }
+  rerender()
+  const field = label => collect(n => (n.type === 'input' || n.type === 'textarea') && n.props['aria-label'] === label)[0]
+  assert.equal(button('What does it do?'), undefined)
+  assert.equal(field('Label').props.maxLength, 24)
+  assert.ok(field('Instructions'))
+  const notes = collect(n => n.type === 'span' && n.props.className === 'bt-note').map(n => (n.props.children ?? []).join(''))
+  assert.equal(notes.includes('Optional. Shown under the name.'), false)
+  assert.equal(notes.includes("Its job on the team. Part of the Bot's system prompt."), false)
+  field('Label').props.onChange({ target: { value: ' Research ' } })
+  field('Instructions').props.onChange({ target: { value: 'Find sources.' } })
+  // Enter in the instructions writes a new line; it does not create.
+  assert.equal(field('Instructions').props.onKeyDown, undefined)
+  field('Label').props.onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} })
+  await setImmediate()
+  assert.equal(created.length, 1)
+  assert.equal(created[0].role, 'Research')
+  assert.equal(created[0].instructions, 'Find sources.')
+})
+
+test('the New chat form has no label or instructions and sends none', async () => {
+  const created = []
+  render({ models: MODELS })
+  props.actions = { createBot: async payload => { created.push(payload); return { id: 'new' } } }
+  rerender()
+  const field = label => collect(n => (n.type === 'input' || n.type === 'textarea') && n.props['aria-label'] === label)[0]
+  assert.equal(button('What does it do?'), undefined)
+  assert.equal(field('Label'), undefined)
+  assert.equal(field('Instructions'), undefined)
+  button('Create').props.onClick()
+  await setImmediate()
+  assert.equal(created.length, 1)
+  assert.equal('role' in created[0], false)
+  assert.equal('instructions' in created[0], false)
+})
+
+test('the New chat form can review and submit a selected template profile', async () => {
+  const created = []
+  render({ models: MODELS }, { actions: {
+    listBotTemplates: async () => ({ templates: [{ id: 'research', name: 'Research Bot', role: 'Research', instructions: 'Find sources.' }] }),
+    createBot: async payload => { created.push(payload); return { id: 'new' } },
+  } })
+  for (const effect of mountEffects.splice(0)) effect()
+  await setImmediate()
+  collect(n => n.type === 'select' && n.props['aria-label'] === 'Pick from template library')[0].props.onChange({ target: { value: 'research' } })
+  assert.equal(collect(n => n.type === 'input' && n.props['aria-label'] === 'Label')[0].props.value, 'Research')
+  assert.equal(collect(n => n.type === 'textarea' && n.props['aria-label'] === 'Instructions')[0].props.value, 'Find sources.')
+  button('Create').props.onClick()
+  await setImmediate()
+  assert.equal(created.length, 1)
+  assert.equal(created[0].role, 'Research')
+  assert.equal(created[0].instructions, 'Find sources.')
+})

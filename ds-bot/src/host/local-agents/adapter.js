@@ -9,12 +9,13 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { LlmAdapter, LlmError, isContextWindowExceededError, isQuotaExceededError, offloadedImageText, resolveImageAttachmentAccess, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, LlmError, isContextWindowExceededError, isQuotaExceededError, resolveImageAttachmentAccess, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
+import { assistantAnsweredMessages, formatOffloadedImageBlock } from '../images.js'
 import { isClockSource, isContextOnlyMessage, isSnapshotContextSource } from '../context-messages.js'
 import { truncateUtf8Bytes, utf8Bytes } from '../handoff-budget.js'
 import { GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE } from '../memory-copy.js'
 import { textOf } from '../text.js'
-import { normalizeFailureCode } from '../overload.js'
+import { httpStatusOfError, isOutputConfigLimitMessage, isOverloadFailure, normalizeFailureCode } from '../overload.js'
 import { engineOf, cliMode, localTeamCall, signInFor, sortEfforts } from './engines.js'
 import { PROBE_FORCE_KILL_AFTER_MS } from './discover.js'
 import { LoopbackMcp } from './mcp.js'
@@ -311,6 +312,9 @@ const CLAUDE_FLAG_RETRIES = Symbol('Claude startup flag retries')
 const MAX_CLAUDE_FLAG_RETRIES = 3
 const claudeFlagsRejected = session => mayReplay(session?.resumeClass)
   && (session.promptFileUnsupported === true || session.cliFlagUnsupported === true)
+// Marks the one reconnect of a warm ACP worker that died before confirming a turn.
+const EXIT_RETRIED = Symbol('exit retried')
+const EXIT_ORPHANED = Symbol('exit orphaned')
 const positiveInt = value => (Number.isSafeInteger(value) && value > 0 ? value : undefined)
 const nonNegativeInt = value => (Number.isSafeInteger(value) && value >= 0 ? value : undefined)
 
@@ -1378,6 +1382,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const sessionId = options.sessionId
     if (sessionId === undefined) throw new LlmError('a local agent request needs a session', 'INVALID_REQUEST')
     const live = await this.liveFor(options, undefined, { checkTools: true })
+    const hadWarmEngineSession = live.engineSession !== undefined
 
     // The unresolved ids cover both accepted actions and actions with unknown outcomes.
     const excluded = new Set(live.unresolvedMessageIds)
@@ -1635,13 +1640,16 @@ export class LocalAgentAdapter extends LlmAdapter {
     // tool's own result may. User text may answer a pending bridged MCP call
     // whose DSH tool concluded the turn (a question-type card).
     const settled = []
+    const consumedPending = new Map()
+    const extraOrphaned = options[EXIT_ORPHANED]
     for (const message of fresh ? [] : delta) {
       if (message.role !== 'tool') continue
       const pending = live.pending.get(message.toolCallId)
-      const orphaned = live.orphanedPending?.get(message.toolCallId)
+      const orphaned = live.orphanedPending?.get(message.toolCallId) ?? extraOrphaned?.get(message.toolCallId)
       if (pending === undefined && orphaned === undefined) continue
       live.pending.delete(message.toolCallId)
       live.orphanedPending?.delete(message.toolCallId)
+      consumedPending.set(message.toolCallId, { name: (pending ?? orphaned).name })
       const text = textOf(message.content) || (message.isError ? 'the call failed' : '')
       pending?.resolve({ text, isError: message.isError === true })
       settled.push({ name: (pending ?? orphaned).name, text, isError: message.isError === true })
@@ -1683,7 +1691,10 @@ export class LocalAgentAdapter extends LlmAdapter {
       replayContext = flushedContext.filter(entry => entry.id === undefined || messagesInReplay?.has(entry.id) !== true)
     }
     const supportsImages = live.spec.kind !== 'acp' || live.engine.supportsImages?.(live.engineSession) !== false
-    const resolveImage = block => this.resolveImageBlock(block, { supportsImages, signal: options.signal })
+    const repliedMessages = assistantAnsweredMessages(messages)
+    const resolveImage = (block, message) => this.resolveImageBlock(block, {
+      supportsImages, signal: options.signal, deliveredEarlier: repliedMessages.get(message) === true,
+    })
     const history = fresh ? messages.filter((message, index) => keepCliMessage(message) && (index < inputAt() || message.role !== 'user')) : []
     // The explicit handoff is already the context package of a deliberately new part.
     const openingPart = freshCli && live.record === undefined && live.handed === undefined && excluded.size === 0
@@ -1732,6 +1743,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       const answer = settled.map(entry => `${entry.name} → ${entry.text === '' ? (entry.isError ? 'failed' : 'no result') : entry.text}`).join('\n')
       settledText = `The calls that were waiting on the user are settled:\n\n${answer}\n\nContinue from where the turn stopped.`
     }
+    if (settledText !== '' && live.spec.kind === 'acp' && live.state === 'suspended') {
+      // If the worker exits before acknowledging this continuation, keep its original prompt handed.
+      live.handedBefore = live.handed
+      live.handedCliSessionBefore = live.handedCliSessionId
+      live.promptHashBefore = live.promptHash
+      live.handedRolledBack = false
+    }
     if (settledText !== '' && !canSteer) {
       // The turn this answer belongs to is over: it needs a turn of its own, in the same
       // prompt as whatever else this call brought — runtime context, a further user
@@ -1747,7 +1765,10 @@ export class LocalAgentAdapter extends LlmAdapter {
       // until either the fallback continuation actually starts in drain() or a later
       // prompt/steer carries it, so normal tool-continuation replies never drop it.
       live.continuation = settledText
-      if (remaining.length === 0) promptBlocks = []
+      if (remaining.length === 0) {
+        promptBlocks = []
+        if (live.spec.kind === 'acp' && live.events.length === 0) live.turnConfirmed = false
+      }
     }
     if (promptBlocks.length > 0) {
       await this.sendInput(live, promptBlocks, options.signal, options.reasoningEffort, settledText, flushedContext)
@@ -1777,14 +1798,26 @@ export class LocalAgentAdapter extends LlmAdapter {
 
     if (settled.length > 0 || remaining.length > 0 || needsReplay) live.orphanedPending = undefined
 
+    let yieldedFromDrain = false
     try {
       if (settled.length > 0 && live.state === 'suspended' && live.pending.size === 0) {
         live.state = 'running'
         live.scheduleIdle()
       }
-      yield* this.drain(live, options)
+      for await (const chunk of this.drain(live, options)) {
+        yieldedFromDrain = true
+        yield chunk
+      }
     } catch (error) {
       this.rollbackUnread(live, sessionId, true)
+      if (live.spec.kind === 'acp' && hadWarmEngineSession && !yieldedFromDrain
+        && live.pending.size === 0 && live.handedRolledBack === true && live.closeFailure === undefined
+        && options[EXIT_RETRIED] !== true && !options.signal?.aborted && toLlmError(error, live).code === 'LOCAL_AGENT_EXIT') {
+        this.deps.rt?.warn?.('local-agents: %s exited before confirming turn on %s (%s); reconnecting once', live.spec.name, sessionId, error?.message ?? error)
+        await this.closeLive(live, { idle: true })
+        yield* this.stream({ ...options, [EXIT_RETRIED]: true, [EXIT_ORPHANED]: consumedPending })
+        return
+      }
       const flagRetries = options[CLAUDE_FLAG_RETRIES] ?? 0
       if (live.closeFailure === undefined && mayReplay(live.resumeClass)) {
         if (forkFallback !== undefined) {
@@ -1933,7 +1966,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
   }
 
-  async resolveImageBlock(block, { supportsImages, signal }) {
+  async resolveImageBlock(block, { supportsImages, signal, deliveredEarlier = false }) {
     const ref = block?.attachment
     if (ref === undefined) return { type: 'text', text: '[image unavailable]' }
     const attachments = this.deps.attachments ?? this.deps.rt?.ctx?.get?.('attachments')
@@ -1945,7 +1978,11 @@ export class LocalAgentAdapter extends LlmAdapter {
         access = resolveImageAttachmentAccess(attachments, mapHostPath, ref)
       } catch {}
     }
-    if (block.offloaded === true) return { type: 'text', text: offloadedImageText(ref, access) }
+    // Same wording Bot sessions get (#2976), with the inspection hint a local
+    // agent can act on: its own file/image tools, not the team's read_image.
+    if (block.offloaded === true) {
+      return formatOffloadedImageBlock(block, { deliveredEarlier, readonlyPath: access?.readonlyPath, inspectTool: 'your file or image reading tools' })
+    }
     if (!supportsImages) {
       const base = textOnlyImageText(ref)
       return { type: 'text', text: access?.readonlyPath ? `${base} (file: ${access.readonlyPath})` : base }
@@ -2757,7 +2794,7 @@ async function blocksOfMessage(message, { maxBytes, maxText, resolveImage, inclu
       if (piece !== '') textParts.push(piece)
     } else if (block?.type === 'image') {
       flushText()
-      out.push(await resolveImage(block))
+      out.push(await resolveImage(block, message))
     }
   }
   flushText()
@@ -2906,22 +2943,29 @@ function toLlmError(error, live) {
   const text = [...new Set([errorText(error), ...upstream.flatMap(value => [value.message, value.detail]).filter(nonEmptyString)])].join('\n')
   const upstreamCode = upstream.map(value => value?.code).find(nonEmptyString)
   const status = [...upstream, error].map(value => value?.status).find(value => Number.isInteger(value) && value >= 100 && value <= 599)
+    ?? httpStatusOfError(error, text)
   // Classify auth and explicit rate-limit/quota (including TPM "too many tokens per minute")
   // BEFORE context-window overflow so rate limits never trigger an unnecessary part switch.
   const rateLimitOrQuota = status === 429
-    || /\brate[\s_-]?limit\b|too many requests|tokens per minute|\btpm\b|\brpm\b|requests per minute|\bquota\b|usage limit|insufficient[\s_-]?balance|credit balance|\bbilling\b/i.test(text)
+    || /\brate[\s_-]?limit\b|too many requests|tokens per minute|\btpm\b|\brpm\b|requests per minute|\bquota\b|usage limit|resource[\s_-]?exhausted|exhausted your capacity|insufficient[\s_-]?balance|credit balance|\bbilling\b/i.test(text)
     || isQuotaExceededError(text)
   // Reuse DSH's canonical overflow matcher without the ambiguous "too many tokens" clause.
-  const overflow = isContextWindowExceededError(text)
-    || /prompt is too long|context.?(?:window|length).?(?:exceeded|is full)|context_length_exceeded|exceeds the (?:model's )?(?:maximum )?context/i.test(text)
+  const overflow = !isOutputConfigLimitMessage(text) && (isContextWindowExceededError(text)
+    || /prompt is too long|context.?(?:window|length).?(?:exceeded|is full)|context_length_exceeded|exceeds the (?:model's )?(?:maximum )?context/i.test(text))
+  const overload = isOverloadFailure({
+    message: text,
+    ...(status === undefined ? {} : { status }),
+    error: error?.data?.error ?? error?.error,
+  })
   const code = error?.code === 'NO_ADAPTER' ? 'LOCAL_AGENT_MISSING'
     : upstreamCode !== undefined ? repairCode(upstreamCode) ?? upstreamCode
       : repairCode(error?.code) ?? (
-        /not signed in|not logged in|login required|unauthorized|authentication|auth failed/i.test(text) ? 'LOCAL_AGENT_SIGNIN'
+        /not signed in|not logged in|login required|unauthorized|unauthenticated|re-?authenticate|token (?:has )?expired|authentication|auth failed/i.test(text) ? 'LOCAL_AGENT_SIGNIN'
           : rateLimitOrQuota ? 'LOCAL_AGENT_QUOTA'
             : overflow ? 'CONTEXT_WINDOW_EXCEEDED'
-              : /exited|spawn|ENOENT/i.test(text) ? 'LOCAL_AGENT_EXIT'
-                : nonEmptyString(error?.code) ? error.code : 'LOCAL_AGENT_ERROR')
+              : overload ? 'LOCAL_AGENT_BUSY'
+                : /exited|spawn|ENOENT/i.test(text) ? 'LOCAL_AGENT_EXIT'
+                  : nonEmptyString(error?.code) ? error.code : 'LOCAL_AGENT_ERROR')
   // A capacity overload the CLI reported as a generic failure is transient, like
   // the adapter's own mid-turn LOCAL_AGENT_BUSY: normalize it at the source so the
   // written turn/end never reads as a blocking LOCAL_AGENT_ERROR (#2555).
@@ -2946,7 +2990,12 @@ function repairCode(code) {
     case 'quota_exceeded':
     case 'insufficient_quota':
     case 'usage_limit_exceeded':
+    case 'resource_exhausted':
       return 'LOCAL_AGENT_QUOTA'
+    case 'overloaded':
+    case 'overloaded_error':
+    case 'service_unavailable':
+      return 'LOCAL_AGENT_BUSY'
     case 'context_length_exceeded':
     case 'context_window_exceeded':
       return 'CONTEXT_WINDOW_EXCEEDED'
