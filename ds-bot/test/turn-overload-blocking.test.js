@@ -276,6 +276,7 @@ test('rememberFailure tracks consecutive failed turns, avoids double counting on
     selfOf: () => 'b1',
     botOf: id => (id === 'b1' ? bot : undefined),
     noteFailure: () => {},
+    deliver: async () => {},
     save: async () => {},
     warn: () => {},
     switchJobs: () => [],

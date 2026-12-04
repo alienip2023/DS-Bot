@@ -1184,11 +1184,6 @@ test('Issue #3078: Web DM send must not ack on a retired part whose flush raced 
   // pending (its own flush blocked). The send must NOT return HTTP 200 until the
   // replacement part durably holds the message, and must fail closed when the
   // replacement flush keeps failing.
-  const host1 = await createRealDshWebHost(t)
-  const state1 = await host1.postBot('state', {})
-  const chief = state1.body.value.bots.find(b => b.id === state1.body.value.mainBotId)
-  assert.ok(chief)
-
   const evidenceIn = (session, requestId) => (session?.snapshotEvents?.() ?? []).some(
     ev => (ev?.type === 'user/message' && (ev.data?.source?.rpcId === requestId || ev.data?.message?.source?.rpcId === requestId))
       || (ev?.type === 'agent/inbox/spliced'
@@ -1196,7 +1191,10 @@ test('Issue #3078: Web DM send must not ack on a retired part whose flush raced 
         && ev.data.inserted.some(msg => msg?.source?.rpcId === requestId)),
   )
 
-  const runPostFlushSwitchRace = async ({ bodyText, failFlush }) => {
+  const runPostFlushSwitchRace = async (host1, { bodyText, failFlush }) => {
+    const state1 = await host1.postBot('state', {})
+    const chief = state1.body.value.bots.find(bot => bot.id === state1.body.value.mainBotId)
+    assert.ok(chief)
     const oldSid = host1.rt.chatOf(chief.id)
     const requestId = `post-flush-switch-${randomUUID()}`
 
@@ -1222,9 +1220,24 @@ test('Issue #3078: Web DM send must not ack on a retired part whose flush raced 
     let newFlushInFlight = false
     let failActive = failFlush
     let replacementSid
+    let switchPromise
 
     const origCreateSession = host1.rt.createSession.bind(host1.rt)
     const origFlush = host1.root.sessions.flush.bind(host1.root.sessions)
+    const origPrompt = host1.root.sessionController.prompt.bind(host1.root.sessionController)
+
+    host1.root.sessionController.prompt = async (request, ...rest) => {
+      if (switchPromise === undefined && request.sessionId === oldSid) {
+        // The send has selected the old part. Park the switch in createSession
+        // so the real prompt lands in the old inbox before the part can retire.
+        switchPromise = host1.rt.recoverNewPart(chief.id, oldSid, { manual: true, clean: true })
+          .then(result => ({ result }), error => ({ error }))
+        await Promise.race([createEntered.promise, switchPromise.then(({ error }) => {
+          throw error ?? new Error('Part switch completed without creating a replacement')
+        })])
+      }
+      return origPrompt(request, ...rest)
+    }
 
     host1.rt.createSession = async (...args) => {
       const created = await origCreateSession(...args)
@@ -1255,14 +1268,6 @@ test('Issue #3078: Web DM send must not ack on a retired part whose flush raced 
     let sendSettled = false
     let sendPromise
     try {
-      // Start a real clean part switch; `moveOn` parks inside its createSession call.
-      const switchPromise = host1.rt.recoverNewPart(chief.id, oldSid, { manual: true, clean: true })
-        .then(result => ({ result }), error => ({ error }))
-      await createEntered.promise
-
-      // The Web DM send now races the in-flight switch: its prompt lands in the old
-      // part's inbox (the turn start is latched behind the switch maintenance) and
-      // its confirm-flush is gated so the part switch commits mid-flush.
       sendPromise = host1.postBot('send', {
         sessionId: chief.id,
         requestId,
@@ -1316,6 +1321,7 @@ test('Issue #3078: Web DM send must not ack on a retired part whose flush raced 
         replacementSid,
         requestId,
         oldSid,
+        botId: chief.id,
         unfail: () => { failActive = false },
       }
     } finally {
@@ -1323,6 +1329,7 @@ test('Issue #3078: Web DM send must not ack on a retired part whose flush raced 
       releaseOldFlush.resolve()
       releaseNewFlush.resolve()
       failActive = false
+      host1.root.sessionController.prompt = origPrompt
       host1.rt.createSession = origCreateSession
       host1.root.sessions.flush = origFlush
       if (sendPromise !== undefined) await sendPromise.catch(() => {})
@@ -1331,8 +1338,9 @@ test('Issue #3078: Web DM send must not ack on a retired part whose flush raced 
 
   // Case 1: replacement flush is delayed, then succeeds — HTTP 200 only after that flush,
   // and the message survives an immediate crash-restart on the replacement part.
+  const host1 = await createRealDshWebHost(t)
   const okBody = `POST-FLUSH-SWITCH-OK-${randomUUID()}`
-  const okRun = await runPostFlushSwitchRace({ bodyText: okBody, failFlush: false })
+  const okRun = await runPostFlushSwitchRace(host1, { bodyText: okBody, failFlush: false })
   assert.equal(okRun.res.status, 200)
   assert.deepEqual(okRun.res.body, { ok: true, value: true })
   assert.ok(okRun.replacementSid && okRun.replacementSid !== okRun.oldSid)
@@ -1361,30 +1369,26 @@ test('Issue #3078: Web DM send must not ack on a retired part whose flush raced 
     'confirmed replacement-part message must be durable on disk after crash-restart',
   )
 
-  {
-    const { agent } = await host1.root.sessionController.resolveAgent(host1.rt.chatOf(chief.id))
-    await settle(() => agent.status === 'idle', 5000, 'replacement turn did not settle before case 2')
-  }
-
   // Case 2: the replacement part's flush keeps failing — the send MUST fail closed
   // with bot/unavailable (never HTTP 200), and once flush recovers the retry confirms
   // without duplicating the prompt.
+  const failureHost = await createRealDshWebHost(t)
   const failBody = `POST-FLUSH-SWITCH-FAIL-${randomUUID()}`
-  const failRun = await runPostFlushSwitchRace({ bodyText: failBody, failFlush: true })
+  const failRun = await runPostFlushSwitchRace(failureHost, { bodyText: failBody, failFlush: true })
   assert.equal(failRun.res.status, 200)
   assert.equal(failRun.res.body.ok, false, 'failed replacement flush after a mid-flush part-switch commit must fail closed')
   assert.equal(failRun.res.body.error.code, 'bot/unavailable')
   assert.equal(failRun.res.body.error.details.requestId, failRun.requestId)
 
   failRun.unfail()
-  const retryRes = await host1.postBot('send', {
-    sessionId: chief.id,
+  const retryRes = await failureHost.postBot('send', {
+    sessionId: failRun.botId,
     requestId: failRun.requestId,
     text: failBody,
   })
   assert.deepEqual(retryRes.body, { ok: true, value: true })
   await settle(() => {
-    const fresh = host1.root.sessions.get(failRun.replacementSid)
+    const fresh = failureHost.root.sessions.get(failRun.replacementSid)
     if (typeof fresh?.snapshotEvents !== 'function') return false
     return fresh.snapshotEvents().filter(ev => ev?.type === 'user/message' && textOf(ev.data) === failBody).length === 1
   }, 5000, 'retry after replacement flush recovery must deliver the forwarded message exactly once')
