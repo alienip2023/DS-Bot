@@ -274,7 +274,7 @@ export function install(rt) {
     return claimed.has(id) && !admitted.has(id)
   }
 
-  const waitForClaimedAdmission = (sessionId, agent, requestId, holdsRequest, timeoutMs = 5000) => {
+  const waitForClaimedAdmission = (sessionId, agent, requestId, holdsRequest) => {
     if (holdsRequest()) return Promise.resolve(true)
     if (disposed || !isClaimedInTurn(agent, requestId)) return Promise.resolve(false)
     if (typeof ctx.on !== 'function') return Promise.resolve(false)
@@ -297,8 +297,9 @@ export function install(rt) {
         if (disposed || !isClaimedInTurn(agent, requestId)) return finish(false)
       }
       activeAdmissionWaiters.add(onHostDispose)
-      // Keep the bounded timeout ref'd while waiting; host dispose cancels it immediately.
-      const timer = setTimeout(() => finish(holdsRequest()), timeoutMs)
+      // Capability reconciliation can delay the first step after the inbox has been claimed.
+      // Keep the bounded timer ref'd while waiting; host dispose cancels it immediately.
+      const timer = setTimeout(() => finish(holdsRequest()), 10_000)
       offEvent = ctx.on('session/event', (evSession, ev) => {
         if (evSession?.id !== sessionId) return
         if (ev?.type === 'user/message' || ev?.type === 'turn/end' || ev?.type === 'agent/inbox/spliced') check()

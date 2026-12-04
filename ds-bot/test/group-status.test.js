@@ -142,7 +142,7 @@ test('group native shell approval hides vault inputs before the resolver runs', 
     assert.match(JSON.stringify(entry), /\[secret\]/)
     assert.doesNotMatch(JSON.stringify(entry), /PRIVATE_KEY|private vault purpose/)
   } finally {
-    if (entry) host.rt.answerApproval(entry.id, 'reject')
+    if (entry) host.rt.answerApproval(entry.id, 'reject', { sessionId: entry.sessionId, fingerprint: entry.fingerprint })
     await outcome
   }
 })

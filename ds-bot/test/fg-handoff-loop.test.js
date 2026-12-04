@@ -376,29 +376,44 @@ test('real DSH ReactLoopAgent: confirmSessionFlushed waits through idle inbox.cl
   // Idle real ReactLoopAgent synchronously calls inbox.claim() inside agent.followup() before
   // preStep/step appends user/message; confirmSessionFlushed must wait for user/message and flush true.
   const requestId = 'im:telegram:c1:dm-u1:idle-claim-1'
-  const delivered = await rig.rt.sendUser({
-    sessionId: 'a',
-    content: [{ type: 'text', text: 'Idle IM prompt' }],
-    requestId,
-  })
-  assert.equal(delivered.sessionId, 'dm-a')
-  assert.equal(delivered.alreadyAdmitted, false)
-  // Verify the exact real DSH preStep race window happened right after prompt() returned:
-  // inbox.nextTurn was already synchronously claimed and emptied!
-  assert.equal(dmA.inbox.nextTurn.length, 0)
+  const releasePreStep = Promise.withResolvers()
+  const offPreStep = rig.root.on('agent/pre-step', async ({ messages }, next) => {
+    if (messages?.some(message => message.source?.rpcId === requestId)) await releasePreStep.promise
+    return next()
+  }, { prepend: true })
+  const hasUserMessage = () => dmA.session.snapshotEvents().some(
+    ev => ev.type === 'user/message' && ev.data?.source?.rpcId === requestId,
+  )
 
-  const confirmed = await rig.rt.confirmSessionFlushed(delivered.sessionId, requestId)
+  let confirmed
+  try {
+    const delivered = await rig.rt.sendUser({
+      sessionId: 'a',
+      content: [{ type: 'text', text: 'Idle IM prompt' }],
+      requestId,
+    })
+    assert.equal(delivered.sessionId, 'dm-a')
+    assert.equal(delivered.alreadyAdmitted, false)
+    assert.equal(dmA.inbox.nextTurn.length, 0)
+    assert.equal(hasUserMessage(), false)
+
+    // Real capability reconciliation can hold pre-step past five seconds after claim.
+    const confirmation = rig.rt.confirmSessionFlushed(delivered.sessionId, requestId)
+    await realDelay(5500)
+    assert.equal(hasUserMessage(), false)
+    releasePreStep.resolve()
+    confirmed = await confirmation
+  } finally {
+    releasePreStep.resolve()
+    offPreStep()
+  }
   assert.equal(confirmed, true, 'confirmSessionFlushed must wait for claimed prompt to land as user/message and flush true')
   assert.deepEqual(flushedIds, ['dm-a'])
-  assert.equal(
-    dmA.session.snapshotEvents().some(ev => ev.type === 'user/message' && ev.data?.source?.rpcId === requestId),
-    true,
-    'user/message must be present on dm-a before confirmSessionFlushed resolves true',
-  )
+  assert.equal(hasUserMessage(), true, 'user/message must be present before confirming durability')
 
   // Repeat lookup must now remember durable: true for that session.
   const repeat = await rig.rt.findAdmittedForSend({ ref: 'a', requestId, callerSupplied: true })
-  assert.deepEqual(repeat, { admitted: true, sessionId: 'dm-a', durable: true })
+  assert.deepEqual(repeat, { admitted: true, sessionId: 'dm-a', durable: true, userMessage: true })
 
   rig.firstModelGate.resolve()
   await dmA.whenIdle()

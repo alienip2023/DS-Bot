@@ -287,7 +287,8 @@ export function install(rt) {
   }
   // The group a Session speaks in, an earlier part of it included: none for a Bot's
   // own chat. Writes check membership again, so a member that has left writes nothing.
-  const roomIdOf = sessionId => rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId ?? rt.pastOwners.get(sessionId)?.roomId
+  const roomIdOf = sessionId => sessionId === undefined ? undefined
+    : rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId ?? rt.pastOwners.get(sessionId)?.roomId
   // The Bot whose model keeps a group's memory: its admin, else its first member.
   const keeperOf = room => rt.botOf(room.admin) ?? room.members.map(id => rt.botOf(id)).find(Boolean)
 
@@ -1159,7 +1160,8 @@ export function install(rt) {
   }
 
   async function publish({ op, scope, steps, row, signal, pin }) {
-    const roomId = scope.startsWith('group:') ? scope.slice(6) : roomIdOf(row.session)
+    const key = scope ?? row.scope
+    const roomId = key.startsWith('group:') ? key.slice(6) : roomIdOf(row.session)
     if (roomId !== undefined) {
       const introduced = [row.actorName]
       if (pin === undefined) introduced.push(row.after)
@@ -1184,7 +1186,6 @@ export function install(rt) {
     }
     const id = randomUUID()
     const time = nextRowTime()
-    const key = scope ?? row.scope
     const record = pendingRecord({ id, time, op, scope: key, steps, row: { ...row, mainChanges: await mainChangesAsync(key, steps, row) } })
     // The record has to be readable back, so its size is checked before the change
     // is accepted: a record that cannot be read would stop the memory for good.
