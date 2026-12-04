@@ -270,7 +270,7 @@ export function BotSettingsForm({ bot: savedBot, roster, actions, run }) {
           value: selectedPreset, presets, dsBotDefault, error: presetError, onRefresh: refreshPresets,
           disabled: readOnly || savingPreset, onPick: savePreset,
         }))) : null,
-    h(BotConnectors, { bot, roster, actions, run, Card, disabled: readOnly }),
+    joined ? nodeOnlyCard(t('Connectors')) : h(BotConnectors, { bot, roster, actions, run, Card, disabled: readOnly }),
     h(Card, { title: t('Working folder') },
       h(WorkingFolders, {
         workDir: bot.workDir,

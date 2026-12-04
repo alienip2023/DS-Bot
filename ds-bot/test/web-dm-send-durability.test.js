@@ -39,6 +39,7 @@ const settle = async (check, ms = 5000, label = 'condition not reached') => {
 
 async function createRealDshWebHost(t, {
   baseDir: existingBaseDir,
+  unavailableAgentId,
   holdStreamFor,
   onStream,
 } = {}) {
@@ -179,6 +180,13 @@ async function createRealDshWebHost(t, {
     inject: ['llm', 'tools', 'systemPrompt', 'sessionController', 'sessions', 'sessionTitle', 'workspaceRegistry', 'connection'],
     apply(ctx) {
       rt = createRuntime(ctx, { home, memory: false })
+      if (unavailableAgentId !== undefined) {
+        const resolveAgent = rt.resolveAgent
+        rt.resolveAgent = async (sessionId, ...args) => {
+          if (sessionId === unavailableAgentId) throw new Error('test fixture: retired agent activation failed')
+          return await resolveAgent(sessionId, ...args)
+        }
+      }
     },
   }
   const fiber = root.plugin(plugin)
@@ -892,6 +900,7 @@ test('Issue #3035: mid-read live switch in observeSession never confirms Web DM 
     let switched = false
 
     const origEnsure = host1.rt.ensureCapabilities.bind(host1.rt)
+    const origPrompt = host1.root.sessionController.prompt.bind(host1.root.sessionController)
     const origStat = host1.root.sessionPersistence.stat.bind(host1.root.sessionPersistence)
     const origFlush = host1.root.sessions.flush.bind(host1.root.sessions)
     const origReadEvidence = host1.rt.readSessionEvidence
@@ -925,8 +934,13 @@ test('Issue #3035: mid-read live switch in observeSession never confirms Web DM 
       if (replacementReady && sid === replacementSid) {
         await statEntered.promise
       }
-      await origEnsure(sid, ...rest)
-      if (!switched && sid === oldSid) {
+      return origEnsure(sid, ...rest)
+    }
+
+    // Rotate after sendUser's pre-admission target check so this test exercises
+    // forwarding an input already addressed to the retiring part.
+    host1.root.sessionController.prompt = async (request, ...rest) => {
+      if (!switched && request.sessionId === oldSid) {
         switched = true
         const moved = await host1.rt.recoverNewPart(chief.id, oldSid, { manual: true, clean: true })
         replacementSid = moved.sessionId
@@ -939,6 +953,7 @@ test('Issue #3035: mid-read live switch in observeSession never confirms Web DM 
         assert.equal(host1.root.sessions.get(replacementSid), undefined, 'replacement must start cold (live: false)')
         replacementReady = true
       }
+      return origPrompt(request, ...rest)
     }
 
     host1.root.sessionPersistence.stat = async (sid, opts) => {
@@ -975,7 +990,12 @@ test('Issue #3035: mid-read live switch in observeSession never confirms Web DM 
     }).finally(() => { sendSettled = true })
 
     try {
-      await forwardFlushHit.promise
+      const gate = await Promise.race([
+        forwardFlushHit.promise.then(() => 'forward'),
+        sendPromise.then(() => 'send'),
+        delay(10_000, 'timeout', { ref: false }),
+      ])
+      assert.equal(gate, 'forward', 'Web DM must forward the input before replying')
       // Wait for `observeSession` (which switched to live!) and `tryConfirmReplacements` to
       // process the unflushed live events. `channel.js` MUST NOT return HTTP 200 yet!
       await settle(
@@ -994,6 +1014,7 @@ test('Issue #3035: mid-read live switch in observeSession never confirms Web DM 
       releaseStat.resolve()
       releaseFlush.resolve()
       host1.rt.ensureCapabilities = origEnsure
+      host1.root.sessionController.prompt = origPrompt
       host1.root.sessionPersistence.stat = origStat
       host1.root.sessions.flush = origFlush
       host1.rt.readSessionEvidence = origReadEvidence
@@ -1432,7 +1453,9 @@ test('Issue #3078: findAdmittedForSend cold retry never marks a retired part wit
 
   // Immediate crash right after the fixture is durable, then a cold host restart.
   const crashDir = host1.snapshotCrashDisk()
-  const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
+  // Keep the retired Agent cold so automatic recovery cannot heal the stranded
+  // inbox while the negative durability assertion is in progress.
+  const host2 = await createRealDshWebHost(t, { baseDir: crashDir, unavailableAgentId: oldSid })
   const state2 = await host2.postBot('state', {})
   assert.equal(state2.body.ok, true)
   const coldReplacement = state2.body.value.bots.find(b => b.id === chief.id)?.sessionId

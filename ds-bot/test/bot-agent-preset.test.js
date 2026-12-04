@@ -558,9 +558,12 @@ for (const missing of ['defaultId', 'acquireScope', 'assemble']) test('an explic
   for (const listener of host.ctx.listeners.get('session/event') ?? []) listener({ id: room.id }, { type: 'user/message', data: cue })
   const controller = new AbortController()
   const relay = rt.teamTools.find(tool => tool.name === 'group_relay').execute({}, { agent: { id: room.id }, callId: 'relay', signal: controller.signal })
-  await until(() => host.state().rooms[room.id]?.sessions?.[writer.id] !== undefined)
-  controller.abort()
-  await relay.catch(() => {})
+  try {
+    await t.waitFor(() => assert.ok(host.state().rooms[room.id]?.sessions?.[writer.id], 'group member Session was saved'), { timeout: 15_000 })
+  } finally {
+    controller.abort()
+    await relay.catch(() => {})
+  }
   const old = [writer.id, host.state().rooms[room.id].sessions[writer.id]]
   for (const id of old) host.agentOf(id).status = 'running'
   if (missing === 'assemble') host.ctx.get('systemPrompt').assemble = undefined

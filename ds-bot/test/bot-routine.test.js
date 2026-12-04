@@ -30,6 +30,7 @@ function world(t, { offline = false, reject = false, state, hostSchedule = true 
     ctx, state: state ?? { bots: { writer: local, [joined.id]: joined }, threads: {} },
     chatOwners: new Map([['part-1', 'writer'], ['mirror', joined.id]]), groupOwners: new Map(), pastOwners: new Map(),
     load: async () => {},
+    loadSecrets: async () => {}, groupVaultMask: () => undefined, groupVaultUnavailable: () => false,
     save: async ({ stage, commit } = {}) => {
       const revert = stage?.()
       try { persisted.push(structuredClone(rt.state)) } finally { revert?.() }

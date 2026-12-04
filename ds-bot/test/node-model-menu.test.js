@@ -426,11 +426,12 @@ test('s60-C: a node model that reports thinking levels shows the level bar, and 
   assert.ok(barEl, 'the levels the node reported must reach the picker (a Thinking section is built)')
   // Render the bar itself and read its stops: the node's own names, in order, after a Default stop.
   hooks = { i: 0, slots: {}, effects: [], seed: {}, sets: [] }
-  const bar = barEl.type(barEl.props)
-  assert.equal(find(bar, n => n.props?.className === 'bt-effort-bar').length, 1)
-  // The bar is a slider since 0.3.10: its dots carry no names; the stops are counted and the shown one is named.
+  const sliderEl = barEl.type(barEl.props)
+  const { tree: bar } = await render(sliderEl.type, sliderEl.props, { effects: false })
+  assert.equal(bar.props.role, 'group')
+  assert.equal(bar.props['aria-label'], 'Thinking level')
   const [slider] = find(bar, n => n.props?.role === 'slider')
-  assert.equal(find(bar, n => n.props?.className === 'bt-effort-dot').length, 3, 'Default, Low, High')
+  assert.equal(find(bar, n => n.props?.className?.split(' ').includes('bt-effort-dot')).length, 3, 'Default, Low, High')
   assert.deepEqual([slider.props['aria-valuemin'], slider.props['aria-valuemax'], slider.props['aria-valuetext']], [0, 2, 'Default'])
   assert.deepEqual(p.effortCalls, [], 'the node already said its levels: no efforts RPC')
 })
@@ -604,9 +605,10 @@ test('the drawer of a node Bot gives the reason where Permissions, Connectors, B
   assert.equal(localFolder.props.multiple, true)
 })
 
-test('the settings of a node Bot: no Private switch, Type, Hub URL or Token, Capabilities, Control or Duplicate that would only edit the shadow row', async () => {
+test('the settings of a node Bot guard controls that only apply on this machine', async () => {
   const p = page()
-  const { tree } = await render(BotSettingsForm, { bot: p.bot('bot-j1'), roster: { ...p.roster, computer: { enabled: true }, capabilities: [{ name: 'x', kind: 'skill' }] }, actions: p.actions, run: x => x }, { effects: false })
+  const roster = { ...p.roster, computer: { enabled: true }, capabilities: [{ name: 'x', kind: 'skill' }], connectors: { connectors: [{ id: 'mcp', state: 'ready' }] } }
+  const { tree } = await render(BotSettingsForm, { bot: p.bot('bot-j1'), roster, actions: p.actions, run: x => x }, { effects: false })
   const all = textOf(tree)
   assert.doesNotMatch(all, /Hub URL|Remote Port|Enrollment token|Worker Bot \(Remote Machine\)/)
   assert.equal(find(tree, n => n.type === 'select' && n.props['aria-label'] === 'Bot type').length, 0)
@@ -614,10 +616,13 @@ test('the settings of a node Bot: no Private switch, Type, Hub URL or Token, Cap
   const [priv] = find(tree, n => n.type?.name === 'SwitchRow' && n.props.label === 'Private')
   assert.equal(priv.props.disabled, true)
   assert.equal(priv.props.hint, NODE_REASON)
-  assert.equal(find(tree, n => n.type?.name === 'BotCapabilitiesCard' || n.type?.name === 'BotComputerCard').length, 0)
-  const cards = find(tree, n => n.type?.name === 'Card').map(n => n.props.title)
-  assert.ok(cards.includes('Capabilities') && cards.includes('Control'))
-  assert.equal(all.split(NODE_REASON).length - 1, 2, 'the reason shows in the Capabilities and Control cards (the Private switch carries it as its hint)')
+  assert.equal(find(tree, n => ['BotCapabilitiesCard', 'BotComputerCard', 'BotConnectors'].includes(n.type?.name)).length, 0)
+  const cards = find(tree, n => n.type?.name === 'SettingCard')
+  for (const name of ['Capabilities', 'Control', 'Connectors']) {
+    const card = cards.find(n => n.props.title === name)
+    assert.ok(card, name)
+    assert.equal(textOf(card), NODE_REASON)
+  }
   const duplicate = find(tree, n => n.type === 'button' && textOf(n).includes('Duplicate'))
   assert.equal(duplicate.length, 0, 'Duplicate is not a button for a node Bot')
   assert.match(all, /A node Bot cannot be copied here/)

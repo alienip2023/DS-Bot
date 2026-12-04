@@ -51,6 +51,7 @@ function scan() {
 // also shares one wrapped prompt helper across direct sends and queued fallback.
 // Delivery falls back to the controller only for runtimes without the pool resolver.
 const DIRECT = {
+  'src/host/agents.js fork': 1,
   'src/host/changes.js page': 2,
   'src/host/channel.js page': 1,
   'src/host/channel.js prompt': 1,

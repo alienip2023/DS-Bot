@@ -55115,7 +55115,7 @@ function BotSettingsForm({ bot: savedBot, roster, actions, run: run2 }) {
         })
       )
     ) : null,
-    (0, import_react43.createElement)(BotConnectors, { bot, roster, actions, run: run2, Card: SettingCard, disabled: readOnly }),
+    joined ? nodeOnlyCard(t("Connectors")) : (0, import_react43.createElement)(BotConnectors, { bot, roster, actions, run: run2, Card: SettingCard, disabled: readOnly }),
     (0, import_react43.createElement)(
       SettingCard,
       { title: t("Working folder") },
