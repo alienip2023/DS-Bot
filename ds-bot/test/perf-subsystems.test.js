@@ -509,6 +509,7 @@ test('local-agents install deduplicates concurrent probeVersions and aborts supe
   let versionCalls = 0
   let nowMs = 1_000_000
   const seenSignals = []
+  let firstRefresh
   const ctx = fakeContext()
   t.after(() => ctx.dispose())
   const rt = {
@@ -531,6 +532,11 @@ test('local-agents install deduplicates concurrent probeVersions and aborts supe
     },
     probeSignIn: async (_exe, _check, { signal }) => {
       seenSignals.push(signal)
+      if (firstRefresh !== undefined && firstRefresh.signal === undefined) {
+        firstRefresh.signal = signal
+        firstRefresh.started.resolve()
+        await firstRefresh.release.promise
+      }
       await delay(80)
       return true
     },
@@ -553,10 +559,17 @@ test('local-agents install deduplicates concurrent probeVersions and aborts supe
   // Superseded force sign-in probes abort the earlier signal.
   nowMs += 31_000
   const beforeRefresh = seenSignals.length
+  firstRefresh = { started: Promise.withResolvers(), release: Promise.withResolvers() }
   const p1 = rt.localAgentsEndpoint('local-agent-refresh', {})
-  await delay(15)
-  const p2 = rt.localAgentsEndpoint('local-agent-refresh', {})
-  await Promise.all([p1, p2])
+  try {
+    await Promise.race([firstRefresh.started.promise, p1.then(() => {
+      throw new Error('The first refresh completed without starting a sign-in probe.')
+    })])
+    await rt.localAgentsEndpoint('local-agent-refresh', {})
+  } finally {
+    firstRefresh.release.resolve()
+    await p1
+  }
   const refreshSignals = seenSignals.slice(beforeRefresh)
   assert.ok(refreshSignals.length >= 2)
   assert.equal(refreshSignals[0].aborted, true, 'superseded force sign-in probe must abort')
