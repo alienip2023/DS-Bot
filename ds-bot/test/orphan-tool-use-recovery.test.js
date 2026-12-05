@@ -63,6 +63,7 @@ function writeV4ZstdLog(filePath, header, rawRows) {
 async function bootRealBotRuntime(t, {
   withGroup = false,
   withRetryPlugin = false,
+  strictAgents = false,
   retryPolicy,
   onTurn,
   onNote,
@@ -224,7 +225,13 @@ async function bootRealBotRuntime(t, {
     questions: {},
   }))
 
-  const rt = createRuntime(root, { home, scheduleAttachWaitMs: 0 })
+  const runtimeContext = strictAgents ? new Proxy(root, {
+    get(target, property, receiver) {
+      if (property === 'agents') throw new Error('cannot get property "agents" without inject')
+      return Reflect.get(target, property, receiver)
+    },
+  }) : root
+  const rt = createRuntime(runtimeContext, { home, scheduleAttachWaitMs: 0 })
   const origWarn = rt.warn
   rt.warn = (...args) => {
     warnings.push(args.map(String).join(' '))
@@ -1459,10 +1466,12 @@ test('P2-2 user-input clearing: new human user input clears toolHistoryRecovered
 })
 
 test('R3 P1-1 heldBack() re-enqueue: new-part init failure re-enqueues original message without clearing recovery guard or rolling over to part-2', async (t) => {
+  const originalPrompt = 'Original user prompt before init failure'
   for (const simulateRestartBeforeHeldBack of [false, true]) {
     let failFirstPart1Init = true
     let allowPart2Success = false
     const { rt, agents, dmAgent, calls, warnings } = await bootRealBotRuntime(t, {
+      strictAgents: true,
       onTurn: (_index, req) => {
         const lastMsg = req.messages.at(-1)
         const isHandoffAckTurn = lastMsg?.role === 'user'
@@ -1512,7 +1521,7 @@ test('R3 P1-1 heldBack() re-enqueue: new-part init failure re-enqueues original 
     // Send the user prompt that triggers Layer 1 rotation; moveOn creates part-1, flips
     // bot.sessionId to part-1, then fails inside new-part init (ensureCapabilities('part-1')),
     // leaving the original prompt held in dm-b1's inbox for heldBack().
-    dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Original user prompt before init failure' }], source: { kind: 'user' } }))
+    dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: originalPrompt }], source: { kind: 'user' } }))
     assert.equal(await waitFor(() => rt.chatOf('b1') === 'part-1', 5_000), true, 'must move pointer to part-1')
     assert.equal(
       await waitFor(() => warnings.some(w => w.includes('simulated transient part-1 init failure')) && !rt.isSwitchingPart('dm-b1'), 5_000),
@@ -1521,7 +1530,7 @@ test('R3 P1-1 heldBack() re-enqueue: new-part init failure re-enqueues original 
     )
     await dmAgent.whenIdle()
     assert.equal(
-      [...dmAgent.inbox.nextStep, ...dmAgent.inbox.nextTurn].some(m => m.content?.some(b => b.text?.includes('Original user prompt before init failure'))),
+      [...dmAgent.inbox.nextStep, ...dmAgent.inbox.nextTurn].some(m => m.content?.some(b => b.text === originalPrompt)),
       true,
       'original prompt must remain parked in dm-b1 inbox for heldBack()',
     )
@@ -1534,6 +1543,7 @@ test('R3 P1-1 heldBack() re-enqueue: new-part init failure re-enqueues original 
     // Now run heldBack(): it must deliver the tool-history handoff AND re-enqueue the
     // original message with its forwarded ID registered so recovery guard stays intact!
     await rt.heldBack()
+    assert.equal(warnings.some(w => w.includes('cannot get property "agents" without inject')), false)
     const part1 = agents.get('part-1')
     assert.ok(part1, 'part-1 agent must exist')
     assert.equal(
@@ -1543,6 +1553,11 @@ test('R3 P1-1 heldBack() re-enqueue: new-part init failure re-enqueues original 
     )
     await part1.whenIdle()
     await new Promise(resolve => setTimeout(resolve, 60))
+    await rt.heldBack()
+    await part1.whenIdle()
+    assert.equal(part1.session.deriveMessages().filter(
+      m => m.role === 'user' && m.content.some(b => b.type === 'text' && b.text === originalPrompt),
+    ).length, 1, 'heldBack() must forward the original prompt only once')
 
     assert.equal(rt.chatOf('b1'), 'part-1', `must stay on part-1 without rolling over to part-2 (restart=${simulateRestartBeforeHeldBack})`)
     assert.equal(agents.get('part-2'), undefined, `part-2 must not be created by re-enqueued original prompt (restart=${simulateRestartBeforeHeldBack})`)

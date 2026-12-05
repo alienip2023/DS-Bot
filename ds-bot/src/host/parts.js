@@ -2675,7 +2675,7 @@ export function install(rt) {
     })
   }
   const targetTurnOf = (id) => {
-    const targetAgent = ctx.agents?.get?.(id)
+    const targetAgent = ctx.get?.('agents')?.get?.(id)
     const endedTurn = targetAgent !== undefined ? (lastTurnEnd(targetAgent)?.data?.turn ?? 0) : 0
     const liveTurn = rt.live?.get(id)?.turn ?? 0
     return Math.max(endedTurn, liveTurn)
