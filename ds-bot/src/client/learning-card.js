@@ -24,7 +24,7 @@ const clearFailedAnswer = id => { failedAnswers.delete(id) }
 export function usePendingLearning(sessionId, useRoster) {
   const roster = useRoster(value => value)
   const bot = roster.byId?.[sessionId]
-  const proposals = bot && currentPart(bot) === sessionId ? roster.learning?.[bot.id] ?? [] : []
+  const proposals = bot && currentPart(bot) === sessionId ? proposalCards({ proposals: roster.learning?.[bot.id] }) : []
   const settledIds = (bot === undefined ? [] : roster.learningSettled?.[bot.id] ?? []).map(entry => entry.id)
   useEffect(() => {
     if (settledIds.length === 0) return

@@ -85092,11 +85092,12 @@ function answerFailure(record, proposal, failure) {
   return { ...record, [proposal.id]: { proposal, error: failure?.message ?? String(failure) } };
 }
 function proposalCards({ proposals = [], settled = [], failures = {} }) {
-  const visible = [...settled.filter((entry) => !proposals.some((proposal) => proposal.id === entry.id)), ...proposals];
+  const visible = new Map(settled.map((proposal) => [proposal.id, proposal]));
+  for (const proposal of proposals) visible.set(proposal.id, proposal);
   for (const entry of Object.values(failures)) {
-    if (!proposals.some((proposal) => proposal.id === entry.proposal.id) && !visible.some((proposal) => proposal.id === entry.proposal.id)) visible.push(entry.proposal);
+    if (!visible.has(entry.proposal.id)) visible.set(entry.proposal.id, entry.proposal);
   }
-  return visible.sort((a, b2) => (a.at ?? 0) - (b2.at ?? 0));
+  return [...visible.values()].sort((a, b2) => (a.at ?? 0) - (b2.at ?? 0));
 }
 
 // src/client/learning-card.js
@@ -85113,7 +85114,7 @@ var clearFailedAnswer = (id) => {
 function usePendingLearning(sessionId, useRoster) {
   const roster = useRoster((value) => value);
   const bot = roster.byId?.[sessionId];
-  const proposals = bot && currentPart(bot) === sessionId ? roster.learning?.[bot.id] ?? [] : [];
+  const proposals = bot && currentPart(bot) === sessionId ? proposalCards({ proposals: roster.learning?.[bot.id] }) : [];
   const settledIds = (bot === void 0 ? [] : roster.learningSettled?.[bot.id] ?? []).map((entry) => entry.id);
   (0, import_react100.useEffect)(() => {
     if (settledIds.length === 0) return;
