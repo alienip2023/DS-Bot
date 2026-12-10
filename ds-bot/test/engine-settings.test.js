@@ -69,6 +69,7 @@ function makeHarness({ readOnly = undefined, services = {}, workspaceRegistry, s
   const rt = {
     ctx,
     state,
+    teamTools: [],
     config: { version: '0.4.0' },
     readOnly: () => readOnly,
     refresh: async () => {},

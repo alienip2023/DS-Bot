@@ -5,6 +5,7 @@ import { ComputerIndicator } from '../../../ds-bot/src/client/computer.js'
 import { sendsOnEnter } from '../../../ds-bot/src/client/enter-key.js'
 import { ErrorToast } from '../../../ds-bot/src/client/feedback.js'
 import { ConnectionIslandPod, HeaderPill } from '../../../ds-bot/src/client/header.js'
+import { hasActiveTodos, TodoIslandPod } from '../../../ds-bot/src/client/todo-island.js'
 import { DynamicIsland } from '../../../ds-bot/src/client/ui/island.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { SidebarIcon } from '../../../ds-bot/src/client/icons.js'
@@ -17,13 +18,14 @@ import { ReloadConfirmHost } from '../../../ds-bot/src/client/reload-recovery.js
 import { closeTopCloseLayer, ESCAPE_PRIORITY, useCloseLayer, useEscape, useInert } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { BotReturn, TeamSidebar, YouAvatar } from '../../../ds-bot/src/client/sidebar.js'
 import { installStyles } from '../../../ds-bot/src/client/style-install.js'
-import { MENTION_ORIGIN } from '../../../ds-bot/src/client/text.js'
+import { currentPart, MENTION_ORIGIN } from '../../../ds-bot/src/client/text.js'
 import { allThemes, effectsOf, flatWidthOf, layoutOf, themeCss, themesOf, widthOf } from '../../../ds-bot/src/client/themes.js'
 import { appearanceCss, backgroundShown, effectiveBackground, onSafeAppearance, pictureUrl, safeAppearance, setPinnedPicture, watchSafeAppearance } from '../../../ds-bot/src/client/appearance.js'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { readAppearance } from '../../../ds-bot/src/shared/appearance.js'
 import { paintMode } from './mode.js'
 import { Chat } from './chat.js'
+import { ClassicGoalIslandPod } from './classic-goal-island.js'
 import { AgentEmptyHero, ClassicHeader, ClassicSidebar } from './classic-sidebar.js'
 import { useDshSettingsBridge } from './engine-settings-bridge.js'
 import { ChatErrorBoundary } from './error-boundary.js'
@@ -31,10 +33,11 @@ import { getAppLocale } from './locale.js'
 import { pluginRuntime, usePluginPage } from './plugin-runtime.js'
 import { buildWorkspacePluginMenuItems, buildWorkspaceTabs } from './right-panel-tabs.js'
 import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
-import { ShortcutsDialog, isMacPlatform, matchGlobalShortcut, resolveActiveModal, setLiveShortcutContext } from './shortcuts.js'
+import { isMacPlatform, matchGlobalShortcut, resolveActiveModal, setLiveShortcutContext } from './shortcuts.js'
 import { closeActiveSurface, isSurfaceCloseKeyEvent, isSurfaceReloadKeyEvent, reloadActiveSurface } from './surface-shortcuts.js'
 import { SidebarFooterActions, SidebarMainPanel, SidebarSlotRows, useSidebarPanel } from './sidebar-slots.js'
-import { SHORTCUT_BY_ID, isCommandAvailable, isShortcutRecording, shortcutsStore, visibleClassicSessions, visibleSidebarTargets } from '../../../ds-bot/src/client/shortcuts-model.js'
+import { SHORTCUT_BY_ID, isCommandAvailable, isShortcutRecording, resolveMouseShortcutEvent, shortcutsStore, visibleClassicSessions, visibleSidebarTargets } from '../../../ds-bot/src/client/shortcuts-model.js'
+import { attachMouseNavigation } from '../../../ds-bot/src/client/session-history.js'
 import { RIGHT_PANE_TAB_SLOT, ShellOverlayHost, slots, useSlotEntries } from './slots.js'
 export { ShellOverlayHost }
 import { createTeam } from './team.js'
@@ -45,6 +48,10 @@ const LazyWorkspacePaneBody = createRetryableLazy(
   mod => mod.WorkspacePaneBody,
 )
 const preloadWorkspacePaneBody = () => LazyWorkspacePaneBody.preload?.()
+const LazyShortcutsDialog = createRetryableLazy(
+  createChunkLoader(() => import('./shortcuts-dialog.js'), /\/shortcuts-dialog(?:-[^/?#]+)?\.js(?:$|[?#])/i),
+  mod => mod.ShortcutsDialog,
+)
 
 const NARROW_MEDIA_QUERY = '(max-width: 768px)'
 
@@ -313,17 +320,56 @@ function ClassicTitleToggle({ hidden, onToggle }) {
 
 const noConn = () => null
 
-// Fallback DynamicIsland connection indicator when HeaderPill is not mounted (Classic mode or empty state).
-function StandaloneConnectionIsland({ useConnection, onReconnect }) {
+// Top DynamicIsland used when HeaderPill is not mounted (Classic mode or empty state).
+// Hosts connection notices, active session todos, and Classic `/goal` status.
+export function StandaloneIsland({ useConnection, onReconnect, sessionId = null, todos = null, goal = null, disabled = false, actions = null, onControlsUpdated = null, classic = false }) {
   const useReadConn = useConnection ?? noConn
   const conn = useReadConn(state => state)
   const status = conn && conn.status !== 'connected' ? conn.status : null
-  if (!status) return null
+  const showTodos = Boolean(classic) && hasActiveTodos(todos)
+  const showGoal = Boolean(classic) && Boolean(goal && goal.phase !== 'complete')
+  const [todoOpen, setTodoOpen] = useState(false)
+  useEffect(() => { setTodoOpen(false) }, [sessionId])
+  useEffect(() => {
+    if (todoOpen && !showTodos) setTodoOpen(false)
+  }, [todoOpen, showTodos])
+  const pods = [
+    status ? { id: 'connection', node: h(ConnectionIslandPod, { status, onReconnect }), open: false } : null,
+    showTodos ? {
+      id: 'todo',
+      node: h(TodoIslandPod, {
+        todos,
+        open: todoOpen,
+        onToggle: () => setTodoOpen(prev => !prev),
+      }),
+      open: todoOpen,
+    } : null,
+    showGoal ? {
+      id: 'classic-goal',
+      node: h(ClassicGoalIslandPod, {
+        sessionId,
+        goal,
+        disabled,
+        actions,
+        onUpdated: onControlsUpdated,
+      }),
+      open: false,
+    } : null,
+  ].filter(Boolean)
+  useEffect(() => {
+    if (!classic || pods.length === 0 || typeof document === 'undefined') return undefined
+    document.body.dataset.btClassicIsland = pods.length > 1 ? '2' : ''
+    return () => { delete document.body.dataset.btClassicIsland }
+  }, [classic, pods.length])
+  if (pods.length === 0) return null
+  const morphKey = pods.map(p => `${p.id}:${p.open ? '1' : '0'}`).join(',') + (status ? `:${status}` : '')
   return h('div', { className: 'dsb-head-conn' },
     h(DynamicIsland, {
       pill: null,
-      morphKey: `conn:${status}`,
-      pods: [{ id: 'connection', node: h(ConnectionIslandPod, { status, onReconnect }), open: false }],
+      morphKey,
+      expanded: todoOpen && showTodos,
+      onClose: () => setTodoOpen(false),
+      pods,
     }))
 }
 
@@ -588,7 +634,7 @@ export function App({ initialTeam } = {}) {
       const focus = () => {
         if (typeof document === 'undefined') return
         if (document.querySelector('[aria-modal="true"]')) return
-        document.querySelector('[data-bt-composer-input]')?.focus?.()
+        document.querySelector('[data-bt-composer-input]')?.focus?.({ preventScroll: true })
       }
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focus)
       else focus()
@@ -716,6 +762,13 @@ export function App({ initialTeam } = {}) {
       } else if (agentId && typeof actions.stopAgent === 'function') {
         if (statusMap && statusMap.get(shownId)?.running !== true) return
         void Promise.resolve(actions.stopAgent(agentId, shownId)).catch(error => actions.reportError?.(error, 'stop'))
+      }
+      return
+    }
+    if (hit === 'history-back' || hit === 'history-forward') {
+      if (actions.navigateHistory?.(hit === 'history-back' ? 'back' : 'forward')) {
+        closeSidebarPanel()
+        closeDrawer()
       }
       return
     }
@@ -886,6 +939,22 @@ export function App({ initialTeam } = {}) {
       if (typeof offReloadActive === 'function') offReloadActive()
     }
   }, [team, activeModalOf, capabilitiesOf, browserEnabled, hasSurfaceCap, hasInboxCap, inClassicMode])
+
+  useEffect(() => attachMouseNavigation({
+    target: typeof window === 'undefined' ? null : window,
+    bridge: globalThis.dsBotApp,
+    resolveEvent: (event) => {
+      const uiSnap = team.snapshots?.ui?.() ?? {}
+      const rosterSnap = team.snapshots?.roster?.() ?? {}
+      const mode = team.snapshots?.surface?.()?.mode ?? 'bot'
+      return resolveMouseShortcutEvent(event, {
+        settingsOpen: Boolean(uiSnap.settings),
+        modal: activeModalOf(uiSnap),
+        capabilities: capabilitiesOf(rosterSnap, mode),
+      })
+    },
+    onCommand: (id) => { runShortcutRef.current(id) },
+  }), [team, activeModalOf, capabilitiesOf])
   const prefs = hooks.useRoster(value => value.prefs)
   const bots = hooks.useRoster(value => value.bots)
   // The open chat's own background, over the team's.
@@ -924,6 +993,15 @@ export function App({ initialTeam } = {}) {
     actions.reportError(error, 'workspace')
   }, [actions])
   const rightPluginEntries = useSlotEntries(slots, RIGHT_PANE_TAB_SLOT)
+  useEffect(() => {
+    if (rightPluginEntries.length === 0) return undefined
+    let active = true
+    let dispose = null
+    void import('./lazy-client/right-plugin-bridge.js').then(({ syncPluginSideApps }) => {
+      if (active) dispose = syncPluginSideApps(rightPluginEntries)
+    }).catch(() => {})
+    return () => { active = false; dispose?.() }
+  }, [rightPluginEntries])
   const workspaceTabs = useMemo(
     () => buildWorkspaceTabs(rightPanel, rightPluginEntries),
     [rightPanel, rightPluginEntries, localeVersion],
@@ -991,6 +1069,47 @@ export function App({ initialTeam } = {}) {
   useLayoutEffect(() => {
     chatKeyRef.current = nextChatKeyState
   }, [nextChatKeyState.shown, nextChatKeyState.chatId, nextChatKeyState.key])
+  const shownBot = hooks.useRoster(value => (shown ? value.byId?.[shown] : undefined))
+  const shownRoom = hooks.useRoster(value => (shown ? value.roomsById?.[shown] : undefined))
+  const activeControlSessionId = shown && !shownRoom ? (shownBot ? currentPart(shownBot) : shown) : null
+  const [sessionControlsState, setSessionControlsState] = useState({ sessionId: null, value: null })
+  const activeControlSessionRef = useRef(activeControlSessionId)
+  activeControlSessionRef.current = activeControlSessionId
+  const sessionControls = sessionControlsState.sessionId === activeControlSessionId ? sessionControlsState.value : null
+  const updateSessionControls = useCallback((next) => {
+    const targetId = activeControlSessionId
+    if (!targetId || activeControlSessionRef.current !== targetId) return
+    setSessionControlsState(prev => ({
+      sessionId: targetId,
+      value: typeof next === 'function'
+        ? next(prev.sessionId === targetId ? prev.value : null)
+        : next,
+    }))
+  }, [activeControlSessionId])
+  const fetchSessionControls = useCallback(() => {
+    if (!activeControlSessionId || typeof actions?.sessionControls !== 'function') return
+    const targetId = activeControlSessionId
+    void Promise.resolve(actions.sessionControls(targetId))
+      .then((value) => {
+        if (activeControlSessionRef.current === targetId && value) {
+          setSessionControlsState({ sessionId: targetId, value })
+        }
+      })
+      .catch(() => {})
+  }, [activeControlSessionId, actions])
+  const fetchSessionControlsRef = useRef(fetchSessionControls)
+  fetchSessionControlsRef.current = fetchSessionControls
+  useEffect(() => {
+    setSessionControlsState({ sessionId: activeControlSessionId, value: null })
+    if (!activeControlSessionId) return undefined
+    fetchSessionControlsRef.current()
+    const offFeed = team.chat?.on?.((event, data) => {
+      if (event === 'live' || event === 'revision' || (event === 'hello' && data?.resumed !== true)) {
+        fetchSessionControlsRef.current()
+      }
+    })
+    return () => { offFeed?.() }
+  }, [activeControlSessionId, team.chat])
   return h('div', {
     className: 'dsb-frame',
     style: { '--dsb-side-w': sideWidthCss },
@@ -1032,7 +1151,17 @@ export function App({ initialTeam } = {}) {
   // The unified right panel makes room by giving `[data-bt-center]` a right margin.
   h('main', { ref: mainRef, className: 'dsb-main', 'data-bt-center': '', 'data-classic': shownAgent ? '' : undefined, 'aria-hidden': conversationCovered || undefined },
     h('div', { className: 'dsb-band' }),
-    (!shown || shownAgent) ? h(StandaloneConnectionIsland, { useConnection: hooks.useConnection, onReconnect: actions.reconnectFeed }) : null,
+    (!shown || shownAgent) ? h(StandaloneIsland, {
+      useConnection: hooks.useConnection,
+      onReconnect: actions.reconnectFeed,
+      sessionId: activeControlSessionId,
+      todos: !sidebarPanelOpen && shownAgent && !viewingSubagent ? sessionControls?.todos : null,
+      goal: !sidebarPanelOpen && shownAgent && !viewingSubagent ? sessionControls?.goal : null,
+      disabled: readOnly,
+      actions,
+      onControlsUpdated: updateSessionControls,
+      classic: Boolean(shownAgent) && !sidebarPanelOpen,
+    }) : null,
     isNarrow && !drawerOpen ? h('button', {
       ref: mobileMenuRef,
       type: 'button', className: 'dsb-mobile-menu', 'aria-label': t('Expand sidebar'), 'aria-expanded': false,
@@ -1059,13 +1188,15 @@ export function App({ initialTeam } = {}) {
               onOpenSubagent: handleOpenClassicSubagent,
               feed: team.chat,
             })
-            : h(HeaderPill, { ...views, sessionId: shown, useSession: team.sessionHook(shown), useConnection: hooks.useConnection, onReconnect: actions.reconnectFeed, PendingLearning, dockOwnsForegroundApprovals: !viewingSubagent, showCleanHistory: true }))),
+            : h(HeaderPill, { ...views, sessionId: shown, useSession: team.sessionHook(shown), useConnection: hooks.useConnection, onReconnect: actions.reconnectFeed, PendingLearning, todos: !viewingSubagent ? (sessionControls?.todos ?? null) : null, dockOwnsForegroundApprovals: !viewingSubagent, showCleanHistory: true }))),
       h(ChatErrorBoundary, { name: 'chat', resetKey: `${surfaceMode}:${chatKey ?? ''}`, variant: 'pane', actions },
         h(Chat, {
           key: chatKey,
           sessionId: shown,
           team,
           classic: Boolean(shownAgent),
+          sessionControls,
+          onSessionControlsChange: updateSessionControls,
           onViewingSubagentChange: setViewingSubagent,
           onSubagentCatalogChange: shownAgent ? setClassicSubagents : undefined,
           openSubagentRef: shownAgent ? openSubagentRef : undefined,
@@ -1077,14 +1208,14 @@ export function App({ initialTeam } = {}) {
     h(Overlays, { ...views, useFrame: useOwnFrame, useSidebarPref: useOwnSidebarPref, workspace, dsh: dshBridge }),
     !globalThis.dsBotApp?.computer ? h(ComputerIndicator, views) : null,
     h(DeepSeekSignIn, views),
-    shortcutsOpen ? h(ShortcutsDialog, {
+    shortcutsOpen ? h(Suspense, { fallback: null }, h(LazyShortcutsDialog, {
       open: shortcutsOpen,
       enterToSend: sendsOnEnter(prefs),
       classic: inClassicMode,
       ...dialogCaps,
       onCustomize: () => actions.openSettings('shortcuts'),
       onClose: actions.closeShortcuts,
-    }) : null,
+    })) : null,
     h(ShellOverlayHost, { registry: slots, views })),
   h(ReloadConfirmHost),
   h(ErrorToast, views))

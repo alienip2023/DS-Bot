@@ -1,4 +1,4 @@
-import { botState, isBrowserHandoff, isComputerHandoff, RUNNING_STATES, toolState } from '../../../ds-bot/src/client/mark-states.js'
+import { botState, isBrowserHandoff, isComputerHandoff, RUNNING_STATES, toolState } from '../../../ds-bot/src/shared/mark-states.js'
 import type { Bot, TeamState } from '../connection.ts'
 import { runningActivityOf, type WorkDetail } from '../ui/phrases.ts'
 
@@ -63,6 +63,11 @@ export function mergeTeamState(prev: TeamState | null, next: TeamState): TeamSta
 type Requests = Record<string, { status?: string }[] | undefined> | undefined
 const hasPending = (list: { status?: string }[] | undefined) => Array.isArray(list) && list.some(request => request?.status === 'pending')
 
+export function directChatBlock(bot: Bot | undefined) {
+  const blocked = bot?.blocked
+  return blocked != null && blocked.roomId === undefined ? blocked : undefined
+}
+
 export function botMarkState(
   team: TeamState | null,
   bot: Bot,
@@ -87,7 +92,7 @@ export function botMarkState(
   // Last-turn failure or active credential/balance block (mark.js lastTurnFailed).
   const failure = bot.failures?.[part]
   const latestTurn = options?.latestTurn ?? team?.botTails?.[id]?.latestTurn ?? bot.latestTurn
-  const failed = bot.blocked !== undefined || (failure !== undefined && !(typeof failure.turn === 'number' && failure.turn >= 1 && typeof latestTurn === 'number' && latestTurn > failure.turn))
+  const failed = directChatBlock(bot) !== undefined || (failure !== undefined && !(typeof failure.turn === 'number' && failure.turn >= 1 && typeof latestTurn === 'number' && latestTurn > failure.turn))
   // The computer's own word for what the Bot does (thinking, searching, waiting…).
   const said: unknown = team?.activity?.[id]
   const activity = typeof said === 'string' ? said : undefined

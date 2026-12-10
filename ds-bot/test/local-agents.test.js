@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -19,12 +18,9 @@ import { ClaudeEngine } from '../src/host/local-agents/claude.js'
 import { LoopbackMcp, flattenSchema } from '../src/host/local-agents/mcp.js'
 import { cleanEnv, refreshSearchDirs } from '../src/host/local-agents/discover.js'
 import { ENGINES, validateCustom, isLocalAgentRoute, cliMode, acpMode, sortEfforts, isMetaToolCall, localTeamCall } from '../src/host/local-agents/engines.js'
+import { install as installLocalAgents } from '../src/host/local-agents/index.js'
 import { AGENT_BADGES, agentAvatar, badgeOf, isLocalRoute } from '../src/client/agent-routes.js'
 import { INKS } from '../src/client/inks.js'
-import { newMainThread, saveThread } from '../src/host/bot-store.js'
-import { STATE_VERSION } from '../src/host/constants.js'
-import { install as localAgentsInstall } from '../src/host/local-agents/index.js'
-import { install as storeInstall } from '../src/host/store.js'
 import { install as partsInstall } from '../src/host/parts.js'
 import { install as modelsInstall } from '../src/host/models.js'
 import { install as rosterInstall } from '../src/host/roster.js'
@@ -32,8 +28,6 @@ import { fakeContext } from './fake-ctx.js'
 
 const FIXTURE = name => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))
 const FIXTURES = { acp: FIXTURE('fake-acp.mjs'), codex: FIXTURE('fake-codex.mjs'), claude: FIXTURE('fake-claude.mjs') }
-// Windows retires the process tree asynchronously through taskkill, which can be slow under load.
-const WORKER_EXIT_TIMEOUT_MS = process.platform === 'win32' ? 30_000 : 2_000
 
 const user = (id, text) => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } })
 const system = (id, text) => ({ id, role: 'system', content: [{ type: 'text', text }], source: { kind: 'system-prompt' } })
@@ -162,118 +156,6 @@ async function collect(stream) {
 
 const options = (sessionId, messages, extra = {}) => ({ provider: 'local-acp-fake', model: 'default', sessionId, messages, tools: [{ name: 'message_bot' }], signal: AbortSignal.timeout(60_000), ...extra })
 
-async function threadApprovalAdapter(t, permission, approvalMode, sessionId = 's1') {
-  const ctx = fakeContext()
-  ctx.fiber = { state: 2 }
-  const home = mkdtempSync(join(tmpdir(), 'dsb-thread-approval-'))
-  t.after(async () => {
-    await ctx.dispose()
-    rmSync(home, { recursive: true, force: true })
-  })
-  const statePath = join(home, 'state.json')
-  const bot = { id: 'b1', name: 'Bot', sessionId: 's1', model: 'local-acp-fake/default', permission }
-  const main = newMainThread(bot)
-  const other = { ...main, id: 'b1:other', title: 'Other', sessionId: 's2' }
-  bot.threadIds = [main.id, other.id]
-  const room = { id: 'r1', name: 'Room', named: true, members: [bot.id], admin: bot.id, sessions: { b1: 's-room' }, permission: 'read-only' }
-  writeFileSync(statePath, JSON.stringify({ version: STATE_VERSION, bots: { b1: bot }, threads: { [main.id]: main, [other.id]: other }, rooms: { r1: room } }))
-  const rt = { ctx, home, statePath, teamFolder: () => home, warn: () => {}, teamTools: [] }
-  storeInstall(rt)
-  await rt.load()
-  if (approvalMode !== undefined) {
-    const { threadId } = rt.bySessionIdFull(sessionId)
-    saveThread(rt.state, { ...rt.threadOf(threadId), approvalMode })
-  }
-  rt.state.localAgents = { custom: [{ id: 'fake', name: 'Fake ACP', command: process.execPath, args: [FIXTURES.acp] }], sessions: {} }
-  localAgentsInstall(rt)
-  return { rt, adapter: ctx.adapters[0].adapter }
-}
-
-test('THREAD-ASK', async (t) => {
-  const { rt, adapter } = await threadApprovalAdapter(t, 'danger-full-access', 'ask')
-  assert.equal(adapter.deps.presetFor('s1'), 'danger-full-access')
-  const messages = [user('m1', 'ask-permission')]
-  const ask = await collect(adapter.stream(options('s1', messages)))
-  assert.equal(ask.calls[0]?.name, 'approve_agent_action')
-  assert.equal(ask.finish?.kind, 'tool-calls')
-  delete rt.state.rooms.r1.permission
-  const inherited = await collect(adapter.stream(options('s-room', messages)))
-  assert.deepEqual(inherited.calls.map(call => call.name), ['approve_agent_action'])
-  assert.doesNotMatch(inherited.text, /allowed via allow-once/)
-})
-
-test('THREAD-PRESET', async (t) => {
-  const { rt, adapter } = await threadApprovalAdapter(t, 'workspace-write', 'read-only', 's2')
-  assert.equal(adapter.deps.presetFor('s2'), 'read-only')
-  assert.equal(adapter.deps.presetFor('s1'), 'workspace-write')
-  rt.botOf('b1').permission = 'read-only'
-  const thread = rt.threadOf('b1:main')
-  saveThread(rt.state, { ...thread, approvalMode: 'workspace-write' })
-  assert.equal(adapter.deps.presetFor('s1'), 'workspace-write')
-})
-
-test('THREAD-ABSENT', async (t) => {
-  const { rt, adapter } = await threadApprovalAdapter(t, 'danger-full-access')
-  const main = rt.threadOf('b1:main')
-  assert.equal(Object.hasOwn(main, 'approvalMode'), false)
-  assert.equal(adapter.deps.presetFor('s1'), 'danger-full-access')
-  assert.equal(adapter.deps.presetFor('s-room'), 'read-only')
-  assert.equal(adapter.deps.presetFor('unowned'), 'read-only')
-  rt.botOf('b1').permission = 'read-only'
-  for (const approvalMode of [undefined, null, 'danger-full-access', 'invalid']) {
-    const row = { ...main, approvalMode }
-    rt.state.threads[main.id] = row
-    assert.equal(adapter.deps.presetFor('s1'), 'read-only')
-    saveThread(rt.state, row)
-    assert.equal(Object.hasOwn(rt.threadOf(main.id), 'approvalMode'), false)
-  }
-})
-
-test('local agents register a saved route while the entry is active', async (t) => {
-  await refreshSearchDirs()
-  const ctx = fakeContext()
-  ctx.fiber = { state: 2 }
-  const register = t.mock.method(ctx.llm, 'registerAdapter')
-  t.after(() => ctx.dispose())
-  const state = { bots: { b1: { model: 'local-acp-fake/default' } } }
-  localAgentsInstall({ ctx, state })
-  assert.equal(register.mock.callCount(), 1)
-  assert.ok(register.mock.calls[0].arguments[0].includes('local-acp-fake'))
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(register.mock.callCount(), 1)
-})
-
-test('local agents ignore an in-flight scan after the entry is disposed', async (t) => {
-  // Cache discovery so the startup scan pauses at its await without waiting on a CLI.
-  await refreshSearchDirs()
-  const ctx = fakeContext()
-  ctx.fiber = { state: 0 }
-  ctx.warn = t.mock.fn()
-  const register = t.mock.method(ctx.llm, 'registerAdapter', () => {
-    assert.notEqual(ctx.fiber.state, 5, 'cannot register on a disposed context')
-    const dispose = () => {}
-    dispose.replace = () => {}
-    return dispose
-  })
-  const unhandled = []
-  const onUnhandled = error => unhandled.push(error)
-  process.on('unhandledRejection', onUnhandled)
-  t.after(() => process.off('unhandledRejection', onUnhandled))
-  t.after(() => ctx.dispose())
-  const state = { bots: {} }
-  localAgentsInstall({ ctx, state })
-  assert.equal(register.mock.callCount(), 0)
-  // A saved route makes registration necessary even when no CLI is installed.
-  state.bots.b1 = { model: 'local-acp-fake/default' }
-  ctx.fiber.state = 5
-  await ctx.dispose()
-  // The cached scan resumes in a microtask; the next turn also observes any rejection.
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(unhandled, [])
-  assert.equal(register.mock.callCount(), 0)
-  assert.equal(ctx.warn.mock.callCount(), 0)
-})
-
 test('session-title and compaction stay deterministic, no CLI is started', async () => {
   const adapter = makeAdapter()
   const title = await collect(adapter.stream(options('s1', [user('m1', 'Please review the auth changes')], { purpose: 'session-title' })))
@@ -368,14 +250,11 @@ test('ACP prompts omit the DSH skill catalog and runtime context on replay and d
   assert.doesNotMatch(digest.text, /available_skills|Current DSH file policy/)
 })
 
-for (const confirmed of [true, false]) test(`ACP ${confirmed ? 'resumes a bound cursor' : 'rebuilds an unbound cursor'} without sending staged DSH-only context`, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-cursor-'))
-  const recordPath = join(dir, 'rpc.jsonl')
+test('ACP resumes from an older cursor without sending staged DSH-only context', async (t) => {
   const records = {
     s1: {
       cliSessionId: 'old-acp-session',
       handedId: 'runtime',
-      ...(confirmed ? { handedCliSessionId: 'old-acp-session' } : {}),
       pendingContext: [
         { id: 'runtime', kind: 'runtime-context', key: 'runtime-context', text: 'staged DSH runtime' },
         { id: 'catalog', kind: 'skill-catalog', key: 'skill-catalog', text: 'staged DSH catalog' },
@@ -383,30 +262,14 @@ for (const confirmed of [true, false]) test(`ACP ${confirmed ? 'resumes a bound 
       ],
     },
   }
-  const adapter = makeAdapter({ records, acpArgs: ['--record', recordPath], cwdFor: async () => dir })
-  t.after(async () => {
-    await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
-  })
-  await collect(adapter.stream(options('s1', [
+  const adapter = makeAdapter({ records })
+  t.after(() => adapter.dispose())
+  const out = await collect(adapter.stream(options('s1', [
     user('m1', 'already delivered'),
     { ...user('runtime', 'old DSH runtime'), source: { kind: 'runtime-context' } },
     user('m2', 'new input'),
   ])))
-  const rpc = readFileSync(recordPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
-  const prompts = rpc.filter(entry => entry.method === 'session/prompt')
-  assert.equal(prompts.length, 1)
-  const prompt = prompts[0].params.prompt.map(block => block.text ?? '').join('\n')
-  assert.doesNotMatch(prompt, /staged DSH|old DSH runtime/)
-  if (confirmed) {
-    assert.equal(prompts[0].params.sessionId, 'old-acp-session')
-    assert.match(prompt, /^DS Bot memory\s+new input$/)
-  } else {
-    assert.match(prompt, /Read-only conversation background/)
-    assert.match(prompt, /already delivered/)
-    assert.match(prompt, /DS Bot memory/)
-    assert.match(prompt, /new input/)
-  }
+  assert.match(out.text, /^ok: DS Bot memory\s+new input$/)
 })
 
 test('each DS Bot Session maps to its own CLI session', async (t) => {
@@ -462,6 +325,111 @@ test('Devin idle resume reconnects team tools without interrupting a session in 
   assert.equal(adapter.live.get('a').engineSession.resumed, true)
   assert.equal(childOf(adapter.live.get('b')), bProcess)
 })
+
+test('Kimi ACP uses a process per session', () => {
+  assert.equal(ENGINES['local-kimi-cli'].sessionPerProcess, true)
+  assert.notEqual(ENGINES['local-kimi-cli'].cwdPerProcess, true)
+})
+
+for (const transport of ['HTTP', 'stdio']) {
+  test(`Kimi idle resume reconnects ${transport} team tools without interrupting another session (#3119)`, async t => {
+    const cwd = mkdtempSync(join(tmpdir(), 'dsb-kimi-resume-'))
+    const records = {}
+    const acpArgs = ['--keep-loaded-mcp', ...(transport === 'stdio' ? ['--no-http-mcp'] : [])]
+    const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages, { provider: 'local-kimi-cli' })))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+    const exited = async (child) => {
+      if (child.exitCode === null && child.signalCode === null) {
+        await once(child, 'exit', { signal: AbortSignal.timeout(5000) })
+      }
+    }
+    const closeIdle = async (live) => {
+      const closed = once(live.mcp.server, 'close', { signal: AbortSignal.timeout(5000) })
+      await adapter.closeLive(live, { idle: true })
+      await closed
+      assert.equal(live.mcp.server.listening, false)
+    }
+
+    const first = [user('m1', 'call-tool')]
+    const [aHistory, bHistory] = await Promise.all([
+      useTool('a', first, 'm2', 'first result A'),
+      useTool('b', first, 'm2', 'first result B'),
+    ])
+    const a = adapter.live.get('a')
+    const b = adapter.live.get('b')
+    const engine = a.engine
+    const aWorker = engine.workerOf(a.engineSession) ?? engine
+    const bWorker = engine.workerOf(b.engineSession) ?? engine
+    const aChild = aWorker.child
+    const bChild = bWorker.child
+    const savedId = records.a.cliSessionId
+    assert.equal(b.engine, engine)
+    assert.notEqual(a.mcp.url, b.mcp.url)
+    const foreignToken = await fetch(b.mcp.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${a.mcp.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      signal: AbortSignal.timeout(5000),
+    })
+    assert.equal(foreignToken.status, 401)
+    await foreignToken.arrayBuffer()
+
+    await closeIdle(a)
+    await useTool('b', [...bHistory, user('m3', 'call-tool')], 'm4', 'B while A is idle')
+    await useTool('a', [...aHistory, user('m3', 'call-tool')], 'm4', 'A after resume')
+    const resumed = adapter.live.get('a')
+    const resumedWorker = engine.workerOf(resumed.engineSession)
+    const resumedChild = resumedWorker.child
+    assert.notEqual(aChild.pid, bChild.pid)
+    await exited(aChild)
+    assert.notEqual(resumedChild.pid, aChild.pid)
+    assert.equal(resumed.engineSession.resumed, true)
+    assert.equal(records.a.cliSessionId, savedId)
+    assert.notEqual(resumed.mcp.url, a.mcp.url)
+    assert.equal(engine.workerOf(b.engineSession), bWorker)
+    assert.equal(bWorker.child, bChild)
+    assert.equal(bChild.exitCode, null)
+    assert.equal(bChild.signalCode, null)
+
+    const side = await engine.open('side', { cwd, ephemeral: true })
+    const sideChild = engine.workerOf(side).child
+    assert.ok(![resumedChild.pid, bChild.pid].includes(sideChild.pid))
+    assert.equal(engine.workers.size, 3)
+    await engine.closeSession(side)
+    await exited(sideChild)
+    assert.equal(engine.workers.size, 2)
+
+    const listing = engine.listModels({ cwd })
+    assert.equal(engine.probeWorkers.size, 1)
+    const probe = [...engine.probeWorkers][0]
+    const probeChild = probe.child
+    assert.ok(![resumedChild.pid, bChild.pid].includes(probeChild.pid))
+    assert.ok((await listing).length > 0)
+    await exited(probeChild)
+    assert.equal(engine.probeWorkers.size, 0)
+    assert.equal(engine.workers.size, 2)
+    assert.equal(engine.workerOf(resumed.engineSession).child, resumedChild)
+    assert.equal(engine.workerOf(b.engineSession).child, bChild)
+
+    await closeIdle(resumed)
+    await closeIdle(b)
+    await Promise.all([exited(resumedChild), exited(bChild)])
+    assert.equal(engine.workers.size, 0)
+  })
+}
 
 for (const busy of ['once', 'always']) {
   test(`Devin ACP retries the same session and bridge when the saved session is busy: ${busy}`, async t => {
@@ -543,30 +511,6 @@ test('queued calls finish later streams', async (t) => {
   assert.ok(second.finish.kind === 'tool-calls' || /tool said/.test(second.text), JSON.stringify(second))
 })
 
-test('FULL-ASK', async (t) => {
-  const adapter = makeAdapter({ preset: 'danger-full-access' })
-  t.after(() => adapter.dispose())
-  const replies = []
-  let permissionEvents = 0
-  const screenEvent = adapter.screenEvent.bind(adapter)
-  t.mock.method(adapter, 'screenEvent', (live, event) => {
-    if (event.type === 'permission') {
-      permissionEvents++
-      const reply = event.reply
-      event.reply = value => {
-        replies.push(value)
-        return reply(value)
-      }
-    }
-    return screenEvent(live, event)
-  })
-  const ask = await collect(adapter.stream(options('s1', [user('m1', 'ask-permission')])))
-  assert.equal(permissionEvents, 1)
-  assert.deepEqual(replies, [], 'full access replied before an approval card')
-  assert.deepEqual(ask.calls.map(call => call.name), ['approve_agent_action'])
-  assert.equal(ask.finish?.kind, 'tool-calls')
-})
-
 test('a permission prompt bridges to approve_agent_action and fails closed', async (t) => {
   const adapter = makeAdapter()
   t.after(() => adapter.dispose())
@@ -583,23 +527,6 @@ test('a permission prompt bridges to approve_agent_action and fails closed', asy
   const allowed = await collect(adapter.stream(options('s1', [user('m1', 'ask-permission'), toolResult('m2', ask.calls[0].id, JSON.stringify({ decision: 'allow' }))])))
   assert.match(allowed.text, /allowed via allow-once/)
 })
-test('the MCP listener retries a busy port in the client-safe port range', async (t) => {
-  const mcp = new LoopbackMcp([], async () => ({ text: 'ok' }))
-  t.after(() => mcp.close())
-  const listen = mcp.server.listen.bind(mcp.server)
-  const ports = []
-  t.mock.method(mcp.server, 'listen', (port, ...args) => {
-    ports.push(port)
-    if (ports.length > 1) return listen(port, ...args)
-    queueMicrotask(() => mcp.server.emit('error', Object.assign(new Error('test port already in use'), { code: 'EADDRINUSE' })))
-    return mcp.server
-  })
-  const url = await mcp.listen()
-  assert.ok(ports.length >= 2)
-  assert.ok(ports.every(port => port >= 49152 && port <= 65535))
-  assert.equal((await fetch(url)).status, 401)
-})
-
 test('a call to the dsbot server is allowed once without asking; other servers still ask', async (t) => {
   const adapter = makeAdapter()
   t.after(() => adapter.dispose())
@@ -797,121 +724,86 @@ test('acp: a tool call silent past the tool timeout still fails as stalled', asy
 // active-tool deadline instead of being killed at idleCloseMs, and close at
 // idleCloseMs once the tool_result arrives or api_retry clears.
 test('claude: open tool_use stays alive past idleCloseMs and stalls only after activeToolCloseMs (#2556)', async (t) => {
-  const clock = makeFakeClock()
-  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 1_800, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 1_800 })
   t.after(() => adapter.dispose())
-  const sessionId = 's-claude-tool-hang'
-  const pending = collect(adapter.stream(options(sessionId, [user('m1', 'hang-tool-use')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
-  await waitForClaudeEvent(adapter, sessionId, live => live.engine.toolRunning(live.engineSession))
-  clock.advance(1_799)
-  assert.equal(adapter.live.has(sessionId), true, 'turn with open tool_use must stay alive until its tool deadline')
-  clock.advance(1)
+  const started = Date.now()
+  const pending = collect(adapter.stream(options('s-claude-tool-hang', [user('m1', 'hang-tool-use')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
+  await delay(800)
+  assert.equal(adapter.live.has('s-claude-tool-hang'), true, 'turn with open tool_use must stay alive past idleCloseMs')
   const outcome = await pending
+  assert.ok(Date.now() - started >= 1_700, `closed after ${Date.now() - started} ms`)
   assert.equal(outcome.error?.code, 'LOCAL_AGENT_EXIT')
   assert.match(outcome.error.message, /stalled/)
 })
 
-async function waitForClaudeEvent(adapter, sessionId, ready) {
-  for (let i = 0; i < 1_500; i += 1) {
-    const live = adapter.live.get(sessionId)
-    if (live?.engineSession && ready(live)) {
-      await flushPump()
-      return live.engineSession
-    }
-    await delay(10)
-  }
-  throw new Error('the Claude fixture did not produce its first event')
-}
+test('claude: long tool_use that completes after idleCloseMs finishes cleanly (#2556)', async (t) => {
+  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 2_500 })
+  t.after(() => adapter.dispose())
+  const outcome = await collect(adapter.stream(options('s-claude-tool-late-ok', [user('m1', 'tool-result-complete-late')], { provider: 'local-claude-code' })))
+  assert.equal(outcome.finish?.kind, 'stop')
+  assert.match(outcome.text, /done after long tool/)
+})
 
-for (const { toolAt, replyAt } of [{ toolAt: 700, replyAt: 700 }, { toolAt: 300, replyAt: 550 }, { toolAt: 550, replyAt: 750 }]) {
-  test(`claude: Claude finishes after a tool result at ${toolAt} ms and reply at ${replyAt} ms (#2556)`, async (t) => {
-    const clock = makeFakeClock()
-    const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 2_500, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
-    t.after(() => adapter.dispose())
-    const sessionId = 'claude-tool-result'
-    const stream = adapter.stream(options(sessionId, [user('m1', 'stall-claude-tool')], { provider: 'local-claude-code' }))
-    const outcome = collect(stream).catch(error => ({ error }))
-    const session = await waitForClaudeEvent(adapter, sessionId, live => live.engine.toolRunning(live.engineSession))
-    clock.advance(toolAt)
-    assert.equal(adapter.live.has(sessionId), true)
-    session.onLine(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'done' }] } }))
-    await flushPump()
-    clock.advance(replyAt - toolAt)
-    assert.equal(adapter.live.has(sessionId), true, 'the reply arrives before the new idle deadline')
-    session.onLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'done after tool result' }], stop_reason: 'end_turn' } }))
-    session.onLine(JSON.stringify({ type: 'result', subtype: 'success', result: 'done after tool result' }))
-    const result = await outcome
-    assert.equal(result.finish?.kind, 'stop')
-    assert.match(result.text, /done after tool result/)
-  })
-}
+test('claude: late tool_result resets idle timer via idle event so model reply finishes cleanly (#2556)', async (t) => {
+  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 2_500 })
+  t.after(() => adapter.dispose())
+  // tool_result arrives at 300ms (near idleCloseMs=400ms) and reply lands at 550ms
+  // (250ms after tool_result, past the initial 400ms deadline): without the {type:'idle'}
+  // reset on tool_result, the original 400ms watchdog would prematurely kill the turn.
+  const nearOut = await collect(adapter.stream(options('s-claude-tool-near-idle', [user('m1', 'tool-result-near-idle-then-finish')], { provider: 'local-claude-code' })))
+  assert.equal(nearOut.finish?.kind, 'stop')
+  assert.match(nearOut.text, /done after idle reset/)
+
+  // tool_result arrives past idleCloseMs (550ms) and reply lands 200ms later (750ms).
+  const pastOut = await collect(adapter.stream(options('s-claude-tool-past-idle', [user('m1', 'tool-result-past-idle-then-finish')], { provider: 'local-claude-code' })))
+  assert.equal(pastOut.finish?.kind, 'stop')
+  assert.match(pastOut.text, /done after late tool_result/)
+})
 
 test('claude: silence after tool_result closes at idleCloseMs instead of activeToolCloseMs (#2556)', async (t) => {
-  const clock = makeFakeClock()
-  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 3_000, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 3_000 })
   t.after(() => adapter.dispose())
-  const sessionId = 's-claude-tool-res-hang'
-  const { flag, outcome: pending } = watchStall(adapter.stream(options(sessionId, [user('m1', 'stall-claude-tool after-result')], { provider: 'local-claude-code' })))
-  await waitForClaudeEvent(adapter, sessionId, live => flag.toolStarted && !live.engine.toolRunning(live.engineSession))
-  clock.advance(399)
-  assert.equal(adapter.live.has(sessionId), true)
-  clock.advance(1)
-  const outcome = await pending
+  const started = Date.now()
+  const outcome = await collect(adapter.stream(options('s-claude-tool-res-hang', [user('m1', 'tool-result-then-hang')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
+  assert.ok(Date.now() - started < 1_800, `closed after ${Date.now() - started} ms`)
   assert.equal(outcome.error?.code, 'LOCAL_AGENT_EXIT')
   assert.match(outcome.error.message, /stalled/)
 })
 
 test('claude: system/api_retry gets bounded activeToolCloseMs grace and clears on next stream_event/assistant (#2556)', async (t) => {
-  const clock = makeFakeClock()
-  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 1_800, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 1_800 })
   t.after(() => adapter.dispose())
-  const run = async (sessionId) => {
-    const result = collect(adapter.stream(options(sessionId, [user('m1', 'stall-claude-retry')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
-    return { result, session: await waitForClaudeEvent(adapter, sessionId, live => live.engineSession.retryingApi === true) }
-  }
-  const retryId = 's-claude-retry-hang'
-  const retry = await run(retryId)
-  for (let i = 0; i < 4; i += 1) {
-    clock.advance(400)
-    assert.equal(adapter.live.has(retryId), true)
-    retry.session.onLine(JSON.stringify({ type: 'system', subtype: 'api_retry', attempt: i + 2 }))
-    await flushPump()
-  }
-  clock.advance(200)
-  await flushPump()
-  assert.equal(adapter.live.has(retryId), false)
-  assert.equal((await retry.result).error?.code, 'LOCAL_AGENT_EXIT')
+  // Repeated api_retry events keep the turn alive past idleCloseMs, without resetting
+  // quietMs infinitely, so it still hits activeToolCloseMs.
+  const retryStart = Date.now()
+  const retryPending = collect(adapter.stream(options('s-claude-retry-hang', [user('m1', 'hang-api-retry')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
+  await delay(800)
+  assert.equal(adapter.live.has('s-claude-retry-hang'), true, 'api_retry must stay alive past idleCloseMs')
+  const retryOut = await retryPending
+  assert.ok(Date.now() - retryStart >= 1_700, `closed after ${Date.now() - retryStart} ms`)
+  assert.equal(retryOut.error?.code, 'LOCAL_AGENT_EXIT')
 
-  const clearedId = 's-claude-retry-clear'
-  const cleared = await run(clearedId)
-  clock.advance(40)
-  cleared.session.onLine(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm-retry-cleared' } } }))
-  await flushPump()
-  clock.advance(399)
-  assert.equal(adapter.live.has(clearedId), true)
-  clock.advance(1)
-  await flushPump()
-  assert.equal(adapter.live.has(clearedId), false)
-  assert.equal((await cleared.result).error?.code, 'LOCAL_AGENT_EXIT')
+  // Once a top-level stream_event/assistant arrives, retryingApi clears and silence closes at idleCloseMs.
+  const clearedStart = Date.now()
+  const clearedOut = await collect(adapter.stream(options('s-claude-retry-clear', [user('m1', 'api-retry-then-hang-after-stream')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
+  assert.ok(Date.now() - clearedStart < 1_400, `closed after ${Date.now() - clearedStart} ms`)
+  assert.equal(clearedOut.error?.code, 'LOCAL_AGENT_EXIT')
 })
 
 test('claude: clearing api_retry after idleCloseMs resets extended watchdog back to idleCloseMs (#2556)', async (t) => {
-  const clock = makeFakeClock()
-  const adapter = makeAdapter({ idleCloseMs: 300, activeToolCloseMs: 3_000, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const adapter = makeAdapter({ idleCloseMs: 300, activeToolCloseMs: 3_000 })
   t.after(() => adapter.dispose())
-  const sessionId = 's-claude-retry-late-clear'
-  const pending = collect(adapter.stream(options(sessionId, [user('m1', 'stall-claude-retry')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
-  const session = await waitForClaudeEvent(adapter, sessionId, live => live.engineSession.retryingApi === true)
-  clock.advance(500)
-  assert.equal(adapter.live.has(sessionId), true, 'api_retry survives past the initial idle deadline')
-  session.onLine(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm-retry-late-clear' } } }))
-  await flushPump()
-  clock.advance(299)
-  assert.equal(adapter.live.has(sessionId), true, 'the retry gets a complete idle window after clearing')
-  clock.advance(1)
-  await flushPump()
-  assert.equal(adapter.live.has(sessionId), false, 'the watchdog closes at the normal idle deadline')
+  const started = Date.now()
+  // api_retry stays active past idleCloseMs (300ms) so watchdog extends to 3000ms;
+  // at 500ms, stream_event(message_start) clears retryingApi and then hangs with no
+  // assistant text. Emitting {type:'idle'} must reset the watchdog back to ~300ms
+  // after clear (~800ms total), NOT leave it at activeToolCloseMs (3000ms).
+  const pending = collect(adapter.stream(options('s-claude-retry-late-clear', [user('m1', 'api-retry-clear-after-idle-then-hang')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
+  await delay(400)
+  assert.equal(adapter.live.has('s-claude-retry-late-clear'), true, 'api_retry must survive past idleCloseMs before clearing')
   const outcome = await pending
+  const elapsed = Date.now() - started
+  assert.ok(elapsed >= 750 && elapsed < 1_800, `expected stall ~idleCloseMs after 500ms clear, closed after ${elapsed} ms`)
   assert.equal(outcome.error?.code, 'LOCAL_AGENT_EXIT')
   assert.match(outcome.error.message, /stalled/)
 })
@@ -1201,9 +1093,6 @@ test('agent env PATH includes the folders CLIs are found in', { skip: process.pl
 
 test('custom agent validation', () => {
   assert.deepEqual(validateCustom({ name: 'Mine', command: 'my-agent', args: ['acp', '--fast'] }), { name: 'Mine', command: 'my-agent', args: ['acp', '--fast'] })
-  const pathWithSpaces = 'C:\\Program Files\\nodejs\\node.exe'
-  assert.equal(validateCustom({ name: 'Mine', command: pathWithSpaces }).command, pathWithSpaces)
-  assert.throws(() => validateCustom({ name: 'Mine', command: `${pathWithSpaces}\nsecond` }))
   assert.throws(() => validateCustom({ name: 'X', command: 'a b' }))
   assert.throws(() => validateCustom({ name: 'X', command: 'agent; rm -rf /' }))
   assert.throws(() => validateCustom({ name: '', command: 'a' }))
@@ -1214,21 +1103,19 @@ test('routes and modes', () => {
   assert.equal(isLocalAgentRoute('local-acp-custom'), true)
   assert.equal(isLocalAgentRoute('deepseek'), false)
   assert.equal(acpMode('read-only', [{ id: 'ask' }, { id: 'bypass' }]), 'ask')
-  assert.equal(acpMode('danger-full-access', [{ id: 'ask' }, { id: 'bypass' }]), 'ask')
+  assert.equal(acpMode('danger-full-access', [{ id: 'ask' }, { id: 'bypass' }]), 'bypass')
   // Config options name a mode by `value`; an agent without a match keeps its own.
   assert.equal(acpMode('read-only', [{ value: 'agent' }, { value: 'plan' }, { value: 'ask' }]), 'ask')
   assert.equal(acpMode('workspace-write', [{ value: 'agent' }, { value: 'plan' }, { value: 'ask' }]), undefined)
   assert.equal(cliMode('claude', 'workspace-write'), 'acceptEdits')
-  assert.equal(cliMode('claude', 'danger-full-access'), 'default')
   assert.equal(cliMode('acp', 'workspace-write'), undefined)
 })
 
-test('ACP keeps the approval flow for the full-access preset', () => {
+test('ACP selects full_access only for the full-access preset', () => {
   const modes = [{ id: 'full_access' }]
   assert.equal(acpMode('read-only', modes), undefined)
   assert.equal(acpMode('workspace-write', modes), undefined)
-  assert.equal(acpMode('danger-full-access', modes), undefined)
-  assert.equal(acpMode('danger-full-access', [...modes, { id: 'ask' }]), 'ask')
+  assert.equal(acpMode('danger-full-access', modes), 'full_access')
 })
 
 test('acp: a resumed session that lists no modes keeps the ones its CLI listed', async (t) => {
@@ -1242,7 +1129,7 @@ test('acp: a resumed session that lists no modes keeps the ones its CLI listed',
   assert.match(resumed.text, /mode: agent; refused: 0/)
 })
 
-test('acp: full access asks and read-only refuses a change without a card', async (t) => {
+test('acp: full access allows and read-only refuses a change without a card', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-denied-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const record = join(dir, 'prompts.jsonl')
@@ -1251,8 +1138,8 @@ test('acp: full access asks and read-only refuses a change without a card', asyn
   t.after(() => Promise.all([full, readOnly].map(adapter => adapter.dispose())))
   // Cursor has no bypass mode: the preset is kept by DS Bot's own answer.
   const allowed = await collect(full.stream(options('s1', [user('m1', 'ask-permission')])))
-  assert.deepEqual(allowed.calls.map(call => call.name), ['approve_agent_action'])
-  assert.doesNotMatch(allowed.text, /allowed via allow-once/)
+  assert.equal(allowed.calls.length, 0)
+  assert.match(allowed.text, /allowed via allow-once/)
   assert.doesNotMatch(allowed.thinking, /Blocked in read-only mode/)
   const refused = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission')])))
   assert.equal(refused.calls.length, 0)
@@ -1260,102 +1147,6 @@ test('acp: full access asks and read-only refuses a change without a card', asyn
   assert.doesNotMatch(refused.text, /ended the turn without replying/)
   assert.match(refused.thinking, /Blocked in read-only mode/)
   assert.equal(readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt').length, 1)
-})
-
-test('acp: read-only auto-refusal surfaces a diagnostic when the CLI ends without replying', async (t) => {
-  const reported = []
-  const readOnly = makeAdapter({
-    preset: 'read-only',
-    acpArgs: ['--cursor-modes'],
-    rt: { noteLocalAgentEvent: (_id, event) => reported.push(event) },
-  })
-  t.after(() => readOnly.dispose())
-  const silent = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission silent-on-deny')])))
-  assert.equal(silent.calls.length, 0)
-  assert.match(silent.thinking, /Blocked in read-only mode: Run `rm -rf \/tmp\/x`/)
-  assert.match(silent.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
-  assert.ok(reported.some(event => event.type === 'activity' && event.failed === true && /Blocked in read-only mode/.test(event.text)))
-  // A preamble emitted before the refusal must not suppress the post-refusal diagnostic.
-  const preamble = await collect(readOnly.stream(options('s2', [user('m1', 'ask-permission preamble silent-on-deny')])))
-  assert.equal(preamble.calls.length, 0)
-  assert.match(preamble.text, /Checking files now\./)
-  assert.match(preamble.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
-})
-
-test('acp: read-only auto-refusal state survives a bridged team-tool suspension across drains', async (t) => {
-  const readOnly = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes'] })
-  t.after(() => readOnly.dispose())
-  const first = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission silent-on-deny then-team-call')])))
-  assert.equal(first.finish.kind, 'tool-calls')
-  assert.match(first.thinking, /Blocked in read-only mode: Run `rm -rf \/tmp\/x`/)
-  assert.equal(first.calls.length, 1)
-  assert.equal(first.calls[0]?.name, 'message_bot')
-  const done = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission silent-on-deny then-team-call'), toolResult('m2', first.calls[0].id, 'River: pong')])))
-  assert.equal(done.calls.length, 0)
-  assert.equal(done.finish.kind, 'stop')
-  assert.match(done.thinking, /Team result: River: pong/)
-  assert.match(done.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
-})
-
-test('acp: a silent read-only refusal continues once and preserves output and usage', async (t) => {
-  for (const preamble of [false, true]) {
-    const dir = mkdtempSync(join(tmpdir(), 'dsb-retry-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const record = join(dir, 'prompts.jsonl')
-    const adapter = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
-    t.after(() => adapter.dispose())
-    const chunks = []
-    async function* capture(stream) { for await (const chunk of stream) { chunks.push(chunk); yield chunk } }
-    const input = `ask-permission silent-on-deny retry-success${preamble ? ' preamble' : ''}`
-    const out = await collect(capture(adapter.stream(options('s1', [user('m1', input)]))))
-    const prompts = readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt')
-    assert.equal(prompts.length, 2)
-    assert.match(JSON.stringify(prompts[1].params.prompt), /Read-only mode blocked these actions/)
-    assert.equal(out.calls.length, 0)
-    assert.match(out.thinking, /Blocked in read-only mode/)
-    assert.match(out.text, /Read-only continuation succeeded\./)
-    if (preamble) assert.match(out.text, /Checking files now\./)
-    assert.doesNotMatch(out.text, /ended the turn without replying/)
-    assert.equal(out.usage.inputTokens, 30)
-    assert.equal(out.usage.outputTokens, 7)
-    assert.equal(out.usage.calls, 2)
-    const indices = chunks.filter(chunk => chunk.type === 'block-start').map(chunk => chunk.index)
-    assert.deepEqual(indices, indices.map((_, i) => i))
-  }
-})
-
-test('acp: a silent retry stops after one continuation and reports the refusal', async (t) => {
-  for (const variant of ['retry-again', 'retry-silent']) {
-    const dir = mkdtempSync(join(tmpdir(), 'dsb-retry-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const record = join(dir, 'prompts.jsonl')
-    const adapter = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
-    t.after(() => adapter.dispose())
-    const out = await collect(adapter.stream(options('s1', [user('m1', `ask-permission silent-on-deny ${variant}`)])))
-    const prompts = readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt')
-    assert.equal(prompts.length, 2)
-    assert.equal(out.calls.length, 0)
-    assert.match(out.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
-    assert.equal(out.finish.kind, 'stop')
-  }
-})
-
-test('acp: read-only retry stays limited after a bridged call suspends the retry', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsb-retry-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const record = join(dir, 'prompts.jsonl')
-  const adapter = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
-  t.after(() => adapter.dispose())
-  const messages = [user('m1', 'ask-permission silent-on-deny retry-team')]
-  const first = await collect(adapter.stream(options('s1', messages)))
-  assert.equal(first.finish.kind, 'tool-calls')
-  assert.equal(first.calls[0]?.name, 'message_bot')
-  const done = await collect(adapter.stream(options('s1', [...messages, toolResult('m2', first.calls[0].id, 'River: pong')])))
-  assert.match(done.thinking, /Team result: River: pong/)
-  assert.match(done.text, /Blocked in read-only mode .*ended the turn without replying/)
-  assert.equal(done.finish.kind, 'stop')
-  const prompts = readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt')
-  assert.equal(prompts.length, 2)
 })
 
 test('acp: read-only auto-refusal surfaces a diagnostic when the CLI ends without replying', async (t) => {
@@ -1506,8 +1297,7 @@ test('a changed permission preset reopens the local agent for the next turn', as
     assert.match(first.text, /mode: accept-edits/)
     preset = 'danger-full-access'
     const second = await collect(adapter.stream(options('s1', [user('m2', 'show-mode')])))
-    assert.doesNotMatch(second.text, /mode: bypass/)
-    assert.match(second.text, /mode: (?:ask|default)\b/)
+    assert.match(second.text, /mode: bypass/)
   } finally {
     await adapter.dispose()
   }
@@ -1530,7 +1320,7 @@ test('codex: a changed permission preset resumes the thread with the new sandbox
   const resumed = calls.filter(call => call.method === 'thread/resume')
   assert.equal(resumed.length, 1)
   assert.equal(resumed[0].params.sandbox, 'danger-full-access')
-  assert.equal(resumed[0].params.approvalPolicy, 'on-request')
+  assert.equal(resumed[0].params.approvalPolicy, 'never')
 })
 
 test('probeModels reports the probe session\'s model options plus CLI default', async (t) => {
@@ -2022,11 +1812,11 @@ test('codex app-server: permission downgrade during mid-recycle closeLive spawns
   const resumes = calls.filter(c => c.method === 'thread/resume')
   assert.equal(starts.length, 1)
   assert.equal(starts[0].params.sandbox, 'danger-full-access')
-  assert.equal(starts[0].params.approvalPolicy, 'on-request')
+  assert.equal(starts[0].params.approvalPolicy, 'never')
   assert.equal(resumes.length, 1)
   assert.equal(resumes[0].params.threadId, threadId)
   assert.equal(resumes[0].params.sandbox, 'read-only', 'replacement Codex process must launch with tightened read-only sandbox, never stale danger-full-access')
-  assert.equal(resumes[0].params.approvalPolicy, 'on-request')
+  assert.equal(resumes[0].params.approvalPolicy, 'on-request', 'replacement Codex process must launch with on-request approvalPolicy, never stale never')
 })
 
 test('codex app-server: permission downgrade during maintain()/openFor() reopens with tightened policy before turn/start (#2565)', async (t) => {
@@ -2080,7 +1870,7 @@ test('codex app-server: permission downgrade during maintain()/openFor() reopens
   assert.equal(resumes.length, 2, 'stale open must be discarded and reopened with tightened policy')
   assert.equal(resumes[0].params.threadId, threadId)
   assert.equal(resumes[0].params.sandbox, 'danger-full-access')
-  assert.equal(resumes[0].params.approvalPolicy, 'on-request')
+  assert.equal(resumes[0].params.approvalPolicy, 'never')
   assert.equal(resumes[1].params.threadId, threadId)
   assert.equal(resumes[1].params.sandbox, 'read-only')
   assert.equal(resumes[1].params.approvalPolicy, 'on-request')
@@ -2121,19 +1911,21 @@ test('codex app-server: thread start and resume send the fields Codex reads', as
   for (const [preset, sandbox, approvalPolicy] of [
     ['read-only', 'read-only', 'on-request'],
     ['workspace-write', 'workspace-write', 'on-request'],
-    ['danger-full-access', 'danger-full-access', 'on-request'],
+    ['danger-full-access', 'danger-full-access', 'never'],
   ]) {
     const record = join(mkdtempSync(join(tmpdir(), 'dsb-codex-params-')), 'params.jsonl')
     const records = {}
     const messages = [system('sys', 'You are Kai, a coder.'), user('m1', 'hello')]
-    const first = makeAdapter({ preset, records, codexArgs: ['--record', record] })
+    // A Session's folder is stable; the helper's default makes a new one on every call.
+    const cwd = mkdtempSync(join(tmpdir(), 'dsb-codex-cwd-'))
+    const first = makeAdapter({ preset, records, codexArgs: ['--record', record], cwdFor: async () => cwd })
     try {
       await collect(first.stream(options('s1', messages, { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
     } finally {
       await first.dispose()
     }
     // A new host resumes the thread the first one saved.
-    const second = makeAdapter({ preset, records, codexArgs: ['--record', record] })
+    const second = makeAdapter({ preset, records, codexArgs: ['--record', record], cwdFor: async () => cwd })
     try {
       await collect(second.stream(options('s1', [...messages, user('m2', 'again')], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
     } finally {
@@ -2475,9 +2267,9 @@ test('claude: a prompt written as the CLI dies becomes a typed error', async (t)
   assert.equal(failure.error.code, 'LOCAL_AGENT_EXIT')
 })
 
-// A failed resume after the stdin write has an unknown outcome: discard the
-// stale id and rebuild on the next user action without the failed prompt.
-test('claude: a failed resume drops the saved session id', async (t) => {
+// A resume that dies before init must not erase the id the record already has:
+// the next host would have nothing to resume and would send only the delta.
+test('claude: a failed resume keeps the saved session id', async (t) => {
   const runs = join(mkdtempSync(join(tmpdir(), 'dsb-claude-')), 'runs')
   const records = {}
   const claude = FIXTURE('fake-claude-flaky.mjs')
@@ -2492,26 +2284,34 @@ test('claude: a failed resume drops the saved session id', async (t) => {
   assert.match(saved, /^claude-/)
   // The second host resumes, and this CLI run dies before `system/init`.
   await assert.rejects(collect(host().stream(options('s1', [user('m2', 'again')], { provider: 'local-claude-code' }))), error => error.code === 'LOCAL_AGENT_EXIT')
-  assert.equal(records.s1.cliSessionId, undefined)
-  // The third host starts a new CLI conversation.
+  assert.equal(records.s1.cliSessionId, saved)
+  // The third host still resumes the conversation the first one started.
   const third = await collect(host().stream(options('s1', [user('m3', 'third')], { provider: 'local-claude-code' })))
-  assert.match(third.text, /resume=none/)
+  assert.match(third.text, new RegExp(`resume=${saved}`))
 })
 
-// A missing-conversation diagnostic after the stdin write cannot prove that
-// the prompt was rejected before acceptance.
-test('claude: a missing saved conversation after stdin fails without replay', async (t) => {
+// Claude Code deletes old conversations. Resuming one that is gone fails at
+// once; the turn must start a new conversation with the history, not fail on
+// the same id every time.
+test('claude: a saved conversation the CLI no longer has starts over with the history', async (t) => {
   const runs = join(mkdtempSync(join(tmpdir(), 'dsb-claude-')), 'runs')
   const records = { s1: { route: 'local-claude-code', cliSessionId: 'claude-gone', cwd: tmpdir(), handedId: 'm1' } }
   const adapter = makeAdapter({ records, claude: FIXTURE('fake-claude-flaky.mjs'), claudeArgs: [runs, '', 'claude-gone'] })
   t.after(() => adapter.dispose())
   const history = [user('m1', 'fix the login'), user('m2', 'and the logout')]
-  await assert.rejects(collect(adapter.stream(options('s1', history, { provider: 'local-claude-code', signal: AbortSignal.timeout(15_000) }))), /outcome.*unknown/i)
-  assert.equal(readFileSync(runs, 'utf8'), '1')
-  assert.equal(records.s1.cliSessionId, undefined)
-  assert.equal(records.s1.handedId, 'm1')
+  const out = await collect(adapter.stream(options('s1', history, { provider: 'local-claude-code', signal: AbortSignal.timeout(15_000) })))
+  assert.equal(out.finish.kind, 'stop')
+  assert.match(out.text, /resume=none/)
+  assert.equal(readFileSync(runs, 'utf8'), '2')
+  const prompts = readFileSync(`${runs}.prompts`, 'utf8')
+  assert.match(prompts, /fix the login/, 'the new conversation gets the history')
+  assert.match(prompts, /and the logout/)
+  for (let i = 0; i < 40 && records.s1.cliSessionId === 'claude-gone'; i += 1) await new Promise(resolve => setTimeout(resolve, 25))
+  assert.match(records.s1.cliSessionId, /^claude-(?!gone)/)
 })
 
+// A CLI that exits before init for another reason keeps its id (above); only a
+// conversation the CLI reports missing is dropped.
 test('claude: print mode asks DS Bot for permission and lets team tools through', async (t) => {
   const adapter = makeAdapter()
   t.after(() => adapter.dispose())
@@ -2519,73 +2319,6 @@ test('claude: print mode asks DS Bot for permission and lets team tools through'
   const args = adapter.engines.get('local-claude-code').sessions.get('s1').child.spawnargs
   assert.equal(args[args.indexOf('--permission-prompt-tool') + 1], 'stdio')
   assert.equal(args[args.indexOf('--allowedTools') + 1], 'mcp__dsbot')
-})
-
-test('claude: a rejected fork flag retries on a fresh conversation with no parent resume', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsb-claude-fork-'))
-  const script = join(dir, 'fixture.mjs')
-  const history = join(dir, 'runs.jsonl')
-  const records = { parent: { route: 'local-claude-code', cliSessionId: 'parent-1', cwd: tmpdir(), model: 'sonnet' } }
-  writeFileSync(script, `
-import { appendFileSync } from 'node:fs'
-import { createInterface } from 'node:readline'
-const [, , history, ...args] = process.argv
-const resume = args.includes('--resume') ? args[args.indexOf('--resume') + 1] : null
-const fork = args.includes('--fork-session')
-appendFileSync(history, JSON.stringify({ resume, fork }) + '\\n')
-if (fork) {
-  process.stderr.write("error: unknown option '--fork-session'\\n")
-  process.exit(1)
-}
-const send = event => process.stdout.write(JSON.stringify(event) + '\\n')
-for await (const line of createInterface({ input: process.stdin })) {
-  const { message } = JSON.parse(line)
-  send({ type: 'system', subtype: 'init', session_id: 'fresh-child' })
-  send({ type: 'assistant', message: { content: message.content } })
-  send({ type: 'result', subtype: 'success', is_error: false, num_turns: 1 })
-}
-`)
-  const adapter = makeAdapter({ records, claude: script, claudeArgs: [history], cwdFor: async () => tmpdir() })
-  t.after(async () => {
-    await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
-  })
-  assert.ok(await adapter.forkSession('parent', 'child', { fallbackContext: 'Parent context: use port 9090.' }))
-  const result = await collect(adapter.stream(options('child', [user('m1', 'Run the check')], { provider: 'local-claude-code' })))
-  assert.match(result.text, /Parent context: use port 9090/)
-  assert.match(result.text, /Run the check/)
-  assert.equal(result.finish.kind, 'stop')
-  assert.deepEqual(readFileSync(history, 'utf8').trim().split('\n').map(line => JSON.parse(line)), [
-    { resume: 'parent-1', fork: true },
-    { resume: null, fork: false },
-  ])
-  assert.equal(records.parent.cliSessionId, 'parent-1')
-  assert.equal(records.child.cliSessionId, 'fresh-child')
-})
-
-test('claude: a startup-flag diagnostic after reported output cannot replay a prompt', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsb-claude-flag-output-'))
-  const script = join(dir, 'fixture.mjs')
-  const history = join(dir, 'runs')
-  writeFileSync(script, `
-import { appendFileSync } from 'node:fs'
-import { createInterface } from 'node:readline'
-const [, , history] = process.argv
-appendFileSync(history, '1')
-const [line] = await new Promise(resolve => createInterface({ input: process.stdin }).once('line', data => resolve([data])))
-if (JSON.parse(line).type !== 'user') process.exit(2)
-await new Promise(resolve => process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'A partial answer' }] } }) + '\\n', resolve))
-await new Promise(resolve => process.stderr.write("error: unknown option '--include-hook-events'\\n", resolve))
-process.exit(1)
-`)
-  const adapter = makeAdapter({ claude: script, claudeArgs: [history], cwdFor: async () => tmpdir() })
-  t.after(async () => {
-    await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
-  })
-  const request = options('s1', [user('m1', 'Run the check')], { provider: 'local-claude-code' })
-  await assert.rejects(collect(adapter.stream(request)), /outcome.*unknown/i)
-  assert.equal(readFileSync(history, 'utf8'), '1')
 })
 
 // A CLI that exits before init leaves a dead bridge: the retry must start a
@@ -2601,23 +2334,23 @@ test('claude: a retry after a pre-init exit starts a new CLI', async (t) => {
   assert.equal(readFileSync(runs, 'utf8'), '2')
 })
 
-// A write before init is acceptance evidence. Repeating the same request
-// must not send the unresolved input again.
-test('claude: the same request never replays input written before init', async (t) => {
+// The failed prompt was handed but never read: the retry must send it again,
+// not only what came after it.
+test('claude: the retry replays the input the dead CLI never read', async (t) => {
   const runs = join(mkdtempSync(join(tmpdir(), 'dsb-claude-')), 'runs')
   const adapter = makeAdapter({ claude: FIXTURE('fake-claude-flaky.mjs'), claudeArgs: [runs, '1'] })
   t.after(() => adapter.dispose())
   const history = [user('m1', 'fix the login')]
   await assert.rejects(collect(adapter.stream(options('s1', history, { provider: 'local-claude-code' }))), error => error.code === 'LOCAL_AGENT_EXIT')
-  // The same full history cannot turn a failure into another action.
+  // The same full history comes back, as DS Bot resends the conversation.
   const out = await collect(adapter.stream(options('s1', history, { provider: 'local-claude-code', signal: AbortSignal.timeout(15_000) })))
   assert.equal(out.finish.kind, 'stop')
-  assert.equal(readFileSync(runs, 'utf8'), '1')
+  assert.match(readFileSync(`${runs}.prompts`, 'utf8'), /User: fix the login\n\n\[Current input\]/)
 })
 
-// The repair card's Retry is a new action; its text must not bring the
-// unresolved user prompt back into the rebuilt context.
-test('claude: the retry flow excludes the unresolved message', async (t) => {
+// The repair card's Retry adds a `continue` message; the new CLI must still see
+// the user message that never got an answer.
+test('claude: the retry flow replays the unanswered message', async (t) => {
   const runs = join(mkdtempSync(join(tmpdir(), 'dsb-claude-')), 'runs')
   const adapter = makeAdapter({ claude: FIXTURE('fake-claude-flaky.mjs'), claudeArgs: [runs, '1'] })
   t.after(() => adapter.dispose())
@@ -2632,14 +2365,11 @@ test('claude: the retry flow excludes the unresolved message', async (t) => {
   const out = await collect(adapter.stream(options('s1', [asked, retry], { provider: 'local-claude-code', signal: AbortSignal.timeout(15_000) })))
   assert.equal(out.finish.kind, 'stop')
   const prompts = readFileSync(`${runs}.prompts`, 'utf8')
-  assert.doesNotMatch(prompts, /fix the login/)
+  assert.match(prompts, /fix the login/)
   assert.match(prompts, /last unanswered message/)
 })
 
-// Adapted to the fork: a prompt that reached a CLI which then stalled has an unknown
-// outcome, and the fork never replays an unknown outcome (resume-safety.js); the explicit
-// retry still runs, without the unresolved message.
-test('claude: an explicit retry after a pre-init stall runs without replaying the unresolved message', async (t) => {
+test('claude: an explicit retry includes the message from a pre-init stall', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-claude-stall-'))
   const runs = join(dir, 'runs')
   const records = {}
@@ -2659,14 +2389,12 @@ test('claude: an explicit retry after a pre-init stall runs without replaying th
   t.mock.timers.reset()
   const retry = { ...user('m2', 'Answer the last unanswered message.'), source: { kind: 'bot', form: 'relay', role: 'continue' } }
   assert.equal((await collect(adapter.stream(request([asked, retry])))).finish.kind, 'stop')
-  const prompts = readFileSync(`${runs}.prompts`, 'utf8').split('\n---\n').filter(Boolean)
-  assert.match(prompts.at(-1), /Answer the last unanswered message/)
-  assert.doesNotMatch(prompts.at(-1), /fix the login/)
+  assert.match(readFileSync(`${runs}.prompts`, 'utf8'), /fix the login/)
 })
 
-// The unresolved input exclusion is saved: a host restart cannot replay it
-// when the same conversation history arrives again.
-test('claude: a host restart after a failed start excludes unresolved input', async (t) => {
+// The rollback is saved, not only kept in memory: a host that restarts after a
+// failed start rebuilds its live state from the record.
+test('claude: a host restart after a failed start still replays the unread input', async (t) => {
   const runs = join(mkdtempSync(join(tmpdir(), 'dsb-claude-')), 'runs')
   const records = {}
   const claude = FIXTURE('fake-claude-flaky.mjs')
@@ -2680,8 +2408,7 @@ test('claude: a host restart after a failed start excludes unresolved input', as
   // The first host is gone: the saved record is all the new one has.
   const out = await collect(host().stream(options('s1', history, { provider: 'local-claude-code', signal: AbortSignal.timeout(15_000) })))
   assert.equal(out.finish.kind, 'stop')
-  assert.equal(readFileSync(runs, 'utf8'), '1')
-  assert.deepEqual(records.s1.unresolvedMessageIds, ['m1'])
+  assert.match(readFileSync(`${runs}.prompts`, 'utf8'), /fix the login/)
 })
 
 // ACP and Codex create their session before the prompt, so a process that exits
@@ -3080,7 +2807,7 @@ test('antigravity route, badge, avatar, modes, sign-in hint, and env stripping',
   const listedModes = ['default', 'accept-edits', 'auto', 'plan'].map(id => ({ id }))
   assert.equal(acpMode('read-only', listedModes, spec.modes), 'default')
   assert.equal(acpMode('workspace-write', listedModes, spec.modes), 'accept-edits')
-  assert.equal(acpMode('danger-full-access', listedModes, spec.modes), 'default')
+  assert.equal(acpMode('danger-full-access', listedModes, spec.modes), 'auto')
   assert.equal(isLocalRoute('local-antigravity/gemini-4-carbon'), true)
   assert.deepEqual(badgeOf('local-antigravity'), ['AG', 'sky'])
   assert.match(agentAvatar('local-antigravity').image, /^data:image\/png;base64,/)
@@ -3210,7 +2937,7 @@ test('acp exposes per-model thought_level efforts, maps Antigravity presets, and
   assert.match(modeRead.text, /mode: default; refused: 0/)
   currentPreset = 'danger-full-access'
   const modeAuto = await collect(adapter.stream(options('m0', [user('m1', 'show-mode'), user('m2', 'show-mode'), user('m3', 'show-mode')], { provider: 'local-antigravity', model: 'fake-large' })))
-  assert.match(modeAuto.text, /mode: default; refused: 0/)
+  assert.match(modeAuto.text, /mode: auto; refused: 0/)
 
   const high = await collect(adapter.stream(options('s1', [user('m1', 'show-state')], {
     provider: 'local-antigravity',
@@ -3282,7 +3009,7 @@ test('Antigravity retires per-session and ephemeral workers and reconnects its o
   const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--agy-modes', '--keep-loaded-mcp'] })
   t.after(async () => {
     await adapter.dispose()
-    await rm(cwd, { recursive: true, force: true, maxRetries: 25, retryDelay: 100 })
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const send = (id, messages) => collect(adapter.stream(options(id, messages, { provider: 'local-antigravity' })))
   const first = [user('m1', 'call-tool')]
@@ -3311,7 +3038,7 @@ test('Antigravity retires per-session and ephemeral workers and reconnects its o
   const sideChild = sideWorker.child
   await engine.closeSession(side)
   assert.equal(engine.workers.size, 2)
-  if (sideChild.exitCode === null && sideChild.signalCode === null) await once(sideChild, 'exit', { signal: AbortSignal.timeout(WORKER_EXIT_TIMEOUT_MS) })
+  if (sideChild.exitCode === null && sideChild.signalCode === null) await once(sideChild, 'exit', { signal: AbortSignal.timeout(2000) })
 
   const probes = [workerA, workerB].map(worker => worker.probeOnOwnPeer)
   for (const worker of [workerA, workerB]) worker.probeOnOwnPeer = () => { throw new Error('probe reused a conversation worker') }
@@ -3327,7 +3054,7 @@ test('Antigravity retires per-session and ephemeral workers and reconnects its o
   const oldUrl = a.mcp.url
   const childA = workerA.child
   await adapter.closeLive(a, { idle: true })
-  if (childA.exitCode === null && childA.signalCode === null) await once(childA, 'exit', { signal: AbortSignal.timeout(WORKER_EXIT_TIMEOUT_MS) })
+  if (childA.exitCode === null && childA.signalCode === null) await once(childA, 'exit', { signal: AbortSignal.timeout(2000) })
   assert.equal(engine.workers.size, 1)
   const resumedMessages = [...first, toolResult('m2', callA.calls[0].id, 'result A'), user('m3', 'call-tool')]
   const again = await send('a', resumedMessages)
@@ -3992,15 +3719,15 @@ test('the loopback bridge carries the DSH schedule tools alongside the team tool
   const rt = {
     ctx,
     state: { bots: {}, localAgents: { custom: [{ id: 'x', name: 'X', command: process.execPath, args: [] }], sessions: {} } },
-    teamTools: [{ name: 'message_bot' }, { name: 'bot_remember' }],
+    teamTools: [{ name: 'message_bot' }, { name: 'bot_remember' }, { name: 'group_schedule_create' }],
     warn() {},
     save: async () => {},
   }
-  localAgentsInstall(rt)
+  installLocalAgents(rt)
   t.after(() => ctx.dispose())
   const adapter = ctx.adapters?.[0]?.adapter
   assert.ok(adapter !== undefined, 'the local-agent adapter registered')
-  const given = ['message_bot', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit', 'bash', 'read_file', 'delegate_work']
+  const given = ['message_bot', 'group_schedule_create', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit', 'bash', 'read_file', 'delegate_work']
     .map(name => ({ name, description: name, parameters: { type: 'object', properties: {} } }))
   const bridged = adapter.deps.toolsFor({ tools: given }).map(tool => tool.name)
   // DSH's schedule tools cross: without them the CLI only has its native scheduler.
@@ -4008,6 +3735,9 @@ test('the loopback bridge carries the DSH schedule tools alongside the team tool
     assert.ok(bridged.includes(name), `${name} bridged`)
   }
   assert.ok(bridged.includes('message_bot'), 'team tools cross')
+  assert.ok(bridged.includes('group_schedule_create'), 'the scoped group schedule tool crosses as a team tool')
+  assert.ok(!adapter.deps.toolsFor({ tools: given.filter(tool => tool.name !== 'group_schedule_create') })
+    .some(tool => tool.name === 'group_schedule_create'), 'a CLI outside the group does not get the tool')
   // The harness's own tools and unlisted Bot-side tools stay out.
   for (const name of ['bash', 'read_file', 'delegate_work']) {
     assert.ok(!bridged.includes(name), `${name} stays out`)
@@ -4382,6 +4112,7 @@ test('replay drops images outside the replay window without reading their attach
   const msgs = [
     imageMsg('m0', 'ancient image', oldRef),
     ...Array.from({ length: 13 }, (_, i) => user(`m${i + 1}`, `turn ${i + 1}`)),
+    { id: 'answered', role: 'assistant', content: [{ type: 'text', text: 'Earlier requests completed.' }] },
     imageMsg('m14', 'latest image', recentRef),
   ]
   const out = await collect(adapter.stream(options('s1', msgs, { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
@@ -4461,7 +4192,7 @@ test('AcpEngine cwdPerProcess does not close a worker while another open is in-f
   const waitExited = child => (child.exitCode !== null || child.signalCode !== null
     ? Promise.resolve()
     : new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('worker child did not exit')), WORKER_EXIT_TIMEOUT_MS)
+      const timer = setTimeout(() => reject(new Error('worker child did not exit')), 2_000)
       child.once('close', () => { clearTimeout(timer); resolve() })
     }))
   const origSpawnWorker = engine.spawnWorker.bind(engine)
@@ -4599,7 +4330,7 @@ test('AcpEngine cwdPerProcess retires workers when concurrent opens fail after f
   const waitExited = child => (child.exitCode !== null || child.signalCode !== null
     ? Promise.resolve()
     : new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('worker child did not exit')), WORKER_EXIT_TIMEOUT_MS)
+      const timer = setTimeout(() => reject(new Error('worker child did not exit')), 2_000)
       child.once('close', () => { clearTimeout(timer); resolve() })
     }))
   const origSpawnWorker = engine.spawnWorker.bind(engine)
@@ -4699,8 +4430,51 @@ test('Codex reports a local agent exit when closed during executable discovery',
   assert.equal(engine.peer, undefined)
 })
 
+for (const [label, detail, code, status] of [
+  ['policy enum', { message: 'Request declined', codexErrorInfo: 'usagePolicyViolation' }, 'INPUT_CONTENT_BLOCKED'],
+  ['tagged policy enum', { message: 'Request declined', codexErrorInfo: { usagePolicyViolation: {} } }, 'INPUT_CONTENT_BLOCKED'],
+  ['documented policy enum', { message: 'Request declined', codexErrorInfo: 'misalignmentPolicyViolation' }, 'INPUT_CONTENT_BLOCKED'],
+  ['non-refusal policy enum', { message: 'Request declined', codexErrorInfo: 'policyCapacityUnavailable' }, 'LOCAL_AGENT_ERROR'],
+  ['nested code', { message: 'Request declined', error: { code: 'usage_policy_violation' } }, 'INPUT_CONTENT_BLOCKED'],
+  ['additional details', { message: 'Request declined', additionalDetails: 'Your prompt was rejected due to our content policy.' }, 'INPUT_CONTENT_BLOCKED'],
+  ['nested 403', { message: 'Your prompt was rejected due to our content policy.', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 403 } } }, 'LOCAL_AGENT_ERROR', 403],
+  ['direct 500', { message: 'Your prompt was rejected due to our content policy.', httpStatusCode: 500 }, 'LOCAL_AGENT_ERROR', 500],
+]) {
+  test(`Codex completed failure preserves ${label}`, async (t) => {
+    const adapter = makeAdapter({ codexArgs: ['--turn-error', JSON.stringify(detail)] })
+    t.after(() => adapter.dispose())
+    const stream = adapter.stream(options('s1', [user('m1', 'hello')], { provider: 'local-codex-cli' }))
+    await assert.rejects(collect(stream), error => {
+      assert.equal(error.code, code)
+      assert.equal(error.failure?.status, status)
+      return true
+    })
+  })
+}
+
+test('ACP classifies a definite input policy block at the source', async (t) => {
+  const text = 'Your prompt was rejected due to our content policy.'
+  for (const [detail, code] of [
+    [{ message: text }, 'INPUT_CONTENT_BLOCKED'],
+    [{ message: text, code: 'invalid_request_error', status: 400 }, 'INPUT_CONTENT_BLOCKED'],
+    [{ error: { type: 'usage_policy_violation', message: 'Request refused' } }, 'INPUT_CONTENT_BLOCKED'],
+    [{ code: 'content_filter', message: 'Request refused', status: 400 }, 'INPUT_CONTENT_BLOCKED'],
+    [{ code: 'content_filter', message: text, status: 403 }, 'content_filter'],
+    [{ code: 'invalid_request_error', message: 'Unsupported parameter content_filter', status: 400 }, 'invalid_request_error'],
+  ]) {
+    const adapter = makeAdapter()
+    t.after(() => adapter.dispose())
+    const peer = new JsonRpcPeer(request => peer.handleLine(JSON.stringify({
+      jsonrpc: '2.0', id: request.id, error: { code: -32603, message: 'Internal error', data: detail },
+    })))
+    adapter.engine('local-acp-fake').prompt = () => peer.request('session/prompt', {})
+    await assert.rejects(collect(adapter.stream(options('s1', [user('m1', 'hello')]))), { code })
+  }
+})
+
 test('ACP upstream error data preserves code, detail and status (#1806)', async (t) => {
   const detail = "This request was blocked by Factory's usage policy check."
+  const generic = 'The worker could not finish this request.'
   const cases = [
     { data: { status: 403, code: 'content_policy_rejected', detail }, code: 'content_policy_rejected', text: detail, status: 403 },
     { data: { status: 403, error: { code: 'content_policy_rejected', message: detail } }, code: 'content_policy_rejected', text: detail, status: 403 },
@@ -4738,9 +4512,9 @@ test('ACP upstream error data preserves code, detail and status (#1806)', async 
       ['Rate limit reached', 'LOCAL_AGENT_QUOTA'],
       ['Prompt is too long', 'CONTEXT_WINDOW_EXCEEDED'],
     ].map(([message, code]) => ({ message, data: { detail }, code, text: detail })),
-    { data: { code: '', detail }, code: 'LOCAL_AGENT_ERROR', text: detail },
-    { data: { code: 403, detail }, code: 'LOCAL_AGENT_ERROR', text: detail },
-    { data: { code: '  ', detail, status: 999 }, code: 'LOCAL_AGENT_ERROR', text: detail },
+    { data: { code: '', detail: generic }, code: 'LOCAL_AGENT_ERROR', text: generic },
+    { data: { code: 403, detail: generic }, code: 'LOCAL_AGENT_ERROR', text: generic },
+    { data: { code: '  ', detail: generic, status: 999 }, code: 'LOCAL_AGENT_ERROR', text: generic },
     { data: null, code: 'LOCAL_AGENT_ERROR', text: 'Internal error (JSON-RPC -32603)' },
     { data: {}, code: 'LOCAL_AGENT_ERROR', text: 'Internal error (JSON-RPC -32603)' },
   ]
@@ -4930,8 +4704,6 @@ test('acp: when session/load fails and falls back to session/new, adapter replay
   const calls = readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line))
   const promptText = calls.at(-1).params.prompt.map(block => block.text ?? '').join('\n')
   assert.match(promptText, /The team instructions for this conversation:\nYou are Kai\. Team memory: user prefers pnpm\./)
-  // The fork rebuilds a replaced CLI session on read-only background (renderRebuild).
-  assert.match(promptText, /Read-only conversation background \(oldest first\)/)
   // The ACP prompt is where the bridge rules live: the team instructions gain the
   // DS Bot working rules exactly once — never duplicated by replay assembly, and
   // only because ACP has no native system channel of its own.
@@ -4939,10 +4711,11 @@ test('acp: when session/load fails and falls back to session/new, adapter replay
   assert.match(promptText, /schedule_create \/ schedule_list \/ schedule_view \/ schedule_edit/, 'ACP prompt: the dsbot schedule tools are named')
   const ruleOccurrences = promptText.split('## Working inside DS Bot').length - 1
   assert.equal(ruleOccurrences, 1, 'ACP prompt: bridge rules appear exactly once, never doubled by replay')
+  assert.match(promptText, /The conversation so far \(oldest first\):/)
   assert.match(promptText, /User: Earlier task: fix auth token refresh/)
   assert.match(promptText, /You: Checked src\/auth\.js and found the expiry check\./)
-  // The current input follows the background as it is, without a speaker label.
-  assert.match(promptText, /Current input follows\.\n\nNow update the test too/)
+  assert.match(promptText, /User: Now update the test too\n\n\[Current input\]/)
+  assert.doesNotMatch(promptText, /User: Earlier task[^\n]*\n\n\[Current input\]/)
   assert.equal(records.s1.handedId, 'm2')
   assert.equal(records.s1.compactions ?? 0, 0)
   assert.ok(warnings.some(line => line.includes('did not resume session')), warnings.join('\n'))
@@ -4979,11 +4752,11 @@ test('codex: when thread/resume fails and falls back to thread/start, adapter se
   assert.equal(starts.length, 2, 'must fall back to a new thread/start')
   assert.ok(starts[1].params.developerInstructions.startsWith('You are Kai. Team memory: always run lint.'), 'fallback thread/start must carry developerInstructions')
   const secondInput = turns.at(-1).params.input.map(block => block.text ?? '').join('\n')
-  // The fork rebuilds a replaced CLI session on read-only background (renderRebuild).
-  assert.match(secondInput, /Read-only conversation background \(oldest first\)/)
+  assert.match(secondInput, /The conversation so far \(oldest first\):/)
   assert.match(secondInput, /We are refactoring src\/cache\.js/)
   assert.match(secondInput, /Proposed option A and option B\./)
-  assert.match(secondInput, /Go with option B/)
+  assert.match(secondInput, /User: Go with option B\n\n\[Current input\]/)
+  assert.doesNotMatch(secondInput, /User: We are refactoring[^\n]*\n\n\[Current input\]/)
   assert.equal(records.s1.handedId, 'm2')
 })
 
@@ -5105,7 +4878,7 @@ test('failed CLI resume preserves a >2000-char request followed by a clock messa
   // doubled injection or a hash over the pre-refresh system both fail.
   assert.equal(freshPrompt.split('## Working inside DS Bot').length - 1, 1, 'bridge rules appear exactly once after the memory refresh')
   assert.equal(freshPrompt.split('schedule_create / schedule_list / schedule_view / schedule_edit').length - 1, 1, 'the schedule bridge line is not duplicated after the memory refresh')
-  const refreshedInstructions = `You are Kai.\n\n${currentSnap}\n## Working inside DS Bot\n- The tools of the user's team reach you through the MCP server named "dsbot". If they are not listed up front, discover and activate them with your tool-search facilities (such as search_tool/use_tool) before assuming they are missing.\n- Scheduled tasks, reminders and recurring automation for the user are created ONLY with the dsbot tools schedule_create / schedule_list / schedule_view / schedule_edit. Never use your own built-in scheduler, cron, reminder, tasks or automation tools for them: those run outside the user's team, and the user can neither see nor manage what they create.`
+  const refreshedInstructions = `You are Kai.\n\n${currentSnap}\n## Working inside DS Bot\n- The tools of the user's team reach you through the MCP server named "dsbot". If they are not listed up front, discover and activate them with your tool-search facilities (such as search_tool/use_tool) before assuming they are missing.\n- Scheduled tasks, reminders and recurring automation for the user are created ONLY with the dsbot tools schedule_create / schedule_list / schedule_view / schedule_edit, or group_schedule_create to post to the current group. Never use your own built-in scheduler, cron, reminder, tasks or automation tools for them: those run outside the user's team, and the user can neither see nor manage what they create.`
   assert.equal(records.s1.promptHash, createHash('sha256').update(refreshedInstructions).digest('hex'), 'promptHash covers the refreshed instructions exactly once')
 
   // On Codex fallback thread/start (after thread/resume fails), startup developerInstructions
@@ -5177,7 +4950,7 @@ test('bridge rules reach ACP prompts exactly once with a matching promptHash, an
   // The recorded hash describes exactly what the prompt carried: the team's words
   // plus one copy of the rules — recomputed here byte for byte, so a doubled
   // injection or a hash over different content both fail.
-  const expectedInstructions = `${sysText}\n## Working inside DS Bot\n- The tools of the user's team reach you through the MCP server named "dsbot". If they are not listed up front, discover and activate them with your tool-search facilities (such as search_tool/use_tool) before assuming they are missing.\n- Scheduled tasks, reminders and recurring automation for the user are created ONLY with the dsbot tools schedule_create / schedule_list / schedule_view / schedule_edit. Never use your own built-in scheduler, cron, reminder, tasks or automation tools for them: those run outside the user's team, and the user can neither see nor manage what they create.`
+  const expectedInstructions = `${sysText}\n## Working inside DS Bot\n- The tools of the user's team reach you through the MCP server named "dsbot". If they are not listed up front, discover and activate them with your tool-search facilities (such as search_tool/use_tool) before assuming they are missing.\n- Scheduled tasks, reminders and recurring automation for the user are created ONLY with the dsbot tools schedule_create / schedule_list / schedule_view / schedule_edit, or group_schedule_create to post to the current group. Never use your own built-in scheduler, cron, reminder, tasks or automation tools for them: those run outside the user's team, and the user can neither see nor manage what they create.`
   assert.equal(records.s1.promptHash, createHash('sha256').update(expectedInstructions).digest('hex'), 'promptHash covers the instructions exactly once')
 
   // Codex and Claude native channels stay verbatim after the same instructions.
@@ -5198,7 +4971,7 @@ test('ClaudeEngine forwards extraDirs via --add-dir, deduplicates cwd, and falls
   const engines = []
   t.after(async () => {
     await Promise.allSettled(engines.map(e => e.close()))
-    await rm(base, { recursive: true, force: true, maxRetries: 25, retryDelay: 100 })
+    rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const mainDir = join(base, 'main')
   const projA = join(base, 'proj-a')
@@ -5369,7 +5142,7 @@ test('acp: warm Antigravity worker exit(1) before turn confirmation or after bri
   const records = {}
   const adapter = makeAdapter({
     records,
-    cwdFor: async () => tmpdir(),
+    cwdFor: async () => dir,
     rt: { warn: (...args) => warnings.push(args.join(' ')) },
     acpArgs: [
       '--agy-modes',

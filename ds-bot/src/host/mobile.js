@@ -14,14 +14,12 @@ import { within } from './folders.js'
 import { cleanLocalTarget } from './local-targets.js'
 import { approvedRealDirectory, readFileWithinRoot, rootedAccessPath } from './safe-file.js'
 import { extractLocalMarkdownImages } from './im/outbound-images.js'
-import { limitHistoryRows } from './history-page.js'
 import { PREVIEW_EDGE, previewImage } from './preview.js'
 import { addressOf } from './session-follow.js'
 import { serviceOf } from './services.js'
 import { presentedFileName, presentedFiles, relayRange, stripRelayPrefix } from '../shared/group-replies.js'
 import { textOf } from './text.js'
 import { hourKeys } from './usage.js'
-import { downloadWorkArtifact, mergeWorkArtifacts } from './work-artifacts.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
 
@@ -78,6 +76,11 @@ const NOTICES_KEPT = 200
 const PREVIEWS_KEPT = 200
 const NOTICE_TEXT_MAX = 300
 const ROOM_PAGE = 60
+export const ROOM_EMPTY_SCAN_PAGES = 8
+const liveThroughSeqOf = (agent) => {
+  const raw = agent?.session?.seq
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw - 1 : undefined
+}
 // A round's events come in bursts; one `room` feed event covers each burst.
 const ROOM_SIGNAL_MS = 150
 // Non-revision pending items (approvals, browser holds) coalesce briefly into one `live` signal.
@@ -408,7 +411,7 @@ export function install(rt) {
     return typeof image === 'string' ? { botId: bot.id, ref: avatarRef(image), image } : { botId: bot.id, ref: null, image: null }
   }
 
-  async function roomChat(body, { rowLimit } = {}) {
+  async function roomChat(body) {
     const room = rt.roomOf(String(body.roomId ?? ''))
     if (room === undefined) throw Object.assign(new Error('Unknown group chat'), { code: 'bot/not-found' })
     const cursor = body.cursor ?? undefined
@@ -416,12 +419,13 @@ export function install(rt) {
     const parts = rt.partsOf(undefined, room.id)
     const index = Number.isInteger(cursor?.part) ? cursor.part : parts.length - 1
     if (index < 0 || index >= parts.length) return { roomId: room.id, items: [], cursor: null, running: false, speaking: null }
-    const part = parts[index]
-    const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(part.sessionId).catch(() => undefined)
+    const headPart = parts[index]
+    const headAgent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(headPart.sessionId).catch(() => undefined)
+    const headThroughSeq = liveThroughSeqOf(headAgent)
     const running = [...rt.roomProgress.entries()].filter(([, round]) => round.roomId === room.id)
     const speaking = running.map(([, round]) => round.slots?.find(slot => slot.status === 'speaking')?.id ?? round.speaking).find(Boolean) ?? null
-    const currentSeq = agent && Number.isInteger(Number(agent.session.seq)) ? Number(agent.session.seq) - 1 : -1
-    const turnAt = events => openTurnAt(ctx.get?.('sessionProjections'), agent?.session, events[0]?.seq)
+    const currentSeq = headThroughSeq ?? -1
+    const turnAt = (session, events) => openTurnAt(ctx.get?.('sessionProjections'), session, events[0]?.seq)
     const currentRoomSeq = Number.isInteger(room.seq) ? room.seq : 0
 
     const collectOpenCounts = (entries) => {
@@ -432,12 +436,12 @@ export function install(rt) {
       }
       return counts
     }
-    const stampPartSession = (items) => {
+    const stampPartSession = (items, sessionId) => {
       for (const item of items) {
         if (!item || typeof item !== 'object') continue
-        if (item.sessionId === undefined) item.sessionId = part.sessionId
+        if (item.sessionId === undefined) item.sessionId = sessionId
         if (typeof item.text === 'string') {
-          const text = rt.redactGroupVault?.(part.sessionId, item.text) ?? item.text
+          const text = rt.redactGroupVault?.(sessionId, item.text) ?? item.text
           if (text !== item.text) {
             item.text = text
             delete item.mentionRefs
@@ -448,7 +452,7 @@ export function install(rt) {
     }
     const makeTip = (openCounts) => ({
       boot,
-      sessionId: part.sessionId,
+      sessionId: headPart.sessionId,
       part: index,
       seq: currentSeq,
       roomSeq: currentRoomSeq,
@@ -470,7 +474,7 @@ export function install(rt) {
       && body.steps !== true
       && index === parts.length - 1
       && after.boot === boot
-      && after.sessionId === part.sessionId
+      && after.sessionId === headPart.sessionId
       && after.part === index
       && Number.isInteger(after.seq)
       && after.seq >= 0
@@ -508,11 +512,11 @@ export function install(rt) {
         const seqGap = currentSeq - after.seq
         if (seqGap <= ROOM_PAGE) {
           const deltaPage = await ctx.sessionController.page({
-            address: { kind: 'session', sessionId: part.sessionId },
-            ...(agent ? { throughSeq: currentSeq } : {}),
+            address: { kind: 'session', sessionId: headPart.sessionId },
+            ...(headThroughSeq !== undefined ? { throughSeq: headThroughSeq } : {}),
             maxMessages: Math.min(ROOM_PAGE, seqGap + 4),
           }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
-          const rawEvents = deltaPage.records.map(record => rt.projectGroupSessionEvent?.(part.sessionId, record.event) ?? record.event)
+          const rawEvents = deltaPage.records.map(record => rt.projectGroupSessionEvent?.(headPart.sessionId, record.event) ?? record.event)
           const covered = !deltaPage.hasMore || (rawEvents.length > 0 && rawEvents[0].seq <= after.seq + 1)
           if (covered) {
             const newEvents = rawEvents.filter(ev => Number.isInteger(ev?.seq) && ev.seq > after.seq)
@@ -520,8 +524,8 @@ export function install(rt) {
             const { items: deltaItems, open: deltaOpen } = roomItems(newEvents, (range) => {
               if (Number.isInteger(range?.from) && range.from < minNewRoundFrom) minNewRoundFrom = range.from
               return rt.groupRows?.(room.id, range.from, range.to, range.anchor) ?? []
-            }, turnAt(newEvents), seq => rt.sessionMentionRefs?.(part.sessionId, seq))
-            stampPartSession(deltaItems)
+            }, turnAt(headAgent?.session, newEvents), seq => rt.sessionMentionRefs?.(headPart.sessionId, seq))
+            stampPartSession(deltaItems, headPart.sessionId)
             const splicedCalls = new Set()
             for (const { callId, at } of deltaOpen.reverse()) {
               const round = rt.roomProgress.get(callId)
@@ -529,7 +533,7 @@ export function install(rt) {
               splicedCalls.add(callId)
               if (Number.isInteger(round.from) && round.from < minNewRoundFrom) minNewRoundFrom = round.from
               const said = Number.isInteger(round.from) ? rt.groupRows?.(room.id, round.from, undefined, round.anchor) ?? [] : round.replies ?? []
-              const live = stampPartSession(said.map((reply, idx) => replyItem(reply, `${callId}:${idx}`, { live: true })).filter(Boolean))
+              const live = stampPartSession(said.map((reply, idx) => replyItem(reply, `${callId}:${idx}`, { live: true })).filter(Boolean), headPart.sessionId)
               deltaItems.splice(at, 0, ...live)
             }
             const roomSeqCovered = currentRoomSeq === after.roomSeq || minNewRoundFrom <= after.roomSeq + 1
@@ -550,32 +554,95 @@ export function install(rt) {
       }
     }
 
-    const page = await ctx.sessionController.page({
-      address: { kind: 'session', sessionId: part.sessionId },
-      ...(agent ? { throughSeq: currentSeq } : {}),
-      ...(Number.isInteger(cursor?.beforeSeq) ? { beforeSeq: cursor.beforeSeq } : {}),
-      maxMessages: ROOM_PAGE,
-    }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
-    const events = page.records.map(record => rt.projectGroupSessionEvent?.(part.sessionId, record.event) ?? record.event)
-    const { items, open } = roomItems(events, range => rt.groupRows?.(room.id, range.from, range.to, range.anchor) ?? [], turnAt(events), seq => rt.sessionMentionRefs?.(part.sessionId, seq))
-    stampPartSession(items)
-    if (body.steps === true) await rt.applySteps?.(items, events, part.sessionId, { atTip: !Number.isInteger(cursor?.beforeSeq) && index === parts.length - 1 })
-    // Keep provisional replies outside stable paginated API history.
-    if (cursor === undefined && rowLimit === undefined) {
-      for (const { callId, at } of open.reverse()) {
-        const round = rt.roomProgress.get(callId)
-        if (round === undefined) continue
-        const said = Number.isInteger(round.from) ? rt.groupRows?.(room.id, round.from, undefined, round.anchor) ?? [] : round.replies ?? []
-        const live = stampPartSession(said.map((reply, idx) => replyItem(reply, `${callId}:${idx}`, { live: true })).filter(Boolean))
-        items.splice(at, 0, ...live)
+    // Walk backward across consecutive empty pages (filtered/invisible records) or freshly
+    // rolled-over empty parts within a bounded scan budget; stop as soon as any display item
+    // is found, or pause with the next cursor so the client can continue loading.
+    const deadline = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+    const settledCallIds = new Set()
+    let curIndex = index
+    let curBeforeSeq = Number.isInteger(cursor?.beforeSeq) ? cursor.beforeSeq : undefined
+    let cachedPartIndex = index
+    let curAgent = headAgent
+    let curLiveThrough = headThroughSeq
+    let items = []
+    let nextCursor = null
+
+    for (let scanned = 0; curIndex >= 0 && scanned < ROOM_EMPTY_SCAN_PAGES; scanned += 1) {
+      const curPart = parts[curIndex]
+      if (curIndex !== cachedPartIndex) {
+        cachedPartIndex = curIndex
+        curAgent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(curPart.sessionId).catch(() => undefined)
+        curLiveThrough = liveThroughSeqOf(curAgent)
       }
+      const boundThrough = Number.isInteger(curPart.throughSeq) ? curPart.throughSeq : undefined
+      const curThrough = curLiveThrough !== undefined && boundThrough !== undefined
+        ? Math.min(curLiveThrough, boundThrough)
+        : (boundThrough ?? curLiveThrough)
+
+      let events = []
+      let hasMore = false
+      if (curThrough === undefined || curThrough >= 0) {
+        const page = await ctx.sessionController.page({
+          address: { kind: 'session', sessionId: curPart.sessionId },
+          ...(curThrough !== undefined ? { throughSeq: curThrough } : {}),
+          ...(curBeforeSeq !== undefined ? { beforeSeq: curBeforeSeq } : {}),
+          maxMessages: ROOM_PAGE,
+        }, deadline)
+        events = page.records
+          .map(record => rt.projectGroupSessionEvent?.(curPart.sessionId, record.event) ?? record.event)
+          .filter(event => boundThrough === undefined || !Number.isInteger(event?.seq) || event.seq <= boundThrough)
+        hasMore = page.hasMore === true
+      }
+
+      const built = roomItems(
+        events,
+        range => rt.groupRows?.(room.id, range.from, range.to, range.anchor) ?? [],
+        turnAt(curAgent?.session, events),
+        seq => rt.sessionMentionRefs?.(curPart.sessionId, seq),
+      )
+      const partItems = stampPartSession(built.items, curPart.sessionId)
+      if (body.steps === true) {
+        await rt.applySteps?.(partItems, events, curPart.sessionId, {
+          atTip: curBeforeSeq === undefined && curIndex === parts.length - 1,
+        })
+      }
+      // The newest part shows what the running round has said so far, where its call sits.
+      // Collect settled `tool/result` callIds before splicing so neither same-page unparseable
+      // results nor results from newer empty pages of this scan splice stale live rows.
+      if (cursor === undefined && curIndex === parts.length - 1) {
+        for (const event of events) {
+          if (event?.type !== 'tool/result') continue
+          const callId = event.data?.message?.toolCallId
+          if (typeof callId === 'string') settledCallIds.add(callId)
+        }
+        for (const { callId, at } of built.open.reverse()) {
+          if (settledCallIds.has(callId)) continue
+          const round = rt.roomProgress.get(callId)
+          if (round === undefined) continue
+          const said = Number.isInteger(round.from) ? rt.groupRows?.(room.id, round.from, undefined, round.anchor) ?? [] : round.replies ?? []
+          const live = stampPartSession(said.map((reply, idx) => replyItem(reply, `${callId}:${idx}`, { live: true })).filter(Boolean), curPart.sessionId)
+          partItems.splice(at, 0, ...live)
+        }
+      }
+
+      const firstSeq = events[0]?.seq
+      const more = hasMore && events.length > 0 && Number.isInteger(firstSeq)
+        && (curBeforeSeq === undefined || firstSeq < curBeforeSeq)
+      nextCursor = more ? { part: curIndex, beforeSeq: firstSeq } : curIndex > 0 ? { part: curIndex - 1 } : null
+
+      if (partItems.length > 0 || nextCursor === null) {
+        items = partItems
+        break
+      }
+      curIndex = nextCursor.part
+      curBeforeSeq = nextCursor.beforeSeq
     }
-    const more = page.hasMore && events.length > 0
-    const next = more ? { part: index, beforeSeq: events[0].seq } : index > 0 ? { part: index - 1 } : null
+
     return {
       roomId: room.id,
-      ...(cursor === undefined && rowLimit === undefined ? { tip: makeTip(collectOpenCounts(running)) } : {}),
-      ...limitHistoryRows(items, next, events, index, cursor, rowLimit),
+      ...(cursor === undefined ? { tip: makeTip(collectOpenCounts(running)) } : {}),
+      items,
+      cursor: nextCursor,
       running: running.length > 0,
       speaking,
     }
@@ -802,29 +869,6 @@ export function install(rt) {
   const tooLarge = () => Object.assign(new Error('This file is too large to save here (over 16 MB)'), { code: 'bot/refused' })
   const unavailable = () => Object.assign(new Error('This file is no longer available'), { code: 'bot/not-found' })
   const fileLocators = new Map()
-  let verifiedWorkFile
-
-  async function workArtifactChunk(sessionId, seq, body, offset, chunked) {
-    if (!chunked || seq < 0 || seq >= Number.MAX_SAFE_INTEGER || !Number.isSafeInteger(body.index) || body.index < 0) throw unavailable()
-    const page = await ctx.sessionController.page({
-      address: { kind: 'session', sessionId }, beforeSeq: seq + 1, maxMessages: 1,
-    }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
-    const event = page.records.find(record => record.event?.seq === seq)?.event
-    const source = event?.data?.source
-    if (event?.type !== 'user/message' || source?.kind !== SOURCE_KIND || !['results', 'reply'].includes(source.role)) throw unavailable()
-    const file = mergeWorkArtifacts(source.workArtifacts)[body.index]
-    if (file === undefined || file.artifactId !== body.workArtifactId || offset > file.size
-      || (body.version !== undefined && body.version !== file.sha256)) throw unavailable()
-    const key = JSON.stringify([sessionId, seq, body.index, file.artifactId, file.sha256])
-    const cached = verifiedWorkFile
-    const data = offset > 0 && cached?.key === key && cached.expires > Date.now()
-      ? cached.data : await downloadWorkArtifact(rt, file)
-    const target = Math.min(offset + FILE_CHUNK_BYTES, data.length)
-    const done = target === data.length
-    verifiedWorkFile = done ? undefined : { key, data, expires: Date.now() + 30_000 }
-    return { name: file.name, mime: file.mime, size: file.size, version: file.sha256,
-      bytes: data.subarray(offset, target).toString('base64'), nextOffset: target, done }
-  }
   const FILE_LOCATOR_TTL = 60_000
   const FILE_LOCATORS_KEPT = 200
 
@@ -895,10 +939,6 @@ export function install(rt) {
     ].filter(Boolean))
     // Presented files keep their own part's sessionId, because seq is local to one Session.
     if (presentedSeq !== undefined && !owned.has(sessionId)) throw unavailable()
-    if (body.workArtifactId !== undefined) {
-      if (presentedSeq === undefined || attachmentId !== undefined) throw unavailable()
-      return workArtifactChunk(sessionId, presentedSeq, body, offset, chunked)
-    }
     const sessions = presentedSeq !== undefined ? [sessionId] : [...owned].reverse()
     const overflowDownload = async ref => {
       const file = await rt.projectRoomOverflow(ref, FILE_DOWNLOAD_MAX).catch(() => undefined)
@@ -1272,7 +1312,7 @@ export function install(rt) {
       case 'hello': return hello(body)
       case 'notices': return notices(body)
       case 'avatar': return avatar(body)
-      case 'room-chat': return roomChat(body, options)
+      case 'room-chat': return roomChat(body)
       case 'image': return image(body)
       case 'file-download': return fileDownload(body)
       case 'markdown-image': return markdownImage(body, options)

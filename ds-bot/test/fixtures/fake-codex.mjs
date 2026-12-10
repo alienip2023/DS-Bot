@@ -22,7 +22,6 @@ import { appendFileSync, existsSync } from 'node:fs'
 import { JsonRpcPeer, wireProcess } from '../../src/host/local-agents/jsonrpc.js'
 const exitAfterTurn = process.argv.includes('--exit-after-turn')
 const textOnly = process.argv.includes('--text-only')
-const parityCompletion = process.argv.includes('--parity-completion')
 const holdCompact = process.argv.includes('--hold-compact')
 const failResume = process.argv.includes('--fail-resume')
 const failStart = process.argv.includes('--fail-start')
@@ -30,25 +29,10 @@ const cacheMcpTools = process.argv.includes('--cache-mcp-tools')
 const folderHandoff = process.argv.includes('--folder-handoff')
 const recordAt = process.argv.indexOf('--record')
 const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
-const resolvedSandboxAt = process.argv.indexOf('--resolved-sandbox')
-const resolvedSandbox = resolvedSandboxAt === -1 ? undefined : JSON.parse(process.argv[resolvedSandboxAt + 1])
-const topLevelSandboxAt = process.argv.indexOf('--top-level-sandbox')
-const topLevelSandbox = topLevelSandboxAt === -1 ? undefined : JSON.parse(process.argv[topLevelSandboxAt + 1])
-const sandboxTypes = new Map([
-  ['read-only', 'readOnly'],
-  ['workspace-write', 'workspaceWrite'],
-  ['danger-full-access', 'dangerFullAccess'],
-])
-const threadResult = (id, requestedSandbox) => {
-  if (topLevelSandboxAt !== -1) {
-    return { thread: { id, ...(resolvedSandboxAt === -1 ? {} : { sandbox: resolvedSandbox }) }, sandbox: topLevelSandbox }
-  }
-  const type = sandboxTypes.get(requestedSandbox)
-  const sandbox = resolvedSandboxAt === -1 && type !== undefined ? { type } : resolvedSandbox
-  return { thread: { id, ...(sandbox === undefined ? {} : { sandbox }) } }
-}
 const threadStartGateAt = process.argv.indexOf('--thread-start-gate')
 const threadStartGate = threadStartGateAt === -1 ? undefined : process.argv[threadStartGateAt + 1]
+const turnErrorAt = process.argv.indexOf('--turn-error')
+const turnError = turnErrorAt === -1 ? undefined : JSON.parse(process.argv[turnErrorAt + 1])
 const record = (method, params) => {
   if (recordPath !== undefined) appendFileSync(recordPath, `${JSON.stringify({ method, params })}\n`)
 }
@@ -140,11 +124,9 @@ async function callMcpTool(params, name, args = {}) {
 }
 
 function runTurn(thread, turnId, text, effort, images = []) {
-  if (parityCompletion) {
-    const marker = /\bcodex-delegated-[a-f0-9]{12}\b/.exec(text)?.[0]
-    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i1', type: 'agentMessage', text: `ok: ${marker ?? 'fixture setup'}` } })
+  if (turnError !== undefined) {
     thread.turn = undefined
-    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'failed', error: turnError } })
     return
   }
   if (folderHandoff) {
@@ -436,12 +418,12 @@ process.stdin.on('data', (chunk) => {
         const thread = { id: randomUUID(), params }
         if (cacheMcpTools) thread.cachedTools = fetchMcpToolsOnce(params).catch(() => [])
         threads.set(thread.id, thread)
-        if (threadStartGate === undefined) reply(id, threadResult(thread.id, params.sandbox))
+        if (threadStartGate === undefined) reply(id, { thread: { id: thread.id } })
         else {
           const timer = setInterval(() => {
             if (!existsSync(threadStartGate)) return
             clearInterval(timer)
-            reply(id, threadResult(thread.id, params.sandbox))
+            reply(id, { thread: { id: thread.id } })
             record('thread/start:replied', {})
           }, 10)
         }
@@ -458,7 +440,7 @@ process.stdin.on('data', (chunk) => {
         thread.params ??= params
         if (cacheMcpTools && existing === undefined) thread.cachedTools = fetchMcpToolsOnce(params).catch(() => [])
         threads.set(thread.id, thread)
-        reply(id, threadResult(params.threadId, params.sandbox))
+        reply(id, { thread: { id: params.threadId } })
         break
       }
       case 'thread/inject_items': reply(id, {}); break

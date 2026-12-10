@@ -7,6 +7,7 @@ import { messageAnchor, sessionEventMessageId } from './message-jump.js'
 import { SmileIcon, ReplyIcon, DotsIcon, CheckIcon, DownloadIcon, CopyIcon, EyeIcon, HideIcon, GoalIcon, MemoryIcon } from './icons.js'
 import { detectSecrets, projectSecretsToSlice } from '../shared/secret-mask.js'
 import { ChangesCard } from './changes-card.js'
+import { SideAppCard } from './side-app-card.js'
 import { goalEventText } from './goal.js'
 import { colorOf, toolState, BotMark, RoomAvatar } from './mark.js'
 import { CellEmpty } from './cell-empty.js'
@@ -30,6 +31,7 @@ import { metaToolTextName } from '../shared/meta-tools.js'
 import { FOLD_AT, FOLD_HUGE, stripLongNote, useFold } from './fold.js'
 import { useSessionMentions } from './session-mentions.js'
 import { ReplyGuide } from './reading.js'
+import { consumeEarlierPages, peekEarlierPage, peekEarlierPages, primeEarlierPage, primeEarlierPages } from './earlier-cache.js'
 import { noHover, useViewport, viewBottom } from './motion.js'
 import { BtwCardView } from './btw.js'
 import { partIndexOf, withBtwRows } from './btw-model.js'
@@ -670,8 +672,13 @@ export function syncGroupChains(flow) {
     const chainNext = Boolean(botId && next?.classList.contains('bt-group-msg') && next.dataset.botId === botId)
     if (chainPrev) curr.dataset.chainPrev = ''; else delete curr.dataset.chainPrev
     if (chainNext) curr.dataset.chainNext = ''; else delete curr.dataset.chainNext
-    syncHostAncestors(curr)
-    const turn = curr.closest('[data-bt-group-key]')
+    // Only stamp host ancestors when the turn wrapper is missing `data-bt-group-key`
+    // (avoid O(M^2) full-scroller queries across every existing message on each append).
+    let turn = curr.closest('[data-bt-group-key]')
+    if (!turn) {
+      syncHostAncestors(curr)
+      turn = curr.closest('[data-bt-group-key]')
+    }
     if (turn) {
       if (chainPrev) turn.dataset.btChainPrev = ''; else delete turn.dataset.btChainPrev
       if (chainNext) turn.dataset.btChainNext = ''; else delete turn.dataset.btChainNext
@@ -977,50 +984,134 @@ export function earlierItems(pages, { cursor, loading } = {}) {
   return { items, hasContent: items.some(item => item.kind !== 'divider') }
 }
 
+export { peekEarlierPage, peekEarlierPages, primeEarlierPage, primeEarlierPages }
+
+function viewFromPrimed(sessionId, entries, partIndexFor) {
+  let pages = []
+  let startedAt = null
+  let cursor
+  for (const item of entries) {
+    const page = item?.page ?? item
+    if (!page) continue
+    pages = mergeEarlierPage(pages, page, partIndexFor(item?.cursorUsed))
+    if (startedAt === null && page.startedAt !== undefined && page.startedAt !== null) startedAt = page.startedAt
+    cursor = page.cursor
+  }
+  return { sessionId, pages, cursor, loading: false, failed: false, startedAt }
+}
+
+export const MAX_EARLIER_EMPTY_AUTO_PAGES = 8
+
+function earlierCursorKey(cursor) {
+  if (!cursor) return null
+  if (typeof cursor !== 'object') return String(cursor)
+  if (Number.isInteger(cursor.part)) {
+    return `${cursor.part}:${Number.isInteger(cursor.beforeSeq) ? cursor.beforeSeq : 'start'}`
+  }
+  try { return JSON.stringify(cursor) } catch { return null }
+}
+
 // The earlier parts of a Bot's own chat, above its current part as one conversation.
 // Pages load from the host as the user scrolls up; a thin line marks where each
 // part begins, the last one where the current part begins.
 export function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }) {
-  const [view, setView] = useState({ pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
+  const closedEarlier = earlierClosedKey(roster.byId[sessionId]?.parts, sessionId, roster.closedCards)
+  const ownerId = roster.byId[sessionId]?.id ?? roster.roomsById[sessionId]?.id ?? null
+  const partIndexFor = (cursor) => {
+    const room = roster.roomsById[sessionId]
+    const owner = roster.byId[sessionId] ?? (room === undefined ? undefined : { parts: room.ownParts, sessionId: room.sessionId })
+    return partIndexOf(owner, sessionId, cursor)
+  }
+  const initialPrimed = useRef(undefined)
+  if (initialPrimed.current === undefined) initialPrimed.current = peekEarlierPages(sessionId)
+  const [view, setView] = useState(() => {
+    const entries = initialPrimed.current
+    if (!entries) return { sessionId, pages: [], cursor: undefined, loading: true, failed: false, startedAt: null }
+    return viewFromPrimed(sessionId, entries, partIndexFor)
+  })
   const top = useRef(null)
   const busy = useRef(false)
   const generation = useRef(0)
   const restore = useRef(null)
-  const load = (cursor) => {
+  const autoScan = useRef({ empty: 0, tried: new Set() })
+  const prevOwnerRef = useRef(ownerId)
+  const prevSessionRef = useRef(sessionId)
+  const prevClosedRef = useRef(closedEarlier)
+  const consumedPrimeKeyRef = useRef(initialPrimed.current ? `${sessionId}:${closedEarlier}` : '')
+  // Synchronously adopt preloaded earlier pages when the same-Bot session rolls over
+  // while EarlierParts stays mounted, preventing even a single frame of stale/missing history.
+  if (view.sessionId !== sessionId) {
+    const primed = peekEarlierPages(sessionId)
+    if (primed) {
+      consumedPrimeKeyRef.current = `${sessionId}:${closedEarlier}`
+      setView(viewFromPrimed(sessionId, primed, partIndexFor))
+    }
+  }
+  const load = (cursor, { replace = false, silent = false, auto = false } = {}) => {
     if (busy.current) return
     const mine = generation.current
     // The host numbers a page by the same part index: cursor.part, or the part
     // before this one. A group's own Session chains `room.ownParts` + `sessionId`.
-    const room = roster.roomsById[sessionId]
-    const owner = roster.byId[sessionId] ?? (room === undefined ? undefined : { parts: room.ownParts, sessionId: room.sessionId })
-    const partIndex = partIndexOf(owner, sessionId, cursor)
+    const partIndex = partIndexFor(cursor)
+    if (!auto) autoScan.current = { empty: 0, tried: new Set() }
     busy.current = true
-    setView(current => ({ ...current, loading: true, failed: false }))
+    if (!silent) setView(current => ({ ...current, loading: true, failed: false }))
     actions.earlier(sessionId, cursor, typeof renderDeliverables === 'function').then((page) => {
       if (mine !== generation.current) return
       busy.current = false
+      const hasVisible = (Array.isArray(page?.items) && page.items.some(item => item?.kind !== 'divider'))
+        || (Array.isArray(page?.btw) && page.btw.length > 0)
+      if (auto) {
+        if (hasVisible) autoScan.current.empty = 0
+        else autoScan.current.empty += 1
+      }
       // The chat's scroller does not anchor content prepended above the viewport,
       // so the page keeps its distance from the end by hand.
       const scroller = top.current && scrollParent(top.current)
-      if (scroller) restore.current = { scroller, fromEnd: scroller.scrollHeight - scroller.scrollTop }
+      if (scroller && !replace) restore.current = { scroller, fromEnd: scroller.scrollHeight - scroller.scrollTop }
       setView(current => ({
-        pages: mergeEarlierPage(current.pages, page, partIndex),
+        sessionId,
+        pages: mergeEarlierPage(replace ? [] : current.pages, page, partIndex),
         cursor: page.cursor,
         loading: false,
         failed: false,
-        startedAt: page.startedAt ?? current.startedAt,
+        startedAt: page.startedAt ?? (replace ? null : current.startedAt),
       }))
     }, () => {
       if (mine !== generation.current) return
       busy.current = false
-      setView(current => ({ ...current, loading: false, failed: true }))
+      setView(current => ({ ...current, sessionId, loading: false, failed: true }))
     })
   }
-  const closedEarlier = earlierClosedKey(roster.byId[sessionId]?.parts, sessionId, roster.closedCards)
   useEffect(() => {
+    const key = `${sessionId}:${closedEarlier}`
+    const sameOwner = ownerId !== null && prevOwnerRef.current === ownerId
+    const sameSession = prevSessionRef.current === sessionId
+    const closedChangedSameSession = sameSession && prevClosedRef.current !== closedEarlier
+    prevOwnerRef.current = ownerId
+    prevSessionRef.current = sessionId
+    prevClosedRef.current = closedEarlier
     generation.current += 1
     busy.current = false
-    setView({ pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
+    autoScan.current = { empty: 0, tried: new Set() }
+    if (consumedPrimeKeyRef.current === key) {
+      consumedPrimeKeyRef.current = ''
+      consumeEarlierPages(sessionId)
+      return () => { generation.current += 1 }
+    }
+    const primed = !closedChangedSameSession ? peekEarlierPages(sessionId) : null
+    if (primed) {
+      consumeEarlierPages(sessionId)
+      setView(viewFromPrimed(sessionId, primed, partIndexFor))
+      return () => { generation.current += 1 }
+    }
+    if (sameOwner) {
+      // Keep the previous segment's rendered history on screen until the new segment's
+      // earlier page arrives, so same-Bot part rollovers never flash blank or show a loader.
+      load(undefined, { replace: true, silent: true })
+      return () => { generation.current += 1 }
+    }
+    setView({ sessionId, pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
     load(undefined)
     return () => { generation.current += 1 }
   }, [sessionId, closedEarlier])
@@ -1031,9 +1122,15 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, rend
   }, [view.pages])
   useEffect(() => {
     const node = top.current
-    if (!node || view.loading || view.failed || !view.cursor || typeof IntersectionObserver !== 'function') return undefined
+    const key = earlierCursorKey(view.cursor)
+    if (!node || view.loading || view.failed || !view.cursor || key === null || typeof IntersectionObserver !== 'function') return undefined
+    if (autoScan.current.empty >= MAX_EARLIER_EMPTY_AUTO_PAGES || autoScan.current.tried.has(key)) return undefined
     const observer = new IntersectionObserver((entries) => {
-      if (entries.some(entry => entry.isIntersecting)) load(view.cursor)
+      if (autoScan.current.empty >= MAX_EARLIER_EMPTY_AUTO_PAGES || autoScan.current.tried.has(key)) return
+      if (entries.some(entry => entry.isIntersecting)) {
+        autoScan.current.tried.add(key)
+        load(view.cursor, { auto: true })
+      }
     }, { root: scrollParent(node), rootMargin: '600px 0px 0px 0px' })
     observer.observe(node)
     return () => observer.disconnect()
@@ -1467,6 +1564,13 @@ export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, c
   })
 }
 
+export function ProfileUpdateCell({ node }) {
+  const source = node?.data?.source
+  return source?.kind === 'bot' && source.role === 'update'
+    ? h('div', { className: 'bt-event' }, t('Profile updated'))
+    : h(CellEmpty)
+}
+
 export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTurnClock, useUi, actions }) {
   const roster = useRosterPick(useRoster, TRIGGER_ROSTER_FIELDS)
   const data = node.data
@@ -1519,10 +1623,11 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
       // Background task handoff notices and computer handback notices are model-only context.
       if (source.role === 'kickoff' || source.role === 'room' || source.role === 'goal' || source.role === 'task-handoff' || source.role === 'handback') return null
       // The secret card itself shows what the user did; the note to the Bot stays out.
-      if (source.role === 'secret' || source.silent === true || deferred) return null
-      // A profile notice is the user's edit landing in the Bot's chat, not a peer
-      // message: show it as an event, with no exchange to open.
-      if (source.role === 'update') return h('div', { className: 'bt-event' }, t('Profile updated'))
+      if (source.role === 'secret' || deferred) return null
+      // A non-waking profile notice still appears as a chat event.
+      if (source.role === 'update') return h(ProfileUpdateCell, { node })
+      if (source.role === 'note' || source.role === 'cancelled' || source.silent === true) return null
+
       if (source.role === 'post') {
         // A post logged into a running round already shows there, not again as a trigger.
         if (source.logged !== undefined) return null
@@ -1650,13 +1755,41 @@ export { CellEmpty }
 
 // A pause longer than this splits the transcript with a time separator.
 const SEPARATOR_GAP_MS = 30 * 60 * 1000
-function nextTurnStart(turns, turn) {
-  let next
+const turnStartIndexCache = new WeakMap()
+function turnStartIndexOf(turns) {
+  let cached = turnStartIndexCache.get(turns)
+  if (cached !== undefined) return cached
+  const ordered = []
   for (const key in turns) {
-    const candidate = Number(key)
-    if (candidate > turn && turns[key].first !== undefined && (next === undefined || candidate < next)) next = candidate
+    const first = turns[key]?.first
+    if (first !== undefined) ordered.push([Number(key), first])
   }
-  return next === undefined ? undefined : turns[next].first
+  ordered.sort((a, b) => a[0] - b[0])
+  const nextByTurn = new Map()
+  for (let i = 0; i < ordered.length - 1; i += 1) {
+    nextByTurn.set(ordered[i][0], ordered[i + 1][1])
+  }
+  cached = { ordered, nextByTurn }
+  turnStartIndexCache.set(turns, cached)
+  return cached
+}
+function nextTurnStart(turns, turn) {
+  if (!turns || (!Number.isFinite(turn) && turn !== -Infinity)) return undefined
+  const { ordered, nextByTurn } = turnStartIndexOf(turns)
+  if (ordered.length === 0) return undefined
+  if (turn === -Infinity) return ordered[0][1]
+  const direct = nextByTurn.get(turn)
+  if (direct !== undefined) return direct
+  // Binary search for the smallest turn strictly greater than `turn` (handles turns
+  // without their own `first` timestamp or the final turn).
+  let lo = 0
+  let hi = ordered.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (ordered[mid][0] <= turn) lo = mid + 1
+    else hi = mid
+  }
+  return lo < ordered.length ? ordered[lo][1] : undefined
 }
 // The first turn the transcript shows: the earliest rendered start, with only hidden
 // exchange turns before it. `firstTurns` lists the outline's first turns.
@@ -2133,8 +2266,8 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
   // so the cell redraws only when that changes.
   const pending = range !== undefined ? (view?.open ? view.speaking ?? [] : []) : done ? [] : live.speaking
   const doing = JSON.parse(useWork?.(work => JSON.stringify(pending.map((id) => {
-    const tool = work.bots?.[id]?.tool
-    return tool ? [tool, workPhrase(work.bots[id])] : []
+    const entry = work.rooms?.[roster.roomsById[sessionId]?.id]?.find(item => item.botId === id)
+    return entry ? [entry.tool, entry.tool ? workPhrase(entry) : '', entry.since, entry.switching === true] : []
   }))) ?? '[]')
   if (replies.length === 0 && pending.length === 0) {
     // A pruned tool result left nothing to draw; keep a marker row instead of an
@@ -2186,17 +2319,23 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
     pending.map((id, at) => {
       const bot = roster.byId[id]
       if (!bot) return null
-      const [tool, phrase] = doing[at] ?? []
-      return h('div', { key: `pending-${id}`, className: 'bt-activity' },
+      const [tool, phrase, since, switching] = doing[at] ?? []
+      const text = phrase ? `${bot.name} · ${phrase}…` : t('{name} is typing…', { name: bot.name })
+      const canOpen = room && actions.openGroupActivity
+      const label = t('View {name}’s group activity', { name: bot.name })
+      return h(canOpen ? 'button' : 'div', {
+        key: `pending-${id}`, className: canOpen ? 'bt-activity bt-activity-open' : 'bt-activity',
+        ...(canOpen ? { type: 'button', title: label, 'aria-label': `${text} · ${label}`, onClick: () => actions.openGroupActivity(room.id, id, since, switching) } : {}),
+      },
         h(BotMark, { bot: bot, size: 22, state: tool ? toolState(tool) : 'thinking' }),
-        h(Shimmer, null, phrase ? `${bot.name} · ${phrase}…` : t('{name} is typing…', { name: bot.name })))
+        h(Shimmer, null, text))
     }))
 }
 
 // The calls ToolCell draws. A PTC program (`run_code`) dispatches the real tools as
 // its sub-calls, so a call draws by its own name wherever it sits in the tree.
 const isComputerCall = name => name === 'cua' || name?.startsWith('cua_driver_native__') === true
-const DRAWN = new Set(['message_bot', 'delegate_work', 'ask_back', 'answer_work', 'cancel_work', 'note_bot', 'stop_bot', 'create_bot', 'update_bot', 'group_relay', 'create_group', 'update_group', 'delete_group', 'post_to_group', 'ask_user', 'request_secret', 'request_connector', 'mail_send', 'ask_user_question', 'show_view', 'browser_handoff', 'computer_handoff', 'read_group_chat', 'bot_remember', 'bot_forget', 'remember', 'forget'])
+const DRAWN = new Set(['message_bot', 'delegate_work', 'ask_back', 'answer_work', 'cancel_work', 'note_bot', 'stop_bot', 'create_bot', 'update_bot', 'group_relay', 'create_group', 'update_group', 'delete_group', 'post_to_group', 'ask_user', 'request_secret', 'request_connector', 'mail_send', 'ask_user_question', 'show_view', 'browser_handoff', 'computer_handoff', 'read_group_chat', 'bot_remember', 'bot_forget', 'remember', 'forget', 'open_canvas', 'open_reader'])
 // Calls whose card a dock above the composer carries when the call is not drawn.
 const CARDS = new Set(['ask_user', 'request_secret', 'request_connector', 'mail_send', 'show_view', 'browser_handoff', 'computer_handoff'])
 export const isBotTool = name => DRAWN.has(name) || isComputerCall(name)
@@ -2297,6 +2436,9 @@ function renderCall(call, { sessionId, roster, actions, useRoster, useUi, useWor
       return h(ConnectorToolCell, { sessionId, callId: call.callId, done, content: call.content, roster, actions, heldCards })
     case 'mail_send':
       return h(MailToolCell, { sessionId, callId: call.callId, done, content: call.content, roster, actions, heldCards })
+    case 'open_canvas':
+    case 'open_reader':
+      return h(SideAppCard, { tool, done, isError: call.isError === true, content: call.content, arg, sessionId, actions })
     case 'browser_handoff':
       return h(HandoffCall, { sessionId, callId: call.callId, roster, actions, heldCards, hooks })
     case 'computer_handoff':

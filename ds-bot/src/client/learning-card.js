@@ -6,8 +6,8 @@ import { t } from './i18n.js'
 import { CheckIcon, MemoryIcon, PencilIcon } from './icons.js'
 import { spring, SPRING_TAP, useLinger } from './motion.js'
 import { useEscape } from './overlay-hooks.js'
-import { ActionCard, SettledCard } from './ui/card.js'
-import { SwitchRow } from './ui/controls.js'
+import { ViewCard } from './ui/card.js'
+
 import { IslandPanel, IslandPod } from './ui/island.js'
 import { lruGet, lruSet } from './lru.js'
 
@@ -128,7 +128,8 @@ export function ProposalCard({ proposal, initialError = '', onFailure, onResolve
   const kind = t(agents ? 'AGENTS.md update' : update ? 'Skill update' : 'New skill')
   if (outcome) {
     const what = agents ? proposal.folder : proposal.name
-    return h(SettledCard, {
+    return h(ViewCard, {
+    settled: true,
       inline: false,
       className: 'bt-learning-card bt-learning-settled',
       ariaLabel: `${kind} · ${what}`,
@@ -143,7 +144,7 @@ export function ProposalCard({ proposal, initialError = '', onFailure, onResolve
     }, change)
   }
   const oldDetail = update && typeof proposal.previous?.description === 'string' && proposal.previous.description !== proposal.description ? proposal.previous.description : undefined
-  return h(ActionCard, {
+  return h(ViewCard, {
     wrap: false,
     className: 'bt-learning-card',
     titleId,

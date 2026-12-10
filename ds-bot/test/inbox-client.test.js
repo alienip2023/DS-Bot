@@ -11,7 +11,7 @@ import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 async function load() {
-  const code = await loadClientBundle("export { InboxPane, InboxEntry } from './src/client/inbox.js'")
+  const code = await loadClientBundle("export { InboxPane, InboxEntry } from './src/client/inbox.js'\nexport { waitsOf } from './src/client/inbox-summary.js'")
   const harness = makeStatefulReact()
   const mod = { exports: {} }
   new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (id === 'react-dom' ? { createPortal: el => el } : harness.React))
@@ -95,10 +95,10 @@ test('the page shows the host\'s list in its three groups, directly actionable w
   const { draw } = await openPage(t)
   const tree = draw()
   const sections = all(tree, node => hasClass(node, 'bt-ib-sec'))
-  assert.deepEqual(sections.map(section => textOf(all(section, node => node.type === 'h3')[0])), ['Your call6', 'Needs a fix3'])
+  assert.deepEqual(sections.map(section => textOf(all(section, node => node.type === 'h3')[0])), ['Your call6', 'Needs a fix2'])
   assert.deepEqual(rows(tree).map(row => row.props['data-item-id']), [
     'connector:con-1', 'secret:sec-1', 'question:q-own', 'question:q-group', 'goal:goal-1', 'mail:mail-1',
-    'room-paused:desk', 'paused:work-1', 'blocked:coder',
+    'room-paused:desk', 'blocked:coder',
   ])
   const headerOf = (id) => {
     const row = rowOf(tree, id)
@@ -111,7 +111,7 @@ test('the page shows the host\'s list in its three groups, directly actionable w
   assert.equal(headerOf('secret:sec-1'), 'Writer | Secret')
   assert.equal(headerOf('mail:mail-1'), 'Chief | Email')
   assert.equal(headerOf('room-paused:desk'), 'Desk | Paused')
-  assert.equal(headerOf('paused:work-1'), 'Chief | Paused')
+  assert.equal(rowOf(tree, 'paused:work-1'), undefined)
   assert.equal(headerOf('blocked:coder'), 'Coder | Stopped')
   // Every item's own card or action is already rendered directly in the list.
   assert.match(textOf(rowOf(tree, 'question:q-group')), /Which branch\?/)
@@ -121,8 +121,28 @@ test('the page shows the host\'s list in its three groups, directly actionable w
   assert.ok(button(rowOf(tree, 'question:q-group'), 'Open in chat'))
   // The tabs count what waits; the filter pills list every Bot and group something waits in.
   const tabBar = all(tree, node => hasClass(node, 'bt-ib-seg'))[0]
-  assert.deepEqual(all(tabBar, node => node.type === 'button' && node.props['aria-pressed'] !== undefined).map(textOf), ['Waiting for you9', 'New replies'])
+  assert.deepEqual(all(tabBar, node => node.type === 'button' && node.props['aria-pressed'] !== undefined).map(textOf), ['Waiting for you8', 'New replies'])
   assert.deepEqual(all(tree, node => hasClass(node, 'bt-ib-pill')).map(textOf), ['All', 'Chief', 'Writer', 'Desk', 'Coder'])
+})
+
+test('group failures open the group and Retry forwards the member Session', async (t) => {
+  const state = team()
+  state.bots.writer.blocked = { code: 'LOCAL_AGENT_ERROR', at: 50, roomId: 'desk', sessionId: 'desk-writer' }
+  delete state.questions.writer
+  delete state.secretRequests.writer
+  const { rt, page, roster, draw, opened } = await openPage(t, state)
+  const delivered = []
+  rt.deliver = async target => { delivered.push([target.toId, target.roomId, target.sessionId]) }
+  const row = rowOf(draw(), 'blocked:writer')
+  assert.ok(row)
+  const snap = roster.getSnapshot()
+  assert.equal(page.waitsOf({ inbox: { items: snap.inbox.items.filter(item => item.kind === 'blocked') } }, { botId: 'writer' }).any, false)
+  assert.equal(page.waitsOf(snap, { roomId: 'desk' }).any, true)
+  button(row, 'Open in chat').props.onClick()
+  assert.deepEqual(opened, ['desk'])
+  button(row, 'Retry').props.onClick()
+  for (let i = 0; i < 100 && delivered.length === 0; i += 1) await sleep(5)
+  assert.deepEqual(delivered, [['writer', 'desk', 'desk-writer']])
 })
 
 test('the private Inbox renders and counts a secret from a group', async (t) => {
@@ -132,7 +152,7 @@ test('the private Inbox renders and counts a secret from a group', async (t) => 
     name: 'GROUP_DEMO_TOKEN', purpose: 'Private group request', kind: 'fill', status: 'pending', askedAt: 25,
   })
   const { draw, roster } = await openPage(t, state)
-  assert.equal(roster.getSnapshot().inbox.count, 10)
+  assert.equal(roster.getSnapshot().inbox.count, 9)
   const tree = draw()
   const row = rowOf(tree, 'secret:sec-group')
   assert.ok(row)
@@ -225,8 +245,11 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
   const { harness, InboxPane } = await load()
   t.after(() => { harness.unmount(); restore() })
   const events = []
-  const answerCalls = []
+  let answerCalls = 0
+  const answerArgs = []
   let resolveAnswer
+  let rejectAnswer
+  const reported = []
   const roster = {
     bots: [{ id: 'writer', name: 'Writer', sessionId: 'writer', createdAt: 1 }],
     rooms: [],
@@ -246,13 +269,12 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
     openSession: id => events.push(`openSession:${id}`),
     openBrowser: id => events.push(`openBrowser:${id}`),
     browserTakeover: async id => { events.push(`takeover:${id}`) },
-    answerApproval: (...args) => { answerCalls.push(args); return new Promise(resolve => { resolveAnswer = resolve }) },
-    reportError: (err) => { throw err },
+    answerApproval: (...args) => { answerArgs.push(args); answerCalls += 1; return new Promise((resolve, reject) => { resolveAnswer = resolve; rejectAnswer = reject }) },
+    reportError: (err) => { reported.push(err) },
   }
   const draw = () => harness.render(harness.React.createElement(InboxPane, {
     paneLeft: 280, roster, actions,
-    useWork: pick => pick({ approvals: [{ id: 'ap-1', botId: 'writer', sessionId: 'writer', fingerprint: 'fixture-fingerprint',
-      tool: 'bash', detail: { code: 'ls' }, answerable: true }], paused: [] }),
+    useWork: pick => pick({ approvals: [{ id: 'ap-1', botId: 'writer', sessionId: 'writer', fingerprint: 'approval-fingerprint', tool: 'bash', detail: { code: 'ls' }, answerable: true }], paused: [] }),
     useComputer: pick => pick({ asks: {}, holds: {} }),
     useBrowserHolds: pick => pick({ writer: { by: 'bot', reason: 'login', note: 'Sign in', callId: 'bh-1' } }),
     useSessionStatus: pick => pick(new Map()),
@@ -267,9 +289,22 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
   assert.equal(button(rowOf(tree, 'approval:ap-1'), 'Allow once').props.disabled, true)
   button(apRow, 'Allow once').props.onClick()
   await sleep(0)
-  assert.deepEqual(answerCalls, [['ap-1', 'allow', { sessionId: 'writer', fingerprint: 'fixture-fingerprint' }]])
+  assert.equal(answerCalls, 1)
+  assert.deepEqual(answerArgs, [['ap-1', 'allow', { sessionId: 'writer', fingerprint: 'approval-fingerprint' }]])
   tree = draw()
   assert.equal(button(rowOf(tree, 'approval:ap-1'), 'Allow once').props.disabled, true, 'duplicate click does not clear busy before request resolves')
+  // A failed answer frees the card's buttons and shows the error on it, so the user can retry.
+  rejectAnswer(new Error('host offline'))
+  await sleep(0)
+  await sleep(0)
+  tree = draw()
+  const failedRow = rowOf(tree, 'approval:ap-1')
+  assert.equal(button(failedRow, 'Allow once').props.disabled, false, 'a failed answer frees the buttons')
+  assert.match(textOf(failedRow), /host offline/)
+  assert.equal(reported.length, 0, 'the card shows the failure; no second toast')
+  button(failedRow, 'Allow once').props.onClick()
+  await sleep(0)
+  assert.equal(answerCalls, 2)
   resolveAnswer()
   await sleep(0)
 

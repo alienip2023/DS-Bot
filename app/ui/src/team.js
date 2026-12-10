@@ -12,6 +12,11 @@ import { frameLayout } from '../../../ds-bot/src/client/frame-layout.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { messageJumpTarget } from '../../../ds-bot/src/client/message-jump.js'
 import { requestPreparation } from '../../../ds-bot/src/client/speech.js'
+import {
+  canonicalNavigationTarget,
+  createSessionHistory,
+  isNavigationTargetReachable,
+} from '../../../ds-bot/src/client/session-history.js'
 import { writeMode } from '../../../ds-bot/src/client/surface.js'
 import {
   createBrowserController,
@@ -24,6 +29,7 @@ import {
   createTeamStore,
   createUpdateController,
   EMPTY_PENDING,
+  ownerOfSession,
   pruneRemovedChatDrafts,
   sectionFoldWrites,
   startComputerBridge,
@@ -45,6 +51,7 @@ import { slots } from './slots.js'
 // Memory news and connector states change without a notice on the feed.
 const CATCH_UP_MS = 15_000
 const RECONNECT_NOTICE_MS = 2_000
+const SHOWN_SESSION_KEY = 'ds-bot:desktop-session'
 export const CLASSIC_BROWSER_OWNER = 'classic'
 
 // A selection from a source. The value is kept per snapshot and selector, so React reads
@@ -91,6 +98,11 @@ export function createTeam() {
   // Remember positions in both modes so switching Bot <-> Classic preserves each side.
   let lastTeamSession = null
   let lastAgentSession = null
+  const sessionHistory = createSessionHistory()
+  let applyingHistory = 0
+  // Session storage survives a reload of this window, including after renderer loss.
+  let restoreSession = null
+  try { restoreSession = globalThis.sessionStorage?.getItem(SHOWN_SESSION_KEY) ?? null } catch { /* storage unavailable */ }
   let terminalNonceSeq = 0
   const agentNewInFlight = new Map()
   const pendingAgentSession = new Map()
@@ -256,19 +268,24 @@ export function createTeam() {
         void refreshClassicSessions()
       }
       // Follow a Bot or group chat onto its new segment when context rolls over or moves to background.
-      // On first load in Bot mode, land on the Main Bot in the same tick as `roster.set` so the
+      // On first load in Bot mode, land on the chosen chat in the same tick as `roster.set` so the
       // team window paints the chat immediately instead of sitting 400 ms on a blank main area.
       const open = shown.getSnapshot()
+      const remembered = restoreSession
+      restoreSession = null
       if (open) {
         const target = indexed.byId[open] ?? indexed.roomsById[open]
         const nextPart = target ? currentPart(target) : open
         if (nextPart && nextPart !== open) show(nextPart)
       } else if (surface.getSnapshot().mode === 'agent') {
         const firstAgent = (indexed.agents ?? [])[0]
-        const latest = firstAgent ? (latestAgentSession(firstAgent.id) ?? firstAgent.sessions?.[0]) : undefined
-        if (latest) show(latest)
+        const target = remembered && indexed.agentOf?.[remembered] !== undefined
+          ? remembered
+          : firstAgent && (latestAgentSession(firstAgent.id) ?? firstAgent.sessions?.[0])
+        if (target) show(target)
       } else {
-        const target = indexed.mainBotId ?? indexed.bots?.[0]?.id
+        const target = (remembered ? (indexed.byId[remembered] ?? indexed.roomsById[remembered])?.id : undefined)
+          ?? indexed.mainBotId ?? indexed.bots?.[0]?.id
         if (target) show(partFor(target))
       }
       pruneSessions(indexed)
@@ -642,6 +659,11 @@ export function createTeam() {
     ...nav.actions,
     ...updateCtrl.actions,
     ...browserCtrl.actions,
+    openGroupActivity: (roomId, botId, since, switching) => {
+      if (!roster.getSnapshot().roomsById[roomId]?.members.includes(botId)) return
+      ui.set(state => ({ ...state, groupActivity: { roomId, botId, since, switching } }))
+    },
+    closeGroupActivity: () => ui.set(state => (state.groupActivity ? { ...state, groupActivity: null } : state)),
     draftFiles: draftFilesCtrl.draftFiles,
     restoreDraftFiles: draftFilesCtrl.restoreDraftFiles,
     releaseDraftFiles: draftFilesCtrl.releaseDraftFiles,
@@ -650,6 +672,10 @@ export function createTeam() {
       ui.set(state => (state.rightPanel !== null || state.panelYield ? { ...state, rightPanel: null, panelYield: false } : state))
     },
     closeOverlay: () => {
+      if (ui.getSnapshot().groupActivity) {
+        actions.closeGroupActivity()
+        return
+      }
       const hadDialog = Boolean(ui.getSnapshot().newChat || ui.getSnapshot().exchange)
       baseActions.closeOverlay()
       if (!hadDialog) {
@@ -709,6 +735,7 @@ export function createTeam() {
         menu: null,
         palette: null,
         groupSearch: null,
+        groupActivity: null,
         settings: null,
         releaseNotes: null,
         shortcuts: false,
@@ -758,14 +785,14 @@ export function createTeam() {
       show(next)
       ui.set((state) => {
         const messageJump = next === id ? messageJumpTarget(id, message) : null
-        const dropOverlay = Boolean(state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.shortcuts || state.inbox || state.inboxTarget || state.pendingOpen)
+        const dropOverlay = Boolean(state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.groupActivity || state.shortcuts || state.inbox || state.inboxTarget || state.pendingOpen)
         const rp = switched ? switchWorkspaceForSession(prevShown, next, state.rightPanel, Boolean(state.details)) : state.rightPanel
         const foldWorkspace = switched && state.view === 'workspace' && rp === null
         if (!dropOverlay && rp === state.rightPanel && !foldWorkspace && !messageJump && !state.messageJump) return state
         return {
           ...state,
           messageJump,
-          ...(dropOverlay ? { newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, shortcuts: false, inbox: false, inboxTarget: fromInbox ? next : null, pendingOpen: null } : {}),
+          ...(dropOverlay ? { newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, shortcuts: false, inbox: false, inboxTarget: fromInbox ? next : null, pendingOpen: null } : {}),
           ...(foldWorkspace ? { view: 'details' } : {}),
           rightPanel: rp,
         }
@@ -807,6 +834,7 @@ export function createTeam() {
           menu: null,
           palette: null,
           groupSearch: null,
+          groupActivity: null,
           shortcuts: false,
           inbox: false,
           inboxTarget: fromInbox ? sessionId : null,
@@ -1323,12 +1351,119 @@ export function createTeam() {
     noteSent: (sessionId, meta) => sessionStore.noteSent(sessionId, meta),
     noteReplyArrival: (sessionId, delta) => sessionStore.noteReplyArrival(sessionId, delta),
     reconnectFeed: () => { restartFeed() },
+    navigateHistory: (direction) => {
+      syncHistory()
+      const target = sessionHistory.step(direction, isHistoryEntryReachable)
+      if (!target) return false
+      applyHistoryEntry(target)
+      return true
+    },
+    canGoBack: () => sessionHistory.canGo('back', isHistoryEntryReachable),
+    canGoForward: () => sessionHistory.canGo('forward', isHistoryEntryReachable),
+  }
+
+  const syncHistory = () => {
+    if (applyingHistory > 0) return
+    const entry = canonicalNavigationTarget({
+      shownId: shown.getSnapshot(),
+      roster: roster.getSnapshot(),
+      ui: ui.getSnapshot(),
+      surfaceMode: surface.getSnapshot().mode,
+      isAgentSession: isAgentSessionId,
+    })
+    if (entry) sessionHistory.sync(entry)
+  }
+
+  const isHistoryEntryReachable = entry => isNavigationTargetReachable(entry, {
+    roster: roster.getSnapshot(),
+    isAgentSession: isAgentSessionId,
+    canOpenInbox: typeof actions.openInbox === 'function',
+  })
+
+  const resetModeChrome = () => {
+    ui.set(state => ({
+      ...state,
+      details: null,
+      view: 'details',
+      renaming: false,
+      tab: null,
+      side: null,
+      task: null,
+      panelYield: false,
+      rightPanel: null,
+      newChat: null,
+      inbox: false,
+      exchange: null,
+      menu: null,
+      palette: null,
+      groupSearch: null,
+      groupActivity: null,
+      settings: null,
+      releaseNotes: null,
+      shortcuts: false,
+    }))
+  }
+
+  const applyHistoryEntry = (entry) => {
+    applyingHistory += 1
+    try {
+      const snap = roster.getSnapshot()
+      const prevMode = surface.getSnapshot().mode
+      const prevShown = shown.getSnapshot()
+      if (entry.kind === 'inbox') {
+        if (prevMode !== 'bot') {
+          if (prevShown && isAgentSessionId(prevShown)) lastAgentSession = prevShown
+          resetModeChrome()
+          writeMode('bot')
+          surface.set({ mode: 'bot' })
+          const fallbackTeam = lastTeamSession && (snap.byId?.[lastTeamSession] || snap.roomsById?.[lastTeamSession])
+            ? lastTeamSession
+            : (snap.mainBotId ?? snap.bots?.[0]?.id)
+          if (fallbackTeam) show(partFor(fallbackTeam))
+        }
+        actions.openInbox?.()
+        return
+      }
+      if (entry.surface === 'agent') {
+        if (prevMode !== 'agent') {
+          if (prevShown && !isAgentSessionId(prevShown)) lastTeamSession = prevShown
+          resetModeChrome()
+          writeMode('agent')
+          surface.set({ mode: 'agent' })
+        }
+        actions.openAgentSession(entry.id)
+        return
+      }
+      if (snap.byId?.[entry.id] || snap.roomsById?.[entry.id]) {
+        if (prevMode !== 'bot') {
+          if (prevShown && isAgentSessionId(prevShown)) lastAgentSession = prevShown
+          resetModeChrome()
+        }
+        actions.openSession(entry.id)
+        return
+      }
+      if (!isAgentSessionId(entry.id)) return
+      if (prevMode !== 'bot') {
+        if (prevShown && isAgentSessionId(prevShown)) lastAgentSession = prevShown
+        resetModeChrome()
+        writeMode('bot')
+        surface.set({ mode: 'bot' })
+      }
+      actions.openAgentSession(entry.id)
+    } finally {
+      applyingHistory -= 1
+      syncHistory()
+    }
   }
 
   // Running and the tool at work come with the team's state; the plugin reads them from
   // DSH's Session status and its own tool cells.
   roster.subscribe(followWork)
   work.subscribe(followWork)
+  shown.subscribe(syncHistory)
+  ui.subscribe(syncHistory)
+  surface.subscribe(syncHistory)
+  roster.subscribe(syncHistory)
   const isCovered = snap => snap.inbox === true || Boolean(snap.newChat) || snap.chatCovered === true
   let wasCovered = isCovered(ui.getSnapshot())
   ui.subscribe(() => {
@@ -1453,6 +1588,15 @@ export function createTeam() {
         onAllowForeground: botId => actions.computerAllowForeground(botId),
       }),
       installFrameSync(),
+      shown.subscribe(() => {
+        const id = shown.getSnapshot()
+        const snap = roster.getSnapshot()
+        const remembered = snap.agentOf?.[id] !== undefined ? id : ownerOfSession(snap, id)?.id
+        try {
+          if (remembered) globalThis.sessionStorage?.setItem(SHOWN_SESSION_KEY, remembered)
+          else globalThis.sessionStorage?.removeItem(SHOWN_SESSION_KEY)
+        } catch { /* storage unavailable */ }
+      }),
       roster.subscribe(() => { questionDrafts.reconcileRoster(roster.getSnapshot()) }),
       userQuestions.subscribe(reconcileBlockingQuestions),
       status.subscribe(reconcileBlockingQuestions),
@@ -1533,6 +1677,7 @@ export function createTeam() {
     status: () => status.getSnapshot(),
     connection: () => connection.getSnapshot(),
     browserTabs: () => browserTabs.getSnapshot(),
+    history: () => sessionHistory.snapshot(),
   }
   return { actions, hooks, snapshots, sessionHook, chat, start }
 }

@@ -48,6 +48,7 @@ function createHarness() {
     useLayoutEffect: effect,
     useCallback: (fn) => fn,
     useMemo: (fn) => fn(),
+    useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
     memo: (c) => c,
     forwardRef: (c) => c,
   }

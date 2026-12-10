@@ -12,7 +12,7 @@ import { build } from 'esbuild'
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { joinedModelView, NODE_REASONS } from './src/client/node-models.js'\nexport { installLocale } from './src/client/i18n.js'",
+    contents: "export { joinedModelView, NodeModelMenu, NODE_REASONS } from './src/client/node-models.js'\nexport { installLocale } from './src/client/i18n.js'",
     resolveDir: PLUGIN,
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -20,7 +20,7 @@ const { outputFiles } = await build({
 })
 const react = {
   createContext: initial => ({ value: initial, Provider: () => null }), useContext: ctx => ctx.value, useCallback: fn => fn,
-  useSyncExternalStore: (_s, get) => get(), createElement: () => null, Fragment: Symbol('Fragment'),
+  useSyncExternalStore: (_s, get) => get(), createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }), Fragment: Symbol('Fragment'),
   useEffect() {}, useLayoutEffect() {}, useState: initial => [initial, () => {}], useMemo: make => make(), useRef: initial => ({ current: initial }), useId: () => 'id',
 }
 const module = { exports: {} }
@@ -29,7 +29,7 @@ runInNewContext(outputFiles[0].text, {
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
   window: { innerWidth: 1280, addEventListener() {}, removeEventListener() {} }, document: { body: {} }, navigator: {}, Element: class {},
 })
-const { joinedModelView, NODE_REASONS } = module.exports
+const { joinedModelView, NodeModelMenu, NODE_REASONS } = module.exports
 
 const bot = { id: 'joined:n1:rb1', origin: 'joined', type: 'remote-worker', worker: { nodeId: 'n1', remoteBotId: 'rb1', home: 'remote', online: true } }
 const model = (ref, provider = ref.split('/')[0]) => ({ ref, provider, providerName: provider, name: ref })
@@ -74,4 +74,14 @@ test('M-menu-mixed: a node that reports the OLD name while the main lists the NE
 
 test('M-menu-on-node: a CLI model the node does report is selectable, not greyed', () => {
   for (const ref of CLIS) assert.deepEqual(view([ORDINARY, ref], [ORDINARY, ref]).unavailable, [], ref)
+})
+
+test('M-menu-engine-switch: the joined-model wrapper forwards local engine-switch props to ModelMenu', () => {
+  const onStageEngineSwitch = () => {}
+  const menu = NodeModelMenu({
+    bot, roster: { models: [model(ORDINARY)] }, actions: {}, run: fn => fn(),
+    allowEngineSwitch: true, onStageEngineSwitch, nodeModels: [nodeModel(ORDINARY)],
+  })
+  assert.equal(menu.props.allowEngineSwitch, true)
+  assert.equal(menu.props.onStageEngineSwitch, onStageEngineSwitch)
 })

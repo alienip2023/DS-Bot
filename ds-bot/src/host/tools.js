@@ -1,16 +1,10 @@
 // Team tools: the roster, bot-to-bot delegations & notes, group chat settings and posts,
 // and question/view cards. Backed by `rt.coordDb` + `rt.kickScheduler()` + D1/D4 adapter.
-import { isRemoteBot, validateClarification } from './bot-link.js'
-import { NODE_NO_MAIN } from './node-team.js'
-import { canManage as teamCanManage, forwardTeamAct } from './team-act.js'
-import { deleteBotTool, isNodeBot, updateNodeBot } from './node-bot-tools.js'
-import { listenBotStopResult, settleStoppedTurns } from './joined-turn.js'
-import { isAckLikeText, WORK_DEPTH_MAX } from './constants.js'
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readAvatar } from './avatar.js'
-import { carryPrefixReusableCompaction } from './cache-prefix.js'
+import { carryPrefixReusableCompaction, createSystemPromptPinner } from './cache-prefix.js'
 import {
   CATALOG_PACK_TOOLS,
   COLORS,
@@ -31,19 +25,12 @@ import { splitProfileRoute } from './local-agents/engines.js'
 import { NAME_MAX } from './requests.js'
 import { roomNote, roomRequest, waitsOnMember } from './room-message.js'
 import { splitRef, unquote } from './text.js'
-import { foregroundAddress, legacyReturnAddress, ownChatSessions, threadCurrentOfPart } from './threads.js'
+import { foregroundAddress, ownChatSessions } from './threads.js'
 import { captureMentionRefs, mentionSpans } from '../shared/mentions.js'
 import { stripToolCallTags } from '../shared/assistant-text.js'
 import { inlineToolSchemaRefs, plainToolSchema } from './tool-schema.js'
-import { machinesOf } from './bot-network.js'
-import { formatRemoteTask } from './remote-tasks.js'
-import { viewCardText } from './parts.js'
-import { checkShownView, showViewDescription, showViewParameters } from 'deep-view/core'
+import { checkShownView, showViewDescription, showViewParameters, viewCardText } from 'deep-view/core'
 import { BUILTIN_PACKS, install as installBuiltinPacks } from './builtin-packs.js'
-import { botsRoot } from './bots-root.js'
-import { AC_NEEDED } from './node-compat.js'
-import { skillShareStatus } from './skill-share.js'
-import { joinedShadow } from './roster-join.js'
 
 export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
 export const GROUP_REF = { type: 'string', required: true, description: 'Exact group chat name from list_bots' }
@@ -206,12 +193,13 @@ const HIDDEN_CONTEXTS = new Set(['subagent:identity', 'team:identity'])
 const LOCAL_CLI_SECTIONS = new Set(['bot-team-rules', 'bot-identity', 'bot-memory', 'feature-packs'])
 const GOAL_REFUSAL = 'Bot chats do not run /goal. To give a group a goal, use Set a goal in its + menu.'
 const SCHEDULE_TARGET_TOOLS = ['schedule_create', 'schedule_edit']
-const TASK_HIDDEN_GLOBAL_TOOLS = ['browser_handoff', ...SCHEDULE_TARGET_TOOLS]
+const TASK_HIDDEN_GLOBAL_TOOLS = ['browser_handoff', 'plugin_manager', ...SCHEDULE_TARGET_TOOLS]
 const MAIN_ONLY_TOOLS = BUILTIN_PACKS['team-admin'].tools
 const RELAY_ONLY_TOOL = 'group_relay'
 const SCHEDULE_TARGET_REFUSAL = 'A Bot’s scheduled tasks run in its own chat. Use target "this_session".'
+const GROUP_SCHEDULE_TARGET_REFUSAL = `${SCHEDULE_TARGET_REFUSAL} To create a scheduled message in your current group chat, use group_schedule_create.`
 const SCHEDULE_UPDATE_FIELDS = new Set(['id', 'action', 'title', 'prompt', 'rrule', 'target', 'active', 'expectedUpdatedAt'])
-const DELEGATION_REFUSAL = 'Bots do not start subagents, teammates or workflows. Do the work yourself, or hand it to another Bot with message_bot.'
+const DELEGATION_REFUSAL = 'Bots do not start subagents, teammates or workflows. Do the work yourself, or delegate it to another Bot with delegate_work.'
 const MODE_PARAM = {
   type: 'string',
   enum: ROOM_MODES,
@@ -231,8 +219,6 @@ const AVATAR_PARAM = {
   description: 'Profile picture: a local image path (a relative path starts in your working folder) or a data URL. PNG, JPEG, WebP, or GIF; square, 256x256 recommended, up to 120 KB. Images are not resized.',
 }
 const WORKING_DIRECTORY_TOOL = 'working_directory'
-const networkDirectoryOf = rt =>
-  typeof rt.botNetwork?.directory === 'function' ? rt.botNetwork.directory() : []
 
 const oneLine = (text, max) => String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
 
@@ -240,30 +226,6 @@ export function install(rt) {
   const { ctx, state } = rt
   installBuiltinPacks(rt)
 
-  function workerRole() {
-    try { return ctx.get('remote-agent:role') } catch { return undefined }
-  }
-
-  function workerCreateBotCheck(args) {
-    if (workerRole() !== 'worker') return undefined
-    if (args.type === 'remote-worker' && args.worker?.hubUrl) return 'E_WORKER_READONLY'
-    return undefined
-  }
-
-  function workerUpdateBotCheck(bot) {
-    if (workerRole() !== 'worker') return undefined
-    if (bot.origin === 'joined' || bot.worker?.nodeId) return 'E_WORKER_READONLY'
-    return undefined
-  }
-
-  function workerCreateGroupCheck() {
-    if (workerRole() !== 'worker') return undefined
-    return 'E_WORKER_READONLY'
-  }
-
-  const callerBot = (exec) => rt.botOf(rt.selfOf(exec.agent?.id))
-  // A Main Bot, or a node Bot the hub lets manage the team (team-act.js).
-  const canManage = id => teamCanManage(rt, id)
   const hasCoordDb = () => rt.coordDb != null && !rt.coordDb.isClosed?.()
   const writableCoordDb = () => hasCoordDb() && rt.coordDb.readonly !== true && rt.readOnly?.() === undefined
 
@@ -272,6 +234,7 @@ export function install(rt) {
     else exec.concludeTurn?.()
   }
 
+  const callerBot = exec => rt.botOf(rt.selfOf(exec.agent?.id))
   // A photo the user names for a Bot or a group: the same input and checks either way, and
   // never a file out of a private Bot's folder, which no other Bot reads from.
   const readPhoto = (input, exec) => readAvatar(String(input), {
@@ -318,8 +281,7 @@ export function install(rt) {
     ].filter(Boolean)
     return `- "${room.name}" — ${parts.join('; ')}`
   }
-  // Main Bots see every group; other Bots see the groups they are in.
-  const visibleRooms = self => Object.values(state.rooms).filter(room => teamCanManage(rt, self) || room.members.includes(self))
+  const visibleRooms = self => Object.values(state.rooms).filter(room => rt.isMain(self) || room.members.includes(self))
   const teamNames = () => Object.values(state.bots).map(bot => bot.name).join(', ')
   const groupNames = self => visibleRooms(self).map(room => `"${room.name}"`).join(', ') || 'none'
   const pickRoom = (ref, self) => {
@@ -332,38 +294,12 @@ export function install(rt) {
   const canSeeBotDetails = (bot, self) => bot.private !== true || bot.id === self
   const botLine = (bot, self) => {
     if (!canSeeBotDetails(bot, self)) return `- ${bot.name} (${[bot.role, 'private Bot, closed to other Bots'].filter(Boolean).join(', ')})`
-    const shadow = bot.origin === 'peer'
-    const model = bot.appliedModel ?? bot.model ?? (shadow ? bot.worker?.model : undefined)
+    const model = bot.appliedModel ?? bot.model
     const section = sectionNameOf(bot.sectionId)
-    const isJoined = bot.origin === 'joined'
-    // Phase 6: machine badge — show which machine a joined/node Bot runs on.
-    const machineLabel = isJoined
-      ? (bot.worker?.hostname ?? bot.homeNodeId ?? 'node')
-      : shadow ? (bot.worker?.hostname || 'another machine') : ''
-    const machineBadge = isJoined ? `🖥 ${machineLabel}` : ''
-    const onMachine = bot.worker?.hostname || 'another machine'
-    const tags = [bot.role, section ? `section "${section}"` : '', model ? `model ${model}` : '', bot.workDir ? `works in ${bot.workDir}` : '', bot.extraDirs?.length ? `also works in ${bot.extraDirs.join(', ')}` : '', rt.isMain(bot.id) ? 'Main Bot' : '', bot.private === true ? 'private' : '', shadow ? `on ${onMachine}` : '', (isJoined || shadow) && bot.worker?.online === false ? 'offline' : '', bot.id === self ? 'you' : ''].filter(Boolean).join(', ')
+    const tags = [bot.role, section ? `section "${section}"` : '', model ? `model ${model}` : '', bot.workDir ? `works in ${bot.workDir}` : '', bot.extraDirs?.length ? `also works in ${bot.extraDirs.join(', ')}` : '', rt.isMain(bot.id) ? 'Main Bot' : '', bot.private === true ? 'private' : '', bot.id === self ? 'you' : ''].filter(Boolean).join(', ')
     const job = bot.instructions ? ` — ${bot.instructions.split('\n')[0].slice(0, 120)}` : ''
-    const now = bot.id === self || shadow ? '' : `\n  now: ${rt.statusOf(bot.id)}`
-    // For peer bots (read-only shadows of another machine), show working state if tracked.
-    const peerNow = shadow && bot.worker?.online !== false ? `\n  now: ${{ working: 'working', waiting: "waiting for the user" }[bot.worker?.state] ?? 'idle'}` : ''
-    const badge = machineBadge ? `  ${machineBadge}` : ''
-    return `- ${bot.name}${tags ? ` (${tags})` : ''}${job}${badge}${now}${peerNow}`
-  }
-  // Hub rooms from the directory: name and member count only, read-only, memory-only.
-  const hubRoomLines = (args) => {
-    if (typeof rt.botNetwork?.send !== 'function' || args.bot || args.group) return []
-    const online = typeof rt.hubOnline === 'function'
-      ? rt.hubOnline() === true
-      : Object.values(state.bots).some(bot => bot.origin === 'peer')
-    if (!online) return ['Hub group chats: unavailable, the hub is offline.']
-    if (!rt.hubRooms?.length) return ['Hub group chats: none you can see.']
-    return (rt.hubRooms ?? []).map(room => {
-      const memberNames = Array.isArray(room.memberList) && room.memberList.length > 0
-        ? room.memberList.map(e => e.name).join(', ')
-        : room.members + ' members'
-      return `- "${room.name}" — ${memberNames} (hub, read-only)`
-    })
+    const now = bot.id === self ? '' : `\n  now: ${rt.statusOf(bot.id)}`
+    return `- ${bot.name}${tags ? ` (${tags})` : ''}${job}${now}`
   }
   const listScope = (args, self) => {
     const all = Object.values(state.bots)
@@ -383,7 +319,6 @@ export function install(rt) {
   rt.teamTools.push(defineTool({
     name: 'list_bots',
     description: 'List every Bot on the user\'s team with its role, what it does and what it is doing right now, and the group chats you can see. Give bot or group to list only that Bot or that group\'s members; with both, the Bot must be in the group.',
-    isConcurrencySafe: true,
     parameters: {
       bot: { type: 'string', description: 'Exact name of one Bot to list, with the group chats you can see that it is in' },
       group: { type: 'string', description: 'Exact group chat name: list only its members and that group' },
@@ -392,40 +327,16 @@ export function install(rt) {
     async execute(args, exec) {
       await rt.load()
       const self = rt.selfOf(exec.agent?.id)
-      const network = !args.bot && !args.group ? networkDirectoryOf(rt).filter(bot => rt.findBot(bot.name) === undefined) : []
-      if (Object.keys(state.bots).length === 0 && network.length === 0) return 'No Bots yet.'
+      if (Object.keys(state.bots).length === 0) return 'No Bots yet.'
       const { bots, rooms, none, error } = listScope(args, self)
       if (error !== undefined) return error
-      const hubLines = hubRoomLines(args)
-      // Suppress "none you can see" when hub rooms are present (hubRoomLines already shows them).
-      const localRoomHeader = rooms.length === 0
-        ? (hubLines.length > 0 && !hubLines[0].startsWith('Hub group chats') ? null : none)
-        : 'Group chats:'
-      // Build the output preserving the blank separator line between Bots and Group chats.
-      // Filter only null/undefined, not empty strings, so the separator '' survives.
       return [
         'Bots:',
         ...bots.map(bot => botLine(bot, self)),
-        ...network.map(bot => `- ${bot.name} (${[bot.role, `on ${bot.nodeId ?? 'hub'}`].filter(Boolean).join(', ')})`),
         '',
-        localRoomHeader,
+        rooms.length === 0 ? none : 'Group chats:',
         ...rooms.map(room => roomLine(room, self)),
-        ...hubLines,
-      ].filter(line => line !== null && line !== undefined).join('\n')
-    },
-  }))
-
-  rt.teamTools.push(defineTool({
-    name: 'list_remote_tasks',
-    description: 'List remote tasks with their node, goal, elapsed time, status and result line count.',
-    isConcurrencySafe: true,
-    parameters: {
-      limit: { type: 'integer', description: 'Maximum number of tasks to list (default 20)' },
-    },
-    output,
-    async execute({ limit = 20 }) {
-      const tasks = await rt.listRemoteTasks()
-      return tasks.slice(0, Math.max(1, limit)).map(task => formatRemoteTask(task)).join('\n') || 'No remote tasks.'
+      ].join('\n')
     },
   }))
 
@@ -451,7 +362,7 @@ export function install(rt) {
     const task = rt.taskBySession?.(sid)?.task
     const taskWork = task?.workId ?? task?.exchangeId
     const dbWork = rt.resolveWorkForSession?.(sid, { ensureForeground: false })?.workId
-    return [...new Set([rt.workOf?.(turn?.info), ...(turn?.joined ?? []).map(entry => rt.workOf?.(entry.info)), taskWork, dbWork].filter(Boolean))]
+    return [...new Set([rt.workOf?.(turn?.info), taskWork, dbWork].filter(Boolean))]
   }
   const tooLong = text => `Not sent: the message has ${text.length} characters, more than ${MESSAGE_INLINE_MAX}, and this DeepSeek Harness cannot send it as a file. Write it to a file in your working folder and send its path instead.`
 
@@ -498,11 +409,6 @@ export function install(rt) {
   const calledInPosts = new Map()
   const keptUp = new Map()
   const turnOf = exec => rt.live.get(exec.agent?.id)?.turn
-  const reportToMain = (sender, sessionId) => {
-    if (!sessionId || !rt.isMain(sender.id) || rt.chatOf(sender.id) !== sessionId || rt.hasApiChatTurn?.(sessionId)) return undefined
-    const turn = rt.live.get(sessionId)?.turn
-    return { sessionId, ...(Number.isInteger(turn) ? { turn } : {}) }
-  }
 
   const upstreamRefusal = (exec, sender, target, said, args) => {
     const plain = `Not sent: ${target.name} is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back.`
@@ -533,13 +439,6 @@ export function install(rt) {
     return `${plain} ${kept}${whole} If you end your turn without writing any text, ${cut ? 'that part' : 'it'} goes up to ${to}; any text you write for this work from now on goes up instead.`
   }
 
-  // Work passed through more hands than the team allows is not handed on (fork.125, OpenMausBot's depth limit 4).
-  const depthRefusal = (work) => {
-    const depth = rt.depthAfter?.(work) ?? 1
-    return depth > WORK_DEPTH_MAX ? `Not sent: this work has already passed through ${depth - 1} Bots; the team hands one piece of work on at most ${WORK_DEPTH_MAX} times. Do this part yourself, or end your turn with what you have.` : undefined
-  }
-  // Tracks works currently mid-dispatch or rolling back so startup orphan reconciliation
-  // never closes a work during its openTaskPart/deliver/rollback await window.
   // Sends a zero-wake silent note via `rt.coordDb` + `rt.dispatchNote` (D1).
   async function sendSilentNote({ senderId, senderName, targetId, targetSession, role = 'note', text, files = [], length, workRef, senderAddress, dedupKey }) {
     const exchangeId = randomUUID()
@@ -707,6 +606,7 @@ export function install(rt) {
       }
       return err
     }
+    const transientDispatchError = error => error?.code === 'EIO' || error?.code === 'coordination/dispatch-timeout' || error?.code === 'session/activation-timeout'
 
     if (writableCoordDb() && typeof rt.kickScheduler === 'function') {
       if (toUser) {
@@ -772,7 +672,7 @@ export function install(rt) {
             || error?.adoptedLive === true
             || fgNow?.status === 'needs_verification'
             || fgNow?.status === 'paused'
-          if (error?.code !== 'EIO' && !heldOrAdopted) {
+          if (!transientDispatchError(error) && !heldOrAdopted) {
             if (error?.delivered !== true && admittedSeq !== undefined && fgNow !== undefined && fgNow.status !== 'running' && fgNow.status !== 'needs_verification' && fgNow.activeDeliveryKey === null) {
               const dropped = rt.coordDb?.dropUnreadInboxSeq?.(fgTarget.workId, admittedSeq)
               if (dropped === true && error?.sendAttempted !== true) markUnsent(error)
@@ -800,15 +700,16 @@ export function install(rt) {
           delivered: typeof rt.markPairExchangeDelivered !== 'function' || userDeliveredNow,
         })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
 
-        const transientUserIo = userDispatchError !== undefined && userDispatchError?.delivered !== true
+        const transientUserIo = transientDispatchError(userDispatchError) && userDispatchError?.delivered !== true
         const userIoLabel = userDispatchError?.code === 'EIO' ? 'an I/O error' : 'a delivery error'
+        const userRetryReason = userDispatchError?.code === 'coordination/dispatch-timeout' || userDispatchError?.code === 'session/activation-timeout' ? 'delivery timed out before it reached the session' : 'a transient I/O error'
         if (finalFgStatus === 'needs_verification' || finalFgStatus === 'paused') {
           return userDispatchError !== undefined
             ? `Delivery to ${target.name} hit ${userIoLabel} and could not be verified, so its chat is paused waiting for verification (the user can continue or cancel it from the paused work card once storage recovers). Do not re-send it (to avoid duplicate execution), and do not point the user to ${target.name}'s chat as if it already started.`
             : `Queued for ${target.name}, whose chat is currently paused waiting for verification (the user must continue or cancel it from the paused work card before it runs). Do not re-send it; tell the user to check ${target.name}'s paused card.`
         }
         if (transientUserIo && finalFgStatus === 'queued') {
-          return `Delegated to ${target.name} (queued for retry after a transient I/O error; not delivered yet). Once delivered, it will answer the user in its own chat and nothing comes back to you; do not re-send it.`
+          return `Delegated to ${target.name} (queued for retry after ${userRetryReason}; not delivered yet). Once delivered, it will answer the user in its own chat and nothing comes back to you; do not re-send it.`
         }
         return `Delegated to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
       }
@@ -840,7 +741,6 @@ export function install(rt) {
               text: long.text,
               source: {
                 senderName: sender.name,
-                foregroundWork: true,
                 ...(fromPart ? { senderPart: fromPart } : {}),
                 ...(follows ? { follows } : {}),
               },
@@ -852,11 +752,7 @@ export function install(rt) {
               pairExchange: { id: exchangeId, from: sender.id, to: target.id, work: exchangeId },
             },
           },
-          meta: {
-            ...(fromPart ? { fromPart } : {}),
-            when,
-            ...(reportToMain(sender, fromSessionId) ? { foregroundReport: reportToMain(sender, fromSessionId) } : {}),
-          },
+          meta: { ...(fromPart ? { fromPart } : {}), when },
         })
       } catch (error) {
         if (error?.code === 'coordination/wait_cycle') {
@@ -870,6 +766,8 @@ export function install(rt) {
         throw error
       }
 
+      const boundSessionId = targetChat
+
       try {
         await rt.recordPairExchange?.({
           id: exchangeId,
@@ -877,7 +775,7 @@ export function install(rt) {
           to: target.id,
           role: 'request',
           text: long.text,
-          sessionId: targetChat,
+          sessionId: boundSessionId,
           workRef: created.workRef,
           follows,
           length: long.length,
@@ -899,7 +797,7 @@ export function install(rt) {
         const heldOrAdopted = error?.adoptedLive === true
           || w?.status === 'needs_verification'
           || w?.status === 'paused'
-        if (error?.code !== 'EIO' && !heldOrAdopted) {
+        if (!transientDispatchError(error) && !heldOrAdopted) {
           if (error?.delivered !== true && w !== undefined && w.status !== 'running' && w.status !== 'needs_verification' && w.activeDeliveryKey === null) {
             rt.dropWork?.(created.workId)
             if (error?.sendAttempted !== true) markUnsent(error)
@@ -923,21 +821,22 @@ export function install(rt) {
       const theWork = label || ' the work'
       const parentResolved = parentWorkId ? rt.resolveWork?.(parentWorkId) : undefined
       const asker = parentResolved !== undefined && rt.ownsWork?.(sender.id, parentWorkId) ? rt.botOf(parentResolved.work.from)?.name : undefined
-      const transientIo = dispatchError !== undefined && dispatchError?.delivered !== true
+      const transientIo = transientDispatchError(dispatchError) && dispatchError?.delivered !== true
       const receiptState = (finalStatus === 'needs_verification' || finalStatus === 'paused')
         ? 'needs_verification'
         : finalStatus === 'queued'
           ? 'queued'
           : 'running'
+      const retryReason = dispatchError?.code === 'coordination/dispatch-timeout' || dispatchError?.code === 'session/activation-timeout' ? 'delivery timed out before it reached the session' : 'a transient I/O error'
       const queuedReason = transientIo
-        ? 'queued for retry after a transient I/O error; not delivered yet'
+        ? `queued for retry after ${retryReason}; not delivered yet`
         : `queued while ${target.name} is busy`
       const ioLabel = dispatchError?.code === 'EIO' ? 'an I/O error' : 'a delivery error'
       const receipts = {
         needs_verification: `Delivery of${workNoun} to ${target.name} hit ${ioLabel} and could not be verified, so${theWork} is paused waiting for verification (the user can continue or cancel it from the paused work card once storage recovers). Do not re-send it (to avoid duplicate execution) and do not wait or poll.`,
         queued: when === 'queue'
           ? (transientIo
-            ? `Queued${label} for ${target.name} (kept queued for retry after a transient I/O error; not delivered yet): it will run and return the result once delivered and done. Do not re-send, wait, or poll.`
+            ? `Queued${label} for ${target.name} (kept queued for retry after ${retryReason}; not delivered yet): it will run and return the result once delivered and done. Do not re-send, wait, or poll.`
             : `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`)
           : `Delegated${label} to ${target.name} (${queuedReason}). Its result returns automatically and closes${theWork} ${transientIo ? 'once delivered and done; do not re-send, wait, or poll' : 'when done; do not wait or poll'}.`,
         running: when === 'queue'
@@ -979,205 +878,15 @@ export function install(rt) {
       : `Delegated${workRef ? ` work #${workRef}` : ''} to ${target.name}. Its result returns automatically when done; do not wait or poll.`
   }
 
-  // Stops any in-flight turn, queued inbox item, or background handoff task for a
-  // cancelled work, and injects a silent (zero-wake) cancellation notice into the target.
-  async function abortLegacyWorkExecution(snapshot, { sender, reason = '' } = {}) {
-    if (snapshot?.id === undefined) return
-    const forgetDeliveries = () => {
-      rt.forgetWorkDeliveries?.(snapshot.id)
-      rt.forgetDelivery?.(snapshot.id)
-    }
-    await rt.save({ required: true })
-    const question = snapshot.remote === undefined ? undefined : snapshot.clarification?.received
-    if (question?.sessionId !== undefined) {
-      // Retain the recovery journal until Harness persists the caller's inbox.
-      try {
-        const agent = await rt.resolveAgent(question.sessionId)
-        if (agent === undefined) throw new Error('The caller Session agent could not be opened')
-        let withdrew = true
-        for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
-          if (message.source?.role === 'ask_back' && message.source.askWork === snapshot.id) {
-            if (agent.inbox.remove?.(message.id) !== true) withdrew = false
-          }
-        }
-        if (!withdrew || await ctx.sessions.flush(agent.session) !== true) {
-          throw new Error('The caller inbox withdrawal was not persisted')
-        }
-      } catch (error) {
-        rt.warn('ds-bot: could not withdraw question for work %s: %s', snapshot.id, error)
-        return
-      }
-    }
-    if (snapshot.to === undefined || snapshot.remote !== undefined) {
-      forgetDeliveries()
-      return
-    }
-    const target = rt.botOf(snapshot.to)
-    if (target === undefined) {
-      forgetDeliveries()
-      return
-    }
-    const note = reason.trim() || `Work ${snapshot.ref ? `#${snapshot.ref} ` : ''}was cancelled.`
-    // Stop any running bot-handoff task or child task_start task linked to this work.
-    for (const task of target.tasks ?? []) {
-      if ((task?.exchangeId === snapshot.id || task?.parentWorkId === snapshot.id)
-        && ['running', 'waiting_work', 'waiting_approval'].includes(task.status)) {
-        await rt.stopTask?.(target.id, task.id, note).catch(() => {})
-      }
-    }
-    const chat = rt.chatOf(target.id)
-    const sessionIds = [...new Set([
-      chat,
-      ...(snapshot.toSession ? [threadCurrentOfPart(target, snapshot.toSession) ?? snapshot.toSession] : []),
-    ].filter(Boolean))]
-    let cancelledAny = false
-    let withdrew = true
-    for (const sid of sessionIds) {
-      const agent = await rt.resolveAgent(sid).catch(() => undefined)
-      if (agent === undefined) {
-        withdrew = false
-        continue
-      }
-      const liveEntry = rt.live.get(sid)
-      if (liveEntry?.turn !== undefined && rt.workOf?.(liveEntry.info) === snapshot.id) {
-        agent.cancel({ kind: 'hook', reason: 'ds-bot/cancelled' })
-        cancelledAny = true
-      }
-      let removed = false
-      for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
-        if (message?.source?.exchangeId === snapshot.id || message?.source?.work === snapshot.id || message?.source?.askWork === snapshot.id) {
-          if (agent.inbox?.remove?.(message.id) === true) removed = true
-          else withdrew = false
-        }
-      }
-      if (removed) {
-        try {
-          if (await ctx.sessions.flush(agent.session) !== true) withdrew = false
-        } catch (error) {
-          withdrew = false
-          rt.warn('ds-bot: could not flush withdrawn work %s: %s', snapshot.id, error)
-        }
-      }
-    }
-    if (withdrew) forgetDeliveries()
-    // Only notify targets that actually received the work (a paused delegation was never sent).
-    if (snapshot.state !== 'paused') {
-      const cancelSession = snapshot.toSession
-        ? (threadCurrentOfPart(target, snapshot.toSession) ?? snapshot.toSession)
-        : undefined
-      await rt.deliver({
-        ...(sender?.id ? { fromId: sender.id } : { fromName: 'The user', ...(snapshot.from ? { pairFrom: snapshot.from } : {}) }),
-        toId: target.id,
-        ...(cancelSession ? { sessionId: cancelSession } : {}),
-        text: note,
-        role: 'cancelled',
-        wake: false,
-        afterCancel: cancelledAny,
-        ...(snapshot.ref ? { workRef: snapshot.ref } : {}),
-        exchangeId: randomUUID(),
-      }).catch(error => rt.warn('ds-bot: silent cancel notice to %s failed: %s', target.name, error))
-    }
-  }
-
-  async function resumeLinkedQuestion(id, work) {
-    const paused = work.paused
-    const previous = { state: work.state, rounds: work.rounds, question: work.question }
-    const text = paused.text ?? paused.question ?? ''
-    validateClarification({ id, kind: 'question', sequence: (work.clarification?.sequence ?? 0) + 1, text })
-    work.state = 'need_input'
-    work.rounds = 0
-    work.question = paused.question?.slice(0, 400)
-    delete work.paused
-    try {
-      await rt.link.clarify(id, 'question', text)
-    } catch (error) {
-      if (error?.delivered === false && state.works?.[id] === work) {
-        Object.assign(work, previous, { paused })
-      }
-      throw error
-    }
-    rt.resetPairLoop?.(work.from, work.to)
-    return true
-  }
-
-  // Prevents concurrent resume-work clicks from double-dispatching the same paused work.
+  // Prevents concurrent resume-work clicks from double-resuming the same paused work.
   const resumingWorks = new Set()
-  async function resumeLocalLegacyWork(id, work) {
-    const paused = work.paused
-    const sender = rt.botOf(work.from)
-    const target = rt.botOf(work.to)
-    if (!sender || !target || joinedShadow(target) || work.remote || work.link) return false
-    const asks = paused.kind === 'ask_back'
-    if (!asks && paused.kind !== 'delegate') return false
-    const previous = { state: work.state, rounds: work.rounds, question: work.question }
-    const exchangeId = asks ? randomUUID() : id
-    work.state = asks ? 'need_input' : 'open'
-    work.rounds = 0
-    if (asks && paused.question !== undefined) work.question = paused.question.slice(0, 400)
-    delete work.paused
-    const rollback = () => {
-      Object.assign(work, { state: previous.state, rounds: previous.rounds, paused })
-      if (previous.question === undefined) delete work.question
-      else work.question = previous.question
-    }
-    try {
-      await rt.save({ required: true })
-    } catch (error) {
-      if (state.works?.[id] === work) rollback()
-      throw error
-    }
-    try {
-      const delivery = await rt.deliver({
-        fromId: asks ? target.id : sender.id,
-        toId: asks ? sender.id : target.id,
-        text: paused.text ?? (asks ? paused.question : work.goal) ?? '',
-        files: paused.files ?? [],
-        length: paused.length,
-        role: asks ? 'ask_back' : 'request',
-        address: asks ? legacyReturnAddress(sender, work.fromPart, work.fromRoom) : { foreground: true },
-        steer: !asks && paused.when !== 'queue' && paused.toUser !== true,
-        exchangeId,
-        idempotencyKey: exchangeId,
-        workRef: work.ref,
-        ...(asks ? { askWork: id, work: work.parent } : { fromPart: work.fromPart, follows: paused.follows }),
-        ...(!asks && paused.toUser === true ? { audience: 'user' } : {}),
-      })
-      if (delivery?.ok === false) throw Object.assign(new Error('The assignment was refused'), { delivered: false })
-    } catch (error) {
-      if (error?.delivered === false && state.works?.[id] === work) {
-        rollback()
-        rt.forgetDelivery?.(exchangeId)
-        await rt.save({ required: true })
-      }
-      throw error
-    }
-    if (!asks && paused.toUser === true && state.works?.[id] === work) rt.dropWork?.(id)
-    rt.resetPairLoop?.(work.from, work.to)
-    return true
-  }
-
   async function resumePausedWork(id) {
     const rawKey = String(id ?? '').trim()
     if (rawKey === '' || resumingWorks.has(rawKey)) return false
     resumingWorks.add(rawKey)
-    let lockedId
     try {
       await rt.load()
-      const resolved = rt.resolveWork?.(rawKey)
-      if (resolved === undefined) return false
-      if (resolved.id !== rawKey) {
-        if (resumingWorks.has(resolved.id)) return false
-        lockedId = resolved.id
-        resumingWorks.add(lockedId)
-      }
-      const legacy = resolved === undefined ? undefined : state.works?.[resolved.id]
-      if (legacy?.link !== undefined && legacy.state === 'paused' && legacy.paused?.kind === 'ask_back') {
-        return await resumeLinkedQuestion(resolved.id, legacy)
-      }
-      if (legacy?.state === 'paused' && legacy.paused !== undefined) {
-        return await resumeLocalLegacyWork(resolved.id, legacy)
-      }
-      const dbWork = rt.coordDb?.getWork?.(rawKey) ?? resolved?.work
+      const dbWork = rt.coordDb?.getWork?.(rawKey) ?? rt.resolveWork?.(rawKey)?.work
       if (dbWork?.roomId && dbWork?.originKind === 'group' && typeof rt.resumeRoomPause === 'function') {
         return await rt.resumeRoomPause(dbWork.roomId, { workId: dbWork.workId }) === true
       }
@@ -1185,7 +894,6 @@ export function install(rt) {
       return res?.resumed === true
     } finally {
       resumingWorks.delete(rawKey)
-      if (lockedId !== undefined) resumingWorks.delete(lockedId)
     }
   }
 
@@ -1193,15 +901,9 @@ export function install(rt) {
     await rt.load()
     const resolved = rt.resolveWork?.(id)
     if (resolved === undefined) return false
-    const legacy = state.works?.[resolved.id] === resolved.work
     const snapshot = rt.cancelWork?.(resolved.id, { by: 'user', reason, cascadeChildren: true })
     if (snapshot === undefined) return false
-    if (legacy) {
-      await abortLegacyWorkExecution(snapshot, { reason })
-      await rt.notifyParentCancelled?.(snapshot, { reason, byLabel: 'the user' })
-      return true
-    }
-    await rt.abortWorkExecution?.(resolved.id, { reason, by: 'user', cascadeChildren: true }).catch(() => {})
+    await rt.abortWorkExecution?.(snapshot, { reason, by: 'user' }).catch(() => {})
     if (snapshot.to && rt.botOf(snapshot.to) !== undefined && snapshot.state !== 'paused') {
       await sendSilentNote({
         senderName: 'The user',
@@ -1217,69 +919,49 @@ export function install(rt) {
     return true
   }
 
-  const BACK = 'What it hands back reaches you in one message once everything you handed on is back; do not wait for it, end your turn when you have handed on all you need.'
-  const REPORT_BACK = 'Each result returns as soon as its Bot finishes. Report progress without treating outstanding work as complete; do not poll.'
-  // A Bot request still in the inbox: no step or turn has taken it out yet.
-  const unreadRequest = (agent, senderId, toUser) => {
-    for (const [message, steered] of [...(agent.inbox?.nextStep ?? []).map(message => [message, true]), ...(agent.inbox?.nextTurn ?? []).map(message => [message, false])]) {
-      const source = message.source
-      if (source?.kind === SOURCE_KIND && source.role === 'request' && source.senderSessionId === senderId
-        && (source.audience === 'user') === toUser && !source.deferred && !source.resumed) return { message, steered }
-    }
-    return undefined
-  }
-  // A message's own words and files, without its header line.
-  const bodyOf = (message) => {
-    const content = Array.isArray(message.content) ? message.content : []
-    const first = content.find(block => block?.type === 'text')?.text ?? ''
-    return { text: first.slice(first.indexOf('\n') + 1), files: content.filter(block => block?.type === 'file' && block.attachment !== undefined).map(block => block.attachment) }
-  }
+  // --- Collaboration & Interactive Tools ---
 
-  const messageBot = {
-    name: 'message_bot',
-    description: 'Send a message to another Bot on the team. It runs as a new turn in that Bot\'s own chat, after the current turn if the Bot is busy. What it hands back reaches you in one message once everything you handed on in this work is back (end your turn meanwhile); with reply_to "user" it answers the user instead. Do not message a Bot that is waiting for the result of the work you are doing (the Bot that asked you for it, or one above that): your answer reaches it by itself once you end your turn and everything you handed on is back. From a group chat, this calls a member in the group instead, as writing "@Name" there does. With request_id you name the request yourself: a repeat of that name with the same message is not sent again, but gives the receipt of the first call back.',
+  rt.teamTools.push(defineTool({
+    name: 'delegate_work',
+    description: 'Delegate a concrete task or specific question to another Bot on the team. By default, the final reply returns to the caller and closes the tracked work. Do not delegate back to a Bot already waiting on your work. In a group chat, set the "to" parameter to the exact name of one group member. Mentions in your group replies are for display only. In your own chat, use note_bot for silent updates, or cancel_work to stop open work. Never delegate thanks, acknowledgements, wrap-ups, or "收工/待命".',
     parameters: {
       to: { type: 'string', required: true, description: 'Exact Bot name from list_bots' },
-      message: { type: 'string', required: true, description: 'Self-contained message; the other Bot cannot see this conversation' },
-      follow_up_to: { type: 'string', description: 'For a distinct follow-up task, cite the completed result reference shown in this turn.' },
-      reply_to: {
+      goal: { type: 'string', required: true, description: 'Self-contained task to execute or specific question to answer; the other Bot cannot see this conversation' },
+      follow_up_to: { type: 'string', description: 'For a distinct task prompted by a completed result, cite the reference in this turn (e.g. W7 in chat, G12 in a group). Acknowledgements are not follow-ups.' },
+      deliver_to: {
         type: 'string',
         enum: ['me', 'user'],
-        description: '"me" (default): the reply is visible in the target Bot\'s chat and comes back to you as a work result. "user": the Bot answers the user in its own chat and no work result comes back to you. Use "user" when the user wants to hear from that Bot directly.',
+        description: 'Applies to delegations from a Bot chat. "me" (default) returns the result privately to you and closes the work. "user" sends the response to the user in the receiving Bot\'s chat.',
       },
       when: {
         type: 'string',
         enum: ['now', 'queue'],
-        description: "'now' (default): admit promptly. For a node Bot, admit directly into its Main for the next turn. 'queue': wait for the current turn or use background priority.",
+        description: 'Applies to work delegated from a Bot chat that returns to you. "now" (default) delivers promptly when the receiving Bot is available. "queue" schedules the work at background priority.',
       },
       request_id: {
         type: 'string',
-        description: `Your own name for this request, up to ${NAME_MAX} characters, so that a repeat of it is not sent twice. Send the same request_id with the same message when you repeat a call: the receipt of the first call comes back and nothing is sent again. A request_id names one request: with other content it is refused.`,
+        description: `Your own name for this request, up to ${NAME_MAX} characters, so a repeat with the same goal is not sent twice. A request_id names one request: with other content it is refused.`,
       },
     },
     output,
-    async execute(args, exec, explicit = false) {
+    async execute(args, exec) {
       await rt.load()
       const sender = callerBot(exec)
-      if (sender === undefined) return 'Only Bots on the team can use message_bot.'
+      if (sender === undefined) return 'Only Bots on the team can use delegate_work.'
       const target = rt.findBot(args.to)
       if (target === undefined) return `No Bot named ${args.to}. Team: ${Object.values(state.bots).map(bot => bot.name).join(', ')}`
-      if (target.id === sender.id) return 'You cannot message yourself.'
-      const rawGoal = String(args.message ?? args.goal ?? '')
-      if (explicit && isAckLikeText(rawGoal)) refuse('Not sent: use note_bot for acknowledgements; they do not open work.')
-      args = { ...args, message: rawGoal, reply_to: args.deliver_to === 'user' ? 'user' : args.reply_to }
-      // A Bot of another machine (a peer row on a node, a joined shadow on the hub): the work goes there as one
-      // `work/handoff` frame over AC's reliable link (work model W3), and what it hands back comes back here like a
-      // teammate's. Group work stays in its group, and "reply_to: user" reaches only a Bot of this machine.
-      if (String(args.message ?? '').trim() === '') return 'Write a message to send.'
+      if (target.id === sender.id) return 'You cannot delegate work to yourself.'
+      const rawGoal = String(args.goal ?? args.message ?? '')
+      if (rawGoal.trim() === '') return 'Specify a concrete goal or question to delegate.'
       const name = typeof args.request_id === 'string' ? args.request_id.trim() : ''
       if (name.length > NAME_MAX) return `The request_id is ${name.length} characters long; a request name is at most ${NAME_MAX}.`
-      const text = absoluteLinks(String(args.message), rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
+      const text = absoluteLinks(rawGoal, rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
       const taskRoomId = rt.taskOwners?.get(exec.agent?.id)?.roomId
       if (taskRoomId !== undefined) {
         refuse('Group background task sessions have been retired. Use delegate_work from the active group chat to assign work to a member.')
       }
       const room = rt.roomOf(rt.groupOwners.get(exec.agent?.id)?.roomId)
+      const deliverTo = args.deliver_to === 'user' || args.reply_to === 'user' ? 'user' : 'me'
       const when = args.when === 'queue' ? 'queue' : 'now'
       const trigger = rt.live.get(exec.agent?.id)?.info
       const resultRef = trigger?.resultRef ?? (trigger?.role === 'reply' ? trigger.workRef ?? rt.workRefOf?.(trigger.replyTo) ?? trigger.replyTo : undefined)
@@ -1290,13 +972,12 @@ export function install(rt) {
         name,
         payload: {
           to: target.id,
-          message: String(args.message ?? '').replace(/\r\n?/g, '\n').trim(),
-          reply_to: args.reply_to === 'user' ? 'user' : 'me',
-          when: args.when === 'queue' ? 'queue' : 'now',
+          goal: rawGoal.replace(/\r\n?/g, '\n').trim(),
+          deliver_to: deliverTo,
+          when,
           ...(followUp ? { followUp } : {}),
         },
       })
-      // What the caller gets for a request that was admitted before.
       const answer = (outcome) => {
         if (outcome.status === 'replay') return outcome.receipt
         if (outcome.status === 'conflict') refuse(`Not sent: request_id "${name}" was already used for a different request. A request_id names one request; send this one under a new name.`)
@@ -1309,7 +990,6 @@ export function install(rt) {
         const seen = await rt.knownRequest(request)
         if (seen !== undefined) return answer(seen)
       }
-      if (target.origin === 'peer' && room !== undefined) refuse(`Not sent: ${target.name} is on another machine, and work for this group stays in it.`)
       const fromResult = (trigger?.role === 'reply' || Boolean(trigger?.resultRef)) && !trigger?.work
       const userTurn = rt.live.get(exec.agent?.id)?.userInput === true
       if (fromResult && !userTurn && resultRef !== undefined) {
@@ -1318,41 +998,6 @@ export function install(rt) {
         }
         if (followUp !== resultRef.toUpperCase()) {
           refuse(`Not sent: follow_up_to must identify the completed work that opened this turn (${resultRef}).`)
-        }
-      }
-      if (isRemoteBot(target) && room === undefined) {
-        if (args.reply_to === 'user' && target.origin === 'peer') refuse(`Not sent: ${target.name} is on another machine, where the user does not read its chat from here. Send it the work (reply_to "me"), or ask the user to talk to it there.`)
-        if (args.reply_to !== 'user') {
-          if (typeof rt.link?.handoff !== 'function') refuse(`Not sent to ${target.name}: work across machines is not available on this machine.`)
-          const works = worksOf(exec)
-          if (rt.upstreamOf(works).has(target.id)) return upstreamRefusal(exec, sender, target, String(args.message).trim(), args)
-          const sessionId = exec.agent?.id
-          const foregroundOnly = works[0]?.startsWith('fg:') === true
-          const apiTurn = foregroundOnly && rt.hasApiChatTurn?.(sessionId) === true
-          // The foreground row lives across turns. An API chat Run needs the root
-          // for this turn so its remote results settle the same Run after restart.
-          const foregroundReport = reportToMain(sender, sessionId)
-          const work = apiTurn || (!explicit && foregroundReport && (works[0] === undefined || foregroundOnly))
-            ? (rt.rootWorkOf?.(sessionId) ?? works[0])
-            : (works[0] ?? (explicit && foregroundReport ? rt.resolveWorkForSession?.(sessionId)?.workId : undefined) ?? rt.rootWorkOf?.(sessionId))
-          const deep = depthRefusal(work)
-          if (deep !== undefined) return deep
-          const { fromPart } = callerPart(exec)
-          const imOrigin = callerImOrigin(exec)
-          const legacyParent = work === undefined ? undefined : state.works?.[work]
-          if (foregroundReport && legacyParent?.origin === 'person' && !imOrigin) legacyParent.progressiveReports = true
-          const reportsProgress = legacyParent?.progressiveReports === true || (work?.startsWith('fg:') && foregroundReport)
-          const send = async () => {
-            const result = await rt.link.handoff({ sender, target, text, parent: work, fromPart, when, imOrigin, foregroundReport })
-            if (result?.ok !== true) refuse(`Not sent to ${target.name}: ${result?.error ?? 'not delivered'}.`)
-            const machine = target.worker?.hostname || target.homeNodeId || target.worker?.nodeId
-            const asker = rt.ownsWork(sender.id, work) ? rt.botOf(rt.resolveWork?.(work)?.work?.from ?? state.works?.[work]?.from)?.name : undefined
-            const sent = result.away === true
-              ? `${target.name}'s machine (${machine}) is not connected right now. The work waits and reaches it when it is back; no time limit runs meanwhile. ${reportsProgress ? REPORT_BACK : BACK}`
-              : `Handed to ${target.name} on ${machine}. ${reportsProgress ? REPORT_BACK : BACK}`
-            return asker ? `${sent} Your answer goes to ${asker} after that.` : sent
-          }
-          return request === undefined ? await send() : answer(await rt.admitRequest(request, send))
         }
       }
       if (room !== undefined) {
@@ -1385,175 +1030,29 @@ export function install(rt) {
       const posted = calledInPosts.get(exec.agent?.id)
       const postedIn = posted !== undefined && posted.turn === turnOf(exec) ? posted.calls.get(target.id) : undefined
       if (postedIn !== undefined) refuse(`Not sent: you called ${target.name} in "${postedIn}" in this turn, and it works on that there. Send each task one way only; to add to it, post in that group.`)
-      // Whoever waits for this work gets the answer by itself; a message there only
-      // sends the work round in a circle. Not a failed call: the turn goes on with
-      // the work, and the result says where its answer goes instead of showing a
-      // bare error the Bot cannot act on.
       const works = worksOf(exec)
-      if (rt.upstreamOf(works).has(target.id)) return upstreamRefusal(exec, sender, target, text.trim(), args)
-      if (args.reply_to !== 'user') {
-        const deep = depthRefusal(works[0] ?? rt.rootWorkOf?.(exec.agent?.id))
-        if (deep !== undefined) return deep
-      }
+      if (rt.upstreamOf(works).has(target.id)) return upstreamRefusal(exec, sender, target, text.trim(), { reply_to: deliverTo, when })
       const send = async () => {
-        if (explicit && !isRemoteBot(target) && target.type !== 'remote-worker') {
-          const toUser = args.reply_to === 'user'
-          const parentWorkId = toUser ? undefined : (works[0] ?? rt.resolveWorkForSession?.(exec.agent?.id)?.workId)
-          const imOrigin = !toUser ? callerImOrigin(exec) : undefined
-          const fromPart = callerPart(exec).fromPart
-          return dispatchDelegation({
-            sender,
-            target,
-            text,
-            fromSessionId: exec.agent?.id,
-            fromPart,
-            parentWorkId,
-            imOrigin,
-            follows: followUp || undefined,
-            toUser,
-            when,
-            request,
-          })
-        }
-        const toUser = args.reply_to === 'user'
-        const imOrigin = toUser ? undefined : callerImOrigin(exec)
-        const callerWorked = (rt.live.get(exec.agent?.id)?.workToolCount ?? 0) > 0
-        // A turn the user started hands on under a root work of its own (work model): what comes back resumes it once.
-        const foregroundReport = toUser ? undefined : reportToMain(sender, exec.agent?.id)
-        const work = toUser ? undefined
-          : (foregroundReport && (works[0] === undefined || works[0].startsWith('fg:'))
-              ? (rt.rootWorkOf?.(exec.agent?.id) ?? works[0]) : (works[0] ?? rt.rootWorkOf?.(exec.agent?.id)))
-        const legacyParent = work === undefined ? undefined : state.works?.[work]
-        if (foregroundReport && legacyParent?.origin === 'person' && !imOrigin) legacyParent.progressiveReports = true
-        if (explicit && !isRemoteBot(target)) {
-          const loop = rt.checkPairLoop?.(sender.id, target.id, { callerWorked, text, followUp: Boolean(followUp) })
-          if (loop?.blocked === 'already_paused') {
-            if (request !== undefined) request.unsent = true
-            return `Not sent: work ${loop.work?.ref ? `#${loop.work.ref}` : loop.id} is already paused. Wait for the user to continue or cancel it.`
-          }
-          if (loop?.pause !== undefined) {
-            const long = await rt.attachLong(text, `Work from ${sender.name}.txt`)
-            if (long === undefined) {
-              if (request !== undefined) request.unsent = true
-              return tooLong(text)
-            }
-            const { fromPart } = callerPart(exec)
-            const paused = rt.openWork(randomUUID(), {
-              from: sender.id, to: target.id, parent: work, fromPart, imOrigin, goal: text, state: 'paused',
-              paused: { reason: loop.pause, kind: 'delegate', text: long.text, files: long.files, length: long.length, when,
-                ...(followUp ? { follows: followUp } : {}), ...(toUser ? { toUser: true } : {}), bounces: loop.bounces, at: Date.now() },
-            })
-            return `Paused work${paused?.ref ? ` #${paused.ref}` : ''} before waking ${target.name}. The user can continue or cancel it.`
-          }
-        }
-        // A Bot on another machine has no local chat or Session on this machine: resolving
-        // one here fails with `session "…" not found` before delivery.js can route it. Hand
-        // the request straight to deliver(), whose joined / remote-worker branches own the
-        // wire; the read-only peer list keeps its refusal above and never reaches this path.
-        if (target.origin === 'joined' || (target.type === 'remote-worker' && target.origin !== 'joined')) {
-          const exchangeId = randomUUID()
-          const { fromPart } = callerPart(exec)
-          if (!toUser) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work, fromPart, imOrigin })
-          let delivered
-          try {
-            delivered = await rt.deliver({
-              fromId: sender.id,
-              toId: target.id,
-              text,
-              role: 'request',
-              exchangeId,
-              joinedAsync: true,
-              ...(toUser ? { audience: 'user' } : {}),
-            })
-            if (delivered?.ok === false) throw new Error(delivered.error ?? 'not-delivered')
-          } catch (error) {
-            if (!toUser) rt.dropWork(exchangeId)
-            throw error
-          }
-          const machine = target.worker?.hostname ?? 'its machine'
-          if (!toUser && delivered?.away === true) return `${target.name}'s machine (${machine}) is not connected right now. The message waits and is delivered when it is back; no time limit runs meanwhile. End your turn: its reply will arrive later as a new message.`
-          const note = toUser
-            ? `It will answer the user there; nothing comes back to you.`
-            : `Its reply will arrive later as a new message; do not wait for it.`
-          return `Delivered to ${target.name} on ${machine}. ${note}`
-        }
-        // The part of the sender's own chat this request comes from: its answer goes back
-        // to that part's thread.
+        const toUser = deliverTo === 'user'
+        const parentWorkId = toUser ? undefined : (works[0] ?? rt.resolveWorkForSession?.(exec.agent?.id)?.workId)
+        const imOrigin = !toUser ? callerImOrigin(exec) : undefined
         const fromPart = callerPart(exec).fromPart
-        // An assignment runs as a turn of the target's own conversation, never as a new background task.
-        const chat = rt.chatOf(target.id)
-        const agent = await rt.resolveAgent(chat)
-        const status = rt.statusOf(target.id)
-        // A request it has not read yet, sent for the same work, takes this one in, so
-        // messages to a Bot that cannot read them do not pile up. Two parts of the
-        // sender's own chat are two conversations, though: one answer could come back to
-        // only one of them, so their requests are sent and answered apart.
-        const earlier = unreadRequest(agent, sender.id, toUser)
-        const joinable = !explicit && earlier !== undefined
-          && (toUser || ((earlier.message.source.senderPart ?? undefined) === fromPart && rt.sameWork(earlier.message.source.exchangeId, work)))
-        const before = joinable ? bodyOf(earlier.message) : undefined
-        let long = await rt.attachLong(before ? `${before.text}\n\n${text}` : text, `Message from ${sender.name}.txt`)
-        // Nothing went out, so a named request must not take this as a delivered
-        // receipt: admitRequest drops the pending record instead, and a retry can send.
-        if (long === undefined) { if (request !== undefined) request.unsent = true; return tooLong(text) }
-        const joins = before !== undefined && agent.inbox?.remove?.(earlier.message.id) === true
-        if (before !== undefined && !joins) long = await rt.attachLong(text, `Message from ${sender.name}.txt`) ?? long
-        const working = rt.live.get(chat)?.turn !== undefined || agent.status === 'running'
-        const exchangeId = joins ? earlier.message.source.exchangeId : randomUUID()
-        if (joins) {
-          rt.forgetDelivery?.(exchangeId)
-          if (!toUser) rt.mergeWorkImOrigin?.(exchangeId, imOrigin)
-        } else if (!toUser) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work, goal: text, fromPart, imOrigin })
-        const workRef = !toUser ? rt.workRefOf?.(exchangeId) : undefined
-        try {
-          await rt.deliver({ fromId: sender.id, toId: target.id, address: { foreground: true }, steer: when !== 'queue' && !toUser, ...(fromPart ? { fromPart } : {}), text: long.text, files: [...long.files, ...(joins ? before.files : [])], length: long.length, role: 'request', exchangeId, ...(workRef ? { workRef } : {}), ...(followUp ? { follows: followUp } : {}), ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
-        } catch (error) {
-          // A new request that never entered the inbox can be rolled back. A merged
-          // request or an uncertain delivery still needs the durable receipt.
-          if (!joins && error?.delivered === false) rt.forgetDelivery?.(exchangeId)
-          if (!joins && (error?.delivered === false || rt.botOf(target.id) === undefined)) rt.dropWork(exchangeId)
-          throw error
-        }
-        if (explicit && toUser) rt.noteWorkCompleted?.(sender.id, target.id, { worked: callerWorked, id: exchangeId, text })
-        const sent = toUser
-          ? `Delivered to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
-          : working && when === 'queue'
-              ? `Queued for ${target.name}: it reads your message after its current work. ${legacyParent?.progressiveReports ? REPORT_BACK : BACK}`
-              : `Delivered to ${target.name}. ${legacyParent?.progressiveReports ? REPORT_BACK : BACK}`
-        const asker = rt.ownsWork(sender.id, work) ? rt.botOf(rt.resolveWork?.(work)?.work?.from ?? state.works?.[work]?.from)?.name : undefined
-        const notes = [
-          joins ? `${target.name} had not read your earlier message yet, so this one was added to it, and it answers both at once.` : '',
-          status === 'idle' ? '' : `${target.name} now: ${status}.`,
-          asker ? `Your answer goes to ${asker} after that.` : '',
-        ].filter(Boolean)
-        const receipt = explicit && workRef ? `Delegated work #${workRef} to ${target.name}.` : sent
-        const out = [receipt, ...notes].join(' ')
-        // A message reaches the part of the Bot's own chat it is delivered to only; work
-        // going on elsewhere (a group, or another live part of its own chat) goes on
-        // without it.
-        const elsewhere = activeSessions(target.id).running.filter(sessionId => sessionId !== chat)
-        if (elsewhere.length === 0) return out
-        const stop = rt.isMain(sender.id) ? ' If it must not go on there, use stop_bot.' : ''
-        return `${out} Your message does not reach its work in ${elsewhere.map(whereOf).join(' and ')}.${stop}`
+        return dispatchDelegation({
+          sender,
+          target,
+          text,
+          fromSessionId: exec.agent?.id,
+          fromPart,
+          parentWorkId,
+          imOrigin,
+          follows: followUp || undefined,
+          toUser,
+          when,
+          request,
+        })
       }
       return request === undefined ? await send() : answer(await rt.admitRequest(request, send))
     },
-  }
-  rt.teamTools.push(defineTool(messageBot))
-  const { to, follow_up_to, when, request_id } = messageBot.parameters
-  rt.teamTools.push(defineTool({
-    name: 'delegate_work',
-    description: 'Delegate a distinct task to a teammate and receive a tracked work reference. In a group chat, set the "to" parameter to the exact name of one group member. Mentions in your group replies are for display only. Use message_bot for updates to existing work and note_bot for silent notices.',
-    parameters: {
-      to,
-      goal: { type: 'string', required: true, description: 'Self-contained task or specific question.' },
-      follow_up_to,
-      deliver_to: { type: 'string', enum: ['me', 'user'] },
-      when,
-      request_id,
-    },
-    output,
-    execute: (args, exec) => messageBot.execute(args, exec, true),
   }))
 
   rt.teamTools.push(defineTool({
@@ -1587,39 +1086,8 @@ export function install(rt) {
       const caller = rt.botOf(resolved.work.from)
       if (caller === undefined) refuse('The calling Bot is no longer on the team.')
       const body = absoluteLinks(question, rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
-      const remote = resolved.work.link !== undefined
-      if (remote) validateClarification({ id: resolved.id, kind: 'question', sequence: (resolved.work.clarification?.sequence ?? 0) + 1, text: body })
-      const long = remote ? { text: body } : await rt.attachLong(body, `Question from ${sender.name}.txt`)
+      const long = await rt.attachLong(body, `Question from ${sender.name}.txt`)
       if (long === undefined) return tooLong(body)
-      if (remote) {
-        const { id, work } = resolved
-        const previous = { state: work.state, rounds: work.rounds, question: work.question, paused: work.paused }
-        const previousAskedBack = turn?.askedBackWork
-        const outcome = rt.askBackWork(id, question, { text: body, persist: false })
-        if (outcome?.error !== undefined) refuse(`Cannot ask back on work #${work.ref ?? id}: ${outcome.error}.`)
-        const paused = outcome.status === 'paused'
-        if (turn !== undefined) turn.askedBackWork = id
-        try {
-          if (paused) await rt.save({ required: true })
-          else await rt.link.clarify(id, 'question', body)
-        } catch (error) {
-          if (paused || error?.delivered === false) {
-            if (turn !== undefined) turn.askedBackWork = previousAskedBack
-            if (state.works?.[id] === work) {
-              for (const [key, value] of Object.entries(previous)) {
-                if (value === undefined) delete work[key]
-                else work[key] = value
-              }
-            }
-          }
-          throw error
-        }
-        yieldTurn(exec, 'waiting_ask_back')
-        if (paused) {
-          return `Paused your question on work #${work.ref ?? id} for the user: this work has already asked back ${work.rounds} times. End your turn and wait for the user to continue or cancel.`
-        }
-        return `Sent your question to ${caller.name}. Your turn is paused until the caller answers or cancels.`
-      }
       const askExchangeId = randomUUID()
       const outcome = rt.askBackWork?.(resolved.id, question, {
         bodyPreview: oneLine(body, 400),
@@ -1703,25 +1171,8 @@ export function install(rt) {
       const worker = rt.botOf(resolved.work.to)
       if (worker === undefined) refuse('The assigned Bot is no longer on the team.')
       const body = absoluteLinks(answerText, rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
-      const remote = resolved.work.remote !== undefined
-      const long = remote ? { text: body } : await rt.attachLong(body, `Answer from ${sender.name}.txt`)
+      const long = await rt.attachLong(body, `Answer from ${sender.name}.txt`)
       if (long === undefined) return tooLong(body)
-      if (remote) {
-        const { id, work } = resolved
-        validateClarification({ id, kind: 'answer', sequence: work.clarification?.sequence ?? 0, text: body })
-        const previous = { state: work.state, question: work.question, worked: work.worked }
-        const outcome = rt.answerWork(id, { persist: false })
-        if (outcome?.error !== undefined) refuse(`Could not answer work #${work.ref ?? id}: ${outcome.error}.`)
-        try {
-          await rt.link.clarify(id, 'answer', body)
-        } catch (error) {
-          if (error?.delivered === false && state.works?.[id] === work) {
-            Object.assign(work, previous)
-          }
-          throw error
-        }
-        return `Answered ${worker.name}. It will resume and return the result when done.`
-      }
       const senderAddr = rt.returnAddress?.({ sessionId: exec.agent?.id, botId: sender.id }) ?? foregroundAddress(sender.id)
       const answerExchangeId = randomUUID()
       const outcome = rt.answerWork?.(resolved.id, long.text, {
@@ -1759,18 +1210,19 @@ export function install(rt) {
       const roomWoken = await rt.wakeRoomClarification?.(resolved.id, 'answer')
       if (!roomWoken) {
         if (outcome?.workWoken !== true && outcome?.work?.status === 'running') {
-          const recovery = { reason: 'answer_work_stranded_running' }
           if (typeof rt.recoverStrandedRunningWorkAsync === 'function') {
-            await rt.recoverStrandedRunningWorkAsync(resolved.id, recovery)
+            await rt.recoverStrandedRunningWorkAsync(resolved.id, { reason: 'answer_work_stranded_running' })
           } else {
-            rt.recoverStrandedRunningWork?.(resolved.id, recovery)
+            rt.recoverStrandedRunningWork?.(resolved.id, { reason: 'answer_work_stranded_running' })
           }
         }
         let dispatchError
-        try {
-          await rt.kickScheduler?.({ botId: worker.id, workId: resolved.id, throwOnError: true, suppressParentNotify: false })
-        } catch (error) {
-          if (error?.delivered !== true) dispatchError = error
+        if (typeof rt.kickScheduler === 'function') {
+          try {
+            await rt.kickScheduler({ botId: worker.id, workId: resolved.id, throwOnError: true, suppressParentNotify: false })
+          } catch (error) {
+            if (error?.delivered !== true) dispatchError = error
+          }
         }
         const latest = rt.existingCoordDb?.()?.getWork(resolved.id)
         if (latest?.status === 'failed' || latest?.status === 'stopped') {
@@ -1779,14 +1231,16 @@ export function install(rt) {
         }
         if (latest?.status === 'paused' || latest?.status === 'needs_verification') {
           const detail = dispatchError?.message ?? latest.pauseReason ?? latest.status
-          if (dispatchError !== undefined) refuse(`Recorded your answer for ${worker.name} on work ${ref}, but the work paused (${detail}).`)
-          return `Answered ${worker.name} on work ${ref}, but the work is paused (${detail}) and waiting for the user to continue or cancel.`
+          if (dispatchError !== undefined) {
+            refuse(`Recorded your answer for ${worker.name} on work ${ref}, but the work paused (${detail}).`)
+          }
+          return `Answered ${worker.name} on work ${ref}, but the work is paused (${detail}); use cancel_work to drop it if no longer needed.`
         }
         if (latest?.status === 'queued') {
-          const queue = dispatchError === undefined
-            ? `it is queued and will resume once ${worker.name} is free`
-            : `initial wake hit a transient error (${dispatchError.message ?? dispatchError}), so it is queued and will retry automatically`
-          return `Answered ${worker.name} on work ${ref}; ${queue}. Reply [PASS] if nothing needs to be told to the user.`
+          if (dispatchError !== undefined) {
+            return `Answered ${worker.name} on work ${ref}; initial wake hit a transient error (${dispatchError.message ?? dispatchError}), so it is queued and will retry automatically. Reply [PASS] if nothing needs to be told to the user.`
+          }
+          return `Answered ${worker.name} on work ${ref}; it is queued and will resume once ${worker.name} is free. Reply [PASS] if nothing needs to be told to the user.`
         }
         if (dispatchError !== undefined) {
           refuse(`Recorded your answer for ${worker.name} on work ${ref}, but could not wake ${worker.name}: ${dispatchError.message ?? dispatchError}.`)
@@ -1835,16 +1289,10 @@ export function install(rt) {
       const cancelledRefs = []
       const senderAddr = rt.returnAddress?.({ sessionId: exec.agent?.id, botId: sender.id })
       for (const item of matches) {
-        const legacy = state.works?.[item.id] === item.work
         const snapshot = rt.cancelWork?.(item.id, { by: sender.id, reason, cascadeChildren: true })
         if (snapshot === undefined) continue
         cancelledRefs.push(snapshot.ref ? `#${snapshot.ref}` : snapshot.id)
-        if (legacy) {
-          await abortLegacyWorkExecution(snapshot, { reason, sender })
-          await rt.notifyParentCancelled?.(snapshot, { reason, by: sender.id, bySession: exec.agent?.id, byLabel: sender.name })
-          continue
-        }
-        await rt.abortWorkExecution?.(item.id, { reason, by: sender.id, sender, cascadeChildren: true }).catch(() => {})
+        await rt.abortWorkExecution?.(snapshot, { reason, by: sender.id }).catch(() => {})
         if (snapshot.to && rt.botOf(snapshot.to) !== undefined && snapshot.state !== 'paused') {
           const note = reason || `Work ${snapshot.ref ? `#${snapshot.ref} ` : ''}was cancelled.`
           await sendSilentNote({
@@ -1867,11 +1315,10 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'note_bot',
-    description: 'Leave a one-way silent update without waking the other Bot or requesting a reply. Pass work_id to attach it to your open assignment.',
+    description: 'Leave a one-way silent FYI note in another Bot\'s context WITHOUT waking it or triggering a reply. Use this for wrap-ups, status updates, or facts the Bot only needs next time it works.',
     parameters: {
       to: { type: 'string', required: true, description: 'Exact Bot name from list_bots' },
       note: { type: 'string', required: true, description: 'Factual note to leave silently (no reply will come back)' },
-      work_id: { type: 'string', description: 'Optional reference to your open assignment to this Bot' },
     },
     output,
     async execute(args, exec) {
@@ -1888,8 +1335,6 @@ export function install(rt) {
       const text = absoluteLinks(rawNote, rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
       const long = await rt.attachLong(text, `Note from ${sender.name}.txt`)
       if (long === undefined) return tooLong(text)
-      const workId = typeof args.work_id === 'string' ? args.work_id.trim() : ''
-      if (room !== undefined || workId !== '') return rt.enqueueWorkNote(workId || undefined, sender, target, long, room)
       await sendSilentNote({
         senderId: sender.id,
         senderName: sender.name,
@@ -1906,57 +1351,19 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'stop_bot',
-    description: 'Main Bot only. Stop another Bot\'s running turn immediately — when it must not finish a dangerous action and a message_bot warning is not enough. Its queued messages are dropped with the turn. It is then told why in a new turn, whose reply comes back to you.',
+    description: 'Main Bot only. Stop another Bot\'s running turn, background tasks, and open delegated works immediately. Logs why silently in its context without waking it to reply.',
     parameters: {
       bot: { type: 'string', required: true, description: 'Exact Bot name from list_bots' },
-      reason: { type: 'string', description: 'Why it was stopped; it reads this afterwards' },
+      reason: { type: 'string', description: 'Why it was stopped; logged silently for its next run' },
     },
     output,
     async execute(args, exec) {
       await rt.load()
-      if (workerRole() === 'worker') return forwardTeamAct(rt, exec, 'stop_bot', args)
       const sender = callerBot(exec)
-      if (sender === undefined || !canManage(sender.id)) refuse('Only a Main Bot can stop other Bots.')
+      if (sender === undefined || !rt.isMain(sender.id)) refuse('Only a Main Bot can stop other Bots.')
       const target = rt.findBot(args.bot)
-      if (target !== undefined && rt.isMain(target.id) && !rt.isMain(sender.id)) refuse(`${target.name} is a Main Bot: only a Main Bot can stop it.`)
       if (target === undefined) refuse(`No Bot named ${args.bot}. Team: ${Object.values(state.bots).map(bot => bot.name).join(', ')}`)
       if (target.id === sender.id) refuse('You cannot stop yourself.')
-      // A peer row is a read-only shadow of another machine's Bot: it has no local turn and no
-      // control channel back to that machine in this release.
-      if (target.origin === 'peer') refuse(`${target.name} belongs to another machine and is read-only here, so it cannot be stopped from this hub.`)
-      if (target.origin === 'joined') {
-        const nodeId = String(target.worker?.nodeId ?? '').trim()
-        const remoteBotId = String(target.worker?.remoteBotId ?? '').trim()
-        const where = String(target.worker?.hostname ?? '').trim() || nodeId || 'its machine'
-        if (nodeId === '' || remoteBotId === '') refuse(`${target.name} has no remote identity recorded, so it cannot be stopped from this hub.`)
-        let registry
-        try { registry = rt.ctx?.get?.('remote-agent:registry') } catch { registry = undefined }
-        if (!registry || typeof registry.send !== 'function') refuse(`${target.name} runs on ${where}, and the bridge to that machine is not available right now.`)
-        const why = String(args.reason ?? '').trim() || 'Stop what you are doing; the previous turn was ended on purpose. Acknowledge briefly.'
-        const requestId = randomUUID()
-        const wait = listenBotStopResult(registry, requestId, nodeId, 15_000)
-        let sent
-        try { sent = registry.send(nodeId, 'bot/stop', { nodeId, remoteBotId, requestId }) } catch { sent = false }
-        if (sent !== true) {
-          wait.cancel()
-          refuse(`${target.name} runs on ${where}, and the bridge to that machine is down, so its turn could not be stopped.`)
-        }
-        const answer = await wait.pending
-        if (answer === undefined) refuse(`${target.name} did not answer the stop request within 15s; its turn may still be running on ${where}.`)
-        if (answer.ok !== true) refuse(`${target.name} could not be stopped on ${where}: ${answer.error ?? 'the node refused the request'}.`)
-        if (answer.stopped !== true) refuse(`${target.name} is not running right now on ${where}, so there is nothing to stop.`)
-        // The page turn, if one was waiting, ends here. Every exchange still waiting on
-        // this Bot is settled as stopped by its own exchange, so a nodeOffline or a result that
-        // arrives afterwards is dropped instead of being reported as a bridge that went down.
-        // The deliver below opens a new exchange and is not one of those.
-        rt.stopJoinedTurn?.(target.id, { notifyNode: false })   // the node already confirmed the stop above
-        settleStoppedTurns(registry, nodeId, remoteBotId)
-        // The receipt below opens a new exchange after the settle. A node drop before the node
-        // answers it is the stop taking effect, so that one exchange closes as stopped. Nothing
-        // else on this node is: a later turn that really loses the bridge is still a bridge-down.
-        await rt.deliver({ fromId: sender.id, toId: target.id, text: why, role: 'stopped', stopped: true, joinedAsync: true, ...callerRoom(exec) })
-        return `Stopped ${target.name} on ${where}. It is told why in a new turn, whose reply comes back to you.`
-      }
       const { running } = activeSessions(target.id)
       const activeTasks = (target.tasks ?? []).filter(task => task && ['running', 'waiting_work', 'waiting_approval'].includes(task.status))
       const openWorks = hasCoordDb()
@@ -1967,19 +1374,28 @@ export function install(rt) {
         refuse(`${target.name} is not running right now, so there is nothing to stop. Use delegate_work to assign work.`)
       }
       const nonTaskRunning = running.filter(sessionId => !rt.taskOwners?.has(sessionId))
+      const originalTurns = new Map(nonTaskRunning.map(sessionId => [sessionId, rt.live.get(sessionId)?.turn]))
       const why = String(args.reason ?? '').trim() || `Stopped by ${sender.name}; previous turn was ended on purpose.`
       for (const work of openWorks) {
-        rt.cancelWork?.(work.workId, { by: sender.id, reason: why, cascadeChildren: true })
-        await rt.abortWorkExecution?.(work.workId, { reason: why, by: sender.id, sender, cascadeChildren: true }).catch(() => {})
+        const snapshot = rt.cancelWork?.(work.workId, { by: sender.id, reason: why, cascadeChildren: true })
+        if (snapshot === undefined) continue
+        const result = await rt.abortWorkExecution?.(snapshot, { reason: why, by: sender.id }).catch(() => {})
+        for (const { sessionId, turn } of result?.cancelledTurns ?? []) {
+          if (originalTurns.get(sessionId) === turn) originalTurns.delete(sessionId)
+        }
       }
       const places = nonTaskRunning.map(whereOf)
       if (activeTasks.length > 0) {
         await rt.stopAllTasksOfBot?.(target, why, { tasks: activeTasks })
         places.push(`${activeTasks.length} background task${activeTasks.length === 1 ? '' : 's'}`)
       }
-      for (const sessionId of nonTaskRunning) {
+      for (const [sessionId, turn] of originalTurns) {
+        // The work stop may have removed a queued delivery while the original turn kept running.
+        if (rt.live.get(sessionId)?.turn !== turn) continue
         const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
-        agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })
+        if (rt.live.get(sessionId)?.turn === turn) {
+          agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' }, { keepInbox: true })
+        }
       }
       if (places.length === 0 && openWorks.length > 0) {
         places.push(`${openWorks.length} open work${openWorks.length === 1 ? '' : 's'}`)
@@ -1999,69 +1415,25 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'create_bot',
-    description: 'Main Bot only. Create a new Bot on the user\'s team. It appears in the sidebar and greets the user. Pass node to create it directly on a connected node machine.',
+    description: 'Main Bot only. Create a new Bot on the user\'s team. It appears in the sidebar and greets the user.',
     parameters: {
       name: { type: 'string', required: true, description: 'Short display name, e.g. "Researcher" or "Editor"' },
       role: { type: 'string', required: true, description: `Short role label shown under the name; at most ${ROLE_MAX} characters` },
       instructions: { type: 'string', required: true, description: 'What this Bot is responsible for and how it should work' },
-      node: { type: 'string', description: 'Node name or nodeId to create the Bot on that machine instead of the hub. Use list_bots to see connected node names.' },
       brief: { type: 'string', description: 'Why the user wants it, passed to the new Bot as its first context' },
       model: { type: 'string', description: 'Model the Bot runs on, as provider/model or a model id. Only when the user names one; otherwise the team default model from DS Bot settings, or the model you run on.' },
       effort: { type: 'string', description: 'Thinking level for the model, as list_bot_models shows it. Only when the user names one.' },
       work_dir: WORK_DIR_PARAM,
       section: SECTION_PARAM,
       avatar: AVATAR_PARAM,
-      type: { type: 'string', description: "Bot type: omit for a normal Bot, or 'remote-worker' for a Worker Bot that runs on a remote machine" },
-      worker: { type: 'object', additionalProperties: false, description: 'Worker config, only when type is remote-worker', properties: {
-        hubUrl: { type: 'string', description: 'Hub URL the worker connects to' },
-        remotePort: { type: 'number', description: 'Port on the remote machine (default 19387)' },
-        token: { type: 'string', description: 'Enrollment token for pairing' },
-      } },
     },
     output,
     async execute(args, exec) {
       await rt.load()
+      if (!rt.isMain(rt.selfOf(exec.agent?.id))) return 'Only the Main Bot can create Bots. Ask the Main Bot instead.'
       const badRole = roleProblem(args.role)
-      if (badRole !== undefined) return `Could not create the Bot: ${badRole}`
-      const workerErr = workerCreateBotCheck(args)
-      if (workerErr) return workerErr
-      // The team is the hub's: on a node the call runs there, as this Bot (team-act.js).
-      if (workerRole() === 'worker') return forwardTeamAct(rt, exec, 'create_bot', args)
-      if (!canManage(rt.selfOf(exec.agent?.id))) return 'Only the Main Bot can create Bots. Ask the Main Bot instead.'
+      if (badRole) return `Could not create the Bot: ${badRole}`
       try {
-        // ── Node-side creation: create the Bot directly on a named node ──────
-        const nodeArg = typeof args.node === 'string' ? args.node.trim() : ''
-        if (nodeArg !== '') {
-          if (typeof rt.createBotOnNode !== 'function') return 'Bot creation on a node is not available right now.'
-          // Resolve node name or nodeId to an actual nodeId via the registry.
-          let resolvedNodeId = nodeArg
-          try {
-            const registry = rt.ctx?.get?.('remote-agent:registry')
-            if (registry && typeof registry.onlineNodes === 'function') {
-              const online = registry.onlineNodes()
-              const match = online.find(n =>
-                n.nodeId === nodeArg ||
-                (typeof n.name === 'string' && n.name.toLowerCase() === nodeArg.toLowerCase()) ||
-                (typeof n.hostname === 'string' && n.hostname.toLowerCase() === nodeArg.toLowerCase())
-              )
-              if (match) resolvedNodeId = match.nodeId
-              else return `No connected node named "${nodeArg}". Use list_bots to see connected nodes.`
-            }
-          } catch { /* registry unavailable: pass nodeArg as-is */ }
-          const result = await rt.createBotOnNode({
-            nodeId: resolvedNodeId,
-            name: String(args.name ?? '').trim(),
-            role: typeof args.role === 'string' ? args.role.trim() : '',
-            modelRef: args.model ? String(args.model).trim() : null,
-            effort: args.effort ? String(args.effort).trim() : null,
-            workDir: args.work_dir ? await rt.cleanWorkDir(args.work_dir) : null,
-            instructions: args.instructions ?? null,
-          })
-          if (!result?.ok) return `Could not create Bot on node "${nodeArg}": ${result?.error ?? 'unknown error'}`
-          await rt.save()
-          return `Created ${String(args.name).trim()} on node "${nodeArg}". It is now available on that machine.`
-        }
-        // ── Hub-side creation (original path) ─────────────────────────────
         const avatar = args.avatar ? await readPhoto(args.avatar, exec) : undefined
         const workDir = args.work_dir ? await rt.cleanWorkDir(args.work_dir) : undefined
         const name = String(args.name ?? '').trim()
@@ -2089,12 +1461,6 @@ export function install(rt) {
       model: { type: 'string', description: 'Move the Bot to another model, as provider/model or a model id. It stays on what it runs on: only the user moves a Bot between DS Bot models and a local agent CLI, or between two CLIs, in its settings.' },
       effort: { type: 'string', description: 'Thinking level for the Bot\'s model, as list_bot_models shows; an empty string returns to the model\'s default' },
       work_dir: { ...WORK_DIR_PARAM, description: `${WORK_DIR_PARAM.description}; an empty string returns it to the team workspace` },
-      type: { type: 'string', description: "Change the Bot's type: 'normal' for a normal Bot, 'remote-worker' for a Worker Bot, or omit to keep the current type" },
-      worker: { type: 'object', additionalProperties: false, description: 'Worker config, only relevant when type is remote-worker', properties: {
-        hubUrl: { type: 'string', description: 'Hub URL the worker connects to' },
-        remotePort: { type: 'number', description: 'Port on the remote machine (default 19387)' },
-        token: { type: 'string', description: 'Enrollment token for pairing' },
-      } },
       extra_dirs: EXTRA_DIRS_PARAM,
       section: { ...SECTION_PARAM, description: `${SECTION_PARAM.description}; an empty string removes the Bot from its section (Main Bot only)` },
     },
@@ -2104,22 +1470,13 @@ export function install(rt) {
       const self = rt.selfOf(exec.agent?.id)
       const caller = rt.botOf(self)
       if (caller === undefined) return 'Only Bots on the team can use update_bot.'
-      // Another Bot is the team's business, so on a node the call runs on the hub; a Bot changes itself here.
-      if (workerRole() === 'worker' && args.bot && rt.findBot(args.bot)?.id !== caller.id) return forwardTeamAct(rt, exec, 'update_bot', args)
       const bot = args.bot ? rt.findBot(args.bot) : caller
       if (bot === undefined) return `No Bot named ${args.bot}.`
-      const workerErrU = workerUpdateBotCheck(bot)
-      if (workerErrU) return workerErrU
-      // On a node every Bot is ordinary: it changes itself, and only the hub's Main Bot changes another one.
-      if (workerRole() === 'worker' && bot.id !== caller.id) return `${NODE_NO_MAIN}。Leave out bot to change yourself.`
-      if (bot.id !== caller.id && !canManage(self)) return 'Only a Main Bot can change another Bot. Leave out bot to change yourself, or ask a Main Bot with message_bot.'
-      if (bot.id !== caller.id && rt.isMain(bot.id) && !rt.isMain(self)) return `${bot.name} is a Main Bot: only a Main Bot can change it.`
+      if (bot.id !== caller.id && !rt.isMain(self)) return 'Only a Main Bot can change another Bot. Leave out bot to change yourself, or ask a Main Bot with delegate_work.'
       const badRole = roleProblem(args.role)
-      if (badRole !== undefined) return `Could not update the Bot: ${badRole} Nothing was changed.`
-      // A Bot that lives on a node is changed there (bot/update), not only on this hub's row of it.
-      if (isNodeBot(bot)) return await updateNodeBot(rt, bot, args)
+      if (badRole) return `Could not update the Bot: ${badRole} Nothing was changed.`
       try {
-        const { name: newName, role, instructions, color, model, effort, section, type, worker } = args
+        const { name: newName, role, instructions, color, model, effort, section } = args
         let image
         if (args.avatar !== undefined) {
           const input = typeof args.avatar === 'string' ? args.avatar.trim() : args.avatar
@@ -2131,7 +1488,7 @@ export function install(rt) {
         const extraDirs = args.extra_dirs === undefined ? undefined : await rt.cleanExtraDirs(args.extra_dirs)
         if (extraDirs !== undefined) await rt.approveExtraDirs(exec, { paths: extraDirs, before: bot.extraDirs, botId: bot.id, extra: true, who: { en: bot.name, zh: ` ${bot.name} ` } })
         const avatar = image === undefined ? undefined : { ...rt.botOf(bot.id)?.avatar, image }
-        const next = await rt.updateBot(bot.id, { name: newName, role, instructions, color, ...(avatar !== undefined ? { avatar } : {}), ...(model ? { model } : {}), ...(effort === undefined ? {} : { effort }), ...(section === undefined ? {} : { section }), ...(moving ? { workDir: workDir ?? '' } : {}), ...(extraDirs === undefined ? {} : { extraDirs }), ...(type !== undefined ? { type: type === 'normal' ? null : type } : {}), ...(worker !== undefined ? { worker } : {}) }, self, exec.agent?.id)
+        const next = await rt.updateBot(bot.id, { name: newName, role, instructions, color, ...(avatar !== undefined ? { avatar } : {}), ...(model ? { model } : {}), ...(effort === undefined ? {} : { effort }), ...(section === undefined ? {} : { section }), ...(moving ? { workDir: workDir ?? '' } : {}), ...(extraDirs === undefined ? {} : { extraDirs }) }, self, exec.agent?.id)
         const extras = extraDirs === undefined ? '' : extraDirs.length === 0 ? (bot.id === caller.id ? ' You have no extra folders now.' : ' It has no extra folders now.') : ` ${bot.id === caller.id ? 'You' : 'It'} also work${bot.id === caller.id ? '' : 's'} in ${extraDirs.join(', ')}.`
         if (!moving) return `Updated ${next.name}.${extras}`
         const folder = workDir ?? 'the team workspace'
@@ -2142,27 +1499,6 @@ export function install(rt) {
     },
   }))
 
-  rt.teamTools.push(defineTool({
-    name: 'delete_bot',
-    description: 'Main Bot only. Permanently delete a Bot, with its history and memory. For a Bot on a node it is deleted on that machine first; if the node does not confirm, the Bot stays. Only when the user asks for it, naming the Bot.',
-    parameters: {
-      bot: { type: 'string', required: true, description: 'Current name of the Bot to delete' },
-      confirm: { type: 'string', description: 'The Bot\'s exact name, repeated, once the user has asked for the deletion. Without it nothing is deleted and you are told what would go.' },
-    },
-    output,
-    async execute(args, exec) {
-      if (workerRole() === 'worker') return forwardTeamAct(rt, exec, 'delete_bot', args)
-      return deleteBotTool(rt, exec, args, { nodeRole: false })
-    },
-  }))
-
-  // DSH's working_directory changes a Session's folder in place, and the next part starts in
-  // the Bot's working folder again. A Bot that changes to a folder outside its working folder
-  // sets its working folder instead, with update_bot's checks, and goes on in a fresh part
-  // there; a folder inside it, or inside one of its extra folders, only moves this Session
-  // there. In a group without a folder of
-  // its own the change holds only for that conversation: the Bot's folder, its other groups
-  // and its own chat keep theirs (folders.js memberDirs).
   ctx.on('tools/execute', async (exec, next) => {
     const cd = exec.name === WORKING_DIRECTORY_TOOL && typeof exec.arguments?.cd === 'string' ? exec.arguments.cd : ''
     const session = exec.agent?.session
@@ -2216,7 +1552,6 @@ export function install(rt) {
   rt.teamTools.push(defineTool({
     name: 'list_bot_models',
     description: 'List the models a Bot can run on, as provider/model refs for create_bot and update_bot. A model in use also lists the thinking levels it serves.',
-    isConcurrencySafe: true,
     parameters: {},
     output,
     async execute(_args, exec) {
@@ -2310,8 +1645,7 @@ export function install(rt) {
     async execute(args, exec) {
       await rt.load()
       const self = rt.selfOf(exec.agent?.id)
-      if (workerCreateGroupCheck() !== undefined) return forwardTeamAct(rt, exec, 'create_group', args)
-      if (!canManage(self)) return 'Only a Main Bot can create group chats. Ask a Main Bot instead.'
+      if (!rt.isMain(self)) return 'Only a Main Bot can create group chats. Ask a Main Bot instead.'
       const { bots, unknown } = resolveBots(args.members)
       if (unknown.length > 0) return `No Bot named ${unknown.join(', ')}. Team: ${teamNames()}`
       const admin = args.admin ? rt.findBot(args.admin) : rt.botOf(self)
@@ -2351,13 +1685,11 @@ export function install(rt) {
       await rt.load()
       const self = rt.selfOf(exec.agent?.id)
       if (rt.botOf(self) === undefined) return 'Only Bots on the team can use update_group.'
-      // Group chats live on the hub.
-      if (workerRole() === 'worker') return forwardTeamAct(rt, exec, 'update_group', args)
       const { room, error } = pickRoom(args.group, self)
       if (error) return error
       const moving = typeof args.work_dir === 'string'
-      if ((moving || args.extra_dirs !== undefined) && !canManage(self)) return `Only a Main Bot can set the folder of "${room.name}".`
-      if (args.section !== undefined && !canManage(self)) return `Only a Main Bot can move "${room.name}" between sidebar sections.`
+      if ((moving || args.extra_dirs !== undefined) && !rt.isMain(self)) return `Only a Main Bot can set the folder of "${room.name}".`
+      if (args.section !== undefined && !rt.isMain(self)) return `Only a Main Bot can move "${room.name}" between sidebar sections.`
       const add = resolveBots(args.add_members)
       const remove = resolveBots(args.remove_members)
       const unknown = [...add.unknown, ...remove.unknown]
@@ -2519,116 +1851,13 @@ export function install(rt) {
     output,
     async execute(args, exec) {
       await rt.load()
-      if (workerRole() === 'worker') return forwardTeamAct(rt, exec, 'delete_group', args)
       const self = rt.selfOf(exec.agent?.id)
-      if (!canManage(self)) return 'Only a Main Bot can delete group chats.'
+      if (!rt.isMain(self)) return 'Only a Main Bot can delete group chats.'
       const { room, error } = pickRoom(args.group, self)
       if (error) return error
       if (rt.roomBusy(room.id)) return `"${room.name}" is in the middle of a round. Delete it after the round ends.`
       await rt.deleteRoom(room.id)
       return `Deleted "${room.name}". Its history is archived.`
-    },
-  }))
-
-  rt.teamTools.push(defineTool({
-    name: 'record_routine',
-    description: 'Manage DS Bot scheduled routines. Create (the default) when the user asks to schedule a task. List to get routine IDs. Update, pause, resume, delete, or run by exact ID only when the user asks. Pause stops future automatic runs. Resume skips missed occurrences. Run queues one manual execution using the saved prompt and preserves the schedule.',
-    parameters: {
-      action: { type: 'string', enum: ['create', 'list', 'update', 'pause', 'resume', 'delete', 'run'], description: 'Defaults to create. Use run to trigger the routine once.' },
-      bot: { type: 'string', description: 'Exact Bot name for create or list. Defaults to yourself.' },
-      routine_id: { type: 'string', description: 'Exact routine ID from create or list, required for update, pause, resume, delete, and run.' },
-      title: { type: 'string', description: 'Short name for the routine. Required for create, optional for update.' },
-      prompt: { type: 'string', description: 'Self-contained instructions for each run. Required for create, optional for update.' },
-      when: {
-        type: 'object',
-        description: 'Required for create, optional for update. Select one schedule. Daily and weekly use the host time zone.',
-        additionalProperties: false,
-        properties: {
-          daily: { type: 'string', description: 'Time of day in HH:mm (e.g. "09:00")' },
-          weekly: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              day: { type: 'string', enum: ['monday','tuesday','wednesday','thursday','friday','saturday','sunday'] },
-              time: { type: 'string', description: 'HH:mm' },
-            },
-          },
-          every_seconds: { type: 'integer', description: 'Repeat every N seconds (minimum 60)' },
-          at: { type: 'string', description: 'Future ISO 8601 datetime with an explicit offset for a one-time run (e.g. "2027-01-01T09:00:00+08:00")' },
-        },
-      },
-    },
-    output,
-    async execute(args, exec) {
-      await rt.load()
-      if (!rt.routines) return 'Routines are not available on this team.'
-      const action = args.action ?? 'create'
-      if (!['create', 'list', 'update', 'pause', 'resume', 'delete', 'run'].includes(action)) return 'Choose create, list, update, pause, resume, delete, or run.'
-      const caller = callerBot(exec ?? {})
-      const manages = id => caller?.id === id || (caller !== undefined && rt.isMain(caller.id))
-      const botName = String(args.bot ?? '').trim()
-      const bot = botName === '' ? caller : rt.findBot(botName)
-      if (action === 'list') {
-        if (bot === undefined || !manages(bot.id)) return 'No accessible Bot for this routine list.'
-        const tasks = (await rt.routines.view()).filter(task => task.botId === bot.id)
-        if (tasks.length === 0) return `No routines for ${bot.name}.`
-        return tasks.map(task => JSON.stringify({
-          id: task.id, title: task.title, status: task.state, scheduled_at: task.scheduledAt,
-          kind: task.kind, time: task.time, time_zone: task.timeZone, weekdays: task.weekdays, every_seconds: task.everySeconds,
-          last_run: task.lastRun && { id: task.lastRun.id, status: task.lastRun.status, trigger: task.lastRun.trigger },
-        })).join('\n')
-      }
-      const title = args.title === undefined ? undefined : String(args.title).trim()
-      const prompt = args.prompt === undefined ? undefined : String(args.prompt).trim()
-      if (action === 'create') {
-        if (!title) return 'Give the routine a name.'
-        if (!prompt) return 'Write what the Bot should do.'
-        if (bot === undefined) return botName ? `No Bot named "${botName}".` : 'Name the Bot that should run the routine.'
-      }
-      const routineId = String(args.routine_id ?? '').trim()
-      if (action !== 'create' && !routineId) return 'Provide the exact routine ID from list.'
-      const when = args.when
-      try {
-        const existing = action === 'create' ? undefined : (await rt.routines.view()).find(task => task.id === routineId)
-        if (action !== 'create' && (!existing || !manages(existing.botId) || (botName !== '' && bot?.id !== existing.botId))) {
-          return 'No such routine. Use list to get a routine ID you can manage.'
-        }
-        if (action === 'delete') {
-          await rt.routines.remove({ id: routineId, target: existing.target })
-          return `Routine "${existing.title}" (${routineId}) deleted.`
-        }
-        if (action === 'run') {
-          const run = await rt.routines.runNow({ id: routineId, target: existing.target })
-          return `Routine "${existing.title}" (${routineId}) queued. Run ID: ${run.id}.`
-        }
-        if (action === 'pause' || action === 'resume') {
-          const task = await rt.routines.setActive({ id: routineId, target: existing.target, active: action === 'resume' })
-          return `Routine "${task.title}" (${routineId}) ${action === 'pause' ? 'paused' : `resumed. Next run: ${task.scheduledAt}`}.`
-        }
-        let selector
-        if (action === 'create' || when !== undefined) {
-          const keys = Object.keys(when ?? {}).filter(key => when[key] != null)
-          const [kind] = keys
-          if (keys.length !== 1 || !['daily', 'weekly', 'every_seconds', 'at'].includes(kind)) {
-            return 'Choose exactly one schedule: daily, weekly, every_seconds, or at.'
-          }
-          const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
-          const withSeconds = time => typeof time === 'string' && /^\d\d:\d\d$/.test(time) ? `${time}:00` : time
-          if (kind === 'daily') selector = { daily: { time: withSeconds(when.daily), time_zone: zone } }
-          else if (kind === 'weekly') {
-            const weekdays = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
-            selector = { weekly: { time: withSeconds(when.weekly?.time), time_zone: zone, weekdays: [weekdays.indexOf(when.weekly?.day) + 1] } }
-          } else selector = { [kind]: when[kind] }
-        }
-        if (action === 'update') {
-          const updated = await rt.routines.update({ id: routineId, target: existing.target, title, prompt, selector })
-          return `Routine "${updated.title}" (${routineId}) updated.`
-        }
-        const created = await rt.routines.create({ target: { kind: 'bot', botId: bot.id }, title, prompt, selector })
-        return `Routine "${created.title}" (${created.id}) created for ${bot.name}. Find it in DS Bot Settings → Team → Scheduled tasks.`
-      } catch (error) {
-        return `Could not ${action} the routine: ${error?.message ?? error}`
-      }
     },
   }))
 
@@ -2936,7 +2165,8 @@ export function install(rt) {
   const scopeKeyOf = (id) => {
     const s = scopeOf(id)
     const hideTaskTools = s.isTask && !s.preserveTaskPrefix
-    return `${s.main ? 1 : 0}:${s.main && mainGroupToolsAvailable(id, s) ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}:${groupVaultShell(id) ? 1 : 0}`
+    const canScheduleInGroup = rt.canScheduleInGroup?.(id)
+    return `${s.main ? 1 : 0}:${s.main && mainGroupToolsAvailable(id, s) ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}:${groupVaultShell(id) ? 1 : 0}:${canScheduleInGroup ? 1 : 0}`
   }
 
   const groupVaultShell = id => rt.groupOwners.has(id) && rt.isLocalAgentSession?.(id) !== true
@@ -2945,6 +2175,7 @@ export function install(rt) {
     if (!rt.isBotSession(id)) return hidden
     const s = scopeOf(id)
     hidden.add(RELAY_ONLY_TOOL)
+    if (!rt.canScheduleInGroup?.(id)) hidden.add('group_schedule_create')
     if (!groupVaultShell(id)) hidden.add(VAULT_SHELL_TOOL)
     if (!s.main) {
       for (const name of MAIN_ONLY_TOOLS) hidden.add(name)
@@ -2960,11 +2191,7 @@ export function install(rt) {
     }
     if (s.isTask && !s.preserveTaskPrefix) {
       for (const name of TASK_HIDDEN_TEAM_TOOLS) hidden.add(name)
-      // A background task in a group hands work on by mentioning @Name in its final reply, not with message_bot.
-      if (s.hasTaskRoom) {
-        hidden.add('message_bot')
-        hidden.add('delegate_work')
-      }
+      if (s.hasTaskRoom) hidden.add('delegate_work')
     }
     if (!s.hasPacks) {
       for (const name of CATALOG_PACK_TOOLS) hidden.add(name)
@@ -3071,10 +2298,104 @@ export function install(rt) {
     }
   }
 
-  const flushScheduledReapply = () => {
+  const burstConnectorOff = new Map()
+  const burstPluginRules = new Map()
+  let knownGlobalTools
+
+  const clearBurstRuleCaches = () => {
+    burstConnectorOff.clear()
+    burstPluginRules.clear()
+  }
+
+  const addIncrementalDenials = (agent, names, lifts, denied) => {
+    if (names.length === 0) return
+    try {
+      const lift = runSelfToolOp(() => agent.ctx.tools.restrict({ deny: names }))
+      if (typeof lift === 'function') lifts.push(lift)
+      for (const name of names) denied.add(name)
+    } catch {
+      for (const name of names) {
+        try {
+          const lift = runSelfToolOp(() => agent.ctx.tools.restrict({ deny: [name] }))
+          if (typeof lift === 'function') lifts.push(lift)
+          denied.add(name)
+        } catch { /* a scoped name cannot be restricted via inherited deny */ }
+      }
+    }
+  }
+
+  // Synchronously deny newly added global tools on each scoped Bot whose
+  // connector, plugin, or task rules cover them, without walking any Bot's
+  // schemas. Keeps the full reapply pass coalesced per burst while ensuring
+  // turned-off connector or denied plugin tools are never visible in scoped
+  // schema reads or pre-queued SystemPrompt.assemble() calls (#3000).
+  const syncMaskAddedGlobalTools = () => {
+    const current = toolNamesOf(ctx, undefined)
+    if (current === undefined) {
+      knownGlobalTools = undefined
+      return
+    }
+    const before = knownGlobalTools
+    knownGlobalTools = current
+    const added = before === undefined
+      ? [...current]
+      : [...current].filter(name => !before.has(name))
+    if (added.length === 0) return
+    withToolMutation(undefined, () => {
+      for (const [id, held] of scoped.entries()) {
+        const agent = held.agent
+        if (agent === undefined || isAgentInactive(agent) || typeof agent.ctx?.tools?.restrict !== 'function') continue
+        const fresh = added.filter(name => !held.added?.has(name))
+        if (fresh.length === 0) continue
+        const botId = rt.selfOf(id)
+        try {
+          if (!burstConnectorOff.has(botId)) {
+            const raw = rt.connectorOffFor?.(botId) ?? []
+            burstConnectorOff.set(botId, raw.length === 0 ? raw : raw.filter(Boolean))
+          }
+          const prefixes = burstConnectorOff.get(botId)
+          if (prefixes.length > 0 && !maskingConnectors.has(agent)) {
+            const denied = (held.connectorDenied ??= new Set())
+            const toDeny = fresh.filter(name => !denied.has(name) && prefixes.some(prefix => name.startsWith(prefix)))
+            addIncrementalDenials(agent, toDeny, (held.connectorLifts ??= []), denied)
+          }
+          if (!burstPluginRules.has(botId)) {
+            const rules = rt.pluginDeniedRules?.(botId)
+            const rawPrefixes = rules?.prefixes ?? []
+            const pluginPrefixes = rawPrefixes.length === 0 ? rawPrefixes : rawPrefixes.filter(Boolean)
+            const exact = new Set(rules?.exact ?? [])
+            const protectedTools = rules?.protectedTools ?? new Set()
+            burstPluginRules.set(botId, { prefixes: pluginPrefixes, exact, protectedTools })
+          }
+          const { prefixes: pluginPrefixes, exact, protectedTools } = burstPluginRules.get(botId)
+          if ((pluginPrefixes.length > 0 || exact.size > 0) && !maskingPlugins.has(agent)) {
+            const denied = (held.pluginDenied ??= new Set())
+            const toDeny = fresh.filter(name => !denied.has(name) && (exact.has(name)
+              || (!protectedTools.has(name) && pluginPrefixes.some(prefix => name.startsWith(prefix)))))
+            addIncrementalDenials(agent, toDeny, (held.pluginLifts ??= []), denied)
+          }
+          if (isTaskGlobalMasked(id) && !maskingTaskGlobals.has(agent)) {
+            const denied = (held.taskGlobalDenied ??= new Set())
+            const toDeny = fresh.filter(name => !denied.has(name) && TASK_HIDDEN_GLOBAL_TOOLS.includes(name))
+            addIncrementalDenials(agent, toDeny, (held.taskGlobalLifts ??= []), denied)
+          }
+        } catch (error) {
+          rt.warn('ds-bot: new tool mask failed: %s', error)
+        }
+      }
+    }, { notify: false })
+  }
+
+  // Drop the scheduled flag before the pass so tools/change during it can re-arm
+  // a follow-up. An external change while `reapplying` sets `reapplyQueued`
+  // instead, and that pass loops until clean rather than waiting for this
+  // microtask. Read/assemble entry points call this synchronously so callers
+  // never observe the unmasked window between the burst and the microtask.
+  const flushPendingToolMasks = () => {
     if (!reapplyScheduled) return
     reapplyScheduled = false
     if (isContextDisposing()) {
+      clearBurstRuleCaches()
       externalToolsChanged = false
       return
     }
@@ -3085,7 +2406,7 @@ export function install(rt) {
     externalToolsChanged = true
     if (reapplyScheduled) return
     reapplyScheduled = true
-    queueMicrotask(flushScheduledReapply)
+    queueMicrotask(flushPendingToolMasks)
   }
 
   const createServedReader = (agent) => {
@@ -3204,10 +2525,14 @@ export function install(rt) {
       }
     })
   }
+  const systemPromptPinner = createSystemPromptPinner({
+    getEpoch: id => rt.contextRuntime?.epochOf?.(id) ?? 0,
+  })
   ctx.effect(() => () => {
     disposed = true
     reapplyScheduled = false
     externalToolsChanged = false
+    systemPromptPinner.clear()
     withToolMutation(undefined, () => {
       for (const id of Array.from(scoped.keys())) unscope(id)
     }, { notify: false })
@@ -3234,11 +2559,6 @@ export function install(rt) {
       const wanted = owns || relayOnly
       let held = scoped.get(id)
       const self = owns ? rt.botOf(rt.selfOf(id)) : undefined
-      // Joined shadow Sessions render remote history. Their tools are served on the worker.
-      if (joinedShadow(self)) {
-        if (held?.tools || held?.retryTimer !== undefined) unscope(id)
-        return
-      }
       const localBot = rt.isLocalAgentRef?.(self?.model ?? self?.appliedModel) === true
       if (held !== undefined && (!wanted || held.agent !== agent || held.relay !== relayOnly || (held.tools === true && held.local !== localBot))) {
         unscope(id)
@@ -3314,7 +2634,6 @@ export function install(rt) {
       const registered = []
       for (const def of [...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])]) {
         if (relayOnly && def.name !== 'group_relay') continue
-        if (rt.fileMemoryTools?.has(def.name) === true && rt.fileMemoryFor?.(id) === false) continue
         if (!relayOnly && hiddenScoped.has(def.name)) continue
         const deniedByPlugin = !relayOnly && scopedDenied.has(def.name)
         const deniedByConnector = !relayOnly && connectorDenied(def.name)
@@ -3351,11 +2670,10 @@ export function install(rt) {
     })
   }
 
-  const isConnectorDeniedTool = (botId, name) => {
-    if (!botId) return false
-    const prefixes = rt.connectorOffFor?.(botId) ?? []
-    return prefixes.some(prefix => prefix && name.startsWith(prefix))
-  }
+  const connectorPrefixesFor = botId => botId ? (rt.connectorOffFor?.(botId) ?? []) : []
+  const matchesConnectorPrefix = (name, prefixes) =>
+    typeof name === 'string' && prefixes.some(prefix => prefix && name.startsWith(prefix))
+  const isConnectorDeniedTool = (botId, name) => matchesConnectorPrefix(name, connectorPrefixesFor(botId))
 
   // Tools joined after the first scoping (mail tools appear when the first
   // account is added) register into every held Agent and are offered once.
@@ -3843,6 +3161,7 @@ export function install(rt) {
   let reapplying = false
   let reapplyQueued = false
   const reapplyToolMasks = () => {
+    clearBurstRuleCaches()
     reapplyScheduled = false
     if (isContextDisposing()) {
       reapplyQueued = false
@@ -3910,11 +3229,6 @@ export function install(rt) {
     }
   }
 
-  // dsh's own question tool holds the turn open until the user answers, and every
-  // message from another Bot or a group round queues behind it. Bot Sessions ask
-  // through ask_user instead, so it is taken out of their tool list, as are the goal
-  // and delegation tools. The restricts are kept with the Session's scope, so they
-  // lift with it.
   const hideBotUnusedTools = (agent) => {
     const id = agent?.session?.id
     if (isAgentInactive(agent)) {
@@ -3954,6 +3268,16 @@ export function install(rt) {
       }
       return
     }
+    // External change: self-originated register/restrict already consumed a
+    // credit above. If a mask pass is in flight, mark dirty and let that pass
+    // loop until clean so already-visited Bots still see the new tool. Otherwise
+    // coalesce into one microtask; flushPendingToolMasks closes the window.
+    if (reapplying) {
+      externalToolsChanged = true
+      reapplyQueued = true
+      return
+    }
+    if (scoped.size > 0) syncMaskAddedGlobalTools()
     scheduleReapplyToolMasks()
   })
   ctx.tools.guard((exec) => {
@@ -3972,19 +3296,26 @@ export function install(rt) {
     }
     if (rt.taskOwners?.has(exec.agent?.id)) {
       if (exec.name === 'browser_handoff') return 'Background tasks cannot hand the browser to the user. Report back to your own chat so it can ask the user to take over.'
-      if (SCHEDULE_TARGET_TOOLS.includes(exec.name)) return 'Background tasks cannot create or change schedules on a temporary task session. Report back to your own chat so it can manage schedules there.'
+      if (exec.name === 'plugin_manager') return 'Background tasks cannot manage plugins. Report back to your own chat so it can ask the user.'
+      if (SCHEDULE_TARGET_TOOLS.includes(exec.name) || exec.name === 'group_schedule_create') return 'Background tasks cannot create or change schedules on a temporary task session. Report back to your own chat so it can manage schedules there.'
     }
     if (exec.name === 'schedule_edit' && exec.arguments?.action === 'update') {
       const unsupported = Object.keys(exec.arguments).filter(field => !SCHEDULE_UPDATE_FIELDS.has(field))
       if (unsupported.length > 0) return `These schedule_edit fields are not editable: ${unsupported.join(', ')}. To change frequency, send rrule with a DTSTART anchor in the intended time zone followed by an RRULE line (for example, "DTSTART;TZID=Asia/Taipei:20261118T090000\nRRULE:FREQ=HOURLY;INTERVAL=3"); this converts the task to kind rrule.`
     }
     const target = exec.arguments?.target
-    if (SCHEDULE_TARGET_TOOLS.includes(exec.name) && target !== undefined && target !== 'this_session') return SCHEDULE_TARGET_REFUSAL
+    if (SCHEDULE_TARGET_TOOLS.includes(exec.name) && target !== undefined && target !== 'this_session') {
+      return rt.canScheduleInGroup?.(exec.agent.id) ? GROUP_SCHEDULE_TARGET_REFUSAL : SCHEDULE_TARGET_REFUSAL
+    }
     return DELEGATION_TOOLS.includes(exec.name) ? DELEGATION_REFUSAL : undefined
   })
-  ctx.on('agent/created', async ({ agent }) => {
+  ctx.on('agent/created', async ({ agent, signal }) => {
     try {
+      flushPendingToolMasks()
+      signal?.throwIfAborted?.()
       await rt.load()
+      signal?.throwIfAborted?.()
+      flushPendingToolMasks()
       hideBotUnusedTools(agent)
       scoped.get(agent?.session?.id)?.unlisted?.clear()
     } catch (error) {
@@ -3992,22 +3323,40 @@ export function install(rt) {
     }
   })
 
-  // agent/turn-stopping: cancel pending joined-turn waiters ONLY when the
-  // turn was externally aborted (Stop button / agent disposal), not on
-  // normal turn completion. signal.aborted is true only for forced stops.
-  ctx.on('agent/turn-stopping', ({ agent, signal }) => {
-    try {
-      if (!signal?.aborted) return  // normal turn end — do NOT abort waiters
-      const sessionId = agent?.session?.id
-      if (!sessionId || typeof rt.abortJoinedTurnsForSession !== 'function') return
-      rt.abortJoinedTurnsForSession(sessionId)
-    } catch { /* never block agent disposal */ }
+  ctx.on('agent/pre-step', async function flushToolMasks(_payload, next) {
+    flushPendingToolMasks()
+    return next()
   })
-  // The standard preset registers `subagent` (model selection) in each Agent's own
-  // scope, where restrict() and a same-name section cannot reach it, so the host
-  // assembly hook drops hidden tools and their guidance for that Bot Session.
-  // restrict still masks what it can, so lookup and execution stay aligned, and the
-  // guard refuses calls.
+
+  const systemPrompt = ctx.get?.('systemPrompt') ?? ctx.systemPrompt
+  const assemblyToolSets = new WeakMap()
+  // DSH reads the assembly's tool set after prompt variables and before the
+  // presentation waterfall. Keep registered names intact for toolOrder.
+  systemPrompt?.variable?.('ds_bot_connector_scope', (context) => {
+    const { agent, scope } = context
+    const previous = assemblyToolSets.get(context)
+    const toolSet = previous?.filtered === context.toolSet ? previous?.original : context.toolSet
+    if (previous !== undefined) {
+      context.toolSet = toolSet
+      assemblyToolSets.delete(context)
+    }
+    const id = scope?.session?.id ?? agent?.session?.id ?? agent?.id
+    if (scope === undefined || !rt.isBotSession(id)) return
+    const prefixes = connectorPrefixesFor(rt.selfOf(id))
+    if (!prefixes.some(Boolean)) return
+    if (typeof ctx.tools.definitions !== 'function') return
+    const filtered = {
+      dispose() {},
+      view(viewScope) {
+        if (viewScope !== scope) return new Map()
+        const tools = ctx.tools.definitions(scope, toolSet)
+        return new Map(tools.filter(tool => !matchesConnectorPrefix(tool.name, prefixes)).map(tool => [tool.name, tool]))
+      },
+    }
+    context.toolSet = filtered
+    assemblyToolSets.set(context, { original: toolSet, filtered })
+  })
+
   const filterAssembled = (agent, id, assembled) => {
     if (!rt.isBotSession(id) || assembled === undefined || assembled === null) return assembled
     const hidden = new Set([...HIDDEN_TOOLS, ...hiddenSessionTools(id)])
@@ -4041,11 +3390,13 @@ export function install(rt) {
   }
 
   ctx.on('system-prompt/assemble', async function scopeTeamTools(_assembly, context, next) {
+    flushPendingToolMasks()
     const agent = context?.agent
     if (agent === undefined) return next()
     const id = agent.session?.id ?? agent.id
     try {
       await rt.load()
+      flushPendingToolMasks()
       hideBotUnusedTools(agent)
     } catch (error) {
       rt.warn('ds-bot: scoping the tools of %s failed: %s', id, error)
@@ -4083,15 +3434,21 @@ export function install(rt) {
         }
       }
     }
-    return filterAssembled(agent, id, assembled)
+    const filtered = filterAssembled(agent, id, assembled)
+    if (!rt.isBotSession(id) || rt.contextRuntime?.isLocal?.(agent?.session ?? id) === true) return filtered
+    return systemPromptPinner.stabilize(agent, id, filtered)
   })
 
   const plainSchemas = new WeakMap()
   const resolvedSchemas = new WeakMap()
   ctx.on('llm/stream', function plainConnectorSchemas(options, next) {
+    flushPendingToolMasks()
     if (rt.isCacheAffinityRewritten?.(options) || !Array.isArray(options.tools)) return next()
-    let changed = false
-    const tools = options.tools.map((tool) => {
+    // A connector can be switched off after the Agent captured its tools.
+    const prefixes = rt.isBotSession(options.sessionId) ? connectorPrefixesFor(rt.selfOf(options.sessionId)) : []
+    const enabled = prefixes.some(Boolean) ? options.tools.filter(tool => !matchesConnectorPrefix(tool?.name, prefixes)) : options.tools
+    let changed = enabled.length !== options.tools.length
+    const tools = enabled.map((tool) => {
       if (tool === null || typeof tool !== 'object' || tool.parameters === null || typeof tool.parameters !== 'object') return tool
       const connector = tool.name?.startsWith('mcp__') === true
       const cache = connector ? plainSchemas : resolvedSchemas
@@ -4158,6 +3515,9 @@ export function install(rt) {
   })
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id ?? agent?.session?.id
+    const sessionId = agent?.session?.id
+    if (typeof sessionId === 'string') systemPromptPinner.forget(sessionId)
+    if (typeof id === 'string' && id !== sessionId) systemPromptPinner.forget(id)
     if (id === undefined) return
     liveRoomPartTurns.delete(id)
     if (scoped.get(id)?.agent === agent) unscope(id)
@@ -4165,6 +3525,7 @@ export function install(rt) {
     keptUp.delete(id)
   })
   rt.onSessionReleased?.((id) => {
+    if (typeof id === 'string') systemPromptPinner.forget(id)
     liveRoomPartTurns.delete(id)
     unscope(id)
     calledInPosts.delete(id)
@@ -4182,33 +3543,18 @@ export function install(rt) {
       const bot = rt.botOf(self)
       if (!bot) return 'Only Bots on the team can use list_capabilities.'
       const items = rt.capabilityLibraryView()
-      // Keys the user shared with the nodes (fork.132): names for a Main Bot, a count for anyone else; never a value.
-      const keysOut = rt.sharedSecretNames?.() ?? []
-      const keysIn = rt.hubSecretNames?.() ?? []
-      const keyLines = [
-        keysOut.length > 0 ? (rt.isMain(bot.id) ? `Keys shared with the nodes (the user's choice): ${keysOut.join(', ')}.` : `${keysOut.length} key(s) are shared with the nodes by the user.`) : '',
-        keysIn.length > 0 ? (rt.isMain(bot.id) ? `Keys the hub shares with this node: ${keysIn.join(', ')}; use them as $DSH_SECRET_<NAME>.` : `${keysIn.length} key(s) from the hub are available on this node.`) : '',
-      ].filter(Boolean)
-      if (items.length === 0) return ['No shared capabilities are saved yet.', ...keyLines].join('\n')
+      if (items.length === 0) return 'No shared capabilities are saved yet.'
       const statuses = rt.capabilityStatusesView()[bot.id] ?? {}
-      // Which skills go to the nodes, and why one does not (fork.131).
-      const sharing = new Map(skillShareStatus(rt).map(entry => [entry.name, entry]))
-      const lines = items.map(item => {
+      const lines = items.map((item) => {
         const extra = item.kind === 'pack' ? `; includes ${(item.items ?? []).join(', ') || 'nothing'}`
           : item.kind === 'mcp' && item.transport === 'stdio' ? `; ${item.approved ? 'allowed' : 'needs user approval'}` : ''
         const itemStatus = statuses[item.name]
-        const attachedState = itemStatus ? ` (${itemStatus.state}${itemStatus.error ? `: ${itemStatus.error}` : ''})` : ''
-        const shared = item.sharedFrom?.startsWith('hub:') ? '; shared by the hub' : ''
-        const mcpToNodes = item.kind === 'mcp' && !item.sharedFrom && typeof rt.sharedMcp?.sync === 'function'
-          ? (item.share === false ? '; not shared with the nodes (turned off)' : item.transport === 'stdio' && !item.approved ? '; not shared with the nodes (not approved yet)' : '; shared with every node, called through the hub')
-          : ''
-        const toNodes = sharing.has(item.name) ? (sharing.get(item.name).shared ? '; goes to every node' : `; not shared with the nodes: ${sharing.get(item.name).reason}`) : ''
-        const on = shared !== '' && !(bot.capabilityOff ?? []).includes(item.name) ? '; on for you' : ''
-        const status = bot.capabilities?.includes(item.name) ? `; attached to you${attachedState}` : bot.packs?.includes(item.name) ? '; in your catalog' : ''
+        const st = itemStatus ? ` (${itemStatus.state}${itemStatus.error ? `: ${itemStatus.error}` : ''})` : ''
+        const status = bot.capabilities?.includes(item.name) ? `; attached to you${st}` : bot.packs?.includes(item.name) ? '; in your catalog' : ''
         const builtin = item.builtin ? '; built in, catalog only' : ''
-        return `- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${builtin}${shared}${toNodes}${mcpToNodes}${on}${status}`
+        return `- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${builtin}${status}`
       })
-      return ['Shared capabilities:', ...lines, ...keyLines].join('\n')
+      return ['Shared capabilities:', ...lines].join('\n')
     },
   }))
   rt.teamTools.push(defineTool({
@@ -4226,14 +3572,12 @@ export function install(rt) {
       headers: { type: 'object', additionalProperties: true, description: 'HTTP headers; write $DSH_SECRET_<NAME> or a one-time secret-ref:<32hex> handle to insert a secret instead of the value' },
       content: { type: 'string', description: 'Skill instructions' },
       items: { type: 'array', items: { type: 'string' }, description: 'MCP server and skill names in the pack' },
-      share_with_nodes: { type: 'boolean', description: 'MCP server only: false keeps it to the hub. By default every Bot on every node can use it, called through the hub (its command, address and secrets stay here); an edit that leaves this out keeps what it was' },
     },
     output,
     async execute(args, exec) {
       await rt.load()
       const self = rt.selfOf(exec.agent?.id)
       if (!rt.botOf(self)) return 'Only Bots on the team can use save_capability.'
-      if (args.share_with_nodes !== undefined) args = { ...args, share: args.share_with_nodes }
       try {
         const item = await rt.capabilitySave(args, { botId: self })
         const approval = item.kind === 'mcp' && item.transport === 'stdio' && !item.approved
@@ -4323,7 +3667,8 @@ export function install(rt) {
       output,
       async execute(args, exec) {
         try {
-          return await rt[name === 'use_pack' ? 'usePack' : 'dropPack'](exec.agent?.session?.id ?? exec.agent?.id, args.name)
+          const runPackAction = name === 'use_pack' ? rt.usePack : rt.dropPack
+          return await runPackAction(exec.agent?.session?.id ?? exec.agent?.id, args.name)
         } catch (error) { return error.message }
       },
     }))
@@ -4343,521 +3688,20 @@ export function install(rt) {
     }
     return projected
   }
-  Object.assign(rt, { scopedToolsOf, pickRoom, hideBotUnusedTools, syncScopedTools, syncScopedSession, hiddenTeamToolsFor, hiddenSessionTools, hiddenToolsFor, addTeamTool, removeTeamTool, reapplyToolMasks, resumePausedWork, isDispatchingWork: id => resumingWorks.has(id), cancelWorkByUser, abortLegacyWorkExecution })
-
-  // 合并结果后一次回复。模型只需一次调用，不用自己记住 taskId 再逐个轮询。
-  rt.teamTools.push(defineTool({
-    name: 'burst_task',
-    description: 'Split a goal into N parallel subtasks, dispatch them to Worker Bots across nodes simultaneously, and return one combined result when all finish (or timeout). Use for independent sub-parts of a larger task — much faster than calling message_bot N times and waiting sequentially.',
-    parameters: {
-      bot: { type: 'string', required: true, description: 'Name of the Worker Bot to dispatch all subtasks to.' },
-      subtasks: {
-        type: 'array', required: true,
-        description: 'Array of subtask prompts. Each becomes one remote task dispatched in parallel. 2-10 subtasks recommended.',
-        items: { type: 'string' },
-      },
-      timeoutMs: { type: 'number', description: 'Total timeout in milliseconds. Default 10 minutes. Max 60 minutes.' },
-    },
-    output,
-    async execute(args, exec) {
-      await rt.load()
-      const botName = String(args.bot ?? '').trim()
-      const subtasks = Array.isArray(args.subtasks) ? args.subtasks.filter(s => typeof s === 'string' && s.trim() !== '') : []
-      const timeoutMs = Math.min(Math.max(Number(args.timeoutMs) || 10 * 60_000, 1_000), 60 * 60_000)
-
-      if (subtasks.length < 2) return 'burst_task needs at least 2 subtasks. For a single task, use message_bot.'
-      if (subtasks.length > 20) return 'burst_task supports at most 20 subtasks. Split further or call burst_task again.'
-
-      const bot = rt.findBot(botName)
-      if (!bot) return `No Bot named "${botName}". Use list_bots to see your team.`
-      // Phase 5+: burst_task works with both legacy remote-worker and Phase 1 joined Bots.
-      const isJoined = bot.origin === 'joined'
-      const isLegacyWorker = bot.type === 'remote-worker' && !isJoined
-      if (!isJoined && !isLegacyWorker) return `"${botName}" is not a node Bot. burst_task only dispatches to Bots that run on remote nodes.`
-
-      // Resolve the hub dispatch tool (same as handleRemoteTurn uses internally).
-      const tools = (() => {
-        try {
-          const t = ctx.get?.('tools')
-          if (!t) return undefined
-          const dispatch = t.get?.('remote_task') ?? t.get?.('cluster_task')
-          const status = t.get?.('remote_status') ?? t.get?.('cluster_status')
-          const handoff = t.get?.('remote_handoff') ?? t.get?.('cluster_handoff')
-          if (!dispatch) return undefined
-          return { dispatch, status, handoff }
-        } catch { return undefined }
-      })()
-      if (!tools) return 'Cluster tools are not available. Make sure AI Unified (dsh-ai-cluster) is running in hub mode.'
-
-      // Resolve target node.
-      // Phase 5+: for joined Bots, the node is the Bot's home node (from worker.nodeId);
-      // for legacy remote-worker Bots, use pickWorkerNode (fleet selection).
-      let nodeId
-      if (isJoined) {
-        nodeId = bot.worker?.nodeId
-        if (!nodeId) return `"${botName}" is a joined Bot but has no home node set.`
-      } else {
-        const node = typeof rt.pickWorkerNode === 'function' ? rt.pickWorkerNode(bot.worker ?? {}) : null
-        if (!node) return `Worker Bot "${botName}" has no available node (all offline or not configured).`
-        nodeId = node.nodeId
-      }
-      const deadline = Date.now() + timeoutMs
-
-      // Dispatch all subtasks in parallel; each is a Promise that resolves to
-      // { subtask, ok, text } — settled, never rejects (use allSettled semantics).
-      const dispatchOne = async (subtask, idx) => {
-        const taskId = randomUUID()
-        try {
-          const dispatchArgs = tools.dispatch.name === 'cluster_task'
-            ? { goal: subtask, node: nodeId, mode: 'agent', timeoutMs: Math.min(timeoutMs, 30 * 60_000) }
-            : { nodeId, taskId, prompt: subtask, mode: 'agent' }
-          const result = await tools.dispatch.execute(dispatchArgs, exec)
-          if (result?.isError) return { subtask: `[${idx}] ${subtask.slice(0, 80)}`, ok: false, text: `dispatch failed: ${result.value ?? 'unknown'}` }
-          // For cluster_task the taskId is in result.value.taskId
-          const tid = result?.value?.taskId ?? taskId
-          // Poll for completion using status tool if available.
-          if (tools.status && tools.handoff) {
-            const remaining = deadline - Date.now()
-            if (remaining <= 0) return { subtask, ok: false, text: 'timeout before poll started' }
-            const pollDeadline = Date.now() + remaining
-            while (Date.now() < pollDeadline) {
-              await new Promise(r => setTimeout(r, 3000))
-              const sr = await tools.status.execute(tools.status.name === 'cluster_status' ? { taskId: tid } : { nodeId, taskId: tid }, exec)
-              const s = sr?.value?.status ?? sr?.value
-              const statusStr = typeof s === 'string' ? s.toUpperCase() : s?.status
-              if (statusStr === 'COMPLETED' || statusStr === 'FAILED' || statusStr === 'ABORTED' || statusStr === 'INTERRUPTED' || statusStr === 'REJECTED') {
-                let summary = ''
-                try {
-                  const hr = await tools.handoff.execute(tools.handoff.name === 'cluster_handoff' ? { taskId: tid } : { nodeId, taskId: tid }, exec)
-                  summary = hr?.value?.text ?? hr?.value?.handoff?.summary ?? sr?.value?.summary ?? '(no summary)'
-                } catch { summary = sr?.value?.summary ?? '(handoff unavailable)' }
-                return { subtask: `[${idx}] ${subtask.slice(0, 80)}`, ok: statusStr === 'COMPLETED', text: summary }
-              }
-            }
-            return { subtask: `[${idx}] ${subtask.slice(0, 80)}`, ok: false, text: 'timed out waiting for completion' }
-          }
-          return { subtask: `[${idx}] ${subtask.slice(0, 80)}`, ok: true, text: result?.value?.text ?? result?.value ?? 'dispatched (no status polling available)' }
-        } catch (err) {
-          return { subtask: `[${idx}] ${subtask.slice(0, 80)}`, ok: false, text: err?.message ?? String(err) }
-        }
-      }
-
-      const results = await Promise.allSettled(subtasks.map((s, i) => dispatchOne(s, i)))
-      const settled = results.map(r => r.status === 'fulfilled' ? r.value : { subtask: '(unknown)', ok: false, text: r.reason?.message ?? 'rejected' })
-
-      const succeeded = settled.filter(r => r.ok).length
-      const failed = settled.length - succeeded
-      const lines = [
-        `Burst complete: ${succeeded}/${settled.length} subtasks succeeded (${failed} failed).`,
-        '',
-        ...settled.map(r => `${r.ok ? '✓' : '✗'} ${r.subtask}\n   ${r.text}`),
-      ]
-      return lines.join('\n')
-    },
-  }))
-
-  // ── team_health：全团队健康一览（对标 openmausbot /api/cloud/box 探针）──
-  //
-  // 遍历所有 Worker Bot → 对各自的 node 调 cluster_selfcheck，聚合报告。
-  rt.teamTools.push(defineTool({
-    name: 'team_health',
-    description: 'Run a health check across the entire team: for every Worker Bot, probe its node readiness, queue depth, model availability, and online status. Returns a compact dashboard. Main Bot only.',
-    isConcurrencySafe: true,
-    parameters: {
-      node: { type: 'string', description: 'Check only one node (by name or id). Omit to check all.' },
-    },
-    output,
-    async execute(args, exec) {
-      await rt.load()
-      const self = rt.selfOf(exec.agent?.id)
-      if (!rt.isMain(self)) return 'Only the Main Bot can run a full team health check.'
-
-      // Gather all remote-worker Bots (legacy) and joined Bots — both run on remote nodes.
-      const allBots = Object.values(rt.state.bots ?? {}).filter(b => b.origin === 'joined' || (b.type === 'remote-worker' && b.origin !== 'joined'))
-      if (allBots.length === 0) return 'No Worker Bots on the team. Create one with create_from_template or hire_talent first.'
-
-      // Resolve hub tools.
-      const selfcheckTool = (() => {
-        try {
-          const t = ctx.get?.('tools')
-          return t?.get?.('cluster_selfcheck') ?? t?.get?.('remote_selfcheck')
-        } catch { return undefined }
-      })()
-      const registry = (() => { try { return ctx.get?.('remote-agent:registry') } catch { return undefined } })()
-
-      // Group bots by their target node.
-      const nodeMap = new Map() // nodeId → [{ bot, nodeRec }]
-      for (const bot of allBots) {
-        const worker = bot.worker ?? {}
-        const nodes = Array.isArray(worker.nodes) && worker.nodes.length > 0
-          ? worker.nodes
-          : worker.nodeId ? [{ nodeId: worker.nodeId }] : []
-        for (const n of nodes) {
-          if (!n?.nodeId) continue
-          if (args.node) {
-            const want = String(args.node).trim().toLowerCase()
-            if (n.nodeId.toLowerCase() !== want &&
-                String(bot.name).toLowerCase() !== want &&
-                String(n.nodeId).toLowerCase() !== want) continue
-          }
-          if (!nodeMap.has(n.nodeId)) nodeMap.set(n.nodeId, { bots: [], rec: null })
-          nodeMap.get(n.nodeId).bots.push(bot)
-        }
-      }
-
-      if (nodeMap.size === 0) {
-        if (args.node) return `No Worker Bot targets node "${args.node}". Use list_bots to see Worker Bots and their nodes.`
-        return 'No Worker Bots have a configured node. Use create_bot or hire_talent with a node parameter.'
-      }
-
-      // For each node, check health.
-      const nodeResults = []
-      for (const [nodeId, { bots }] of nodeMap) {
-        let online = false
-        let queue = null
-        let model = null
-        let os = null
-        let checkError = null
-
-        // Try registry first (instant, no RPC).
-        if (registry && typeof registry.onlineNodes === 'function') {
-          try {
-            const rec = registry.onlineNodes().find(n => n.nodeId === nodeId)
-            if (rec) {
-              online = rec.online !== false
-              queue = rec.queue ?? null
-              model = rec.defaultModel?.model ?? null
-              os = `${rec.os ?? '?'}/${rec.arch ?? '?'}`
-            }
-          } catch { /* fall through to selfcheck */ }
-        }
-
-        // Deep probe via selfcheck tool if available.
-        if (selfcheckTool && typeof selfcheckTool.execute === 'function') {
-          try {
-            const scArgs = selfcheckTool.name === 'cluster_selfcheck' ? { node: nodeId, purpose: 'agent' } : { nodeId }
-            const sc = await selfcheckTool.execute(scArgs, exec)
-            if (!sc?.isError) {
-              const v = sc?.value ?? sc
-              if (v?.verdict) checkError = v.verdict === 'blocked' ? `selfcheck blocked: ${(v.blockingFailures ?? []).map(f => f.id).join(', ')}` : null
-              if (v?.runnerKind) model = model ?? v.runnerKind
-            }
-          } catch (err) {
-            checkError = err?.message ?? 'selfcheck failed'
-          }
-        }
-
-        nodeResults.push({ nodeId, online, os, queue, model, checkError, bots: bots.map(b => b.name) })
-      }
-
-      // Format report.
-      const lines = ['Team Health Dashboard', '═'.repeat(40)]
-      for (const n of nodeResults) {
-        const status = n.online ? (n.checkError ? '⚠ blocked' : '✅ ready') : '✗ offline'
-        lines.push('')
-        lines.push(`Node ${n.nodeId}  [${status}]  ${n.os ?? ''}`)
-        if (n.model) lines.push(`  model: ${n.model}`)
-        if (n.queue) lines.push(`  queue: ${n.queue.running}/${n.queue.maxConcurrent} running, ${n.queue.queued} queued${n.queue.starved ? ' ⚠ STARVED' : ''}`)
-        if (n.checkError) lines.push(`  issue: ${n.checkError}`)
-        lines.push(`  bots: ${n.bots.join(', ')}`)
-      }
-      const totalBots = nodeResults.reduce((s, n) => s + n.bots.length, 0)
-      const ready = nodeResults.filter(n => n.online && !n.checkError).length
-      lines.push('')
-      lines.push(`${ready}/${nodeResults.length} nodes ready · ${totalBots} Worker Bots total`)
-      return lines.join('\n')
-    },
-  }))
-
-  // ── node_network：mesh 网络拓扑一览 ──────────────────────────────────────
-  rt.teamTools.push(defineTool({
-    name: 'node_network',
-    description: 'Show the mesh network topology: which machines are online, their LAN discovery status, peer-link RTTs, pairing state, and machine IDs. Useful for diagnosing connectivity before dispatching tasks.',
-    isConcurrencySafe: true,
-    parameters: {
-      node: { type: 'string', description: 'Show details for one node only (by name or machine ID). Omit for all.' },
-    },
-    output,
-    async execute(args) {
-      const registry = (() => { try { return ctx.get?.('remote-agent:registry') } catch { return undefined } })()
-      if (!registry) return 'Node registry not available.'
-      const nodes = typeof registry.onlineNodes === 'function' ? registry.onlineNodes() : []
-      if (nodes.length === 0) return 'No nodes connected.'
-      const filtered = args.node ? nodes.filter(n => n.nodeId === args.node || n.hello?.hostname === args.node) : nodes
-      if (filtered.length === 0) return `No node matching "${args.node}".`
-      const lines = ['Mesh Network', '─'.repeat(40)]
-      for (const n of filtered) {
-        const caps = Array.isArray(n.caps) ? n.caps : (n.hello?.caps ?? [])
-        const hasLan = caps.includes('lan-discovery/1')
-        const hasPairing = caps.includes('pairing/1')
-        const hasIdentity = caps.includes('machine-identity/1')
-        const rtt = typeof registry.rttOf === 'function' ? registry.rttOf(n.nodeId) : null
-        lines.push('')
-        lines.push(`${n.online !== false ? '🟢' : '🔴'} ${n.nodeId}  ${n.hello?.hostname ?? ''}`)
-        if (rtt !== null) lines.push(`  RTT: ${rtt}ms`)
-        lines.push(`  LAN 发现: ${hasLan ? '✓' : '✗'}  配对码: ${hasPairing ? '✓' : '✗'}  持久身份: ${hasIdentity ? '✓' : '✗'}`)
-        if (n.hello?.acVersion) lines.push(`  AC: ${n.hello.acVersion}`)
-      }
-      return lines.join('\n')
-    },
-  }))
-
-  // ── locate_bot：按 Bot 的可迁移身份查它现在在哪台节点上（AC 0.4.33，bot-locate/1）──
-  rt.teamTools.push(defineTool({
-    name: 'locate_bot',
-    description: 'Find which machine a Bot is running on right now. Every node that can answer is asked; a location is reported only when the Bot proves it with its own key. Use it before sending work to a Bot that may have moved between machines.',
-    isConcurrencySafe: true,
-    parameters: {
-      bot: { type: 'string', required: true, description: 'Bot name, or a 16-character Bot identity id.' },
-    },
-    output,
-    async execute(args) {
-      await rt.load()
-      const ref = String(args.bot ?? '').trim()
-      if (ref === '') return 'Name the Bot to locate.'
-      const bot = /^[0-9a-f]{16}$/.test(ref) ? undefined : rt.findBot(ref)
-      if (!bot && !/^[0-9a-f]{16}$/.test(ref)) return `No Bot named "${ref}".`
-      if (bot && bot.worker?.home !== 'remote') return `${bot.name} runs on this machine (the hub).`
-      const identityId = bot ? bot.worker?.identityId : ref
-      if (!identityId) return `${bot.name} has no portable identity yet: its node (${bot.worker?.nodeId ?? 'unknown'}) needs AC ${AC_NEEDED} or later and must report its roster once.`
-      const registry = (() => { try { return ctx.get?.('remote-agent:registry') } catch { return undefined } })()
-      if (typeof registry?.locateBot !== 'function') return `This hub's AC cannot locate Bots; it needs AC ${AC_NEEDED} or later.`
-      const found = await registry.locateBot(identityId)
-      const who = bot ? `${bot.name} (${identityId})` : identityId
-      if (found.error) return `Could not locate ${who}: ${found.error}.`
-      const lines = []
-      if (found.locations.length === 0) lines.push(`${who} was not found on any node that answered.`)
-      else lines.push(`${who} runs on ${found.locations.map(l => l.nodeId).join(', ')} (proven by the Bot's own key).`)
-      if (found.locations.length > 1) lines.push('It answered from more than one node: the same identity is running twice.')
-      if (bot && found.locations.length > 0 && !found.locations.some(l => l.nodeId === bot.worker?.nodeId)) lines.push(`The team still lists it on ${bot.worker?.nodeId}.`)
-      if (found.notHere.length > 0) lines.push(`Not on: ${found.notHere.join(', ')}.`)
-      if (found.silent.length > 0) lines.push(`No answer in time from: ${found.silent.join(', ')}.`)
-      if (found.unsupported.length > 0) lines.push(`Cannot answer (AC older than ${AC_NEEDED}): ${found.unsupported.join(', ')}.`)
-      if (found.unsent.length > 0) lines.push(`Not reachable now: ${found.unsent.join(', ')}.`)
-      for (const r of found.rejected) lines.push(`Rejected an answer from ${r.nodeId || 'an unknown node'}: ${r.reason}.`)
-      return lines.join('\n')
-    },
-  }))
-
-  // ── list_machines：列出团队所有机器（主控 + 节点），含能力、负载、链路状态——合并 node_network ──
-  rt.teamTools.push(defineTool({
-    name: 'list_machines',
-    description: 'List every machine in the team (the hub and every node, online or not) with its OS, AC version, online state and the Bots on it. Works on the hub and on nodes. Use this to pick a machine for create_bot or burst_task.',
-    isConcurrencySafe: true,
-    parameters: {
-      node: { type: 'string', description: 'Show details for one machine only (by name or nodeId). Omit for all.' },
-    },
-    output,
-    async execute(args) {
-      await rt.load()
-      // The hub reads its registry; a node reads the machine list the hub sends with the team directory.
-      const onHub = machinesOf(rt)
-      const machines = onHub ?? (Array.isArray(rt.hubMachines) && rt.hubMachines.length > 0 ? rt.hubMachines : null)
-      if (machines === null) return 'The team directory has not come from the hub yet (the hub may be offline). Try again in a minute.'
-      const registry = onHub === null ? undefined : (() => { try { return ctx.get?.('remote-agent:registry') } catch { return undefined } })()
-      const all = Object.values(state.bots)
-      // Which machine each Bot runs on, as this machine sees it.
-      const machineOfBot = bot => {
-        if (bot.origin === 'peer') return bot.homeNodeId
-        if (bot.origin === 'joined') return bot.worker?.nodeId
-        return onHub !== null ? 'hub' : machines.find(machine => machine.self)?.nodeId
-      }
-      const want = typeof args.node === 'string' ? args.node.trim().toLowerCase() : ''
-      const target = want === '' ? machines : machines.filter(machine => machine.nodeId.toLowerCase() === want || String(machine.hostname ?? '').toLowerCase() === want)
-      if (target.length === 0) return `No machine matching "${args.node}". Machines: ${machines.map(machine => machine.hostname || machine.nodeId).join(', ')}.`
-      const lines = []
-      for (const machine of target) {
-        const here = onHub !== null ? machine.nodeId === 'hub' : machine.self === true
-        const tags = [machine.os, machine.role === 'hub' ? 'hub' : '', here ? 'this machine' : '', machine.acVersion ? `AC ${machine.acVersion}` : ''].filter(Boolean).join(' · ')
-        lines.push(`${machine.online ? '🟢' : '🔴'} ${machine.hostname || machine.nodeId} (${machine.nodeId})${tags ? `  ${tags}` : ''}`)
-        if (!machine.online && Number.isFinite(machine.lastSeen) && machine.lastSeen > 0) lines.push(`  offline since ${new Date(machine.lastSeen).toISOString()}`)
-        if (registry && machine.nodeId !== 'hub') {
-          const rtt = typeof registry.peerRouter?.rttOf === 'function' ? registry.peerRouter.rttOf(machine.nodeId) : null
-          if (Number.isFinite(rtt)) lines.push(`  RTT ${Math.round(rtt)} ms`)
-          const caps = registry.getNode?.(machine.nodeId)?.hello?.caps
-          if (Array.isArray(caps) && caps.length > 0) lines.push(`  Caps: ${caps.length} (${caps.filter(cap => /bot-(trace|stream|move|locate)/.test(cap)).join(', ') || 'base'})`)
-        }
-        const bots = all.filter(bot => bot.private !== true && machineOfBot(bot) === machine.nodeId)
-        lines.push(bots.length === 0 ? '  Bots: none' : `  Bots: ${bots.map(bot => `${bot.name} (${bot.origin === 'peer' ? bot.worker?.state ?? 'available' : bot.origin === 'joined' && bot.worker?.online === false ? 'offline' : 'here'})`).join(', ')}`)
-        lines.push('')
-      }
-      if (want === '' && machines.length === 1) lines.push('No other machine has joined the team yet. Use pair_node to add one.')
-      return lines.join('\n').trimEnd()
-    },
-  }))
-
-
-  // ── move_bot：把一个 Bot 迁移到另一台机器（§5.5）────────────────────────────────
-  rt.teamTools.push(defineTool({
-    name: 'move_bot',
-    description: 'Move a Bot from its current machine to another node. The Bot\'s identity, memory and history stay intact; only its execution home changes. Requires: the Bot must be a node Bot (joined), not private, the target node must be online, and you must be the Main Bot or the user. The move records a lease migration (epoch+1) and queues a hand-off summary in the new home\'s first turn.',
-    parameters: {
-      bot: { type: 'string', required: true, description: 'Name of the Bot to move.' },
-      to: { type: 'string', required: true, description: 'Name or nodeId of the target machine.' },
-    },
-    output,
-    async execute(args, exec) {
-      await rt.load()
-      if (!rt.isMain(rt.selfOf(exec.agent?.id))) return 'Only the Main Bot can move Bots between machines.'
-
-      const botName = typeof args.bot === 'string' ? args.bot.trim() : ''
-      const toArg = typeof args.to === 'string' ? args.to.trim() : ''
-      if (!botName) return 'Specify the Bot to move with `bot`.'
-      if (!toArg) return 'Specify the target machine with `to`.'
-
-      // Resolve Bot by name.
-      const bots = Object.values(rt.state?.bots ?? {})
-      const bot = bots.find(b => b.name?.toLowerCase() === botName.toLowerCase()) ??
-                  bots.find(b => b.identityId === botName)
-      if (!bot) return `No Bot named "${botName}" on the team.`
-      if (!bot.identityId) return `${bot.name} has no portable identity yet — it cannot be moved until it reports one (the node needs AC ${AC_NEEDED} or later).`
-      if (bot.worker?.home !== 'remote' || bot.origin !== 'joined') return `${bot.name} is not a node Bot and cannot be moved with this tool.`
-      if (bot.private) return `${bot.name} is private and stays on its current machine.`
-
-      // Resolve target node.
-      const registry = (() => { try { return ctx.get?.('remote-agent:registry') } catch { return undefined } })()
-      if (!registry) return 'Node registry not available.'
-      const nodes = typeof registry.onlineNodes === 'function' ? registry.onlineNodes() : []
-      const target = nodes.find(n => n.nodeId === toArg || n.hello?.hostname === toArg)
-      if (!target) return `No online node matching "${toArg}". Use list_machines to see what is available.`
-      if (target.nodeId === bot.worker?.nodeId) return `${bot.name} is already on ${toArg}.`
-
-      // Check target has bot-move/1 capability (for future enforcement; allowed if unknown).
-      const caps = Array.isArray(target.caps) ? target.caps : (target.hello?.caps ?? [])
-      const hasMove = caps.length === 0 || caps.includes('bot-move/1')
-      if (!hasMove) return `${toArg} does not support Bot migration yet (needs AC with bot-move/1). Upgrade that node first.`
-
-      // Record the migration in the Team Directory (bumps epoch).
-      const { migrateLease } = await import('./lease.js')
-      migrateLease(rt.state, bot.identityId, target.nodeId)
-
-      // Update the shadow row's home node.
-      const prevNodeId = bot.worker?.nodeId
-      bot.worker = { ...bot.worker, nodeId: target.nodeId, remoteBotId: bot.worker?.remoteBotId ?? bot.id, home: 'remote', online: false }
-      bot.homeNodeId = target.nodeId
-      await rt.save?.()
-
-      return [
-        `${bot.name} migration initiated.`,
-        `From: ${prevNodeId ?? 'unknown'}`,
-        `To: ${target.nodeId} (${target.hello?.hostname ?? target.nodeId})`,
-        '',
-        'The Bot will finish any running turn on the old machine, then its new home will start accepting turns.',
-        'Memory and history follow the Bot automatically (stored on the hub).',
-      ].join('\n')
-    },
-  }))
-
-  rt.teamTools.push(defineTool({
-    name: 'pair_node',
-    description: 'Explain how a new machine joins the team: the addresses where machines can reach this hub, whether the hub is ready to accept them, and the firewall rule to open. The pairing code itself contains the hub\'s node token, so it is shown only in the hub panel, never in a chat.',
-    isConcurrencySafe: true,
-    parameters: {},
-    output,
-    async execute() {
-      const pairInfo = (() => { try { return ctx.get?.('remote-agent:pair-info') } catch { return undefined } })()
-      if (typeof pairInfo !== 'function') return `This machine is not a hub, or its AC is older than ${AC_NEEDED}: open the AI Cluster panel on the hub to add a machine.`
-      let info
-      try { info = pairInfo() } catch (error) { return `Could not read the hub's pairing state: ${error?.message ?? error}` }
-      const lines = ['To add a machine: open the AI Cluster panel on this hub → Add machine, copy the pairing code, and paste it into the new machine\'s AI Cluster setup.']
-      if (!info?.tokenSet) lines.push('', 'The hub has no node token yet: generate one in the panel first, or no machine can join.')
-      if (info?.listener?.hint) lines.push('', `Listener: ${info.listener.hint}`)
-      const codes = Array.isArray(info?.codes) ? info.codes : []
-      const usable = codes.filter(code => code.usable)
-      if (codes.length > 0) {
-        lines.push('', 'Addresses machines can join at:')
-        for (const code of codes) lines.push(`  ${code.usable ? '✓' : '✗'} ${code.hubUrl}${code.private ? '' : ' (public)'}${code.usable ? '' : ' — not usable now'}`)
-      }
-      if (usable.length === 0) lines.push('', 'No address is usable right now; fix the listener above first.')
-      if (info?.firewallHint) lines.push('', `Windows hub: allow inbound connections with\n  ${info.firewallHint}`)
-      return lines.join('\n')
-    },
-  }))
-
-  // ── promote_node_to_hub：把一台节点提升为备用主控（灾难恢复，§7.3）────────────────
-  rt.teamTools.push(defineTool({
-    name: 'promote_node_to_hub',
-    description: 'Promote a connected node to act as a backup hub. The node gets role=both so it can accept new Bots and connections if the main hub goes offline. Requires the node to be online, running AC 0.4.33+, and you to be the Main Bot. This writes the new role into the node\'s configuration; a node restart is needed for it to take effect.',
-    parameters: {
-      node: { type: 'string', required: true, description: 'Name or nodeId of the node to promote.' },
-    },
-    output,
-    async execute(args, exec) {
-      await rt.load()
-      if (!rt.isMain(rt.selfOf(exec.agent?.id))) return 'Only the Main Bot can promote a node to hub.'
-      const nodeArg = typeof args.node === 'string' ? args.node.trim() : ''
-      if (!nodeArg) return 'Specify the node to promote with `node`.'
-
-      const registry = (() => { try { return ctx.get?.('remote-agent:registry') } catch { return undefined } })()
-      if (!registry) return 'Node registry not available.'
-      const nodes = typeof registry.onlineNodes === 'function' ? registry.onlineNodes() : []
-      const target = nodes.find(n => n.nodeId === nodeArg || n.hello?.hostname === nodeArg)
-      if (!target) return `No online node matching "${nodeArg}". Use list_machines to see what is available.`
-
-      // Send a node/config frame to set role=both via the registry.
-      const { randomUUID } = await import('node:crypto')
-      const requestId = randomUUID()
-      let sent = false
-      try {
-        sent = typeof registry.send === 'function'
-          ? registry.send(target.nodeId, 'node/config', { nodeId: target.nodeId, requestId, role: 'both', maxConcurrent: null })
-          : false
-      } catch (err) {
-        return `Failed to send config to ${nodeArg}: ${err?.message ?? err}`
-      }
-      if (!sent) return `Could not reach ${nodeArg}: it may have just gone offline.`
-
-      return [
-        `Promotion request sent to ${target.hello?.hostname ?? target.nodeId}.`,
-        '',
-        'The node will apply role=both on its next configuration cycle.',
-        'A node restart may be required for the new role to take effect.',
-        '',
-        'Once promoted, Bots and new connections can be directed to that node when this hub is unavailable.',
-      ].join('\n')
-    },
-  }))
-
-
-  rt.teamTools.push(defineTool({
-    name: 'bot_journal',
-    description: 'Show the recent journal entries and crash-recovery state for a Bot. Useful for diagnosing why a turn failed or confirming that a resumed turn completed.',
-    isConcurrencySafe: true,
-    parameters: {
-      bot: { type: 'string', description: 'Bot name. Omit for the caller.' },
-      lines: { type: 'integer', description: 'How many recent journal entries to show (default 20)' },
-    },
-    output,
-    async execute(args, exec) {
-      await rt.load()
-      const caller = rt.botOf(rt.selfOf(exec.agent?.id))
-      const target = args.bot ? rt.findBot(args.bot) : caller
-      if (!target) return args.bot ? `No Bot named "${args.bot}".` : 'Could not identify caller.'
-      const { existsSync, readFileSync } = await import('node:fs')
-      const { join } = await import('node:path')
-      // AC writes the journal on the machine that runs the turn, keyed by that machine's Bot id.
-      const journalPath = join(botsRoot(), target.id, 'journal.jsonl')
-      if (!existsSync(journalPath)) return `${target.name} has no journal entries yet.`
-      const raw = readFileSync(journalPath, 'utf8').trim().split('\n').filter(Boolean)
-      const limit = Math.min(Math.max(1, args.lines ?? 20), 100)
-      const recent = raw.slice(-limit)
-      const incomplete = (() => {
-        const turns = new Map()
-        for (const line of raw) {
-          try {
-            const e = JSON.parse(line)
-            if (e.type === 'turn/start') turns.set(e.exchangeId, false)
-            else if (e.type === 'turn/end' || e.type === 'turn/fail') turns.set(e.exchangeId, true)
-          } catch {}
-        }
-        return [...turns.entries()].filter(([, ended]) => !ended).map(([id]) => id)
-      })()
-      const lines = [`${target.name} journal (last ${recent.length} of ${raw.length} entries):`]
-      if (incomplete.length > 0) lines.push(`⚠ Incomplete turns (crash recovery pending): ${incomplete.join(', ')}`)
-      lines.push(...recent.map(l => {
-        try { const e = JSON.parse(l); return `  ${e.type} ${e.exchangeId?.slice(0, 8) ?? ''} ${e.name ?? ''}` } catch { return `  ${l.slice(0, 80)}` }
-      }))
-      return lines.join('\n')
-    },
-  }))
+  Object.assign(rt, {
+    pickRoom,
+    hideBotUnusedTools,
+    syncScopedTools,
+    syncScopedSession,
+    hiddenTeamToolsFor,
+    hiddenSessionTools,
+    hiddenToolsFor,
+    scopedToolsOf,
+    addTeamTool,
+    removeTeamTool,
+    reapplyToolMasks,
+    flushPendingToolMasks,
+    resumePausedWork,
+    cancelWorkByUser,
+  })
 }

@@ -106,7 +106,7 @@ test('every --bt-* CSS variable referenced in client styles is defined or an all
   const files = readdirSync(clientDir, { recursive: true }).filter(name => name.endsWith('.js'))
   const defined = new Set([
     // Runtime-injected CSS variables set via JS inline styles or themes.js/inks.js/skin.js
-    '--bt-accent-ink', '--bt-size', '--bt-stack-size', '--bt-lc-w', '--bt-mem-w',
+    '--bt-accent-ink', '--bt-size', '--bt-stack-size', '--bt-lc-w', '--bt-mem-w', '--bt-chat-left',
     '--bt-panel-w', '--bt-fold-top', '--bt-fill', '--bt-origin', '--bt-first-sep',
     '--bt-placeholder', '--bt-steer-unread', '--bt-level', '--bt-caption-start',
     '--bt-leftcol-fill', '--bt-fx-blur-2', '--bt-fx-blur-3', '--bt-fx-blur-4',
@@ -261,7 +261,8 @@ test('PendingComputerHandoff keeps footer inside section and opens details compu
     hold: { id: 'h-1', callId: 'c-1', reason: 'Sign in', by: 'bot' },
     actions,
   })
-  const tree = typeof raw?.type === 'function' ? raw.type(raw.props) : raw
+  let tree = raw
+  while (typeof tree?.type === 'function') tree = tree.type(tree.props)
   const section = findAll(tree, n => n.type === 'section')[0]
   assert.ok(section, 'section.bt-q.bt-handoff should render')
   const foots = findAll(section, n => n.props?.className === 'bt-q-foot')

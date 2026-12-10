@@ -193,6 +193,108 @@ export function install(rt) {
   const stallTimeoutRetries = new WeakMap()
   const singleToolRetries = new WeakMap()
   const scheduledTurns = new WeakMap()
+  const effortSteps = new Map()
+  const effortReplays = new Map()
+
+  function releaseEffortReplay(replay) {
+    if (effortReplays.get(replay.agent.id) === replay) effortReplays.delete(replay.agent.id)
+    replay.signal?.removeEventListener('abort', replay.onAbort)
+  }
+
+  function finishEffortReplay(replay, { messageId, messageIds, failure, awaitFlush = false } = {}) {
+    const { agent, turn } = replay
+    if (effortReplays.get(agent.id) !== replay) return false
+    const messages = [...replay.pending.values()].filter(({ message }) =>
+      (messageIds === undefined || messageIds.has(message.id)) && (messageId === undefined || message.id === messageId))
+    if (messages.length === 0) return false
+    for (const { message } of messages) replay.pending.delete(message.id)
+    if (replay.pending.size === 0) releaseEffortReplay(replay)
+    let removed = false
+    for (const { message } of messages) {
+      try { removed = agent.inbox.remove(message.id) || removed } catch (error) {
+        if (!lifetime.signal.aborted) rt.warn('ds-bot: removing cancelled recovery input in %s failed: %s', agent.id, error)
+      }
+    }
+    const settle = error => {
+      try {
+        rt.settleEffortReplay?.(agent.id, turn, messages.map(({ message }) => message.source), error)
+      } catch (settlementError) {
+        if (!lifetime.signal.aborted) rt.warn('ds-bot: settling cancelled recovery input in %s failed: %s', agent.id, settlementError)
+      }
+      return true
+    }
+    if (removed || awaitFlush) {
+      const flushed = Promise.resolve().then(() => serviceOf(ctx, 'sessions')?.flush?.(agent.session))
+      void flushed.catch(error => {
+        if (!lifetime.signal.aborted) rt.warn('ds-bot: flushing cancelled recovery input in %s failed: %s', agent.id, error)
+      })
+      if (awaitFlush) return flushed.then(() => settle(failure), error => {
+        settle(error)
+        throw error
+      })
+    }
+    return settle(failure)
+  }
+
+  function activeEffortBatch(replay) {
+    const { agent, batch } = replay
+    return batch !== undefined && agent.status === 'running' && rt.live?.get(agent.id)?.turn === batch.turn ? batch : undefined
+  }
+
+  rt.effortReplayTurn = sessionId => effortReplays.get(sessionId)?.turn
+  rt.canStopEffortReplay = (sessionId, turn) => {
+    const replay = effortReplays.get(sessionId)
+    if (replay === undefined) return false
+    const batch = activeEffortBatch(replay)
+    if (batch !== undefined && (turn === replay.turn || turn === batch.turn)) {
+      for (const id of replay.pending.keys()) if (batch.messages.has(id)) return true
+    }
+    return turn === replay.turn && rt.live?.get(sessionId)?.turn === undefined
+      && [...replay.agent.inbox.nextStep, ...replay.agent.inbox.nextTurn].some(message => replay.pending.has(message.id))
+  }
+  rt.cancelEffortReplay = (sessionId, { turn, exchangeId } = {}) => {
+    const replay = effortReplays.get(sessionId)
+    if (replay === undefined) return false
+    const batch = activeEffortBatch(replay)
+    if (turn !== undefined && turn !== replay.turn && turn !== batch?.turn) return false
+    const { agent } = replay
+    const messages = [...replay.pending.values()].map(input => input.message)
+      .filter(message => exchangeId === undefined || message.source?.exchangeId === exchangeId)
+    const claimed = new Set(messages.filter(message => batch?.messages.has(message.id)).map(message => message.id))
+    let restored = false
+    if (claimed.size > 0) {
+      // The replacement has not admitted these inputs. Abort it without clearing the
+      // queue, then re-park the other inputs from the same batch at their old boundaries.
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+      rt.live.get(sessionId).switched = true
+      const pending = new Set([...agent.inbox.nextStep, ...agent.inbox.nextTurn].map(message => message.id))
+      for (const message of [...batch.messages.values()].reverse()) {
+        if (!claimed.has(message.id) && !pending.has(message.id)) {
+          agent.inbox.prepend(batch.nextStep.has(message.id) ? 'next-step' : 'next-turn', message)
+          restored = true
+        }
+      }
+    }
+    const stopped = new Set(claimed)
+    // Own these discard notifications so the waiter settles at the barrier.
+    try {
+      for (const message of messages) {
+        if (claimed.has(message.id)) continue
+        replay.removing = message.id
+        if (agent.inbox.remove(message.id)) stopped.add(message.id)
+      }
+    } finally {
+      replay.removing = undefined
+    }
+    if (stopped.size === 0) return false
+    const completion = finishEffortReplay(replay, { messageIds: stopped, awaitFlush: restored || stopped.size > claimed.size })
+    // Any other recovered inputs now belong to the ordinary queue, without a wake.
+    if (claimed.size > 0) releaseEffortReplay(replay)
+    // Disposal listeners initiate cancellation synchronously. Stop callers await
+    // the original completion and can still observe a storage failure.
+    void Promise.resolve(completion).catch(() => {})
+    return completion
+  }
   // O(1) tracker of whether any streaming attempt in the current step per sessionId
   // emitted visible text or tool-call chunks, avoiding deprecated O(N) `snapshotEvents()`
   // scans. Never reset on `agent/assistant-stream` `start` for the same (turn, step), so
@@ -225,12 +327,18 @@ export function install(rt) {
     }
     return retries
   }
-  ctx.on?.('agent/pre-step', async ({ agent, step, signal }, next) => {
+  ctx.on?.('agent/pre-step', async ({ agent, turn, step, signal, messages, modelSelection }, next) => {
     if (agent?.id !== undefined) {
       stepOutput.delete(agent.id)
       stepAttemptActivity.delete(agent.id)
+      effortSteps.delete(agent.id)
     }
     const decision = await next()
+    if (decision?.kind === 'enter' && !signal?.aborted && modelSelection?.reasoningEffort !== undefined && rt.isBotSession?.(agent.id)) {
+      // Replay inbox messages, not the context and attachment projections built by the hooks.
+      const accepted = new Set(decision.messages.map(message => message.id))
+      effortSteps.set(agent.id, { turn, step, selection: modelSelection, messages: (messages ?? []).filter(message => accepted.has(message.id)), signal })
+    }
     if (step === 1 && signal !== undefined && rt.chatOwners?.has(agent.id) && !rt.taskOwners?.has(agent.id)
       && decision?.kind === 'enter' && decision.messages.some(message => message.source.kind === 'schedule')) {
       scheduledTurns.set(signal, { retries: 0 })
@@ -262,10 +370,102 @@ export function install(rt) {
     }
   })
   ctx.on?.('session/event', (session, event) => {
+    const replay = effortReplays.get(session?.id)
+    if (event?.type === 'turn/start' && replay !== undefined && event.data.turn !== replay.turn) {
+      // DSH opens the turn before claiming the inbox. Record bucket identity here;
+      // agent/inbox/claimed supplies the complete batch, including non-replay input.
+      replay.batch = { turn: event.data.turn, nextStep: new Set(replay.agent.inbox.nextStep.map(message => message.id)), messages: new Map() }
+    }
+    if (event?.type === 'user/message') {
+      const attempt = effortSteps.get(session?.id)
+      if (attempt !== undefined) attempt.admitted = true
+      const messageId = event.data?.id ?? event.data?.message?.id
+      replay?.batch?.messages.delete(messageId)
+      if (replay?.pending.delete(messageId) && replay.pending.size === 0) releaseEffortReplay(replay)
+    }
     if (event?.type === 'turn/end' && session?.id !== undefined) {
       stepOutput.delete(session.id)
       stepAttemptActivity.delete(session.id)
+      effortSteps.delete(session.id)
+      if (replay !== undefined && event.data?.turn !== replay.turn && rt.live?.get(session.id)?.switched === true) {
+        // A part switch already owns the input claimed by its turn.
+        for (const [id, input] of replay.pending) if (input.claimedTurn === event.data.turn) replay.pending.delete(id)
+        if (replay.pending.size === 0) releaseEffortReplay(replay)
+      }
     }
+  })
+  ctx.on?.('agent/inbox/claimed', ({ agent, message, turn }) => {
+    if (!Number.isSafeInteger(turn)) return
+    const replay = effortReplays.get(agent.id)
+    if (replay?.batch?.turn === turn) replay.batch.messages.set(message.id, message)
+    const input = replay?.pending.get(message.id)
+    if (input !== undefined) input.claimedTurn = turn
+  })
+  ctx.on?.('agent/inbox/discarded', ({ agent, message }) => {
+    const replay = effortReplays.get(agent.id)
+    if (replay?.pending.has(message.id) && replay.removing !== message.id && !rt.isMovingInboxMessage?.(message.id)) {
+      finishEffortReplay(replay, { messageId: message.id })
+    }
+  })
+  ctx.on?.('agent/error', ({ agent, turn, step, error }) => {
+    if (failureCode(error?.failure ?? error) !== 'UNSUPPORTED_REASONING_EFFORT' || readOnly()) return
+    const id = agent.id
+    const attempt = effortSteps.get(id)
+    if (attempt === undefined || attempt.turn !== turn || attempt.step !== step || attempt.signal?.aborted || !rt.isBotSession?.(id)) return
+    effortSteps.delete(id)
+    const current = agent.model.current()
+    if (current === undefined || !sameSelection(current, attempt.selection)) return
+    const route = { provider: current.provider, model: current.model }
+    const entry = rt.live?.get(id)
+    const unadmitted = attempt.admitted ? [] : attempt.messages
+    const replay = step === 1 && entry?.turn === turn && unadmitted.length > 0 && !effortReplays.has(id)
+      ? { agent, turn, signal: attempt.signal, pending: new Map(unadmitted.map(message => [message.id, { message }])) }
+      : undefined
+    try {
+      // This event precedes turn/end, whose Session publication cannot be re-entered.
+      // Clearing the explicit effort also removes the condition for another repair.
+      agent.model.select(route)
+      if (unadmitted.length > 0) rt.restoreStepInput(agent, unadmitted)
+      recordSelection(id, route)
+      sessionSelections.set(id, route)
+      // Keep the delivery and group waiter bound to the replayed input.
+      if (replay !== undefined) {
+        replay.onAbort = () => queueMicrotask(() => finishEffortReplay(replay))
+        replay.signal?.addEventListener('abort', replay.onAbort, { once: true })
+        effortReplays.set(id, replay)
+        entry.switched = true
+      }
+    } catch (error) {
+      rt.warn('ds-bot: could not clear the reasoning effort for %s: %s', id, error)
+      return
+    }
+    void (async () => {
+      try {
+        await serviceOf(ctx, 'sessions')?.flush?.(agent.session)
+        await rt.save()
+      } catch (error) {
+        rt.warn('ds-bot: could not flush the reasoning effort recovery for %s: %s', id, error)
+      }
+      // Once input has been admitted or tools have run, leave turn replay to Retry.
+      if (replay === undefined) return
+      await agent.whenIdle()
+      if (effortReplays.get(id) !== replay) return
+      if (attempt.signal?.aborted || readOnly() || lifetime.signal.aborted || !rt.isBotSession?.(id)) {
+        finishEffortReplay(replay)
+        return
+      }
+      const pending = new Set([...agent.inbox.nextStep, ...agent.inbox.nextTurn].map(message => message.id))
+      if (![...replay.pending.keys()].some(messageId => pending.has(messageId))) {
+        finishEffortReplay(replay)
+        return
+      }
+      rt.redriveInbox(agent)
+      await agent.whenIdle()
+      finishEffortReplay(replay, { failure: error.failure ?? error })
+    })().catch(recoveryError => {
+      if (replay !== undefined) finishEffortReplay(replay, { failure: error.failure ?? error })
+      rt.warn('ds-bot: could not resume %s after clearing the reasoning effort: %s', id, recoveryError)
+    })
   })
   serviceOf(ctx, 'systemPrompt')?.context?.({
     name: 'ds-bot:single-tool-retry',
@@ -287,7 +487,7 @@ export function install(rt) {
   ctx.on?.('agent/request-error', async (payload, next) => {
     const { agent, turn, step, signal, failure } = payload
     const code = failureCode(failure)
-    if (!signal?.aborted && code === INPUT_CONTENT_BLOCKED && rt.isBotSession(agent.id)) return undefined
+    if (!signal?.aborted && (code === INPUT_CONTENT_BLOCKED || code === 'UNSUPPORTED_REASONING_EFFORT') && rt.isBotSession(agent.id)) return undefined
     const policy = payload.retryPolicy ?? retryPolicyOf(ctx, payload.provider)
     const hadOutputBeforeNext = stepProducedOutput(agent, turn, step)
     const silentMs = code === 'TIMEOUT' ? attemptSilenceMs(agent, turn, step) : 0
@@ -403,6 +603,9 @@ export function install(rt) {
   const readOnly = () => rt.readOnly?.() !== undefined
   const storeLoaded = () => rt.hasLoaded === undefined || rt.hasLoaded() === true
   let catalogCache = { at: 0, value: [] }
+  let catalogPending
+  let previewPending
+  let catalogPreview
   let catalogReads = 0
   let keptRead = 0
   let droppedAt = 0
@@ -434,6 +637,9 @@ export function install(rt) {
   const dropCatalog = () => {
     droppedAt = ++catalogReads
     catalogCache = { at: 0, value: [] }
+    catalogPending = undefined
+    previewPending = undefined
+    catalogPreview = undefined
     reasoningCache.clear()
   }
   // A key set or a sign-in may be the user's fix for a Bot's failed turn (turns.js); a
@@ -517,11 +723,13 @@ export function install(rt) {
     const route = splitRef(ref)
     const service = llm()
     if (service === undefined) return undefined
+    const generation = droppedAt
     const info = route === undefined ? undefined : await service.resolveModelInfo?.(route.provider, route.model).catch(() => undefined)
     const value = info?.reasoning === undefined ? undefined : {
       efforts: (info.reasoning.efforts ?? []).map(effort => ({ id: effort.id, name: effort.name ?? effort.id, ...(effort.description ? { description: effort.description } : {}) })),
       ...(info.reasoning.defaultEffort === undefined ? {} : { defaultEffort: info.reasoning.defaultEffort }),
     }
+    if (generation !== droppedAt || llm() === undefined) return value
     const at = Date.now()
     for (const [key, entry] of reasoningCache) {
       if (at - entry.at >= CATALOG_TTL_MS) reasoningCache.delete(key)
@@ -534,15 +742,53 @@ export function install(rt) {
   // that is about to be used asks for a `fresh` one. Entries for models a Bot uses
   // also carry their `reasoning`, so the picker can offer thinking levels.
   const catalog = async options => (await listedCatalog(options)).entries
-  // The catalog with the providers whose models could not be listed by the read it
-  // came from: what those serve is unknown, which is not the same as serving nothing.
+  const catalogReady = () => Date.now() - catalogCache.at < CATALOG_TTL_MS
+    && (catalogCache.value.length > 0 || catalogCache.failed?.size > 0)
+  const keptCatalog = () => ({ entries: answerable(catalogCache.value), failed: catalogCache.failed ?? new Set() })
+
+  // Fresh picker reads keep their own listing. Normal reads, including startup
+  // model sync and the state warmup, can share one complete read.
   async function listedCatalog({ fresh = false, localReasoning = true } = {}) {
-    const kept = () => ({ entries: answerable(catalogCache.value), failed: catalogCache.failed ?? new Set() })
-    if (!fresh && localReasoning && Date.now() - catalogCache.at < CATALOG_TTL_MS
-      && (catalogCache.value.length > 0 || catalogCache.failed?.size > 0)) return kept()
+    if (fresh || !localReasoning) return readCatalog(localReasoning)
+    if (catalogReady()) return keptCatalog()
+    if (catalogPending === undefined) {
+      const pending = readCatalog(true).finally(() => {
+        if (catalogPending === pending) catalogPending = undefined
+      })
+      catalogPending = pending
+    }
+    return catalogPending
+  }
+
+  const visibleCatalog = () => catalogPreview ?? catalogCache.value
+  async function prepareStateCatalog() {
+    if (catalogReady()) return
+    // Only a cold state needs a preview. A complete catalog stays visible
+    // during refresh and the preview never counts as a full cache hit.
+    while (catalogCache.at === 0 && llm() !== undefined) {
+      const generation = droppedAt
+      if (previewPending === undefined) {
+        const pending = readCatalog(false).then(({ entries }) => {
+          if (generation === droppedAt && catalogCache.at === 0 && llm() !== undefined) catalogPreview = entries
+        }).catch(error => {
+          if (previewPending === pending) previewPending = undefined
+          throw error
+        })
+        previewPending = pending
+      }
+      await previewPending
+      if (generation === droppedAt) break
+    }
+    if (!catalogReady() && catalogPending === undefined && llm() !== undefined) {
+      void listedCatalog().catch(error => rt.warn?.('ds-bot: model catalog warmup failed: %s', error))
+    }
+  }
+
+  // A failed provider listing is unknown, which is different from serving no models.
+  async function readCatalog(localReasoning) {
     // The host is gone: the last answer stands, and no service is read again.
     const service = llm()
-    if (service === undefined) return kept()
+    if (service === undefined) return keptCatalog()
     const read = ++catalogReads
     const entries = []
     const failed = new Set()
@@ -584,7 +830,8 @@ export function install(rt) {
       const reasoning = await reasoningOf(entry.ref)
       if (reasoning !== undefined) entry.reasoning = reasoning
     }))
-    if (localReasoning && read < keptRead && keptRead > droppedAt) return kept()
+    if (llm() === undefined) return keptCatalog()
+    if (localReasoning && read < keptRead && keptRead > droppedAt) return keptCatalog()
     if (read < droppedAt) {
       const live = new Set(llm()?.listProviders().map(provider => provider.id))
       return {
@@ -595,6 +842,8 @@ export function install(rt) {
     if (localReasoning) {
       keptRead = read
       catalogCache = { at: Date.now(), value: entries, failed }
+      catalogPreview = undefined
+      previewPending = undefined
     }
     return { entries: answerable(entries), failed }
   }
@@ -634,7 +883,7 @@ export function install(rt) {
   // Nor is a Bot given a local agent unasked: what it runs on changes only in its settings.
   const usableOf = entries => keyed(entries).filter(entry => !isLocal(entry.ref))
   // By the catalog as last listed, without waiting for a fresh one.
-  const isUsable = ref => keyed(catalogCache.value).some(entry => entry.ref === ref)
+  const isUsable = ref => keyed(visibleCatalog()).some(entry => entry.ref === ref)
   // The profile default model of DSH, when it is served and usable; else the first
   // usable model; else none.
   function pickDefault(entries) {
@@ -820,7 +1069,6 @@ export function install(rt) {
   // model picker can move it at any time, and loading it costs nothing.
   async function recordedSelection(sessionId) {
     try {
-      if (selectedSessions.has(sessionId)) return undefined
       if (ctx.sessions?.get?.(sessionId) !== undefined || serviceOf(ctx, 'agents')?.get?.(sessionId) !== undefined) return undefined
       const record = (await listedSessions())?.get(sessionId)
       if (record === undefined || !record.persisted || record.live) return undefined
@@ -828,11 +1076,11 @@ export function install(rt) {
       const cache = serviceOf(ctx, 'sessionProjectionCache')
       if (cache?.cachedSnapshot !== undefined) {
         const selection = cache.cachedSnapshot(record.header, ['modelSelection'])?.values?.modelSelection
-        if (selection !== undefined) return selection?.next ?? selection?.lastUsed ?? undefined
+        if (selection !== undefined) return selection?.next ?? selection?.pending ?? selection?.lastUsed ?? undefined
       }
       if (typeof rt.observeSession === 'function') {
         const selection = await rt.observeSession(sessionId, observed => observed.projections?.values?.modelSelection, { projectionMode: 'all' })
-        if (selection !== undefined) return selection?.next ?? selection?.lastUsed ?? undefined
+        if (selection !== undefined) return selection?.next ?? selection?.pending ?? selection?.lastUsed ?? undefined
       }
       return undefined
     } catch (error) {
@@ -868,6 +1116,21 @@ export function install(rt) {
   function withSessionModelScope(provider, model, scope, select) {
     const scoped = workspaceModels(`${provider}/${model}`, scope)
     return scoped === undefined ? select() : rt.withLocalAgentWorkspaceModels(provider, scoped, select)
+  }
+
+  async function needsEffortReset(sessionId, ref, modelScope) {
+    if (!isLocal(ref)) return false
+    const agent = serviceOf(ctx, 'agents')?.get?.(sessionId)
+    let current = agent?.model?.current?.()
+    if (current === undefined) {
+      const session = agent?.session ?? serviceOf(ctx, 'sessions')?.get?.(sessionId)
+      const attached = session === undefined ? undefined
+        : serviceOf(ctx, 'sessionProjections')?.snapshot?.(session, ['modelSelection'])?.values?.modelSelection
+      current = attached?.next ?? attached?.pending ?? attached?.lastUsed ?? await recordedSelection(sessionId)
+    }
+    if (current?.reasoningEffort === undefined) return false
+    const reasoning = await reasoningOf(ref, modelScope)
+    return !reasoning?.efforts?.some(effort => effort.id === current.reasoningEffort)
   }
 
   // Select a Bot Session's model directly through the documented Agent model API
@@ -928,7 +1191,7 @@ export function install(rt) {
         const requested = witnessed?.requested ?? witnessed
         const resolved = witnessed?.resolved ?? witnessed
         if (requested !== undefined && sameSelection(requested, route)) {
-          const recorded = await recordedSelection(sessionId)
+          const recorded = selectedSessions.has(sessionId) ? undefined : await recordedSelection(sessionId)
           if (recorded !== undefined && (sameSelection(recorded, resolved) || sameSelection(recorded, route))) {
             sessionSelections.set(sessionId, route)
             return { selected: route }
@@ -966,8 +1229,7 @@ export function install(rt) {
       const result = await withSessionModelScope(provider, model, modelScope, select)
       if (llm() === undefined || readOnly()) return result
       const saved = result?.selected ?? route
-      state.sessionModelSelections ??= {}
-      state.sessionModelSelections[sessionId] = { requested: { ...route }, resolved: { ...saved } }
+      recordSelection(sessionId, route, saved)
       if (!direct && before?.provider && before?.model && !sameSelection(before, saved)) {
         await defaults.saveSelection(before).catch(error => rt.warn('ds-bot: the default model was not restored: %s', error))
       }
@@ -998,6 +1260,11 @@ export function install(rt) {
     const route = { ...splitRef(ref), ...(level === undefined ? {} : { reasoningEffort: level }) }
     await selectSessionModel(sessionId, route, { modelScope })
     return ref
+  }
+
+  function recordSelection(sessionId, requested, resolved = requested) {
+    state.sessionModelSelections ??= {}
+    state.sessionModelSelections[sessionId] = { requested: { ...requested }, resolved: { ...resolved } }
   }
 
   // The Sessions that still owe their model selection, and whether the next try must
@@ -1130,7 +1397,7 @@ export function install(rt) {
         if (sessionId === currentChat && foreground !== undefined && owesWrite(sessionId, foreground.route)) currentMissed = true
         continue
       }
-      const sessionForced = forced(sessionId)
+      let sessionForced = forced(sessionId)
       try {
         const task = taskOfSession(bot, sessionId)
         const roomId = rt.taskOwners?.get(sessionId)?.roomId ?? task?.roomId
@@ -1139,7 +1406,9 @@ export function install(rt) {
         const fixedFolder = destination !== undefined && (task?.workDir !== undefined || roomId !== undefined)
           && (fallback.cwd ?? rt.teamFolder?.()) !== destination.cwd
         const picked = sessionId === currentChat ? foreground : await botSessionRoute(bot, ref, sessionId, fallback, destination, fixedFolder)
-        if (picked === undefined || !owesWrite(sessionId, picked.route)) continue
+        if (picked === undefined) continue
+        sessionForced ||= await needsEffortReset(sessionId, ref, picked.modelScope)
+        if (!sessionForced && !owesWrite(sessionId, picked.route)) continue
         await selectSessionModel(sessionId, picked.route, { force: sessionForced, modelScope: picked.modelScope })
         if (llm() === undefined || readOnly()) return
         settleSessionRetry(sessionId, sessionForced)
@@ -1169,12 +1438,13 @@ export function install(rt) {
         sessionRetry.delete(sessionId)
         continue
       }
-      const sessionForced = forced(sessionId)
+      let sessionForced = forced(sessionId)
       try {
         const owner = rt.groupOwners?.get(sessionId)
         const fallback = owner === undefined ? modelScope : { cwd: rt.workDirOf?.(owner) }
         const picked = await botSessionRoute(bot, ref, sessionId, fallback, destination)
         if (picked === undefined) continue
+        sessionForced ||= await needsEffortReset(sessionId, ref, picked.modelScope)
         const applied = sessionSelections.get(sessionId)
         if (!sessionForced && applied !== undefined && sameSelection(applied, picked.route)) { settleSessionRetry(sessionId, false); continue }
         await selectSessionModel(sessionId, picked.route, { force: sessionForced, modelScope: picked.modelScope })
@@ -1422,7 +1692,7 @@ export function install(rt) {
         for (const sessionId of ownChatSessions(bot)) ownerOf.set(sessionId, bot.id)
         for (const sessionId of rt.groupSessionsOf?.(bot.id) ?? []) ownerOf.set(sessionId, bot.id)
       }
-      for (const sessionId of [...goneParts]) {
+      for (const sessionId of goneParts) {
         const botId = ownerOf.get(sessionId)
         if (botId === undefined) {
           goneParts.delete(sessionId)
@@ -1436,7 +1706,7 @@ export function install(rt) {
       }
     }
     if (missingRoomSessions.size > 0 && records !== undefined) {
-      for (const sessionId of [...missingRoomSessions]) {
+      for (const sessionId of missingRoomSessions) {
         if (!records.has(sessionId)) continue
         missingRoomSessions.delete(sessionId)
         roomRetry.set(sessionId, { count: 0, nextAt: 0, force: true })
@@ -1564,8 +1834,10 @@ export function install(rt) {
 
   const forgetSessionModelRuntime = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
+    rt.cancelEffortReplay(sessionId)
     stepOutput.delete(sessionId)
     stepAttemptActivity.delete(sessionId)
+    effortSteps.delete(sessionId)
     sessionSelections.delete(sessionId)
     selectedSessions.delete(sessionId)
     sessionRetry.delete(sessionId)
@@ -1581,8 +1853,10 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id
     if (id === undefined) return
+    if (effortReplays.get(id)?.agent === agent) rt.cancelEffortReplay(id)
     stepOutput.delete(id)
     stepAttemptActivity.delete(id)
+    effortSteps.delete(id)
     sessionSelections.delete(id)
     selectedSessions.delete(id)
   })
@@ -1591,6 +1865,7 @@ export function install(rt) {
   ctx.effect?.(() => () => {
     closing = true
     lifetime.abort()
+    for (const replay of effortReplays.values()) finishEffortReplay(replay)
     if (adaptersSyncTimer !== undefined) {
       clearTimeout(adaptersSyncTimer)
       adaptersSyncTimer = undefined
@@ -1658,7 +1933,7 @@ export function install(rt) {
   Object.assign(rt, {
     // Work that starts while the host runs can ask whether the host is still there.
     hostClosing: () => llm() === undefined,
-    catalog, cachedCatalog: () => answerable(catalogCache.value), cachedDefault: () => pickDefault(catalogCache.value),
+    catalog, prepareStateCatalog, cachedCatalog: () => answerable(visibleCatalog()), cachedDefault: () => pickDefault(visibleCatalog()),
     defaultRef, defaultModel, defaultBotModel, defaultEffort, isUsable, resolveModel, desiredModel, reasoningOf, resolveEffort, desiredEffort,
     sessionModelScope, withSessionModelScope, selectSessionModel, applyModel, applyThreadModel, selectRoomSession, syncRoomSessions, waitForModel, syncModels, routeRefused, dropCatalog, assembleLlm, forgetSessionModel,
     applyModelSync,

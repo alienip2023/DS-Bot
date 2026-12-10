@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, TEXT_KEPT } from './constants.js'
+import { DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS, DISPATCH_ACTIVATION_TIMEOUT_MS, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, TEXT_KEPT } from './constants.js'
+import { TERMINAL_WORK_STATUSES } from './coordination-db.js'
 import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
 import { serviceOf } from './services.js'
@@ -475,6 +476,14 @@ export function install(rt) {
   const activeClaims = new Map()
   /** @type {Map<string, string>} workId -> sessionId */
   const activeWorkClaims = new Map()
+  /** @type {Map<string, Map<string, {work:object, deliveryStatus:object, retryAfter?:number}>>} sessionId -> workId -> parked startup adoption waiting for the active turn */
+  const heldAdoptions = new Map()
+  /** @type {Map<string, {sessionId:string, claimToken:string, deliveryKey:string, inflight:number}>} workId -> recovery ownership retained across held-adoption backoff and retry handoff */
+  const adoptionRecoveryClaims = new Map()
+  /** @type {Map<string, ReturnType<typeof setTimeout>>} sessionId -> delayed adoption retry timer */
+  const heldAdoptionRetryTimers = new Map()
+  /** @type {Map<string, number>} workId -> pre-wake activation retry count */
+  const adoptionActivationRetryAttempts = new Map()
   /** @type {Map<string, number>} works whose live claim is intentionally held while cancellation finishes */
   const stoppingWorkIds = new Map()
   /** @type {Map<string, {reason:string, at:number}>} fallback D4 yielded sessions */
@@ -515,7 +524,167 @@ export function install(rt) {
     if (activeWorkClaims.get(claimRecord.workId) === sessionId) {
       activeWorkClaims.delete(claimRecord.workId)
     }
+    retryHeldAdoptions(sessionId)
     return true
+  }
+
+  function clearAdoptionRecovery(workId) {
+    if (typeof workId !== 'string' || workId === '') return
+    adoptionRecoveryClaims.delete(workId)
+    adoptionActivationRetryAttempts.delete(workId)
+    for (const [sid, byWork] of heldAdoptions.entries()) {
+      byWork.delete(workId)
+      if (byWork.size === 0) heldAdoptions.delete(sid)
+    }
+  }
+
+  function rememberHeldAdoption(sessionId, work, deliveryStatus, { retryAfter } = {}) {
+    if (typeof sessionId !== 'string' || sessionId === '' || typeof work?.workId !== 'string' || work.workId === '') return
+    let byWork = heldAdoptions.get(sessionId)
+    if (byWork === undefined) heldAdoptions.set(sessionId, byWork = new Map())
+    byWork.set(work.workId, { work: { ...work }, deliveryStatus, retryAfter })
+    let owner = adoptionRecoveryClaims.get(work.workId)
+    if (owner === undefined) {
+      owner = { inflight: 0 }
+      adoptionRecoveryClaims.set(work.workId, owner)
+    }
+    owner.sessionId = sessionId
+    owner.claimToken = work.claimToken
+    owner.deliveryKey = work.activeDeliveryKey
+  }
+
+  // Startup can prove that the successor has no copy while an earlier part is still
+  // unreadable. That unknown state must own the delivery just as strongly as a held
+  // adoption: otherwise the runtime sweeper treats a missing current-session D2 row as
+  // permission to mint a second key before the earlier part can hand the original on.
+  function noteHeldPartDeliveryRecovery(work, sessionId) {
+    if (typeof work?.workId !== 'string' || work.workId === ''
+      || typeof work.claimToken !== 'string' || work.claimToken === ''
+      || typeof work.activeDeliveryKey !== 'string' || work.activeDeliveryKey === '') return false
+    let owner = adoptionRecoveryClaims.get(work.workId)
+    if (owner === undefined) {
+      owner = { inflight: 0 }
+      adoptionRecoveryClaims.set(work.workId, owner)
+    }
+    owner.sessionId = typeof sessionId === 'string' && sessionId !== '' ? sessionId : work.sessionId
+    owner.claimToken = work.claimToken
+    owner.deliveryKey = work.activeDeliveryKey
+    owner.heldPart = true
+    return true
+  }
+
+  function verifyHeldPartDeliveryRecovery(workId, owner) {
+    if ((owner?.inflight ?? 0) > 0) return
+    owner.inflight += 1
+    void (async () => {
+      const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      const work = coordDb?.getWork?.(workId)
+      if (work?.status !== 'running'
+        || work.claimToken !== owner.claimToken
+        || work.activeDeliveryKey !== owner.deliveryKey) {
+        clearAdoptionRecovery(workId)
+        return
+      }
+      if (activeWorkClaims.has(workId)) {
+        clearAdoptionRecovery(workId)
+        return
+      }
+      const target = work.sessionId ?? rt.resolveLogicalSession?.(work.logicalAddress) ?? owner.sessionId
+      const held = typeof rt.hasHeldPartDelivery === 'function'
+        ? await rt.hasHeldPartDelivery(target, work)
+        : 'unknown'
+      if (held === 'absent') {
+        clearAdoptionRecovery(workId)
+        return
+      }
+      if (held === 'found') {
+        void rt.heldBack?.().catch(error => {
+          rt.warn?.('ds-bot: handing on input kept in earlier parts failed: %s', error?.message ?? error)
+        })
+      }
+    })().catch(error => {
+      rt.warn?.('ds-bot: re-checking an earlier-part delivery for %s failed: %s', workId, error?.message ?? error)
+    }).finally(() => {
+      owner.inflight = Math.max(0, owner.inflight - 1)
+    })
+  }
+
+  const adoptionRecoveryProtects = (workId, coordDb) => {
+    const owner = adoptionRecoveryClaims.get(workId)
+    if (owner === undefined) return false
+    const current = coordDb?.getWork?.(workId)
+    if (current?.status === 'running'
+      && current.claimToken === owner.claimToken
+      && current.activeDeliveryKey === owner.deliveryKey) return true
+    clearAdoptionRecovery(workId)
+    return false
+  }
+
+  const heldAdoptionRetryDelayMs = (workId) => {
+    const initialMs = Math.max(10, Number(rt.schedulerRetryInitialMs) || SCHEDULER_RETRY_INITIAL_MS)
+    const maxMs = Math.max(initialMs, Number(rt.schedulerRetryMaxMs) || SCHEDULER_RETRY_MAX_MS)
+    const attempt = Math.max(1, adoptionActivationRetryAttempts.get(workId) ?? 1)
+    return Math.min(initialMs * (2 ** (attempt - 1)), maxMs)
+  }
+
+  function scheduleHeldAdoptionRetry(sessionId, delayMs) {
+    if (disposed || heldAdoptionRetryTimers.has(sessionId)) return
+    const timer = setTimeout(() => {
+      heldAdoptionRetryTimers.delete(sessionId)
+      if (!disposed) retryHeldAdoptions(sessionId)
+    }, Math.max(1, delayMs))
+    timer.unref?.()
+    heldAdoptionRetryTimers.set(sessionId, timer)
+  }
+
+  function retryHeldAdoptions(sessionId) {
+    const byWork = heldAdoptions.get(sessionId)
+    if (byWork === undefined || byWork.size === 0) return
+    queueMicrotask(() => {
+      if (disposed) return
+      let coordDb
+      try {
+        coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      } catch {
+        return
+      }
+      if (!coordDb || coordDb.isClosed?.() || isStopped(coordDb) || pruneStaleActiveClaim(sessionId) !== undefined) return
+      for (const [workId, held] of [...byWork.entries()]) {
+        const current = coordDb.getWork(workId)
+        const key = held.work.activeDeliveryKey
+        if (!current || current.status !== 'running' || current.claimToken !== held.work.claimToken || current.activeDeliveryKey !== key) {
+          clearAdoptionRecovery(workId)
+          continue
+        }
+        const owner = adoptionRecoveryClaims.get(workId)
+        if ((owner?.inflight ?? 0) > 0) continue
+        const waitMs = Number.isFinite(held.retryAfter) ? held.retryAfter - Date.now() : 0
+        if (waitMs > 0) {
+          scheduleHeldAdoptionRetry(sessionId, waitMs)
+          continue
+        }
+        if (owner !== undefined) owner.inflight += 1
+        void adoptActiveDelivery(current, sessionId, held.deliveryStatus)
+          .then((result) => {
+            if (result?.retrying === true || result?.held === true || result?.reconciled?.action === 'session_claim_occupied') return
+            clearAdoptionRecovery(workId)
+          })
+          .catch(error => {
+            rt.warn?.('ds-bot: adopting held delivery for %s on %s failed: %s', workId, sessionId, error?.message ?? error)
+            const latestHeld = byWork.get(workId)
+            if (latestHeld !== undefined && !Number.isFinite(latestHeld.retryAfter)) {
+              const retryAfter = Date.now() + heldAdoptionRetryDelayMs(workId)
+              latestHeld.retryAfter = retryAfter
+              scheduleHeldAdoptionRetry(sessionId, retryAfter - Date.now())
+            }
+          })
+          .finally(() => {
+            if (owner !== undefined) owner.inflight = Math.max(0, owner.inflight - 1)
+            if (byWork.size === 0 && heldAdoptions.get(sessionId) === byWork) heldAdoptions.delete(sessionId)
+          })
+      }
+      if (byWork.size === 0 && heldAdoptions.get(sessionId) === byWork) heldAdoptions.delete(sessionId)
+    })
   }
 
   const matchesActiveRetryDelivery = (source, active) => (
@@ -642,6 +811,7 @@ export function install(rt) {
   const emittedWorkRefs = new WeakSet()
   const emitWorkSettled = (payload) => {
     const work = payload?.work
+    if (typeof work?.workId === 'string') clearAdoptionRecovery(work.workId)
     if (work && typeof work === 'object') {
       if (emittedWorkRefs.has(work)) return
       emittedWorkRefs.add(work)
@@ -730,10 +900,12 @@ export function install(rt) {
     }
     const proposed = await next()
     if (proposed?.kind === 'reject' || signal?.aborted || !Array.isArray(proposed?.messages) || id === undefined) return proposed
-    const projected = await (rt.projectScheduledStep?.(id, proposed) ?? proposed)
+    const projected = await (rt.projectScheduledStep?.(id, proposed, step, agent) ?? proposed)
+    // A schedule gate may collapse a noise-only batch into a reject, which carries no
+    // messages at all: it must pass through untouched, exactly like a reject from next().
     if (projected?.kind === 'reject' || signal?.aborted || !Array.isArray(projected?.messages)) return projected
     const decision = attachForegroundReport(id, step, rt.workNotesAtStep?.(agent, step, projected) ?? projected)
-    if (step !== 1 || id === undefined) return decision
+    if (step !== 1) return decision
     const gated = gateCoordinationStep(id, step, messages, decision)
     if (gated !== undefined) return gated
     if (!decision.messages.some(isWakingPreStepMessage) || (Array.isArray(messages) && !messages.some(isWakingPreStepMessage))) {
@@ -776,7 +948,7 @@ export function install(rt) {
         source: {
           kind: SOURCE_KIND,
           form: 'relay',
-          role: 'note',
+          role: note.payload?.role ?? 'note',
           silent: true,
           idempotencyKey: key,
           coordWorkId: noteWorkId,
@@ -834,14 +1006,17 @@ export function install(rt) {
     let work = workId && coordDb && !coordDb.isClosed() ? coordDb.getWork(workId) : undefined
     if (!workId && coordDb && !coordDb.isClosed()) {
       if (typeof target === 'string' && target !== '') {
-        const byId = coordDb.getWork(target)
-        const byAddr = byId ?? coordDb.getWorkByLogicalAddress(target)
-        const bySess = byAddr ?? coordDb.getWorkBySessionId(target)
-        work = bySess
+        const byAddress = coordDb.getWork(target) ?? coordDb.getWorkByLogicalAddress(target)
+        work = byAddress ?? coordDb.getWorkBySessionId(target)
+        const chatBotId = byAddress === undefined ? rt.chatOwners?.get?.(target) : undefined
+        // A delegation can share the Bot's own session. Only that live chat can
+        // fall back to foreground; explicit work addresses keep their scope.
+        const ownChat = chatBotId !== undefined && rt.chatOf?.(chatBotId) === target
+        if (ownChat && work?.kind !== 'foreground' && TERMINAL_WORK_STATUSES.has(work?.status)) work = undefined
         workId = work?.workId
         if (!workId && !coordDb.readonly) {
           const fgBotId = target.startsWith('fg:') ? target.slice(3)
-            : (target.startsWith('foreground:') ? target.slice('foreground:'.length) : undefined)
+            : (target.startsWith('foreground:') ? target.slice('foreground:'.length) : ownChat ? chatBotId : undefined)
           const fgBot = fgBotId ? rt.botOf?.(fgBotId) : undefined
           if (fgBot !== undefined) {
             try {
@@ -1139,6 +1314,7 @@ export function install(rt) {
   const SCHEDULER_RETRY_INITIAL_MS = 2_000
   const SCHEDULER_RETRY_MAX_MS = 10_000
   const SCHEDULER_RECONCILE_INTERVAL_MS = 10_000
+  const DISPATCH_FLUSH_TIMEOUT_MS = 10_000
   let disposed = false
   let pumping = null
   let pendingPumpAll = false
@@ -1166,9 +1342,52 @@ export function install(rt) {
   /** @type {ReturnType<typeof setTimeout> | null} */
   let retryTimer = null
   let retryDelayMs = 0
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let pendingContinuationRetryTimer = null
+  let pendingContinuationRetryDelayMs = 0
   /** @type {ReturnType<typeof setInterval> | null} */
   let reconcileTimer = null
   const idleWatchers = new Set()
+  const dispatchStageTimeout = (stage, sessionId, timeoutMs) => Object.assign(
+    new Error(`Dispatch ${stage} for ${sessionId} did not finish within ${timeoutMs}ms`),
+    { code: 'coordination/dispatch-timeout', stage, sessionId, timeoutMs },
+  )
+  const boundedDispatchStage = (promise, stage, sessionId, timeoutMs) => {
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return Promise.resolve(promise)
+    let timer
+    return Promise.race([
+      Promise.resolve(promise),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(dispatchStageTimeout(stage, sessionId, timeoutMs)), timeoutMs)
+      }),
+    ]).finally(() => clearTimeout(timer))
+  }
+  const queryDeliveryStatusCancellable = (sessionId, query, timeoutMs) => {
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return queryDeliveryStatus(sessionId, query)
+    const controller = new AbortController()
+    let timer
+    return Promise.race([
+      queryDeliveryStatus(sessionId, query, { signal: controller.signal }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const error = dispatchStageTimeout('delivery status check', sessionId, timeoutMs)
+          controller.abort(error)
+          reject(error)
+        }, timeoutMs)
+      }),
+    ]).finally(() => clearTimeout(timer))
+  }
+  const activationTimeoutMs = () => Math.max(1, Number(rt.dispatchActivationTimeoutMs) || DISPATCH_ACTIVATION_TIMEOUT_MS)
+  const flushTimeoutMs = () => Math.max(1, Number(rt.dispatchFlushTimeoutMs) || DISPATCH_FLUSH_TIMEOUT_MS)
+  const activationCancelTimeoutMs = () => Math.max(1, Number(rt.dispatchActivationCancelTimeoutMs) || DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS)
+  // Cold activation and capability mounting are separate budgets: activation may
+  // consume its whole timeout without starving the independently bounded mount.
+  const capabilityCheckTimeoutMs = () => {
+    const configuredMount = Number(rt.capabilityEnsureTimeoutMs)
+    const mountBudgetMs = Number.isFinite(configuredMount) ? Math.max(1, configuredMount) : 15_000
+    return activationTimeoutMs() + mountBudgetMs
+  }
+  const isActivationClassDispatchError = error => error?.code === 'coordination/dispatch-timeout' || error?.code === 'session/activation-timeout'
   const isCurrentCoordHandle = (db) => {
     if (!db) return false
     if (typeof rt.existingCoordDb === 'function') {
@@ -1545,6 +1764,8 @@ export function install(rt) {
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (isStopped(coordDb)) return undefined
     const workId = source.coordWorkId
+    const work = coordDb.getWork(workId)
+    if (rt.startupDispatchHoldReason?.(work) !== undefined) return undefined
     const deliveryKey = typeof source.idempotencyKey === 'string' && source.idempotencyKey !== ''
       ? source.idempotencyKey
       : `coord-direct:${workId}:${typeof source.callId === 'string' && source.callId !== '' ? source.callId : randomUUID()}`
@@ -1593,6 +1814,30 @@ export function install(rt) {
     activeClaims.set(sessionId, claimRecord)
     activeWorkClaims.set(workId, sessionId)
     return claimRecord
+  }
+
+  const clearPendingContinuationRetryTimer = () => {
+    if (pendingContinuationRetryTimer !== null) {
+      clearTimeout(pendingContinuationRetryTimer)
+      pendingContinuationRetryTimer = null
+    }
+  }
+
+  // Activation timeouts fire before the card reply is committed. They leave no ready
+  // row behind, so the scan needs its own bounded backoff instead of waiting for an
+  // external turn/scheduler event; the periodic reconciler is the durable fallback.
+  const schedulePendingContinuationRetry = () => {
+    if (disposed || rt.readOnly?.() !== undefined || pendingContinuationRetryTimer !== null) return
+    const initialMs = Math.max(10, Number(rt.schedulerRetryInitialMs) || SCHEDULER_RETRY_INITIAL_MS)
+    const maxMs = Math.max(initialMs, Number(rt.schedulerRetryMaxMs) || SCHEDULER_RETRY_MAX_MS)
+    const delay = Math.min(Math.max(pendingContinuationRetryDelayMs, initialMs), maxMs)
+    pendingContinuationRetryDelayMs = Math.min(delay * 2, maxMs)
+    pendingContinuationRetryTimer = setTimeout(() => {
+      pendingContinuationRetryTimer = null
+      if (disposed) return
+      void scanPendingDirectContinuations()
+    }, delay)
+    pendingContinuationRetryTimer.unref?.()
   }
 
   const PENDING_DIRECT_CONTINUATIONS = 'pendingDirectContinuations'
@@ -1744,12 +1989,22 @@ export function install(rt) {
       let enqueued = false
       beginWorkDispatch(workId)
       try {
-        await rt.ensureCapabilities?.(item.sessionId)
+        await boundedDispatchStage(
+          Promise.resolve().then(() => rt.ensureCapabilities?.(item.sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
+          'capability check',
+          item.sessionId,
+          capabilityCheckTimeoutMs(),
+        )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
           releaseUncommittedClaim(coordDb, claim)
           return { sent: false, held: false, stopped: true }
         }
-        const agent = await rt.resolveAgent(item.sessionId)
+        const agent = await boundedDispatchStage(
+          Promise.resolve().then(() => rt.resolveAgent(item.sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
+          'session activation',
+          item.sessionId,
+          activationTimeoutMs(),
+        )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
           releaseUncommittedClaim(coordDb, claim)
           return { sent: false, held: false, stopped: true }
@@ -1771,7 +2026,12 @@ export function install(rt) {
           source: { ...source, coordClaimToken: claim.claimToken, coordDeliveryKey: claim.deliveryKey },
         }), { idempotencyKey: item.idempotencyKey })
         enqueued = true
-        await ctx.sessions?.flush?.(agent.session)
+        await boundedDispatchStage(
+          Promise.resolve().then(() => ctx.sessions?.flush?.(agent.session)),
+          'session flush',
+          item.sessionId,
+          flushTimeoutMs(),
+        )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
           releaseClaimRecord(item.sessionId, claim)
           return { sent: false, held: false, stopped: true }
@@ -1780,6 +2040,7 @@ export function install(rt) {
         if (!enqueued) {
           releaseUncommittedClaim(coordDb, claim)
           if (isStopped(coordDb) || isWriteLeaseLossError(error)) return { sent: false, held: false, stopped: true }
+          if (isActivationClassDispatchError(error)) schedulePendingContinuationRetry()
         } else {
           if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
             releaseClaimRecord(item.sessionId, claim)
@@ -1804,6 +2065,7 @@ export function install(rt) {
       } catch (markError) {
         if (!isWriteLeaseLossError(markError)) throw markError
       }
+      pendingContinuationRetryDelayMs = 0
       return { sent: true, held: false }
     })().finally(() => {
       if (continuationPumps.get(pumpKey) === run) continuationPumps.delete(pumpKey)
@@ -1827,8 +2089,16 @@ export function install(rt) {
       let works = []
       try { works = coordDb.listWorks({ activeOnly: true, limit: null }) } catch { return }
       for (const work of works) {
+        // Direct card continuations are claims too: they use exactly the startup
+        // arbitration barrier as ordinary claimReady candidates. While classification
+        // is pending (or upgrade migration still owns a legacy task), the durable item
+        // stays pending instead of being committed early and then stopped.
+        if (rt.startupDispatchHoldReason?.(work) !== undefined) continue
         for (const item of pendingContinuationsOf(work)) {
-          await pumpDirectContinuation(work.workId, item.idempotencyKey).catch(() => {})
+          // Pumps synchronously claim their Session before their first await. Starting
+          // them without awaiting keeps one cold activation from blocking every other
+          // ready work behind the singleton scheduler pump.
+          void pumpDirectContinuation(work.workId, item.idempotencyKey).catch(() => {})
         }
       }
     })().finally(() => { pendingContinuationScan = null })
@@ -2178,7 +2448,7 @@ export function install(rt) {
     if (isStopped(coordDb) || typeof coordDb.requeueStrandedRunningWork !== 'function') {
       return { requeued: false, reason: 'stopped' }
     }
-    if (isWorkDispatching(workId) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
+    if (isWorkDispatching(workId) || adoptionRecoveryProtects(workId, coordDb) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
       return { requeued: false, reason: 'in_flight' }
     }
     const work = coordDb.getWork(workId)
@@ -2190,6 +2460,10 @@ export function install(rt) {
     }
     const activeClaim = claimSid !== undefined ? activeClaims.get(claimSid) : undefined
     const hasLiveClaimRecord = activeClaim !== undefined && activeClaim.workId === workId
+    const hasLiveAgentEvidence = [...candidateSids].some(sid => ctx.get?.('agents')?.get?.(sid) !== undefined)
+    if (!hasLiveAgentEvidence && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
+      return { requeued: false, reason: 'delivery_unverified' }
+    }
     // If an in-memory claim still points at this work (e.g. a mock agent before its turn
     // flipped status), only requeue synchronously when strictly newer unread waking input
     // arrived after the claimed inbox watermark (such as an `answer_work` reply after `ask_back`).
@@ -2213,7 +2487,7 @@ export function install(rt) {
   // so live/unverified mock deliveries are never stolen.
   const recoverStrandedRunningWorkAsync = async (workId, { reason = 'stranded_running_requeue', kick = false } = {}) => {
     const syncRes = recoverStrandedRunningWork(workId, { reason })
-    if (syncRes?.requeued === true || syncRes?.reason !== 'no_unread_waking') return syncRes
+    if (syncRes?.requeued === true || (syncRes?.reason !== 'no_unread_waking' && syncRes?.reason !== 'delivery_unverified')) return syncRes
     const existing = pendingStrandedVerifications.get(workId)
     if (existing !== undefined) return existing
     let coordDb
@@ -2235,7 +2509,7 @@ export function install(rt) {
     const checkPromise = (async () => {
       let status
       try {
-        status = await queryDeliveryStatus(querySid, { idempotencyKey: snapshot.activeDeliveryKey })
+        status = await queryDeliveryStatusCancellable(querySid, { idempotencyKey: snapshot.activeDeliveryKey }, activationTimeoutMs())
       } catch {
         return { requeued: false, reason: 'delivery_status_error' }
       }
@@ -2250,7 +2524,7 @@ export function install(rt) {
       if (isStopped(latestDb) || typeof latestDb.requeueStrandedRunningWork !== 'function') {
         return { requeued: false, reason: 'stopped' }
       }
-      if (isWorkDispatching(workId) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
+      if (isWorkDispatching(workId) || adoptionRecoveryProtects(workId, latestDb) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
         return { requeued: false, reason: 'in_flight' }
       }
       const latest = latestDb.getWork(workId)
@@ -2267,7 +2541,12 @@ export function install(rt) {
       }
       const deadAndUnconsumed = (status?.status === 'not_found' && status?.truncated !== true)
         || ((status?.status === 'aborted' || status?.status === 'failed') && status?.consumed === false)
-      if (!deadAndUnconsumed) {
+      // A turn that ended after taking its batch only missed its settlement: input that
+      // arrived after the claimed batch (an answer, a child result) still has to wake the
+      // work. Only that newer input is requeued, so the batch the turn took is not replayed.
+      const endedAfterConsuming = !deadAndUnconsumed
+        && (status?.status === 'completed' || status?.status === 'aborted' || status?.status === 'failed')
+      if (!deadAndUnconsumed && !endedAfterConsuming) {
         const reasonTag = status?.truncated === true && status?.status === 'not_found'
           ? 'delivery_history_truncated'
           : `delivery_${status?.status ?? 'unknown'}`
@@ -2276,7 +2555,7 @@ export function install(rt) {
 
       let rec
       try {
-        rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: false })
+        rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: endedAfterConsuming })
       } catch (error) {
         if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
         throw error
@@ -2311,6 +2590,11 @@ export function install(rt) {
     }
     if (isStopped(coordDb)) return { swept: 0, kicked: false }
     restoreTransientRetries()
+    for (const sessionId of heldAdoptions.keys()) retryHeldAdoptions(sessionId)
+    for (const [workId, owner] of adoptionRecoveryClaims.entries()) {
+      if (owner?.heldPart === true) verifyHeldPartDeliveryRecovery(workId, owner)
+    }
+    void scanPendingDirectContinuations()
     let recoveredRunning = 0
     if (pumping === null) {
       try {
@@ -2318,7 +2602,7 @@ export function install(rt) {
           const rec = recoverStrandedRunningWork(work.workId, { reason })
           if (rec?.requeued === true) {
             recoveredRunning += 1
-          } else if (rec?.reason === 'no_unread_waking' && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
+          } else if ((rec?.reason === 'no_unread_waking' || rec?.reason === 'delivery_unverified') && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
             const claimSid = activeWorkClaims.get(work.workId)
             const querySid = claimSid ?? work.sessionId ?? rt.resolveLogicalSession?.(work.logicalAddress)
             if (hasDeliveryStatusBackend(querySid)) {
@@ -2490,7 +2774,9 @@ export function install(rt) {
     }
 
     // Enforce strict 1:1 active claim mutual exclusion on every session (DSH & local CLI alike),
-    // never stealing a session already running a user turn, plus exclusive workspace boundary for local CLI engines.
+    // never stealing a session already running a user turn. Folder-level locks are intentionally
+    // absent so Bots (including multiple local CLI Bots) can work concurrently in a shared folder;
+    // file-level safety belongs to per-file locking and CAS version checks in the filesystem layer.
     const foregroundReport = unreadMessages.find(msg => msg.kind === 'result')?.payload?.callMeta?.foregroundReport
     const cliCap = rt.localAgentCapability?.(work.botId)
     if (foregroundReport && Number.isInteger(rt.live?.get(sessionId)?.turn)) {
@@ -2500,15 +2786,6 @@ export function install(rt) {
     if (pruneStaleActiveClaim(sessionId) !== undefined) {
       coordDb.requeueInterruptedWork(work.workId, { reason: cliCap?.serialPerSession ? 'cli_session_busy' : 'session_busy' })
       return 'deferred'
-    }
-    if (cliCap?.exclusiveWorkspace && work.kind !== 'foreground' && work.workspaceDir) {
-      for (const active of activeClaims.values()) {
-        const runningWork = coordDb.getWork(active.workId)
-        if (runningWork && runningWork.botId === work.botId && runningWork.workspaceDir === work.workspaceDir) {
-          coordDb.requeueInterruptedWork(work.workId, { reason: 'cli_workspace_busy' })
-          return 'deferred'
-        }
-      }
     }
 
     if (!explicitSessionId && sessionId !== work.sessionId) {
@@ -2538,12 +2815,22 @@ export function install(rt) {
     let enqueued = false
     let sendAttempted = false
     try {
-      await rt.ensureCapabilities?.(sessionId)
+      await boundedDispatchStage(
+        Promise.resolve().then(() => rt.ensureCapabilities?.(sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
+        'capability check',
+        sessionId,
+        capabilityCheckTimeoutMs(),
+      )
       if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return 'stopped'
       }
-      const agent = await rt.resolveAgent(sessionId)
+      const agent = await boundedDispatchStage(
+        Promise.resolve().then(() => rt.resolveAgent(sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
+        'session activation',
+        sessionId,
+        activationTimeoutMs(),
+      )
       if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return 'stopped'
@@ -2566,7 +2853,7 @@ export function install(rt) {
             source: {
               kind: SOURCE_KIND,
               form: 'relay',
-              role: 'note',
+              role: note.payload?.role ?? 'note',
               silent: true,
               idempotencyKey: noteKey,
               coordWorkId: work.workId,
@@ -2682,7 +2969,12 @@ export function install(rt) {
         agent.followup(message, { idempotencyKey: deliveryKey })
       }
       enqueued = true
-      await ctx.sessions?.flush?.(agent.session)
+      await boundedDispatchStage(
+        Promise.resolve().then(() => ctx.sessions?.flush?.(agent.session)),
+        'session flush',
+        sessionId,
+        flushTimeoutMs(),
+      )
       if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return 'stopped'
@@ -2735,31 +3027,44 @@ export function install(rt) {
         return 'failed'
       }
 
+      const matchesOriginalDelivery = (current) => current !== undefined
+        && current.status === 'running'
+        && current.claimToken === claimToken
+        && current.activeDeliveryKey === deliveryKey
+        && current.sessionId === sessionId
+
       let status
       try {
-        status = await queryDeliveryStatus(sessionId, { idempotencyKey: deliveryKey })
+        status = sendAttempted !== true
+          ? { status: 'not_found' }
+          : await queryDeliveryStatusCancellable(sessionId, { idempotencyKey: deliveryKey }, activationTimeoutMs())
       } catch (statusError) {
         if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(statusError)) return 'stopped'
         rt.warn?.('ds-bot: delivery status check after dispatch error for %s failed: %s', work.workId, statusError?.message ?? statusError)
+        let pauseResult
         try {
-          coordDb.pauseWork(work.workId, {
-            status: 'needs_verification',
-            reason: 'delivery_status_unreadable',
-            detail: {
-              sessionId,
-              deliveryKey,
-              dispatchError: String(error?.message ?? error),
-              statusError: String(statusError?.message ?? statusError),
-            },
+          pauseResult = coordDb.transaction(() => {
+            if (!matchesOriginalDelivery(coordDb.getWork(work.workId))) return undefined
+            return coordDb.pauseWork(work.workId, {
+              status: 'needs_verification',
+              reason: 'delivery_status_unreadable',
+              detail: {
+                sessionId,
+                deliveryKey,
+                dispatchError: String(error?.message ?? error),
+                statusError: String(statusError?.message ?? statusError),
+              },
+            })
           })
         } catch (pauseError) {
           if (isStopped(coordDb) || isWriteLeaseLossError(pauseError)) return 'stopped'
           throw pauseError
         }
-        return 'paused'
+        return pauseResult === undefined ? 'reconciled' : 'paused'
       }
 
       if (!hasDispatchLease(coordDb, dispatchLease)) return 'stopped'
+      if (!matchesOriginalDelivery(coordDb.getWork(work.workId))) return 'reconciled'
       if (status.status === 'running' || status.status === 'queued') {
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
@@ -2770,7 +3075,15 @@ export function install(rt) {
         }
       } else {
         try {
-          coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: status })
+          coordDb.transaction(() => {
+            if (!matchesOriginalDelivery(coordDb.getWork(work.workId))) return { action: 'stale_snapshot' }
+            return coordDb.reconcileDeliveryStatus({
+              workId: work.workId,
+              deliveryStatus: status,
+              expectedClaimToken: claimToken,
+              expectedDeliveryKey: deliveryKey,
+            })
+          })
         } catch (reconcileError) {
           if (isStopped(coordDb) || isWriteLeaseLossError(reconcileError)) return 'stopped'
           throw reconcileError
@@ -2838,9 +3151,9 @@ export function install(rt) {
                 if (rt.readOnly?.() !== undefined || isStopped(rt.coordDb)) return false
                 const claim = rt.coordDb.claimReady({
                   ...filter,
-                  respectWorkspaceLock: true,
                   excludeWorkIds: deferredWorkIds,
                   excludeSessionIds: collectBusySessions(),
+                  candidateFilter: candidate => rt.startupDispatchHoldReason?.(candidate) === undefined,
                 })
                 if (!claim) return false
                 beginWorkDispatch(claim.work.workId)
@@ -3047,7 +3360,7 @@ export function install(rt) {
             const verifyPromise = (async () => {
               let status
               try {
-                status = await queryDeliveryStatus(sessionId, { idempotencyKey: activeSnapshot.deliveryKey })
+                status = await queryDeliveryStatusCancellable(sessionId, { idempotencyKey: activeSnapshot.deliveryKey }, activationTimeoutMs())
               } catch (error) {
                 if (!disposed) rt.warn?.('ds-bot: delivery ownership check for work %s failed: %s', activeSnapshot.workId, error?.message ?? error)
                 return
@@ -3218,6 +3531,7 @@ export function install(rt) {
       clearTurnDeliveryEvidence(sessionId, event.turn)
       activeClaims.delete(sessionId)
       if (activeWorkClaims.get(active.workId) === sessionId) activeWorkClaims.delete(active.workId)
+      retryHeldAdoptions(sessionId)
       void scanPendingDirectContinuations()
 
       const work = coordDb.getWork(active.workId)
@@ -3601,8 +3915,9 @@ export function install(rt) {
     // re-seed stale evidence that could cancel the newer turn.
     const latest = latestObservedTurn.get(sessionId)
     if (latest !== undefined && (latest.turn !== turn || !latest.active)) return
-    recordTurnDeliveryEvidence(sessionId, turn, { idempotencyKey: deliveryKey })
     const liveEntry = rt.live?.get?.(sessionId)
+    if (Number.isInteger(liveEntry?.turn) && liveEntry.turn >= 0 && liveEntry.turn !== turn) return
+    recordTurnDeliveryEvidence(sessionId, turn, { idempotencyKey: deliveryKey })
     if (liveEntry !== undefined && liveEntry.turn === -1) liveEntry.turn = turn
   }
 
@@ -3637,7 +3952,22 @@ export function install(rt) {
 
   // Re-attaches an active claim after restart/reload (`adopt_live`) and wakes parked B2a
   // queued deliveries (`status: 'queued'`) in DSH without duplicating inbox entries.
-  async function adoptActiveDelivery(work, sessionId, deliveryStatus) {
+  const adoptionChains = new Map()
+  function adoptActiveDelivery(work, sessionId, deliveryStatus) {
+    if (typeof sessionId !== 'string' || sessionId === '') return Promise.resolve({ adopted: false, woken: false })
+    const previous = adoptionChains.get(sessionId)
+    const run = previous === undefined
+      ? adoptActiveDeliveryInner(work, sessionId, deliveryStatus)
+      : previous.then(() => adoptActiveDeliveryInner(work, sessionId, deliveryStatus))
+    const tracked = run.then(() => undefined, () => undefined)
+    adoptionChains.set(sessionId, tracked)
+    void tracked.then(() => {
+      if (adoptionChains.get(sessionId) === tracked) adoptionChains.delete(sessionId)
+    })
+    return run
+  }
+
+  async function adoptActiveDeliveryInner(work, sessionId, deliveryStatus) {
     if (!work || typeof sessionId !== 'string' || sessionId === '') return { adopted: false, woken: false }
     let coordDb
     try {
@@ -3670,10 +4000,34 @@ export function install(rt) {
       return true
     }
 
-    if (!snapshotStillMatches()) return { adopted: false, woken: false, reconciled: { action: 'stale_snapshot' } }
-    const claimRecord = claimFromWork(work)
-    activeClaims.set(sessionId, claimRecord)
-    activeWorkClaims.set(work.workId, sessionId)
+    if (!snapshotStillMatches()) {
+      return { adopted: false, woken: false, reconciled: { action: 'stale_snapshot' } }
+    }
+    const startupHold = rt.startupDispatchHoldReason?.(work)
+    if (deliveryStatus?.status === 'queued'
+      && (startupHold === 'startup_legacy_task_recovery' || startupHold === 'startup_recovery_classifier_pending')) {
+      return { adopted: false, woken: false, startupHeld: true, startupHoldReason: startupHold }
+    }
+    let claimRecord = claimFromWork(work)
+    const occupying = pruneStaleActiveClaim(sessionId)
+    if (occupying !== undefined) {
+      const sameDelivery = occupying.workId === work.workId
+        && occupying.claimToken === work.claimToken
+        && occupying.deliveryKey === key
+      if (!sameDelivery) {
+        rememberHeldAdoption(sessionId, work, deliveryStatus)
+        return { adopted: false, woken: false, held: true }
+      }
+      if (deliveryStatus?.status !== 'queued') {
+        return { adopted: true, woken: false, alreadyActive: true }
+      }
+      // A queued adoption of the exact live claim still has to finish the wake path:
+      // the in-memory claim alone does not prove DSH's driver has admitted the parked input.
+      claimRecord = occupying
+    } else {
+      activeClaims.set(sessionId, claimRecord)
+      activeWorkClaims.set(work.workId, sessionId)
+    }
     seedAdoptedLiveTurnEvidence(sessionId, work.activeDeliveryKey, deliveryStatus, work.activeTurn)
 
     if (deliveryStatus?.status !== 'queued') {
@@ -3681,14 +4035,25 @@ export function install(rt) {
       return { adopted: true, woken: false }
     }
 
+    let wakeEnqueued = false
     beginWorkDispatch(work.workId)
     try {
-      await rt.ensureCapabilities?.(sessionId)
+      await boundedDispatchStage(
+        Promise.resolve().then(() => rt.ensureCapabilities?.(sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
+        'capability check',
+        sessionId,
+        capabilityCheckTimeoutMs(),
+      )
       if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return { adopted: false, woken: false }
       }
-      const agent = await rt.resolveAgent(sessionId)
+      const agent = await boundedDispatchStage(
+        Promise.resolve().then(() => rt.resolveAgent(sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
+        'session activation',
+        sessionId,
+        activationTimeoutMs(),
+      )
       if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return { adopted: false, woken: false }
@@ -3725,7 +4090,13 @@ export function install(rt) {
           if (target === 'next-step' && typeof agent.steer === 'function') agent.steer(msg)
           else agent.followup(msg)
         }
-        await ctx.sessions?.flush?.(agent.session)
+        wakeEnqueued = true
+        await boundedDispatchStage(
+          Promise.resolve().then(() => ctx.sessions?.flush?.(agent.session)),
+          'session flush',
+          sessionId,
+          flushTimeoutMs(),
+        )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
           releaseClaimRecord(sessionId, claimRecord)
           return { adopted: false, woken: false }
@@ -3737,7 +4108,7 @@ export function install(rt) {
       // Message already left the inbox between cold read and hydration: re-query D2 and reconcile.
       releaseClaimRecord(sessionId, claimRecord)
       if (!hasDispatchLease(coordDb, dispatchLease)) return { adopted: false, woken: false }
-      const rechecked = await queryDeliveryStatus(sessionId, { idempotencyKey: key })
+      const rechecked = await queryDeliveryStatusCancellable(sessionId, { idempotencyKey: key }, activationTimeoutMs())
       if (!hasDispatchLease(coordDb, dispatchLease)) return { adopted: false, woken: false }
       // Live agent is idle and the parked message is missing from `agent.inbox`, yet cold D2
       // inspection still reports `queued`. Never re-insert a dead `activeClaims` entry (deadlock)
@@ -3758,6 +4129,7 @@ export function install(rt) {
           })
         })
         if (paused === undefined) return { adopted: false, woken: false }
+        clearAdoptionRecovery(work.workId)
         if (paused.wokenParents?.length > 0) void kickScheduler()
         return { adopted: false, woken: false, paused }
       }
@@ -3778,6 +4150,15 @@ export function install(rt) {
         markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
       }
       if (reconciled.action === 'adopt_live') {
+        const occupying = pruneStaleActiveClaim(sessionId)
+        const sameDelivery = occupying !== undefined
+          && occupying.workId === work.workId
+          && occupying.claimToken === work.claimToken
+          && occupying.deliveryKey === key
+        if (occupying !== undefined && !sameDelivery) {
+          rememberHeldAdoption(sessionId, reconciled.work ?? work, rechecked)
+          return { adopted: false, woken: false, held: true, reconciled: { action: 'session_claim_occupied', work: reconciled.work } }
+        }
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
         seedAdoptedLiveTurnEvidence(sessionId, key, rechecked, work.activeTurn)
@@ -3789,9 +4170,30 @@ export function install(rt) {
       }
       return { adopted: reconciled.action === 'adopt_live', woken: false, reconciled }
     } catch (error) {
+      if (wakeEnqueued) {
+        if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
+          releaseClaimRecord(sessionId, claimRecord)
+          return { adopted: false, woken: false }
+        }
+        // The parked input has already been re-admitted to the live Agent. A flush
+        // timeout is a durability signal, not a wake failure: the running turn keeps
+        // the exact claim it needs for settlement instead of being paused blind.
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
+        rt.warn?.('ds-bot: post-wake flush for adopted delivery %s on %s failed: %s', work.workId, sessionId, error?.message ?? error)
+        return { adopted: true, woken: true, flushError: error }
+      }
       releaseClaimRecord(sessionId, claimRecord)
       if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
         return { adopted: false, woken: false }
+      }
+      if (isActivationClassDispatchError(error)) {
+        const attempts = (adoptionActivationRetryAttempts.get(work.workId) ?? 0) + 1
+        adoptionActivationRetryAttempts.set(work.workId, attempts)
+        const retryDelayMs = heldAdoptionRetryDelayMs(work.workId)
+        rememberHeldAdoption(sessionId, work, deliveryStatus, { retryAfter: Date.now() + retryDelayMs })
+        scheduleHeldAdoptionRetry(sessionId, retryDelayMs)
+        rt.warn?.('ds-bot: adopting queued delivery for %s on %s hit a transient activation timeout; retrying: %s', work.workId, sessionId, error?.message ?? error)
+        return { adopted: false, woken: false, retrying: true, error }
       }
       rt.warn?.('ds-bot: adopting queued delivery for %s on %s failed: %s', work.workId, sessionId, error?.message ?? error)
       let outcome
@@ -3822,6 +4224,7 @@ export function install(rt) {
         }
         throw fallbackError
       }
+      if (outcome !== undefined) clearAdoptionRecovery(work.workId)
       if (outcome?.kind === 'settled' && outcome.result.settled) {
         emitWorkSettled({ outcome: 'failed', ...outcome.result })
       }
@@ -3858,11 +4261,23 @@ export function install(rt) {
 
   // Unified work cancellation: atomically stops SQLite work + cancels active DSH agent turn/subagents.
   async function abortWorkExecution(workOrId, { reason = 'Stopped', by, cascadeChildren = false } = {}) {
+    if (Array.isArray(workOrId?.executionSnapshots)) {
+      const results = await Promise.allSettled(workOrId.executionSnapshots.map(work => abortWorkExecution(work, { reason, by })))
+      const completed = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+      return {
+        stopped: completed.some(result => result.stopped),
+        work: results[0]?.value?.work,
+        cancelledTurns: completed.flatMap(result => result.cancelledTurns),
+      }
+    }
     const workId = typeof workOrId === 'string' ? workOrId : (workOrId?.workId ?? workOrId?.id)
-    if (!workId) return { stopped: false, work: undefined }
+    const executionSnapshot = typeof workOrId?.status === 'string' ? workOrId : undefined
     const mappedSession = activeWorkClaims.get(workId)
-    let sessionId = mappedSession ?? (typeof workOrId === 'object' ? (workOrId?.sessionId ?? workOrId?.toSession) : undefined)
+    let sessionId = mappedSession ?? workOrId?.sessionId ?? workOrId?.toSession
+    if (!workId && !sessionId) return { stopped: false, work: undefined, cancelledTurns: [] }
     let settledResult
+    let childExecutions = []
+    const cancelledTurns = []
     let stoppedDelivery
     if (workId) clearTransientRetryTimer(workId)
 
@@ -3870,6 +4285,7 @@ export function install(rt) {
     let ownsExecutionOnSession = workId === undefined
     let legacyDirectCancel = false
     let claimSnapshot
+    let directDeliveryKey
     const ownedSubagentChildIds = new Set()
     const collectCoordSubagentChildren = (targetWorkId) => {
       if (!targetWorkId || !coordDb || coordDb.isClosed?.()) return
@@ -3891,76 +4307,78 @@ export function install(rt) {
         hookCoordDbTimerCleanup(coordDb)
         const existing = coordDb.getWork(workId)
         if (existing) {
-          sessionId ??= rt.resolveLogicalSession?.(existing.logicalAddress) ?? existing.sessionId
+          const execution = existing.status === 'stopped' ? executionSnapshot ?? existing : existing
+          sessionId ??= execution.sessionId ?? rt.resolveLogicalSession?.(execution.logicalAddress)
           collectCoordSubagentChildren(workId)
           let memoryClaim = sessionId ? activeClaims.get(sessionId) : undefined
           const memoryOwnsTurn = memoryClaim?.workId === workId
-          const durableOwnsTurn = existing.status === 'running'
-            && existing.sessionId === sessionId
-            && typeof existing.claimToken === 'string'
-            && typeof existing.activeDeliveryKey === 'string'
-            && Number.isInteger(existing.activeTurn)
+            && (execution.claimToken == null || memoryClaim.claimToken === execution.claimToken)
+            && (execution.activeDeliveryKey == null || memoryClaim.deliveryKey === execution.activeDeliveryKey)
+          // A nested group synthesis can own a ready-queue token without being a scheduler claim.
+          const groupDispatch = execution.kind === 'room_work' && execution.claimOwner === 'groups:round'
+          if ((execution.status === 'running' || execution.status === 'waiting')
+            && sessionId === execution.sessionId
+            && (execution.claimToken == null || groupDispatch)
+            && execution.meta?.activeDelivery?.idempotencyKey === execution.activeDeliveryKey
+            && typeof execution.activeDeliveryKey === 'string' && execution.activeDeliveryKey !== '') {
+            directDeliveryKey = execution.activeDeliveryKey
+          }
+          const durableOwnsTurn = execution.status === 'running'
+            && execution.sessionId === sessionId
+            && !groupDispatch
+            && typeof execution.claimToken === 'string'
+            && typeof execution.activeDeliveryKey === 'string'
+            && Number.isInteger(execution.activeTurn)
           ownsExecutionOnSession = memoryClaim !== undefined ? memoryOwnsTurn : durableOwnsTurn
-          if (!memoryClaim && durableOwnsTurn) {
+          if (!memoryClaim && durableOwnsTurn && hasOpenTurnDeliveryEvidence(sessionId, execution.activeDeliveryKey)) {
             memoryClaim = {
               workId,
-              claimToken: existing.claimToken,
-              claimedRevision: existing.claimedRevision ?? existing.revision,
-              claimedInboxSeq: existing.claimedInboxSeq ?? existing.lastDeliveredSeq ?? 0,
-              deliveryKey: existing.activeDeliveryKey,
-              throughSeq: existing.lastDeliveredSeq ?? existing.claimedInboxSeq ?? 0,
-              logicalAddress: existing.logicalAddress,
+              claimToken: execution.claimToken,
+              claimedRevision: execution.claimedRevision ?? execution.revision,
+              claimedInboxSeq: execution.claimedInboxSeq ?? execution.lastDeliveredSeq ?? 0,
+              deliveryKey: execution.activeDeliveryKey,
+              throughSeq: execution.lastDeliveredSeq ?? execution.claimedInboxSeq ?? 0,
+              logicalAddress: execution.logicalAddress,
             }
             activeClaims.set(sessionId, memoryClaim)
             activeWorkClaims.set(workId, sessionId)
           }
           claimSnapshot = ownsExecutionOnSession && memoryClaim !== undefined
-            ? {
-                memoryClaim,
-                activeTurn: existing.activeTurn,
-                // Cancellation authority requires proof the input was actually committed
-                // (`turn/user-message` evidence). Evidence rows live exactly as long as their
-                // turn is open, so a hit means a turn currently carrying this work's input is
-                // still running. Neither an integer `active_turn` alone (a turn merely STARTED)
-                // nor the work row's surviving fields can prove that — and once the work is
-                // settled first (the `cancelWork` path does), those fields are NULLed, so only
-                // the live evidence can still name the running turn's input.
-                committedInput: hasOpenTurnDeliveryEvidence(sessionId, memoryClaim.deliveryKey),
-              }
+            ? memoryClaim
             : undefined
-          settledResult = coordDb.stopWork(workId, { reason, by, cascadeChildren })
-          if (settledResult.work?.activeDeliveryKey) stoppedDelivery = settledResult.work
-          for (const childWorkId of settledResult.stoppedChildren ?? []) {
+          const { executionSnapshots, ...result } = coordDb.stopWork(workId, {
+            reason, by, cascadeChildren, captureExecution: cascadeChildren,
+          })
+          settledResult = result
+          childExecutions = executionSnapshots?.filter(child => child.workId !== workId) ?? []
+          if (result.work?.activeDeliveryKey) stoppedDelivery = result.work
+          for (const childWorkId of result.stoppedChildren ?? []) {
             clearTransientRetryTimer(childWorkId)
             collectCoordSubagentChildren(childWorkId)
           }
-          if (settledResult.settled) emitWorkSettled({ outcome: 'stopped', ...settledResult })
+          if (result.settled) emitWorkSettled({ outcome: 'stopped', ...result })
         } else {
-          // Legacy pre-coordination snapshots carry no SQLite row; preserve their direct cancel path.
-          ownsExecutionOnSession = true
-          legacyDirectCancel = true
+          // Legacy pre-coordination snapshots carry no SQLite row.
+          legacyDirectCancel = executionSnapshot === undefined
         }
       }
 
       if (typeof sessionId === 'string' && sessionId !== '') {
-        // Cancellation authority over the LIVE session requires proof that a turn carrying
-        // this work's committed input is still open: the exact surviving in-memory claim plus
-        // open-turn delivery evidence. Anything less — a durable row alone, a claim released
-        // by a pre-commit terminal event, or a stale steer-cut remnant — means whatever turn
-        // and subagents are running on this session belong to someone else entirely.
+        // An open turn must prove the exact delivery; a durable row only records the attempt.
         const directAuthority = workId === undefined || legacyDirectCancel
-        const ownsLiveCommittedTurn = () => Boolean(
-          ownsExecutionOnSession
-          && claimSnapshot?.memoryClaim !== undefined
-          && claimSnapshot.committedInput === true
-          && activeClaims.get(sessionId) === claimSnapshot.memoryClaim
-          && hasOpenTurnDeliveryEvidence(sessionId, claimSnapshot.memoryClaim.deliveryKey),
-        )
+        const ownsLiveCommittedTurn = () => {
+          const claim = activeClaims.get(sessionId)
+          if (claimSnapshot !== undefined && claim === claimSnapshot) {
+            return hasOpenTurnDeliveryEvidence(sessionId, claimSnapshot.deliveryKey)
+          }
+          return claim === undefined && hasOpenTurnDeliveryEvidence(sessionId, directDeliveryKey)
+        }
         // Verify ownership BEFORE touching subagents: when this work owns the live turn, stop
         // the session's subagents; otherwise (e.g. parent turn finished and work is `waiting`
         // on its background helper), stop ONLY subagents provably owned by this work so
         // helpers belonging to another turn are never interrupted.
-        if (directAuthority || ownsLiveCommittedTurn()) {
+        const preAuthorized = directAuthority || ownsLiveCommittedTurn()
+        if (preAuthorized) {
           await rt.stopSubagents?.(sessionId).catch(() => {})
         } else if (workId) {
           for (const childId of rt.subagentsForWork?.(sessionId, workId) ?? []) {
@@ -3970,24 +4388,43 @@ export function install(rt) {
             await rt.stopSubagents?.(sessionId, { workId, childIds: [...ownedSubagentChildIds] }).catch(() => {})
           }
         }
-        const agent = ctx.get?.('agents')?.get?.(sessionId) ?? await rt.resolveAgent?.(sessionId).catch(() => undefined)
+        const matchesWorkInput = msg => workId && (
+          msg?.source?.coordWorkId === workId || msg?.source?.exchangeId === workId
+          || (directDeliveryKey !== undefined && matchesIdempotency(msg?.source, directDeliveryKey))
+        )
+        const postAuthorized = directAuthority || ownsLiveCommittedTurn()
+        let agent = ctx.get?.('agents')?.get?.(sessionId)
+        let matchingQueuedInput = false
+        if (agent === undefined && !postAuthorized && workId) {
+          // Inspect durable input without loading an unrelated cold session.
+          const inbox = await rt.readSessionInbox?.(sessionId, { allowHydration: false }).catch(() => undefined)
+          agent = inbox?.agent ?? ctx.get?.('agents')?.get?.(sessionId)
+          matchingQueuedInput = [...(inbox?.nextStep ?? []), ...(inbox?.nextTurn ?? [])].some(matchesWorkInput)
+        }
+        let hydrated = false
+        const hydrationAuthorized = directAuthority || ownsLiveCommittedTurn()
+        if (agent === undefined && (hydrationAuthorized || matchingQueuedInput)) {
+          agent = await rt.resolveAgent?.(sessionId).catch(() => undefined)
+          hydrated = agent !== undefined
+        }
         if (agent) {
-          // `stopSubagents` yields the event loop; re-verify everything — the claim may have
-          // been released by its terminal event or a different turn may have started in the
-          // meantime. Only the exact surviving claim on the exact same open turn (with
-          // committed input) still names this work's execution; anything else means there is
-          // no owned turn to cancel and the inbox sweep alone suffices.
+          // A turn can commit or be replaced while subagents stop or the session loads.
           const stillOwnsExecutionOnSession = directAuthority || ownsLiveCommittedTurn()
-          if (stillOwnsExecutionOnSession && agent.status === 'running') {
-            try { agent.cancel?.({ kind: 'hook', reason: 'ds-bot/stopped' }) } catch {}
+          if (stillOwnsExecutionOnSession && agent.status === 'running' && typeof agent.cancel === 'function') {
+            const turn = rt.live?.get?.(sessionId)?.turn
+            try {
+              agent.cancel({ kind: 'hook', reason: 'ds-bot/stopped' }, { keepInbox: true })
+              if (Number.isInteger(turn)) cancelledTurns.push({ sessionId, turn })
+            } catch {}
           }
           if (stoppedDelivery !== undefined) await withdrawStoppedDelivery(stoppedDelivery, agent)
           try {
+            let removed = false
             for (const msg of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
-              if (workId && (msg?.source?.coordWorkId === workId || msg?.source?.exchangeId === workId)) {
-                try { agent.inbox?.remove?.(msg.id) } catch {}
-              }
+              if (!matchesWorkInput(msg)) continue
+              try { removed = agent.inbox?.remove?.(msg.id) === true || removed } catch {}
             }
+            if (hydrated && removed) await ctx.sessions?.flush?.(agent.session)
           } catch {}
         }
       }
@@ -4009,7 +4446,11 @@ export function install(rt) {
       queueMicrotask(() => void kickScheduler())
     }
 
-    return { stopped: Boolean(settledResult?.settled || sessionId), work: settledResult?.work }
+    if (childExecutions.length > 0) {
+      const children = await abortWorkExecution({ executionSnapshots: childExecutions }, { reason, by })
+      cancelledTurns.push(...children.cancelledTurns)
+    }
+    return { stopped: Boolean(settledResult?.settled || sessionId), work: settledResult?.work, cancelledTurns }
   }
 
   ctx.effect?.(() => () => {
@@ -4020,6 +4461,12 @@ export function install(rt) {
     idleWatchers.clear()
     activeClaims.clear()
     activeWorkClaims.clear()
+    heldAdoptions.clear()
+    adoptionRecoveryClaims.clear()
+    adoptionActivationRetryAttempts.clear()
+    for (const timer of heldAdoptionRetryTimers.values()) clearTimeout(timer)
+    heldAdoptionRetryTimers.clear()
+    clearPendingContinuationRetryTimer()
     stoppingWorkIds.clear()
     fallbackYieldedSessions.clear()
     recentFallbackYieldTurns.clear()
@@ -4240,6 +4687,7 @@ export function install(rt) {
     dispatchNote,
     moveSilentNotes,
     movePartDeliveryClaim,
+    noteHeldPartDeliveryRecovery,
     retireForegroundNotes,
     queryDeliveryStatus,
     readSessionEvidence,
@@ -4262,6 +4710,7 @@ export function install(rt) {
       return pruneStaleActiveClaim(sessionId) !== undefined
     },
     adoptActiveDelivery,
+    seedAdoptedLiveTurnEvidence,
     adoptDirectContinuation,
     rotateCoordRetryDelivery,
     sendDirectContinuation,
@@ -4269,6 +4718,15 @@ export function install(rt) {
     adoptQueuedDelivery: (work, sessionId) => adoptActiveDelivery(work, sessionId, { status: 'queued' }),
     onWorkSettled,
     emitWorkSettled,
+    settleUnadmittedDelivery(sessionId, turn, info, failure) {
+      const active = activeClaims.get(sessionId)
+      if (active !== undefined && !infoMatchesClaim(info, active)) return
+      notifyTurnLifecycle({
+        type: failure === undefined ? 'turn/aborted' : 'turn/failed', sessionId, turn, info,
+        reasonKind: failure === undefined ? 'aborted' : 'error',
+        isUserTurn: false, hadUserMessage: false, ...(failure === undefined ? {} : { failure }),
+      })
+    },
     notifyTurnLifecycle,
   })
   const initialCoordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb

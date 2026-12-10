@@ -22,6 +22,15 @@ import { cleanSemver } from '../shared/semver.js'
 // Object.prototype.
 export const own = (table, key) => (table != null && Object.hasOwn(table, key) ? table[key] : undefined)
 
+export function groupBlockSession(rooms, botId, blocked) {
+  if (typeof blocked.roomId !== 'string' || blocked.roomId === '') return undefined
+  const room = own(rooms, blocked.roomId)
+  if (!Array.isArray(room?.members) || !room.members.includes(botId)) return undefined
+  const current = own(room.sessions, botId)
+  if (typeof current !== 'string' || current === '') return undefined
+  return blocked.sessionId === undefined || blocked.sessionId === current ? current : undefined
+}
+
 // Safe, collision-free filename for an externalized segment handover note under
 // `<home>/segment-notes/`. Pure lowercase ASCII ids (not Windows reserved device names)
 // stay readable; anything else (uppercase on case-insensitive macOS/Windows, separators,
@@ -721,6 +730,18 @@ export function install(rt) {
       }
       if (sessionIdOf(room.id) === undefined) room.id = id
       if (!Array.isArray(room.members)) room.members = []
+    }
+    for (const bot of Object.values(state.bots)) {
+      const blocked = bot.blocked
+      if (blocked?.roomId === undefined) continue
+      const current = groupBlockSession(state.rooms, bot.id, blocked)
+      if (current === undefined) {
+        delete bot.blocked
+        migrated = true
+      } else if (blocked.sessionId === undefined) {
+        bot.blocked = { ...blocked, sessionId: current }
+        migrated = true
+      }
     }
     // Null maps and null entries are repaired above. Migrating before that
     // threw on archives that previously still loaded.
@@ -1464,26 +1485,38 @@ export function install(rt) {
     { code: 'ELOCKLOST' },
   )
 
-  // Synchronous lease fence for state-adjacent durable writers such as coordination.sqlite.
-  // The lease is valid only for the exact state epoch and continuous lock ownership it was
-  // captured under; on filesystems where the lock itself is unusable, the state epoch is
-  // still enforced and the existing unlocked fallback remains.
-  const assertTeamWriteLease = (lease) => {
+  // Synchronous lease fence for state-adjacent durable writers such as coordination.sqlite,
+  // secrets.json, ledger books, and memory commits. The lease is valid only for the exact
+  // state epoch and continuous lock ownership it was captured under; on filesystems where
+  // the lock itself is unusable, the state epoch is still enforced and the existing unlocked
+  // fallback remains.
+  const assertTeamWriteLease = (lease, context) => {
+    const suffix = typeof context === 'string' && context !== '' ? ` (${context})` : ''
     if (stopped) {
-      throw Object.assign(new Error('The Bot team cannot be written after this host stopped.'), { code: 'ELOCKLOST' })
+      throw Object.assign(new Error(`The Bot team cannot be written after this host stopped${suffix}.`), { code: 'ELOCKLOST' })
     }
     const reason = readOnly()
     if (reason !== undefined) {
-      throw Object.assign(new Error(`This host cannot write the Bot team: ${reason}`), { code: 'bot/read-only' })
+      throw Object.assign(new Error(`This host cannot write the Bot team${suffix}: ${reason}`), { code: 'bot/read-only' })
     }
-    if (!lease) throw leaseLockLostError()
-    if (lease.epoch !== lockEpoch) throw adoptedSaveError()
+    if (!lease) {
+      throw Object.assign(new Error(`ds-bot lost the state lock to another dsh${suffix}`), { code: 'ELOCKLOST' })
+    }
+    if (lease.epoch !== lockEpoch) {
+      throw Object.assign(new Error(`This host cannot save the Bot team${suffix}: external team state replaced the pending change`), { code: 'ELOCKLOST' })
+    }
     if (lease.access === 'unlocked') {
-      if (!lockBroken) throw leaseLockLostError()
+      if (!lockBroken) {
+        throw Object.assign(new Error(`ds-bot lost the state lock to another dsh${suffix}`), { code: 'ELOCKLOST' })
+      }
       return
     }
-    if (lease.access !== 'locked') throw leaseLockLostError()
-    if (lease.serial !== lockLeaseSerial || lockBroken || !ownsLock()) throw leaseLockLostError()
+    if (lease.access !== 'locked') {
+      throw Object.assign(new Error(`ds-bot lost the state lock to another dsh${suffix}`), { code: 'ELOCKLOST' })
+    }
+    if (lease.serial !== lockLeaseSerial || lockBroken || !ownsLock()) {
+      throw Object.assign(new Error(`ds-bot lost the state lock to another dsh${suffix}`), { code: 'ELOCKLOST' })
+    }
   }
 
   // Only liveness updates opt into the bounded window. Existing callers retain
@@ -1780,6 +1813,7 @@ export function install(rt) {
     }
     const notesDeleted = segIds.length > 0 ? deleteSegmentNotes(segIds) : Promise.resolve()
     if (room.segments !== undefined) delete room.segments[botId]
+    if (room.cleanFloor !== undefined) delete room.cleanFloor[botId]
     const cleanup = () => {
       void rt.purgeGroupTombstones?.(botId)?.catch(error => rt.warn('ds-bot: could not purge group vault history: %s', error?.code ?? error?.name))
       return notesDeleted
@@ -1809,6 +1843,9 @@ export function install(rt) {
     if (sessionId === undefined) return
     rt.cancelGroupSecretRequests?.(room.id, botId, [sessionId, ...(room.segments?.[botId] ?? []).map(part => part.sessionId)])
     delete room.sessions[botId]
+    if (room.seen) delete room.seen[botId]
+    const bot = botOf(botId)
+    if (bot?.blocked?.roomId === room.id && bot.blocked.sessionId === sessionId) delete bot.blocked
     groupOwners.delete(sessionId)
     rt.cancelApprovals?.(sessionId)
     void ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true }).catch(() => {})

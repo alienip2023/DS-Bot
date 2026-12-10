@@ -2,21 +2,18 @@
 // Thin CLI for DS Bot:
 //   ds-bot doctor [...]             diagnose / fix stale DSH pins (delegates to ds-bot-doctor.mjs)
 //   ds-bot mcp                      stdio <-> Streamable HTTP (/mcp) bridge for external coding agents
-//   ds-bot send --bot|--group ...   send a message and optionally wait/stream
+//   ds-bot send --bot|--group ...   send a message or background task and optionally wait/stream
 //   ds-bot bots | groups            list authorized Bots or group chats
-//   ds-bot run <runId> [--wait <seconds> | --cancel]   inspect, wait for or cancel a Run
+//   ds-bot run <runId> [--cancel]   inspect or cancel a Run
 //   ds-bot event ...                submit an external untrusted event to POST /v1/events
 //   ds-bot health                   check local API gateway connectivity
 import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { mkdir, open, rmdir, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isLoopbackHost } from '../src/host/api/auth.js'
-import { runTeamCommand } from './ds-bot-team.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DOCTOR_BIN = join(HERE, 'ds-bot-doctor.mjs')
@@ -136,10 +133,7 @@ function usage() {
     '  send                    Send a message (with optional --attach <path>) to a Bot or group',
     '  bots                    List authorized Bots',
     '  groups                  List authorized group chats',
-    '  team export <new-file>  Save public Bot and group structure as portable JSON',
-    '  team import <file>      Preview a team import. Add --apply to create missing entries',
-    '  run <runId>             Inspect, --wait <seconds>, or --cancel a Run',
-    '                          --export <new-directory> saves verified deliverables from a completed Run',
+    '  run <runId>             Inspect or --cancel a Run',
     '  event                   Submit an external event to /v1/events',
     '  health                  Check local API server health',
     '  doctor [--fix]          Diagnose or repair stale DSH package pins',
@@ -153,6 +147,36 @@ function usage() {
     '  --token-file <path>     Read Bearer token from file (default: DS_BOT_API_TOKEN env)',
     '  --json                  Output raw JSON',
   ].join('\n')
+}
+
+function offlineRepairGuidance(error, args, positional) {
+  const catalog = '@deepseek-ai/dsh-session-format-catalog'
+  if (error.code !== 'ERR_MODULE_NOT_FOUND' || !error.message.startsWith(`Cannot find package '${catalog}' imported from `)) return undefined
+
+  const docs = 'https://github.com/Fei-Craft/DS-Bot/blob/main/docs/known-issues.md#a-bot-session-will-not-open-toolresult-is-outside-an-open-turn-or-out-of-step-orphan-toolresult'
+  const guidance = `Quit DS Bot and any DSH instances using the same data folder. With Node.js 24 or later, open a terminal in an empty directory outside DSH and any npm project, then follow the offline npm exec instructions: ${docs}`
+  if (process.platform === 'win32') return guidance
+  let cwd = ''
+  if (!positional.every(isAbsolute)) {
+    try {
+      cwd = process.cwd().replace(/\/$/u, '')
+    } catch {
+      return guidance
+    }
+  }
+  const paths = positional.map(path => isAbsolute(path) ? path : `${cwd}/${path}`)
+  if (paths.some(path => /[\p{Cc}\p{Cf}]/u.test(path))) return guidance
+
+  const dsh = '0.2.2-rc.5'
+  const packages = ['ds-bot', '@deepseek-ai/cordis@4.1.0', ...[
+    '@deepseek-ai/dsh-error', '@deepseek-ai/dsh-scope', '@deepseek-ai/dsh-session', catalog,
+  ].map(name => `${name}@${dsh}`)]
+  const quotedPaths = paths.map(path => `'${path.replaceAll("'", "'\\''")}'`)
+  const command = [
+    'npm exec --legacy-peer-deps', ...packages.map(name => `--package=${name}`),
+    '-- ds-bot repair-session', ...args, ...quotedPaths,
+  ].join(' ')
+  return `${guidance}\nIn a POSIX shell, run:\n  ${command}`
 }
 
 async function apiRequest({ endpoint, token, method = 'GET', path, body, headers = {} }) {
@@ -177,60 +201,6 @@ async function apiRequest({ endpoint, token, method = 'GET', path, body, headers
     throw err
   }
   return parsed
-}
-
-async function exportRun({ endpoint, token, run, destination }) {
-  if (run.status !== 'completed') throw new Error(`Run ${run.runId} is ${run.status}; export requires completed`)
-  const dir = resolve(destination)
-  const written = []
-  const files = []
-  const save = async (name, contents) => {
-    const path = join(dir, name)
-    const handle = await open(path, 'wx', 0o600)
-    written.push(path)
-    try {
-      await handle.writeFile(contents)
-    } finally {
-      await handle.close()
-    }
-  }
-  await mkdir(dir, { mode: 0o700 })
-  try {
-    for (const file of run.output?.deliverables ?? []) {
-      if (typeof file?.fileRef !== 'string' || !/^file_[a-f0-9]{16}$/.test(file.fileRef)) {
-        throw new Error('Run contains an invalid deliverable reference')
-      }
-      const res = await fetch(`${endpoint.baseUrl}/v1/files/${file.fileRef}`, {
-        headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(30_000),
-      })
-      const expected = /^sha-256=:([A-Za-z0-9+/]{43}=):$/.exec(res.headers.get('content-digest') ?? '')?.[1]
-      if (!res.ok || expected === undefined || res.body === null) {
-        await res.body?.cancel()
-        throw new Error(`Cannot verify ${file.fileRef} (HTTP ${res.status})`)
-      }
-      const chunks = []
-      const hash = createHash('sha256')
-      let size = 0
-      for await (const chunk of res.body) {
-        size += chunk.length
-        if (size > 16 * 1024 * 1024) throw new Error(`Deliverable ${file.fileRef} exceeds the download limit`)
-        chunks.push(chunk)
-        hash.update(chunk)
-      }
-      const digest = hash.digest()
-      if (digest.toString('base64') !== expected) throw new Error(`Digest mismatch for ${file.fileRef}`)
-      const ext = /\.[a-z0-9]{1,10}$/i.exec(typeof file.name === 'string' ? file.name : '')?.[0] ?? ''
-      const path = `artifact-${files.length + 1}${ext}`
-      await save(path, Buffer.concat(chunks, size))
-      files.push({ fileRef: file.fileRef, name: file.name, mime: file.mime, path, size, sha256: digest.toString('hex') })
-    }
-    await save('manifest.json', `${JSON.stringify({ runId: run.runId, files }, null, 2)}\n`)
-    return dir
-  } catch (error) {
-    for (const path of written) await unlink(path).catch(() => {})
-    await rmdir(dir).catch(() => {})
-    throw error
-  }
 }
 
 async function uploadAttachment({ endpoint, token, filePath }) {
@@ -449,10 +419,17 @@ export async function main(argv) {
       }
       return 0
     } catch (error) {
+      const guidance = offlineRepairGuidance(error,
+        [...(checkOnly ? ['--check'] : inPlace ? ['--in-place'] : []), ...(asJson ? ['--json'] : [])],
+        positional)
       if (asJson) {
-        console.log(JSON.stringify({ repaired: false, error: error.message, violations: error.violations ?? [] }, null, 2))
+        console.log(JSON.stringify({
+          repaired: false, error: error.message, violations: error.violations ?? [],
+          ...(guidance === undefined ? {} : { guidance }),
+        }, null, 2))
       } else {
         console.error(`Session repair refused: ${error.message}`)
+        if (guidance !== undefined) console.error(guidance)
         if (Array.isArray(error.violations) && error.violations.length > 0) {
           for (const v of error.violations) {
             const loc = v.seq >= 0 ? `seq ${v.seq} (${v.type})` : v.type
@@ -508,46 +485,20 @@ export async function main(argv) {
       else for (const g of data.groups ?? []) console.log(`${g.id}\t${g.name}\t${(g.members ?? []).length} members\t${g.busy ? 'busy' : 'idle'}`)
       return 0
     }
-    if (command === 'team') {
-      const [action, file] = positional
-      if (positional.length !== 2 || !['export', 'import'].includes(action) || flags.apply !== undefined && (action !== 'import' || flags.apply !== true)) {
-        console.error('Usage: ds-bot team export <new-file> | ds-bot team import <file> [--apply]')
-        return 2
-      }
-      const result = await runTeamCommand({
-        action, file, apply: flags.apply === true,
-        request: (path, method, body) => apiRequest({ endpoint, token, path, method, body }),
-      })
-      console.log(JSON.stringify(result, null, 2))
-      return 0
-    }
     if (command === 'run') {
       const runId = positional[0]
       if (!runId) {
         console.error('ds-bot run: missing <runId>')
         return 2
       }
-      const path = `/v1/runs/${encodeURIComponent(runId)}`
-      const wait = flags.wait
-      const destination = flags.export
-      if (wait !== undefined && (flags.cancel === true || typeof wait !== 'string' || wait.trim() === '')) {
-        console.error('ds-bot run: --wait <seconds> requires a value and cannot be used with --cancel')
-        return 2
-      }
-      if (destination !== undefined && (flags.cancel === true || typeof destination !== 'string' || destination.trim() === '')) {
-        console.error('ds-bot run: --export <new-directory> requires a directory and cannot be used with --cancel')
-        return 2
-      }
       const data = flags.cancel === true
-        ? await apiRequest({ endpoint, token, method: 'POST', path: `${path}/cancel` })
-        : await apiRequest({ endpoint, token, path: wait === undefined ? path : `${path}?wait=${encodeURIComponent(wait)}` })
-      const exported = destination === undefined ? undefined : await exportRun({ endpoint, token, run: data, destination })
-      if (asJson) console.log(JSON.stringify(exported === undefined ? data : { ...data, exportDir: exported }, null, 2))
+        ? await apiRequest({ endpoint, token, method: 'POST', path: `/v1/runs/${encodeURIComponent(runId)}/cancel` })
+        : await apiRequest({ endpoint, token, path: `/v1/runs/${encodeURIComponent(runId)}` })
+      if (asJson) console.log(JSON.stringify(data, null, 2))
       else {
         console.log(`${data.runId} · ${data.status}`)
         if (data.output?.text) console.log(data.output.text)
         if (data.pendingAction) console.log(`waiting_human (${data.pendingAction.kind}): ${data.pendingAction.summary}`)
-        if (exported !== undefined) console.log(`Exported to ${exported}`)
       }
       return 0
     }

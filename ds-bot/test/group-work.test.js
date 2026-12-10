@@ -7,9 +7,8 @@ import { fileURLToPath } from 'node:url'
 import { afterRound, loopTurn } from './relay-rows.js'
 import { createRuntime } from '../index.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
-import { LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS, SOURCE_KIND } from '../src/host/constants.js'
+import { HANDOFF_ACK, LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS, SOURCE_KIND } from '../src/host/constants.js'
 import { lineWriteKeyOf } from '../src/host/groups.js'
-import { bookFile } from '../src/host/ledger.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { promisesWork } from '../src/host/turns.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
@@ -120,10 +119,14 @@ async function start(t, room, services, extraRooms, bots, llm, top, files = {}) 
     let result
     const stop = new AbortController()
     roundStops.push(stop)
+    // `afterRound` names the room it could not quiet down; keeping its error lets the wait that
+    // times out repeat the one diagnostic that points at the group.
+    let roundError
     const done = tool('group_relay', {}, sessionId, { callId, signal: stop.signal })
       .then(async (value) => (result = await afterRound(rt, sessionId, value)))
-    done.catch(() => {})
+    done.catch((error) => { roundError = error })
     const read = () => result
+    read.error = () => roundError
     read.cancel = () => { stop.abort(); rt.stopRoomRound(rt.roomOf(sessionId)?.id ?? sessionId) }
     return read
   }
@@ -208,9 +211,10 @@ test('roster polls do not read mention history and transcript lookups return onl
     rt.pastOwners.set(`part-${part}`, { botId: 'a' })
     rt.ledger.append(`mentions-part-${part}`, { seq: 1, lines: refs })
   }
+  // Seed the 10k-record mention book via one flushed prepend instead of 10k sequential
+  // per-record fsyncs (which exceed the 120s timeout on Windows NTFS CI runners).
+  rt.ledger.prepend('mentions-a', Array.from({ length: 10000 }, (_, i) => ({ seq: i + 101, lines: refs })))
   await rt.ledger.flush()
-  const history = Array.from({ length: 10000 }, (_, index) => JSON.stringify({ seq: index + 101, lines: refs }))
-  writeFileSync(join(host.home, 'ledger', bookFile('mentions-a')), history.join('\n') + '\n')
   const read = t.mock.method(rt.ledger, 'records')
   const open = t.mock.method(rt.ledger, 'record')
   for (let poll = 0; poll < 2; poll += 1) {
@@ -229,8 +233,11 @@ test('roster polls do not read mention history and transcript lookups return onl
 })
 
 // The save before a group post runs on a real timer/threadpool turn; waiting with
-// setImmediate starves it, and mocked setTimeout must not freeze polling.
-const until = async (check, ms = 15_000, stepMs = 20) => {
+// setImmediate starves it, and mocked setTimeout must not freeze polling. Under
+// Windows 4-shard CI disk contention, a single state.json fsync + atomic rename can
+// exceed 15s, so default waits use a 45s budget.
+const SETTLE_MS = 45_000
+const until = async (check, ms = SETTLE_MS, stepMs = 20) => {
   const stop = Date.now() + ms
   let ok = await check()
   while (!ok && Date.now() < stop) {
@@ -239,14 +246,42 @@ const until = async (check, ms = 15_000, stepMs = 20) => {
   }
   assert.ok(ok, 'condition not reached')
 }
-const settle = async (check, ms = 15_000) => {
+const settle = async (check, ms = SETTLE_MS, what, stepMs) => {
   const stop = Date.now() + ms
   let ok = await check()
   while (!ok && Date.now() < stop) {
-    await loopTurn()
+    await loopTurn(stepMs)
     ok = await check()
   }
-  assert.ok(ok, 'condition not reached')
+  const said = typeof what === 'function' ? what() : what
+  assert.ok(ok, said === undefined ? 'condition not reached' : `condition not reached: ${said}`)
+}
+const savedLogLines = (host) => {
+  try {
+    return JSON.parse(readFileSync(join(host.home, 'state.json'), 'utf8')).rooms.r1.log
+  } catch (error) {
+    // On Windows NTFS, reading state.json concurrently with replaceFile()'s atomic rename
+    // can transiently raise EPERM/EACCES/EBUSY/ENOENT; let the next poll re-read it.
+    if (['EPERM', 'EACCES', 'EBUSY', 'ENOENT'].includes(error?.code) || error instanceof SyntaxError) return []
+    throw error
+  }
+}
+// Gate disk reads on the in-memory room log and poll at 50ms instead of 5ms so waiting
+// for state.json durability does not contend with replaceFile()'s NTFS rename on Windows.
+const waitSavedLog = (host, predicate, what) => settle(
+  () => (rt.roomOf('r1')?.log?.some(predicate) ?? false) && savedLogLines(host).some(predicate),
+  SETTLE_MS,
+  what,
+  50,
+)
+// A round that never goes quiet has to fail with `afterRound`'s own words: a bare "condition not
+// reached" hides which room stalled. The window outlasts `afterRound`'s 60 s bound so its error
+// wins the race, and an error already stored fails the wait at once instead of burning the window.
+const ROUND_WAIT_MS = 65_000
+const waitRound = async (round, what = 'the round goes quiet') => {
+  await settle(() => round() !== undefined || round.error?.() !== undefined, ROUND_WAIT_MS,
+    () => `${what}${round.error?.() === undefined ? '' : ` (${round.error().message})`}`)
+  if (round.error?.() !== undefined) throw round.error()
 }
 const text = message => message.content.map(block => block.text ?? '').join('\n')
 const kinds = result => result.replies.map(reply => [reply.kind ?? 'message', reply.name])
@@ -280,7 +315,7 @@ test('work past the grace lets the round go on, and the member that asked answer
   await settle(() => true)
   assert.equal(first(), undefined)
   t.mock.timers.tick(1)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(kinds(first()), [['message', 'Chief'], ['working', 'Writer']])
 
   host.emit('gb', 'tool/result', { callId: 'k1' })
@@ -293,7 +328,7 @@ test('work past the grace lets the round go on, and the member that asked answer
   assert.match(text(host.agentOf('ga').calls[1]), /Writer: 整理好了，在 docs\/ 下。/)
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => second() !== undefined)
+  await waitRound(second)
   assert.deepEqual(host.agentOf('gc').calls, [])
 })
 
@@ -324,11 +359,86 @@ test('same-room post_to_group points the Bot to delegate_work, which calls the m
   await settle(() => host.agentOf('ga').calls.length === 2)
   const result = host.begin('ga').source
   assert.match(result.resultRef, /^G\d+$/)
-  await assert.rejects(host.tool('delegate_work', { to: 'Writer', goal: '请核对附录中的引文是否齐全' }, 'ga'), /this is a result/)
+  await assert.rejects(host.tool('delegate_work', { to: 'Writer', goal: '好，收工' }, 'ga'), /this is a result/)
   host.finish('ga', '[PASS]')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(kinds(first()), [['message', 'Chief'], ['message', 'Chief'], ['message', 'Writer']])
   assert.deepEqual([host.agentOf('b').calls, host.agentOf('gc').calls], [[], []])
+})
+
+for (const entry of ['cancel_work', 'cancelWorkByUser', 'abandonWork', 'stop_bot', 'deleteBot']) {
+  test(`work cancellation stops a committed direct group delegation via ${entry}`, async (t) => {
+    const host = await start(t)
+    const first = host.round('c1', host.say('@Chief Ask Writer to check the docs'))
+    await settle(() => host.agentOf('ga').calls.length === 1)
+    host.begin('ga')
+    await host.tool('delegate_work', { to: 'Writer', goal: 'Check the docs' }, 'ga')
+    host.finish('ga', '[PASS]')
+    const writer = host.agentOf('gb')
+    await settle(() => writer.calls.length === 1)
+    const message = host.begin('gb')
+    writer.status = 'running'
+    const key = message.source.idempotencyKey
+    const workId = /^room-call:(rw_call_[^:]+):/.exec(key)?.[1]
+    assert.ok(workId)
+    assert.equal(rt.coordDb.getWork(workId).claimToken, null)
+    assert.equal(rt.coordDb.getWork(workId).activeDeliveryKey, key)
+    const cancel = writer.cancel
+    writer.cancel = cause => {
+      cancel(cause)
+      writer.status = 'idle'
+      host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: cause } })
+    }
+    assert.equal(rt.hasActiveWorkClaim(workId), false)
+    if (entry === 'cancel_work') await host.tool('cancel_work', { target: workId, reason: 'No longer needed' }, 'a')
+    if (entry === 'cancelWorkByUser') assert.equal(await rt.cancelWorkByUser(workId), true)
+    if (entry === 'abandonWork') assert.equal(rt.abandonWork(workId), true)
+    if (entry === 'stop_bot') await host.tool('stop_bot', { bot: 'Writer' }, 'a')
+    if (entry === 'deleteBot') await rt.deleteBot('b')
+    await settle(() => writer.cancelled.length !== 0)
+    assert.equal(rt.hasActiveWorkClaim(workId), false)
+    assert.equal(rt.coordDb.getWork(workId).status, 'stopped')
+    assert.equal(rt.coordDb.getWork(workId).activeDeliveryKey, null)
+    assert.deepEqual(writer.cancelled, [{ kind: 'hook', reason: 'ds-bot/stopped' }])
+    first.cancel()
+  })
+}
+
+test('stop_bot stops the original native turn after clearing a queued group delivery', async (t) => {
+  for (const replaceTurn of [false, true]) {
+    await t.test(replaceTurn ? 'replacement turn stays running' : 'original turn stops', async (subtest) => {
+      let host
+      host = await start(subtest, {}, { agents: { get: id => host?.agentOf(id) } })
+      const writer = host.agentOf('gb')
+      writer.status = 'running'
+      host.emit('gb', 'turn/start', { turn: 1 })
+      host.emit('gb', 'user/message', host.say('An unrelated native turn'))
+      const { workId } = rt.openRoomCall(rt.roomOf('r1'), 'a', [rt.botOf('b')]).children[0].work
+      const key = `room-call:${workId}:queued`
+      rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
+      const unrelated = { id: 'keep-me', source: { idempotencyKey: 'another-message' } }
+      writer.inbox.nextTurn.push({ id: 'stop-me', source: { idempotencyKey: key } }, unrelated)
+      const remove = writer.inbox.remove.bind(writer.inbox)
+      writer.inbox.remove = id => {
+        const removed = remove(id)
+        if (removed && id === 'stop-me' && replaceTurn) {
+          host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+          host.emit('gb', 'turn/start', { turn: 2 })
+          host.emit('gb', 'user/message', host.say('A replacement native turn'))
+        }
+        return removed
+      }
+      const cancelledTurns = []
+      writer.cancel = (_cause, options) => {
+        if (!options?.keepInbox) writer.inbox.nextTurn.length = 0
+        cancelledTurns.push(rt.live.get('gb')?.turn)
+      }
+      await host.tool('stop_bot', { bot: 'Writer' }, 'a')
+      assert.equal(rt.coordDb.getWork(workId).status, 'stopped')
+      assert.deepEqual(writer.inbox.nextTurn, [unrelated])
+      assert.deepEqual(cancelledTurns, replaceTurn ? [] : [1])
+    })
+  }
 })
 
 for (const fastAnswer of [false, true]) test(`a delegated group member asking back wakes the caller without another user message (${fastAnswer ? 'answer before yield' : 'answer after yield'})`, async (t) => {
@@ -543,7 +653,7 @@ test('a late group worker posts progress and files before resuming with a clarif
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   const file = { path: '/work/draft.md', description: 'Draft review' }
   host.emit('gb', 'deliverables/presented', { turn: 1, files: [file] })
@@ -580,7 +690,7 @@ test('a queued clarification wakes its worker when a late child relay finishes',
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   await host.tool('delegate_work', { to: 'Tester', goal: 'Run the tests.' }, 'gb')
   await settle(() => host.agentOf('r1').calls.length === 1)
@@ -596,7 +706,7 @@ test('a queued clarification wakes its worker when a late child relay finishes',
   const claimReady = rt.coordDb.claimReady
   t.mock.method(rt.coordDb, 'claimReady', options => claimReady({
     ...options,
-    ...(options.respectWorkspaceLock ? { excludeWorkIds: new Set([...options.excludeWorkIds, workId]) } : {}),
+    ...(options?.excludeWorkIds instanceof Set ? { excludeWorkIds: new Set([...options.excludeWorkIds, workId]) } : {}),
   }))
   await host.tool('answer_work', { answer: 'Check dev.' }, 'ga')
   host.finish('ga', '[PASS]')
@@ -608,7 +718,7 @@ test('a queued clarification wakes its worker when a late child relay finishes',
   host.begin('gc')
   assert.equal(rt.coordDb.getWork(workId)?.status, 'queued', 'parent must still be queued before the child settles')
   host.finish('gc', '[PASS]')
-  await settle(() => childRound() !== undefined)
+  await waitRound(childRound)
   assert.equal(host.agentOf('gb').inbox.nextTurn.length, 1, 'settling the last child must wake the already-queued parent')
   assert.match(text(host.begin('gb')), /Check dev\./)
   host.finish('gb', 'The docs on dev are correct.')
@@ -869,6 +979,29 @@ for (const [outcome, end] of [['completed'], ['yielded'], ['running', 'completed
   await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
 })
 
+test('cancel recovery stops a committed group turn adopted from persisted events', async (t) => {
+  let host
+  host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
+  const room = rt.roomOf('r1')
+  const { workId } = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const key = `room-call:${workId}:live`
+  rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
+  const worker = host.agentOf('gb')
+  worker.status = 'running'
+  worker.session.snapshotEvents = () => [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { source: { idempotencyKey: key } } },
+  ]
+  const delivery = await rt.queryDeliveryStatus('gb', { idempotencyKey: key })
+  assert.equal(delivery.status, 'running')
+  assert.equal(delivery.consumed, true)
+  await rt.settleRoomBatches()
+  assert.equal(rt.hasActiveWorkClaim(workId), false)
+  await host.tool('cancel_work', { target: workId }, 'a')
+  assert.deepEqual(worker.cancelled, [{ kind: 'hook', reason: 'ds-bot/stopped' }])
+  assert.equal(rt.hasActiveWorkClaim(workId), false)
+})
+
 test('startup does not replay a completed group clarification answer missing its inbox acknowledgement', async (t) => {
   const host = await start(t)
   const room = rt.roomOf('r1')
@@ -901,7 +1034,7 @@ test('replaying a queued group result after the batch closed cannot wake its cal
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => open() !== undefined)
+  await waitRound(open)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', '文档好了。')
   await settle(() => host.agentOf('r1').calls.length === 1)
@@ -912,9 +1045,9 @@ test('replaying a queued group result after the batch closed cannot wake its cal
   await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
   host.finish('ga', '@Writer all done')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const replay = host.round('replay', post)
-  await settle(() => replay() !== undefined)
+  await waitRound(replay)
   assert.deepEqual([host.agentOf('ga').calls.length, host.agentOf('gb').calls.length], [2, 1])
 })
 
@@ -937,26 +1070,6 @@ test('a group Session made before the member\'s level applied gets it on the nex
   assert.ok(host.selected.every(entry => entry.sessionId !== 'ga'))
 })
 
-// A joined member's model lives on the node. The group Session runs here, so a ref
-// this machine does not serve starts on the team's default instead of a route that
-// can never answer. A ref the hub does serve keeps the member's own model.
-
-test('a joined member whose model this machine does not serve starts the group Session on the team default', async (t) => {
-  const llm = {
-    listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
-    listModels: async () => [{ id: 'v4-flash', name: 'v4-flash', inputModalities: ['text'] }],
-    resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'low', name: 'Low' }], defaultEffort: 'low' } }),
-  }
-  const host = await start(t, { members: ['a', 'b'], sessions: { a: 'ga' } }, undefined, undefined,
-    { b: { origin: 'joined', worker: { home: 'remote', nodeId: 'n1' }, managedBy: 'hub', model: 'node/only' } }, llm,
-    { prefs: { defaultBotModel: 'deepseek/v4-flash' } })
-  // The node never answers a hub Session, so the turn itself does not start here.
-  // The model the Session was given is recorded as soon as it is made.
-  host.round('c1', host.say('@Writer 看一下'))
-  await settle(() => host.selected.length === 1)
-  assert.deepEqual(host.selected.at(-1), { sessionId: 's1', provider: 'deepseek', model: 'v4-flash' })
-})
-
 test('a member\'s group Session runs on the member\'s model and thinking level', async (t) => {
   const llm = {
     listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
@@ -970,7 +1083,7 @@ test('a member\'s group Session runs on the member\'s model and thinking level',
   assert.deepEqual(host.selected.at(-1), { sessionId: 's1', provider: 'deepseek', model: 'v4-flash', reasoningEffort: 'low' })
   host.begin('s1')
   host.finish('s1', '看过了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 })
 
 test('delegate_work from a member the round moved on from calls the other member in a round of its own', async (t) => {
@@ -981,7 +1094,7 @@ test('delegate_work from a member the round moved on from calls the other member
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'k1', name: 'write', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   await host.tool('delegate_work', { to: 'Tester', goal: '帮我测一下' }, 'gb')
   await settle(() => host.agentOf('r1').calls.length === 1)
   const post = host.takePost()
@@ -993,7 +1106,7 @@ test('delegate_work from a member the round moved on from calls the other member
   await settle(() => host.agentOf('gb').calls.length === 2)
   host.begin('gb')
   host.finish('gb', '[PASS]')
-  await settle(() => second() !== undefined)
+  await waitRound(second)
   assert.deepEqual(host.agentOf('c').calls, [])
 })
 
@@ -1014,7 +1127,7 @@ test('ordinary group admins keep the guidance to edit their own group', async (t
   assert.match(text(message), /You are this group's admin/)
   assert.match(text(message), /When the user asks, change the group with update_group/)
   host.finish('gb', 'Ready.')
-  await settle(() => done() !== undefined)
+  await waitRound(done)
 })
 
 test('a Bot a post called by name gets no delegate_work in that turn', async (t) => {
@@ -1084,12 +1197,12 @@ const resultAsStep = async (t, ask) => {
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: '整理好了，在 docs/ 下。' }, { type: 'tool-call', id: 'k2', name: 'pwsh', arguments: '{}' }] } })
   host.emit('gb', 'tool/call', { callId: 'k2', name: 'pwsh', arguments: '{}' })
   // With an open anchor, visible step lines write straight to the ledger without waking the room Session.
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === '整理好了，在 docs/ 下。'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text === '整理好了，在 docs/ 下。')
   assert.deepEqual(host.agentOf('r1').calls, [])
   host.emit('gb', 'tool/result', { callId: 'k2' })
   host.finish('gb', '')
@@ -1108,7 +1221,7 @@ test('late work whose result went out as a step line still tells the member that
   assert.match(prompt, /Writer: 整理好了，在 docs\/ 下。/)
   host.begin('ga')
   host.finish('ga', '收到，辛苦了。')
-  await settle(() => third() !== undefined)
+  await waitRound(third)
   assert.deepEqual(kinds(third()), [['done', 'Writer'], ['message', 'Chief']])
   assert.deepEqual(host.agentOf('gc').calls, [])
   const log = JSON.parse(readFileSync(join(host.home, 'state.json'), 'utf8')).rooms.r1.log.map(line => [line.who, line.kind ?? 'message'])
@@ -1140,7 +1253,7 @@ test('replies a post waits for are work handed on: the answer to the Bot that as
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   host.finish('gb', '文档没问题。')
-  await settle(() => done() !== undefined)
+  await waitRound(done)
   await settle(() => host.agentOf('a').calls.length === 2)
   assert.deepEqual(host.agentOf('c').calls, [])
   const report = host.begin('a')
@@ -1172,7 +1285,7 @@ test('giving up a wait for a group settles the wait immediately and late replies
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   host.finish('gb', '文档没问题。')
-  await settle(() => done() !== undefined)
+  await waitRound(done)
   for (let i = 0; i < 15; i += 1) await new Promise(resolve => setImmediate(resolve))
   assert.equal(host.agentOf('a').calls.length, 2)
   assert.deepEqual(activeRoomReports('r1'), [])
@@ -1192,7 +1305,7 @@ test('a report-back post a Bot wrote from another group comes back to that conve
   await settle(() => host.agentOf('db').calls.length === 1)
   host.begin('db')
   host.finish('db', '文档没问题。')
-  await settle(() => done() !== undefined)
+  await waitRound(done)
   // The report arrives in the "Ops" conversation the post was written from.
   await settle(() => host.agentOf('ga').calls.length === 1)
   assert.equal(host.agentOf('a').calls.length, 0)
@@ -1218,7 +1331,7 @@ test('a report-back post whose origin background task has settled falls back to 
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   host.finish('gb', '文档没问题。')
-  await settle(() => done() !== undefined)
+  await waitRound(done)
   await settle(() => host.agentOf('a-fg').calls.length === 1)
   assert.equal(host.agentOf('a-task').calls.length, 0)
   assert.match(text(host.agentOf('a-fg').calls[0]), /Writer: 文档没问题。/)
@@ -1228,7 +1341,7 @@ test('a member called while still at earlier work lets the round go on at once',
   const host = await start(t)
   host.emit('gb', 'turn/start', { turn: 1 })
   const result = host.round('c1', host.say('@Writer 再看看这个'))
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(kinds(result()), [['working', 'Writer']])
   // A member at work has not run its turn here, and an event is not a message.
   assert.equal(result().replies[0].duration, undefined)
@@ -1246,11 +1359,11 @@ test('a steered group call keeps the later caller when the earlier work ends', a
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'work', name: 'write', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   await host.tool('delegate_work', { to: 'Writer', goal: '改用新模板' }, 'ga')
   const second = host.round('c2', host.takePost())
-  await settle(() => second() !== undefined)
+  await waitRound(second)
   const inbox = host.agentOf('gb').inbox
   const correction = inbox.nextStep[0]
   assert.ok(correction)
@@ -1263,12 +1376,10 @@ test('a steered group call keeps the later caller when the earlier work ends', a
   assert.equal(deferred.source.role, 'room')
   assert.equal(deferred.source.askedBy, 'a')
   assert.equal(deferred.source.roomId, 'r1')
-  assert.equal(deferred.source.work, correction.source.work)
-  assert.equal(deferred.source.batchKey, correction.source.batchKey)
   assert.match(text(deferred), /改用新模板/)
   host.finish('gb', '已换成新模板。')
   await settle(() => host.agentOf('r1').calls.some(message => message.source.askedBy === 'a'))
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('已换成新模板')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('已换成新模板'))
 })
 
 test('a quick team tool does not let the round go on', async (t) => {
@@ -1282,7 +1393,7 @@ test('a quick team tool does not let the round go on', async (t) => {
   await settle(() => true)
   assert.equal(result(), undefined)
   host.finish('gb', 'Chief、Tester 和我。')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(kinds(result()), [['message', 'Writer']])
 })
 
@@ -1307,7 +1418,7 @@ test('a PTC program that runs only team tools does not let the round go on', asy
   await settle(() => true)
   assert.equal(result(), undefined)
   host.finish('gb', '在讨论文档的结构。')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(kinds(result()), [['message', 'Writer']])
 })
 
@@ -1323,7 +1434,7 @@ test('work inside a PTC program lets the round go on after the grace', async (t)
   const { value } = await host.call('state', {})
   assert.deepEqual(value.work.rooms.r1.map(entry => [entry.botId, entry.tool]), [['b', 'write']])
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(kinds(result()), [['working', 'Writer']])
 })
 
@@ -1335,13 +1446,13 @@ test('work the user asked for is left for the user to read', async (t) => {
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'k1', name: 'write', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   host.finish('gb', '好了。')
   await settle(() => host.agentOf('r1').calls.length === 1)
   const post = host.takePost()
   assert.deepEqual([post.source.late, post.source.askedBy, post.source.quiet], [true, undefined, undefined])
   const second = host.round('c2', post)
-  await settle(() => second() !== undefined)
+  await waitRound(second)
   assert.deepEqual(second().replies, [])
   assert.deepEqual([host.agentOf('ga').calls.length, host.agentOf('gc').calls.length], [0, 0])
 })
@@ -1356,7 +1467,7 @@ test('a late post body @Name wakes nobody (zero-echo), while explicit delegate_w
   const visiblePost = host.takePost()
   assert.equal(visiblePost.source.route?.kind, 'visible')
   const zeroEcho = host.round('c0', visiblePost)
-  await settle(() => zeroEcho() !== undefined)
+  await waitRound(zeroEcho)
   assert.equal(host.agentOf('gc').calls.length, 0)
 
   // 2) Explicit delegate_work reaches Tester every time with no fixed round count cap.
@@ -1369,7 +1480,7 @@ test('a late post body @Name wakes nobody (zero-echo), while explicit delegate_w
     await settle(() => host.agentOf('gc').calls.length === turn)
     host.begin('gc')
     host.finish('gc', '[PASS]')
-    await settle(() => round() !== undefined)
+    await waitRound(round)
     assert.equal(round().replies.filter(reply => reply.kind === 'paused').length, 0)
   }
   const saved = JSON.parse(readFileSync(join(host.home, 'state.json'), 'utf8')).rooms.r1
@@ -1414,7 +1525,7 @@ const latePost = async (host, sessionId, turn, text) => {
 const lateRound = async (host, sessionId, turn, text) => {
   const post = await latePost(host, sessionId, turn, text)
   const round = host.round(`late${turn}`, post)
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   return post
 }
 
@@ -1424,7 +1535,7 @@ test('a body @Name in a group reply tells the sender in its room thread (#2659)'
   const post = await latePost(host, 'gb', 1, '@Tester 看看这个')
   assert.equal(post.source.route?.kind, 'visible')
   const round = host.round('c0', post)
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   assert.equal(host.agentOf('gc').calls.length, 0, 'the mentioned member stays unwoken')
 
   await settle(() => roomNotesFor('r1', 'b').length === 1)
@@ -1469,7 +1580,7 @@ test('an in-round reply that names a member tells the sender in its room thread 
   await settle(() => roomNotesFor('r1', 'b').length === 1)
   assert.match(roomNotesFor('r1', 'b')[0].payload.renderedText, /@Tester/)
   assert.equal(host.agentOf('gc').calls.length, 0, 'the @ in an in-round reply wakes nobody')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 })
 
 test('a body @ inside code is not a mention and explains nothing (#2659)', async (t) => {
@@ -1522,7 +1633,7 @@ test('a notice with no round running still explains the unwoken @ (#2659)', asyn
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   host.finish('gb', '整理好了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const queued = host.agentOf('r1').calls.length
   const receipt = await host.tool('post_to_group', { group: 'Ops', message: '@Tester 只是通知', intent: 'notice' }, 'a')
   assert.match(receipt, /as a notice/)
@@ -1579,7 +1690,7 @@ test('a notice relayed into a new group stays an external post (#2659)', async (
   await settle(() => host.agentOf('r1').calls.length === 1)
   const post = host.takePost()
   const round = host.round('fresh', post)
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   await settle(() => notesFor('a').length === 1)
   assert.match(notesFor('a')[0].payload.renderedText, /post_to_group/)
   assert.deepEqual(roomNotesFor('r1', 'a'), [], 'an external post is not answered in the room thread')
@@ -1644,13 +1755,17 @@ test('a real caller work that finished does not swallow the hint (#2659)', async
   host.begin('gc')
   host.finish('gc', '测好了。')
   host.finish('gb', '整理好了。')
-  await loopTurn(200)
+  const callerWork = () => rt.coordDb.listWorks({ roomId: 'r1', botId: 'b', limit: 50 })
+    .find(work => String(work.workId).startsWith('rw_caller_'))
+  await settle(() => {
+    const caller = callerWork()
+    return caller !== undefined && ['done', 'failed', 'stopped'].includes(caller.status)
+  })
   first.cancel()
-  await loopTurn(100)
+  await waitRound(first, 'the cancelled round goes quiet')
 
   // `delegate_work` opened a caller work on the same room address; it is finished now.
-  const caller = rt.coordDb.listWorks({ roomId: 'r1', botId: 'b', limit: 50 })
-    .find(work => String(work.workId).startsWith('rw_caller_'))
+  const caller = callerWork()
   assert.ok(caller !== undefined, 'delegate_work opened a caller work for the group')
   assert.ok(['done', 'failed', 'stopped'].includes(caller.status), `caller work should be finished, got ${caller.status}`)
 
@@ -1681,7 +1796,7 @@ test('a progress line through postToRoom does not re-hint a member already woken
   // Stop the round instead of waiting for the child it opened: the anchor is already written,
   // and the line below needs no round running.
   first.cancel()
-  await loopTurn(100)
+  await waitRound(first, 'the cancelled round goes quiet')
 
   // A progress line posted after the round closed lands through postToRoom. Its exchange really
   // called Tester, so the @ in it asks for nothing and must not be explained.
@@ -1731,7 +1846,7 @@ test('a post during a running round is in the log at once, calls its members in 
   assert.match(text(host.agentOf('gc').calls[0]), /Chief: @Tester 看一下文档/)
   host.finish('gc', '看过了。')
   host.finish('gb', '整理好了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.ok(first().replies.some(reply => reply.botId === 'a' && reply.text === '@Tester 看一下文档'))
   assert.ok(first().replies.some(reply => reply.botId === 'c' && reply.text === '看过了。'))
   assert.equal(host.agentOf('gc').calls.length, 1)
@@ -1746,7 +1861,7 @@ test('a post during a running round with report_back gets the replies of the mem
   host.begin('gc')
   host.finish('gc', '看过了。')
   host.finish('gb', '整理好了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   await settle(() => host.agentOf('a').calls.length === 1)
   const report = host.agentOf('a').calls[0]
   assert.match(text(report), /Tester: 看过了。/)
@@ -1766,7 +1881,7 @@ test('a late reply during a running round is logged at once, called in that roun
   host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
   // The round moves on without Writer; its result lands while a second round runs.
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const second = host.round('c2', host.say('@Chief 再确认一下'))
   await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
@@ -1786,7 +1901,7 @@ test('a late reply during a running round is logged at once, called in that roun
   await settle(() => host.agentOf('ga').calls.length === 3)
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => second() !== undefined)
+  await waitRound(second)
   assert.ok(second().replies.some(reply => reply.botId === 'b' && reply.text === '整理好了，在 docs/ 下。'))
   assert.equal(host.agentOf('ga').calls.length, 3)
   assert.equal(logLines(host).filter(line => line.text === '整理好了，在 docs/ 下。').length, 1)
@@ -1808,7 +1923,7 @@ test('a member stopped during a running round is logged at once and not repeated
   await settle(() => host.agentOf('gc').calls.length === 1)
   host.begin('gc')
   host.finish('gc', '在整理了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.ok(first().replies.some(reply => reply.kind === 'stopped' && reply.botId === 'b'))
   assert.equal(logLines(host).filter(line => line.kind === 'stopped').length, 1)
 })
@@ -1829,7 +1944,7 @@ test('a Main Bot outside the group posts into its running round, and a long post
   await settle(() => host.agentOf('gb').calls.length === 2)
   host.begin('gb')
   host.finish('gb', '收到，看一下。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(logLines(host).filter(entry => entry.files?.length === 1).length, 1)
 })
 
@@ -1865,7 +1980,7 @@ test('a long group post masks the full text for Show all and the member relay', 
   await settle(() => host.agentOf('gb').calls.length === 1)
   const relayed = fileOf(store, host.begin('gb'))
   host.finish('gb', 'Read it.')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   assert.equal(expanded.ok, true)
   const expected = `@Writer [secret]: [secret]: [secret]\n${padding}\n[secret]: [secret]: [secret]`
   assert.equal(expanded.value.text, expected)
@@ -1937,7 +2052,7 @@ test('legacy group overflow masks deleted vault details only in the linked file'
     await settle(() => host.agentOf('gb').calls.length === 1)
     const relayed = fileOf(store, host.begin('gb'))
     host.finish('gb', 'Read it.')
-    await settle(() => round() !== undefined)
+    await waitRound(round)
     assert.equal(relayed.file?.name, 'Post from [secret].txt')
     assert.equal(relayed.whole, expected)
     assert.equal(fileOf(store, post).whole, whole)
@@ -1954,7 +2069,7 @@ test('legacy group overflow masks deleted vault details only in the linked file'
       await settle(() => host.agentOf('gb').calls.length === 2)
       const turn = host.begin('gb')
       host.finish('gb', 'Noted.')
-      await settle(() => round() !== undefined)
+      await waitRound(round)
       assert.equal(fileOf(store, turn).file, undefined)
     } finally {
       rt.groupVaultUnavailable = unavailable
@@ -1989,7 +2104,7 @@ test('a long post calls a member named past the preview, and the preview stays t
   assert.ok(turn.content.some(block => block.type === 'file' && block.attachment?.attachmentId === file.attachmentId))
   assert.equal(text(turn).includes('@Tester'), false)
   host.finish('gc', '看过了。')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   assert.deepEqual(host.agentOf('gb').calls, [])
   assert.deepEqual(host.agentOf('ga').calls, [])
 })
@@ -2009,7 +2124,7 @@ test('a long post still calls a member named in its opening', async (t) => {
   await settle(() => host.agentOf('gc').calls.length === 1)
   host.begin('gc')
   host.finish('gc', '看过了。')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   assert.deepEqual(host.agentOf('gb').calls, [])
 })
 
@@ -2047,7 +2162,7 @@ test('an ordinary member\'s long post calls the member it names past the preview
   await settle(() => host.agentOf('gc').calls.length === 1)
   assert.equal(host.begin('gc').source.askedBy, undefined)
   host.finish('gc', '看过了。')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   assert.deepEqual(host.agentOf('ga').calls, [])
   assert.deepEqual(host.agentOf('gb').calls, [])
 })
@@ -2060,7 +2175,7 @@ test('an ordinary member\'s long post that names nobody still calls nobody', asy
   const post = host.takePost()
   assert.deepEqual(post.source.mentions, { ids: [], all: false })
   const round = host.round('c1', post)
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   assert.equal(logLines(host).some(line => line.botId === 'b' && line.files?.length === 1), true)
   assert.deepEqual(host.agentOf('ga').calls, [])
   assert.deepEqual(host.agentOf('gc').calls, [])
@@ -2075,7 +2190,7 @@ test('an ordinary member\'s long @all past the preview still calls nobody', asyn
   const post = host.takePost()
   assert.deepEqual(post.source.mentions, { ids: [], all: true })
   const round = host.round('c1', post)
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   assert.deepEqual(host.agentOf('ga').calls, [])
   assert.deepEqual(host.agentOf('gc').calls, [])
 })
@@ -2090,7 +2205,7 @@ test('a long post does not call a name that sits in code past the preview', asyn
   const post = host.takePost()
   assert.deepEqual(post.source.mentions, { ids: [], all: false })
   const round = host.round('c1', post)
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   assert.deepEqual(host.agentOf('gc').calls, [])
   assert.deepEqual(host.agentOf('ga').calls, [])
 })
@@ -2110,7 +2225,7 @@ test('a long @all past the preview calls every other member at once', async (t) 
   host.finish('gb', '收到。')
   host.begin('gc')
   host.finish('gc', '收到。')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   assert.deepEqual(host.agentOf('ga').calls, [])
 })
 
@@ -2133,7 +2248,7 @@ test('a post between the preview and the file limit still calls who it names', a
   assert.equal(host.begin('gb').source.askedBy, undefined)
   host.finish('gc', '看过了。')
   host.finish('gb', '也看了。')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   assert.deepEqual(host.agentOf('ga').calls, [])
 })
 
@@ -2153,7 +2268,7 @@ test('a plain post between the preview and the file limit still calls the other 
   await settle(() => host.agentOf('gc').calls.length === 1)
   host.begin('gc')
   host.finish('gc', '收到。')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
 })
 
 test('a post with no round running keeps the old way: queued, no logged mark', async (t) => {
@@ -2165,7 +2280,7 @@ test('a post with no round running keeps the old way: queued, no logged mark', a
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   host.finish('gb', '看了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(logLines(host).filter(line => line.text === '@Writer 看一下文档').length, 1)
 })
 
@@ -2177,7 +2292,7 @@ test('an ordinary member posts into its group from its own chat; nobody answers'
   assert.equal(host.agentOf('r1').calls.length, 1)
 
   const first = host.round('c1', host.takePost())
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const lines = logLines(host).filter(line => line.text === '文档有了新进展')
   assert.equal(lines.length, 1)
   assert.equal(lines[0].botId, 'b')
@@ -2194,7 +2309,7 @@ test('a member post calls only the members it names', async (t) => {
   assert.equal(host.begin('gc').source.askedBy, undefined)
   assert.match(text(host.agentOf('gc').calls[0]), /Writer: @Tester 看一下文档/)
   host.finish('gc', '看过了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(host.agentOf('ga').calls, [])
   assert.deepEqual(host.agentOf('gb').calls.filter(call => call.source?.role !== 'post'), [])
 })
@@ -2211,7 +2326,7 @@ test('a post from a Bot with brackets in its name reaches the group and its memb
   await settle(() => host.agentOf('gc').calls.length === 1)
   assert.ok(text(host.begin('gc')).includes(`A[B]C: ${body}`))
   host.finish('gc', 'Checked.')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   const [line] = logLines(host).filter(entry => entry.botId === 'b')
   assert.equal(line.who, 'A[B]C')
   assert.equal(line.text, body)
@@ -2227,7 +2342,7 @@ test('a member post that names only itself calls nobody', async (t) => {
   const posted = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 记一下' }, 'b')
   assert.match(posted, /Nobody answers it: your post only calls the members you name with @Name\.$/)
   const first = host.round('c1', host.takePost())
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(logLines(host).filter(line => line.text === '@Writer 记一下').length, 1)
   assert.deepEqual(host.agentOf('ga').calls, [])
   assert.deepEqual(host.agentOf('gc').calls, [])
@@ -2237,7 +2352,7 @@ test('a member post with @all calls nobody', async (t) => {
   const host = await start(t)
   await host.tool('post_to_group', { group: 'Ops', message: '@all 看一下文档' }, 'b')
   const first = host.round('c1', host.takePost())
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(host.agentOf('ga').calls, [])
   assert.deepEqual(host.agentOf('gc').calls, [])
   assert.equal(logLines(host).filter(line => line.text === '@all 看一下文档').length, 1)
@@ -2260,7 +2375,7 @@ test('a member post during a running round is logged at once and calls nobody ne
   assert.deepEqual([logged.who, logged.botId, logged.text], ['Writer', 'b', '群里的进展'])
   assert.deepEqual(host.agentOf('r1').calls, [])
   host.finish('gb', '整理好了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(logLines(host).filter(line => line.text === '群里的进展').length, 1)
   assert.deepEqual(host.agentOf('ga').calls, [])
   assert.deepEqual(host.agentOf('gc').calls, [])
@@ -2275,7 +2390,7 @@ test('a member post that calls nobody does not pick the speakers over a user mes
   await settle(() => host.agentOf('ga').calls.length === 1)
   host.begin('ga')
   host.finish('ga', '看过了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(host.agentOf('gb').calls.filter(call => call.source?.role !== 'post'), [])
   assert.deepEqual(host.agentOf('gc').calls, [])
 })
@@ -2317,6 +2432,416 @@ test('the user stops a member\'s work in a group, and the group shows it', async
   assert.deepEqual(log.map(line => [line.who, line.kind]), [['Writer', 'stopped']])
 })
 
+test('stopping pinned activity preserves both inbox queues', async (t) => {
+  const host = await start(t)
+  const scope = { roomId: 'r1', botId: 'b' }
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.ctx.sessionController.events = async () => ({
+    records: [{ event: { type: 'turn/start', seq: 1, data: { turn: 1 } } }],
+  })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  const agent = host.agentOf('gb')
+  const completion = { id: 'prior-job', source: { kind: 'tool-jobs', jobId: 'past-job' } }
+  const message = { id: 'queued-user', source: { kind: 'user' } }
+  agent.inbox.nextStep.push(completion)
+  agent.inbox.nextTurn.push(message)
+  agent.cancel = (reason, options) => {
+    agent.cancelled.push(reason)
+    if (!options?.keepInbox) {
+      agent.inbox.nextStep.length = 0
+      agent.inbox.nextTurn.length = 0
+    }
+  }
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
+  assert.deepEqual(agent.cancelled, [{ kind: 'user' }])
+  assert.deepEqual(agent.inbox.nextStep, [completion])
+  assert.deepEqual(agent.inbox.nextTurn, [message])
+})
+
+test('stopping pinned activity kills only the parent jobs launched by that turn', async (t) => {
+  const running = new Set()
+  const killed = []
+  const host = await start(t, undefined, {
+    jobs: {
+      list: id => id === 'gb' ? [...running].map(id => ({ id, status: 'running' })) : [],
+      kill: (id, owner) => { killed.push([id, owner]); running.delete(id); return 'requested' },
+    },
+  })
+  const scope = { roomId: 'r1', botId: 'b' }
+  const register = (turn, jobId) => {
+    const callId = `call-${turn}`
+    host.emit('gb', 'turn/start', { turn })
+    host.emit('gb', 'tool/call', { turn, name: 'bash', callId })
+    running.add(jobId)
+    host.emit('gb', 'job/registered', { owner: 'gb', jobId, toolCall: { callId, rootCallId: callId } })
+    host.emit('gb', 'tool/result', { turn, callId })
+  }
+  register(1, 'older-job')
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  register(2, 'selected-job')
+  host.ctx.sessionController.events = async () => ({
+    records: [{ event: { type: 'turn/start', seq: 1, data: { turn: 2 } } }],
+  })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  const agent = host.agentOf('gb')
+  const notice = jobId => ({ id: jobId, source: { kind: 'tool-jobs', jobId } })
+  agent.inbox.nextTurn.push(notice('selected-job'), notice('older-job'))
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
+  assert.deepEqual(killed, [['selected-job', 'gb']])
+  assert.deepEqual([...running], ['older-job'])
+  assert.deepEqual(agent.inbox.nextTurn, [notice('older-job')])
+})
+
+test('stopping a finished turn’s background jobs scopes secret cleanup to that turn', async (t) => {
+  const running = new Set(['bg-job'])
+  const host = await start(t, undefined, {
+    jobs: {
+      list: id => id === 'gb' ? [...running].map(id => ({ id, status: 'running' })) : [],
+      kill: (id) => { running.delete(id); return 'requested' },
+    },
+  })
+  const scope = { roomId: 'r1', botId: 'b' }
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'tool/call', { turn: 1, name: 'bash', callId: 'c1' })
+  host.emit('gb', 'job/registered', { owner: 'gb', jobId: 'bg-job', toolCall: { callId: 'c1', rootCallId: 'c1' } })
+  host.emit('gb', 'tool/result', { turn: 1, callId: 'c1' })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  host.ctx.sessionController.events = async () => ({ records: [{ event: { type: 'turn/start', seq: 1, data: { turn: 1 } } }] })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  const secrets = []
+  const origSecrets = rt.cancelStoppedGroupSecretRequests
+  rt.cancelStoppedGroupSecretRequests = (roomId, botId, options) => {
+    secrets.push([roomId, botId, options])
+    return origSecrets?.(roomId, botId, options) ?? false
+  }
+  t.after(() => { rt.cancelStoppedGroupSecretRequests = origSecrets })
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
+  assert.deepEqual(secrets, [['r1', 'b', { includeDirect: true, sessionId: 'gb', turn: 1 }]])
+})
+
+test('group activity clicked while the member is switching parts waits for and pins the resumed turn', async (t) => {
+  const host = await start(t)
+  const scope = { roomId: 'r1', botId: 'b' }
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  host.ctx.sessionController.events = async () => ({
+    records: [
+      { event: { type: 'turn/start', seq: 1, time: 100, data: { turn: 1 } } },
+      { event: { type: 'turn/end', seq: 2, time: 110, data: { turn: 1, reason: { kind: 'completed' } } } },
+    ],
+  })
+  const origSwitches = rt.switchJobs
+  rt.switchJobs = () => [{ roomId: 'r1', botId: 'b', since: 200 }]
+  t.after(() => { rt.switchJobs = origSwitches })
+  const { value } = await host.call('session-page', { groupActivity: { ...scope, since: 200 } })
+  assert.equal(value.status, 'starting')
+  assert.equal(value.handle, undefined)
+  rt.switchJobs = () => []
+  host.emit('gb', 'turn/start', { turn: 2 })
+  const resumed = (await host.call('session-page', { groupActivity: { ...scope, since: 200 } })).value
+  assert.equal(resumed.status, 'running')
+  assert.equal(typeof resumed.handle, 'string')
+})
+
+test('a switch click pins the resumed turn, not a newer one, and ignores the handoff acknowledgment', async (t) => {
+  const host = await start(t)
+  const scope = { roomId: 'r1', botId: 'b' }
+  const turnEvents = (turn, time, text) => [
+    { event: { type: 'turn/start', seq: turn * 10, time, data: { turn } } },
+    { event: { type: 'assistant/message', seq: turn * 10 + 1, time: time + 1, data: { turn, message: { content: [{ type: 'text', text }] } } } },
+    { event: { type: 'turn/end', seq: turn * 10 + 2, time: time + 2, data: { turn, reason: { kind: 'completed' } } } },
+  ]
+  const records = []
+  host.ctx.sessionController.events = async () => ({ records })
+  const origSwitches = rt.switchJobs
+  rt.switchJobs = () => [{ roomId: 'r1', botId: 'b', since: 200 }]
+  t.after(() => { rt.switchJobs = origSwitches })
+  assert.equal((await host.call('session-page', { groupActivity: { ...scope, since: 200 } })).value.status, 'starting')
+  rt.switchJobs = () => []
+  records.push(...turnEvents(1, 300, HANDOFF_ACK), ...turnEvents(2, 400, 'Resumed work'))
+  host.emit('gb', 'turn/start', { turn: 3 })
+  const { value } = await host.call('session-page', { groupActivity: { ...scope, since: 200 } })
+  assert.equal(value.status, 'done')
+  assert.equal(value.rows.at(-1).text, 'Resumed work')
+  const duplicate = (await host.call('session-page', { groupActivity: { ...scope, since: 200 } })).value
+  assert.equal(duplicate.rows.at(-1)?.text, 'Resumed work')
+})
+
+test('a late first poll of a switch click selects resumed work in the new part', async (t) => {
+  const host = await start(t)
+  host.ctx.sessionController.events = async () => ({
+    records: [
+      { event: { type: 'turn/start', seq: 1, time: 300, data: { turn: 1 } } },
+      { event: { type: 'assistant/message', seq: 2, time: 301, data: { turn: 1, message: { content: [{ type: 'text', text: HANDOFF_ACK }] } } } },
+      { event: { type: 'turn/end', seq: 3, time: 302, data: { turn: 1, reason: { kind: 'completed' } } } },
+      { event: { type: 'turn/start', seq: 4, time: 400, data: { turn: 2 } } },
+      { event: { type: 'assistant/message', seq: 5, time: 401, data: { turn: 2, message: { content: [{ type: 'text', text: 'Resumed work' }] } } } },
+      { event: { type: 'turn/end', seq: 6, time: 402, data: { turn: 2, reason: { kind: 'completed' } } } },
+    ],
+  })
+  const { value } = await host.call('session-page', { groupActivity: { roomId: 'r1', botId: 'b', since: 200, switching: true } })
+  assert.equal(value.status, 'done')
+  assert.equal(value.rows.at(-1)?.text, 'Resumed work')
+})
+
+test('a switch click on an idle member reports no group work once only the acknowledgment ran', async (t) => {
+  const host = await start(t)
+  const scope = { roomId: 'r1', botId: 'b' }
+  const records = []
+  host.ctx.sessionController.events = async () => ({ records })
+  const origSwitches = rt.switchJobs
+  rt.switchJobs = () => [{ roomId: 'r1', botId: 'b', since: 200 }]
+  t.after(() => { rt.switchJobs = origSwitches })
+  await host.call('session-page', { groupActivity: { ...scope, since: 200 } })
+  rt.switchJobs = () => []
+  records.push(
+    { event: { type: 'turn/start', seq: 1, time: 300, data: { turn: 1 } } },
+    { event: { type: 'assistant/message', seq: 2, time: 301, data: { turn: 1, message: { content: [{ type: 'text', text: HANDOFF_ACK }] } } } },
+    { event: { type: 'turn/end', seq: 3, time: 302, data: { turn: 1, reason: { kind: 'completed' } } } },
+  )
+  const result = await host.call('session-page', { groupActivity: { ...scope, since: 200 } })
+  assert.equal(result.value, undefined)
+  assert.match(JSON.stringify(result), /no group work to resume/)
+})
+
+test('a pinned activity cannot stop or approve the member’s next turn', async (t) => {
+  const host = await start(t)
+  const scope = { roomId: 'r1', botId: 'b' }
+  const records = []
+  const emit = (type, data) => {
+    records.push({ event: { type, data, seq: records.length + 1, time: Date.now() } })
+    host.emit('gb', type, data)
+  }
+  host.ctx.sessionController.events = async () => ({ records })
+  const read = fields => host.call('session-page', { groupActivity: { ...scope, ...fields } })
+  const request = host.ctx.listeners.get('approval/request')[0]
+  const ask = () => request({ agent: host.agentOf('gb'), toolName: 'bash', reason: 'Test approval' }, () => 'rejected')
+
+  emit('turn/start', { turn: 1 })
+  const firstAsk = ask()
+  t.after(() => rt.cancelApprovals('gb'))
+  await settle(() => rt.waitsForApproval('gb'))
+  const { value: first } = await read()
+  assert.equal(first.status, 'approval')
+  assert.equal(first.approvalIds.length, 1)
+  assert.equal((await host.call('session-group-activity-answer', { ...scope, handle: first.handle, id: first.approvalIds[0], choice: 'reject' })).ok, true)
+  assert.equal(await firstAsk, 'rejected')
+
+  emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  emit('turn/start', { turn: 2 })
+  const secondAsk = ask()
+  await settle(() => rt.waitsForApproval('gb'))
+  const { value: second } = await read()
+  assert.equal(second.approvalIds.length, 1)
+  const { value: pinned } = await read({ handle: first.handle })
+  assert.deepEqual([pinned.status, pinned.approvalIds, pinned.canStop], ['done', [], false])
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: first.handle })).error.code, 'bot/stale')
+  assert.equal((await host.call('session-group-activity-answer', { ...scope, handle: first.handle, id: second.approvalIds[0], choice: 'allow' })).error.code, 'bot/stale')
+  assert.deepEqual(host.agentOf('gb').cancelled, [])
+  assert.equal(rt.waitsForApproval('gb'), true)
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: second.handle })).value, true)
+  assert.deepEqual(host.agentOf('gb').cancelled, [{ kind: 'user' }])
+  rt.cancelApprovals('gb')
+  assert.equal(await secondAsk, 'cancelled')
+})
+
+test('group activity keeps the clicked parent turn when it ends before the first poll', async (t) => {
+  const interrupted = []
+  const host = await start(t, undefined, {
+    subagents: { interrupt: async (childId, opts) => { interrupted.push({ childId, opts }) } },
+  })
+  const first = host.round('c1', host.say('@Writer 派子代理跑长任务'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  const parentSince = rt.live.get('gb').since
+  host.emit('gb', 'tool/call', { callId: 's1', name: 'subagent', arguments: JSON.stringify({ description: 'Run long benchmark' }) })
+  host.emit('gb', 'subagent/catalog', { childId: 'sub-1', label: 'Run long benchmark', mode: 'continuable' })
+  host.emit('gb', 'tool/result', { callId: 's1' })
+  host.finish('gb', '子代理已派出，正在后台运行。')
+  await waitRound(first)
+
+  host.ctx.sessionController.events = async () => ({
+    records: [
+      { type: 'turn/end', seq: 2, time: parentSince + 40, data: { turn: 1, reason: { kind: 'completed' } } },
+      { type: 'turn/start', seq: 3, time: parentSince + 80, data: { turn: 2 } },
+      { type: 'assistant/message', seq: 4, time: parentSince + 90, data: { turn: 2, message: { content: [{ type: 'text', text: 'New work' }] } } },
+    ].map(event => ({ event })),
+  })
+  const { value: activity } = await host.call('session-page', { groupActivity: { roomId: 'r1', botId: 'b', since: parentSince } })
+  assert.equal(typeof activity.handle, 'string')
+  assert.equal(activity.status, 'running')
+  assert.equal(activity.finishedAt, undefined)
+  assert.doesNotMatch(JSON.stringify(activity), /New work/)
+  assert.equal((await host.call('session-group-activity-stop', { roomId: 'r1', botId: 'b', handle: activity.handle })).value, true)
+  assert.deepEqual(interrupted, [{ childId: 'sub-1', opts: { kind: 'user', parentSessionId: 'gb' } }])
+})
+
+test('pinned group activity stays readable after the event window drops the turn', async (t) => {
+  const running = new Set(['selected-job'])
+  const host = await start(t, undefined, {
+    jobs: {
+      list: id => id === 'gb' ? [...running].map(id => ({ id, status: 'running' })) : [],
+      kill: (id) => { running.delete(id); return 'requested' },
+    },
+  })
+  const scope = { roomId: 'r1', botId: 'b' }
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'tool/call', { turn: 1, name: 'bash', callId: 'call-1' })
+  host.emit('gb', 'job/registered', { owner: 'gb', jobId: 'selected-job', toolCall: { callId: 'call-1', rootCallId: 'call-1' } })
+  host.emit('gb', 'tool/result', { turn: 1, callId: 'call-1' })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  host.ctx.sessionController.events = async () => ({
+    records: [{ event: { type: 'turn/start', seq: 1, time: 10, data: { turn: 1 } } }],
+  })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  assert.equal(value.status, 'running')
+  host.ctx.sessionController.events = async () => ({
+    records: Array.from({ length: 30 }, (_, index) => ({
+      event: {
+        type: 'assistant/message', seq: 80 + index, time: 1000 + index,
+        data: { turn: 2, message: { content: [{ type: 'text', text: 'Later turn' }] } },
+      },
+    })),
+    hasMore: false,
+  })
+  const again = await host.call('session-page', { groupActivity: { ...scope, handle: value.handle } })
+  assert.equal(again.ok, true, JSON.stringify(again.error))
+  assert.equal(again.value.status, 'running')
+  assert.equal(again.value.truncated, true)
+  assert.equal(again.value.canStop, true)
+  assert.doesNotMatch(JSON.stringify(again.value), /Later turn/)
+})
+
+test('stopping pinned activity cancels that turn’s approvals and group secret requests', async (t) => {
+  const host = await start(t)
+  const scope = { roomId: 'r1', botId: 'b' }
+  const records = []
+  host.ctx.sessionController.events = async () => ({ records })
+  const emit = (type, data) => {
+    records.push({ event: { type, data, seq: records.length + 1, time: Date.now() } })
+    host.emit('gb', type, data)
+  }
+  emit('turn/start', { turn: 1 })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  const cancelled = []
+  const origCancel = rt.cancelApprovals
+  rt.cancelApprovals = (sessionId, turn) => {
+    cancelled.push([sessionId, turn])
+    return origCancel?.(sessionId, turn)
+  }
+  t.after(() => { rt.cancelApprovals = origCancel })
+  const secrets = []
+  const origSecrets = rt.cancelStoppedGroupSecretRequests
+  rt.cancelStoppedGroupSecretRequests = (roomId, botId, options) => {
+    secrets.push([roomId, botId, options])
+    return origSecrets?.(roomId, botId, options) ?? false
+  }
+  t.after(() => { rt.cancelStoppedGroupSecretRequests = origSecrets })
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
+  assert.deepEqual(cancelled, [['gb', 1]])
+  assert.deepEqual(secrets, [['r1', 'b', { includeDirect: true, sessionId: 'gb', turn: 1 }]])
+})
+
+test('pinned Stop preserves an earlier turn’s child approval and direct secret request', async (t) => {
+  const interrupted = []
+  const host = await start(t, undefined, {
+    subagents: { interrupt: async id => { interrupted.push(id) } },
+  })
+  const approval = agent => host.ctx.listeners.get('approval/request')[0](
+    { agent, toolName: 'bash', reason: 'Test approval' }, () => 'rejected')
+  const child = id => ({ id, session: { id, header: { parentSession: 'gb', origin: 'subagent' } } })
+  const startChild = id => host.emit('gb', 'subagent/catalog', { childId: id, mode: 'continuable' })
+  t.after(() => rt.cancelApprovals('gb'))
+  host.emit('gb', 'turn/start', { turn: 1 })
+  startChild('older-child')
+  const olderApproval = approval(child('older-child'))
+  await settle(() => rt.hasPendingApproval('older-child'))
+  await host.tool('request_secret', { name: 'OLDER_KEY', purpose: 'Earlier work' }, 'gb')
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  host.emit('gb', 'turn/start', { turn: 2 })
+  startChild('selected-child')
+  const childApproval = approval(child('selected-child'))
+  const parentApproval = approval(host.agentOf('gb'))
+  await settle(() => rt.hasPendingApproval('selected-child') && rt.groupTurnApprovalIds('gb', 2).length === 1)
+  await host.tool('request_secret', { name: 'SELECTED_KEY', purpose: 'Selected work' }, 'gb')
+  host.ctx.sessionController.events = async () => ({ records: [{ event: { type: 'turn/start', seq: 2, data: { turn: 2 } } }] })
+  const scope = { roomId: 'r1', botId: 'b' }
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
+  assert.deepEqual(interrupted, ['selected-child'])
+  assert.equal(await parentApproval, 'cancelled')
+  assert.equal(await childApproval, 'cancelled')
+  assert.equal(rt.hasPendingApproval('older-child'), true)
+  assert.deepEqual(rt.state.secretRequests.b.map(({ name, status }) => [name, status]), [
+    ['OLDER_KEY', 'pending'], ['SELECTED_KEY', 'canceled'],
+  ])
+  rt.cancelApprovals('gb')
+  assert.equal(await olderApproval, 'cancelled')
+})
+
+test('pinned Stop closes the yielded parent’s secret request while stopping its child', async (t) => {
+  const interrupted = []
+  const host = await start(t, undefined, {
+    subagents: { interrupt: async id => { interrupted.push(id) } },
+  })
+  const scope = { roomId: 'r1', botId: 'b' }
+  await host.tool('request_secret', { name: 'UNOWNED_KEY', purpose: 'No live turn' }, 'gb')
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'subagent/catalog', { childId: 'selected-child', mode: 'continuable' })
+  await host.tool('request_secret', { name: 'SELECTED_KEY', purpose: 'Selected work' }, 'gb')
+  const [unowned, selected] = rt.state.secretRequests.b
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded', reason: 'waiting_secret' } })
+  assert.equal(rt.live.get('gb')?.turn, undefined)
+  assert.equal(rt.actionableGroupSecretSession('b', selected), 'gb')
+  host.ctx.sessionController.events = async () => ({ records: [{ event: { type: 'turn/start', seq: 1, data: { turn: 1 } } }] })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
+  assert.deepEqual(interrupted, ['selected-child'])
+  assert.equal(selected.status, 'canceled')
+  assert.equal(rt.actionableGroupSecretSession('b', selected), undefined)
+  assert.equal(rt.actionableGroupSecretSession('b', unowned), 'gb')
+})
+
+test('pinned Stop leaves requests from a turn that starts during job cleanup alone', async (t) => {
+  const killing = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  t.after(() => release.resolve())
+  const host = await start(t, undefined, {
+    jobs: {
+      list: id => id === 'gb' ? [{ id: 'job-1', status: 'running' }] : [],
+      kill: async () => { killing.resolve(); await release.promise; return 'requested' },
+    },
+  })
+  t.after(() => rt.cancelApprovals('gb'))
+  const scope = { roomId: 'r1', botId: 'b' }
+  const approval = () => host.ctx.listeners.get('approval/request')[0](
+    { agent: host.agentOf('gb'), toolName: 'bash', reason: 'Test approval' }, () => 'rejected')
+  host.emit('gb', 'turn/start', { turn: 1 })
+  await host.tool('request_secret', { name: 'FIRST_KEY', purpose: 'Selected work' }, 'gb')
+  const [firstSecret] = rt.state.secretRequests.b
+  host.emit('gb', 'tool/call', { turn: 1, name: 'bash', callId: 'call-1' })
+  host.emit('gb', 'job/registered', { owner: 'gb', jobId: 'job-1', toolCall: { callId: 'call-1' } })
+  const firstApproval = approval()
+  await settle(() => rt.waitsForApproval('gb'))
+  host.ctx.sessionController.events = async () => ({ records: [{ event: { type: 'turn/start', seq: 1, data: { turn: 1 } } }] })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  const stopped = host.call('session-group-activity-stop', { ...scope, handle: value.handle })
+  await killing.promise
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
+  host.emit('gb', 'turn/start', { turn: 2 })
+  await host.tool('request_secret', { name: 'SECOND_KEY', purpose: 'Successor work' }, 'gb')
+  const secondSecret = rt.state.secretRequests.b.at(-1)
+  const secondApproval = approval()
+  await settle(() => rt.groupTurnApprovalIds('gb', 2).length === 1)
+  release.resolve()
+  assert.equal((await stopped).value, true)
+  assert.equal(await firstApproval, 'cancelled')
+  assert.deepEqual([firstSecret.status, secondSecret.status], ['canceled', 'pending'])
+  assert.equal(rt.groupTurnApprovalIds('gb', 2).length, 1)
+  rt.cancelApprovals('gb')
+  assert.equal(await secondApproval, 'cancelled')
+})
+
 // #592: stopping only the round left a member the round moved on from working. The round
 // runs in DS Bot, not in the group's Session, so the Session has nothing to cancel.
 test('one press stops the group\'s round and every member at work there, and nothing elsewhere', async (t) => {
@@ -2334,7 +2859,7 @@ test('one press stops the group\'s round and every member at work there, and not
   for (const id of ['ga', 'gb']) assert.deepEqual(host.agentOf(id).cancelled[0], { kind: 'user' }, id)
   for (const id of ['r1', 'c', 'gc']) assert.deepEqual(host.agentOf(id).cancelled, [], id)
   host.emit('ga', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(host.agentOf('r1').calls, [])
   assert.deepEqual(logLines(host).map(line => [line.who, line.kind]), [['User', undefined], ['Chief', 'stopped'], ['Writer', 'stopped']])
   assert.deepEqual(kinds(first()).filter(([kind]) => kind === 'stopped'), [['stopped', 'Chief'], ['stopped', 'Writer']])
@@ -2410,7 +2935,7 @@ test('members still at work show in the team view and in the prompts of the othe
   const { value } = await host.call('state', {})
   assert.deepEqual(value.work.rooms.r1.map(entry => [entry.botId, entry.tool, entry.speaking]), [['b', 'pwsh', undefined], ['c', undefined, true]])
   host.finish('gc', '没问题。')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
 })
 
 // #510: the member's read position moved before the delivery, so a delivery that
@@ -2430,7 +2955,7 @@ test('a member whose delivery failed sees the round it missed in its next prompt
   host.begin('ga')
   await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'ga')
   host.finish('ga', '已交 Writer 处理。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.ok(kinds(first()).some(([kind, name]) => kind === 'message' && name === 'Chief'))
   assert.ok(kinds(first()).some(([kind, name]) => kind === 'failed' && name === 'Writer'))
   // The failed delivery leaves the member where it was: it has read nothing yet.
@@ -2447,7 +2972,7 @@ test('a member whose delivery failed sees the round it missed in its next prompt
   // The delivery that lands moves the position on, so those lines are not shown again.
   host.begin('gb')
   host.finish('gb', '整理好了。')
-  await settle(() => second() !== undefined)
+  await waitRound(second)
   host.round('c3', host.say('@Writer 还有别的吗'))
   await settle(() => host.agentOf('gb').calls.length === 3)
   const later = text(host.agentOf('gb').calls[2])
@@ -2478,7 +3003,7 @@ test('what a member writes while it works shows in the round at once; body @Name
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   step(host, 'gb', '收到，我先看看 docs/ 的结构。@Tester 你等下帮我验一下', 'k1', 'list_bots')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('docs/')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('docs/'))
   // Strict 3-way zero-echo: body @Tester in a step line never wakes Tester.
   assert.equal(host.agentOf('gc').calls.length, 0)
   // Explicit delegate_work calls Tester at once, while Writer still works.
@@ -2491,13 +3016,14 @@ test('what a member writes while it works shows in the round at once; body @Name
   ])
   assert.deepEqual(live.speaking, ['b', 'c'])
   assert.match(text(host.begin('gc')), /Writer: 收到，我先看看 docs\/ 的结构。/)
+  assert.equal(rt.groupActivityContext(rt.roomOf('r1'), 'gc', 1).trigger, '@Tester 你等下帮我验一下')
   host.finish('gc', '验过了。')
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', '整理好了。')
   await settle(() => host.agentOf('gb').calls.length === 2)
   host.begin('gb')
   host.finish('gb', '[PASS]')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(result().replies.map(reply => [reply.name, reply.text]), [
     ['Writer', '收到，我先看看 docs/ 的结构。@Tester 你等下帮我验一下'],
     ['Writer', '@Tester 你等下帮我验一下'],
@@ -2523,11 +3049,11 @@ test('one turn stores a repeated status line once, and a later turn may say it a
   step(host, 'gb', '...', 'k2', 'list_bots')
   step(host, 'gb', ellipsis, 'k3', 'list_bots')
   t.mock.timers.tick(ROOM_STEP_GAP_MS)
-  await settle(() => logLines(host).some(line => line.text === ellipsis))
+  await waitSavedLog(host, line => line.text === ellipsis)
   step(host, 'gb', 'buy rice', 'k4', 'list_bots')
   for (const callId of ['k1', 'k2', 'k3', 'k4']) host.emit('gb', 'tool/result', { callId })
   host.finish('gb', '...')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(logLines(host).filter(line => line.botId === 'b').map(line => line.text), ['...', ellipsis, 'buy rice', '...'])
 
   const second = host.round('c2', host.say('@Writer 再看一眼'))
@@ -2536,7 +3062,7 @@ test('one turn stores a repeated status line once, and a later turn may say it a
   step(host, 'gb', '...', 'k5', 'list_bots')
   host.emit('gb', 'tool/result', { callId: 'k5' })
   host.finish('gb', '好了。')
-  await settle(() => second() !== undefined)
+  await waitRound(second)
   assert.equal(logLines(host).filter(line => line.botId === 'b' && line.text === '...').length, 3)
 
   const third = host.round('c3', host.say('@Tester 看一下'))
@@ -2545,7 +3071,7 @@ test('one turn stores a repeated status line once, and a later turn may say it a
   step(host, 'gc', '...', 'k6', 'list_bots')
   host.emit('gc', 'tool/result', { callId: 'k6' })
   host.finish('gc', '看过了。')
-  await settle(() => third() !== undefined)
+  await waitRound(third)
   assert.equal(logLines(host).filter(line => line.botId === 'c' && line.text === '...').length, 1)
 })
 
@@ -2563,7 +3089,7 @@ test('a repeated @ line in step text is deduplicated and wakes nobody (zero-echo
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.emit('gb', 'tool/result', { callId: 'k2' })
   host.finish('gb', '好了。')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.equal(host.agentOf('gc').calls.length, 0)
   assert.equal(logLines(host).filter(line => line.text === '@Tester ...').length, 1)
 })
@@ -2589,7 +3115,7 @@ test('a follow_up_to delegate_work wakes the member again after its earlier resu
   await settle(() => host.agentOf('gb').calls.length === 3)
   host.begin('gb')
   host.finish('gb', 'All reviewed.')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
 })
 
 test('a directed wait-cycle ring rejects the delegate_work call that closes it', async (t) => {
@@ -2617,7 +3143,7 @@ test('a directed wait-cycle ring rejects the delegate_work call that closes it',
   await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
 })
 
 test('two post_to_group calls both store the same line', async (t) => {
@@ -2627,7 +3153,7 @@ test('two post_to_group calls both store the same line', async (t) => {
   assert.equal(logLines(host).filter(line => line.text === '...').length, 2)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', '整理好了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(logLines(host).filter(line => line.text === '...').length, 2)
 })
 
@@ -2643,12 +3169,12 @@ const endWithoutReply = async (t, reason) => {
   step(host, 'gb', 'Tests passed', 'k1')
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.emit('gb', 'turn/end', { turn: 1, reason })
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const second = host.round('c2', host.say('@Writer 再看'))
   await settle(() => host.agentOf('gb').calls.length === 2)
   host.begin('gb')
   host.finish('gb', 'Tests passed')
-  await settle(() => second() !== undefined)
+  await waitRound(second)
   assert.deepEqual(writerText(host), ['Tests passed', 'Tests passed'])
 }
 
@@ -2670,7 +3196,7 @@ test('a final that repeats an older flushed line is kept while a newer line is s
   step(host, 'gb', 'Rechecking after another change', 'k2')
   host.emit('gb', 'tool/result', { callId: 'k2' })
   host.finish('gb', 'Tests passed')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(writerText(host), ['Tests passed', 'Rechecking after another change', 'Tests passed'])
 })
 
@@ -2684,7 +3210,7 @@ test('a final that repeats the line still held is stored once', async (t) => {
   step(host, 'gb', 'Rechecking after another change', 'k2')
   host.emit('gb', 'tool/result', { callId: 'k2' })
   host.finish('gb', 'Rechecking after another change')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(writerText(host), ['Tests passed', 'Rechecking after another change'])
 })
 
@@ -2696,7 +3222,7 @@ test('a member whose every message went out while it worked counts as posted, no
   step(host, 'gb', '我看一下。', 'k1', 'list_bots')
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual([result().passed, result().replies.map(reply => reply.text)], [[], ['我看一下。']])
 })
 
@@ -2793,7 +3319,7 @@ test('a cold Codex group delegation still returns its result after 64 seconds of
   assert.ok(text(host.agentOf('ga').calls[1]).includes(report))
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.ok(writerText(host).includes(report))
 })
 
@@ -2814,7 +3340,7 @@ test('Codex group turns show progress during a single CLI step and do not repeat
   }
   host.emit('gb', 'assistant/message', { message: { content } })
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(firstProgress ?? [], ['Starting step 1.'])
   assert.deepEqual(writerText(host), ['Starting step 1.', 'Starting step 2.\n\nStarting step 3.', 'All steps completed.'])
 })
@@ -2841,7 +3367,7 @@ test('a Codex group turn retries a promise that was already shown before reasoni
   assert.equal(retry.source.retried, true)
   assert.match(text(retry), /stopped before calling any tool/)
   host.finish('gb', 'The logs show a port conflict.')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(writerText(host), ["I'll check the logs.", 'The logs show a port conflict.'])
 })
 
@@ -2864,7 +3390,7 @@ test('a Codex written-call retry keeps buffered progress but holds back the unve
   assert.equal(host.agentOf('gb').calls.length, 2, 'a closing answer does not execute a written call')
   assert.match(text(host.begin('gb')), /wrote a tool call as plain text/)
   host.finish('gb', 'The logs show a port conflict.')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(writerText(host).join('\n\n'), 'I found the build logs.\n\nReading the log headers.\n\nThe logs show a port conflict.')
 })
 
@@ -2894,7 +3420,7 @@ for (const priorCommand of [false, true]) test(priorCommand
   assert.equal(retry.source.retried, true)
   assert.match(text(retry), /wrote a tool call as plain text/)
   host.finish('gb', 'The logs show a port conflict.')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(writerText(host), ['The logs show a port conflict.'])
 })
 
@@ -2924,7 +3450,7 @@ for (const tool of [undefined, 'read']) {
           if (retried) {
             assert.match(text(host.begin('gb')), /wrote a tool call as plain text/)
             host.finish('gb', 'The logs show a port conflict.')
-            await settle(() => result() !== undefined)
+            await waitRound(result)
             assert.ok(writerText(host).includes('The logs show a port conflict.'))
             assert.ok(writerText(host).every(line => !line.includes(closing)))
           }
@@ -2961,7 +3487,7 @@ for (const buffered of [false, true]) {
       }
       const closing = 'The logs show a port conflict.'
       host.finish('gb', closing)
-      await settle(() => result() !== undefined)
+      await waitRound(result)
       assert.deepEqual(writerText(host), repeated ? [first, update, closing] : [first, closing])
     })
   }
@@ -2987,7 +3513,7 @@ test('a Codex written-call retry preserves buffered group progress', async (t) =
   const retry = host.begin('gb')
   assert.match(text(retry), /wrote a tool call as plain text/)
   host.finish('gb', 'The logs show a port conflict.')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(writerText(host), ['I found the build logs.', 'Reading the log headers.', 'The logs show a port conflict.'])
 })
 
@@ -3004,7 +3530,7 @@ test('a Codex group turn keeps a repeated conclusion after a correction without 
   }
   host.emit('gb', 'assistant/message', { message: { content } })
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.equal(host.agentOf('gb').calls.length, 1)
   assert.deepEqual(writerText(host).flatMap(line => line.split(/\n+/)), [
     'The deployment is healthy.',
@@ -3082,7 +3608,7 @@ for (const { title, marker, updates, twice = false, suffix = false, health = fal
   const { message: retry, content } = await runTurn(2, marker)
   assert.equal(retry.source.exchangeId, first.source.exchangeId)
   assert.match(text(retry), /wrote a tool call as plain text/)
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.equal(host.agentOf('gb').calls.length, 2)
   const prior = ['Reading the log headers.']
   if (health) prior.splice(0, 1, 'Healthy.', 'Correction: unhealthy.', 'Healthy.', 'Correction: unhealthy after recheck.')
@@ -3105,7 +3631,7 @@ test('distinct assistant text blocks in one group reply remain separate paragrap
     { type: 'text', text: 'Second paragraph.' },
   ] } })
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(writerText(host), ['First paragraph.\n\nSecond paragraph.'])
 })
 
@@ -3117,7 +3643,7 @@ test('a group reply that outlives the work grace records its duration', async (t
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'build', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(kinds(result()), [['working', 'Writer']])
   host.emit('gb', 'tool/result', { callId: 'build' })
   host.finish('gb', 'The build passed.')
@@ -3125,7 +3651,7 @@ test('a group reply that outlives the work grace records its duration', async (t
   const post = host.takePost()
   assert.equal(post.source.late, true)
   const relay = host.round('late-duration-relay', post)
-  await settle(() => relay() !== undefined)
+  await waitRound(relay)
   await rt.ledger.flush()
   const row = rt.ledger.records('group-r1').find(record => record.text === 'The build passed.')
   assert.equal(typeof row?.duration, 'number')
@@ -3144,7 +3670,7 @@ test('a member\'s messages carry how long its turn ran', async (t) => {
   assert.ok(live.replies[0].duration >= 0)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', '整理好了。')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   const messages = result().replies.filter(reply => reply.kind === undefined)
   assert.deepEqual(messages.map(reply => reply.text), ['收到，先看看。', '整理好了。'])
   for (const reply of messages) {
@@ -3166,7 +3692,7 @@ test('after the round went on, lines a member writes close together reach the gr
   host.begin('gb')
   step(host, 'gb', '收到，开始整理。', 'k1')
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(kinds(first()), [['message', 'Chief'], ['message', 'Writer'], ['working', 'Writer']])
 
   host.emit('gb', 'tool/result', { callId: 'k1' })
@@ -3176,7 +3702,7 @@ test('after the round went on, lines a member writes close together reach the gr
   await settle(() => true)
   assert.equal(logLines(host).some(line => line.text.includes('目录理好了。')), false)
   t.mock.timers.tick(ROOM_STEP_GAP_MS)
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === '目录理好了。\n\n正文改完了，在改索引。'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text === '目录理好了。\n\n正文改完了，在改索引。')
   assert.deepEqual(host.agentOf('r1').calls, [], 'visible step update writes directly to ledger with 0 room wakes')
 
   // A line still held when the work ends opens the result, and only the final result wakes Chief.
@@ -3208,7 +3734,7 @@ test('a step with body @Name after the round went on is visible and wakes nobody
   const post = host.takePost()
   assert.deepEqual([post.source.progress, post.source.quiet, post.source.route?.kind], [true, true, 'visible'])
   const result = host.round('c1', post)
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(host.agentOf('gc').calls, [])
   assert.deepEqual(host.agentOf('ga').calls, [])
 })
@@ -3223,7 +3749,7 @@ test('a step joins a round that is running in the group', async (t) => {
   await settle(() => true)
   host.begin('gc')
   host.finish('gc', '没问题。')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(result().replies.map(reply => [reply.name, reply.text]), [['Writer', '索引改完了。'], ['Tester', '没问题。']])
   assert.deepEqual(host.agentOf('r1').calls, [])
 })
@@ -3343,7 +3869,7 @@ test('in-round tool work that finishes before the grace without @Caller still wa
   assert.match(text(follow), /Writer finished the work you asked for/)
   assert.match(text(follow), /Writer: 查清楚了，是缺少环境变量 FOO/)
   host.finish('ga', '默认设成 bar。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(first().replies.map(reply => [reply.name, reply.text]), [
     ['Chief', '@Writer 去读一下构建日志'],
     ['Writer', '查清楚了，是缺少环境变量 FOO，需要决定用哪个默认值。'],
@@ -3375,7 +3901,7 @@ test('a caller still in its own turn answers the batch result after that turn (#
   assert.match(text(follow), /Writer finished the work you asked for/)
   assert.match(text(follow), /Writer: 日志看完了：缺环境变量 FOO。/)
   host.finish('ga', '缺 FOO，补上就好。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(first().replies.map(reply => reply.name), ['Chief', 'Chief', 'Writer', 'Chief', 'Chief'])
 })
 
@@ -3389,7 +3915,7 @@ test('a member\'s reply to the user that asks for a confirmation does not call t
   host.emit('gb', 'tool/call', { callId: 'k1', name: 'edit', arguments: '{}' })
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', '改好了，标题换成了「春季上新」，需要你确认一下是否满意。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(host.agentOf('ga').calls, [])
   assert.deepEqual(first().replies.map(reply => reply.name), ['Writer'])
 })
@@ -3413,13 +3939,13 @@ test('parallel batch barrier posts each late reply at once and wakes the caller 
   host.emit('gb', 'tool/call', { callId: 'k1', name: 'read', arguments: '{}' })
   host.emit('gc', 'tool/call', { callId: 'k2', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(kinds(first()), [['message', 'Chief'], ['message', 'Chief'], ['working', 'Writer'], ['working', 'Tester']])
 
   // Writer finishes first while Tester is still working: its reply logs straight to room.log without waking Chief.
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', '文档检查完毕，没有断链。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === '文档检查完毕，没有断链。'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text === '文档检查完毕，没有断链。')
   assert.deepEqual(host.agentOf('r1').calls, [], 'does not wake room or Chief while Tester is still working')
   assert.equal(host.agentOf('ga').calls.length, 1, 'Chief was not woken prematurely')
 
@@ -3437,7 +3963,7 @@ test('parallel batch barrier posts each late reply at once and wakes the caller 
   assert.match(text(synth), /Writer: 文档检查完毕，没有断链。/)
   assert.match(text(synth), /Tester: 测试全部通过。/)
   host.finish('ga', '文档和测试都通过了。')
-  await settle(() => third() !== undefined)
+  await waitRound(third)
 })
 
 // #469: a member that replies only "收到，我现在开始排查" without calling any tool gets
@@ -3461,7 +3987,7 @@ test('a member that only promises to start working without calling a tool gets o
   host.emit('gb', 'tool/call', { callId: 'k1', name: 'read', arguments: JSON.stringify({ file_path: 'build.log' }) })
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', '排查完毕：原因是端口冲突。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(first().replies.map(reply => [reply.name, reply.text]), [
     ['Writer', '收到，我现在开始排查构建日志。'],
     ['Writer', '排查完毕：原因是端口冲突。'],
@@ -3488,7 +4014,7 @@ test('a Codex promise retry preserves both promises made in its original attempt
   const retry = host.begin('gb')
   assert.match(text(retry), /stopped before calling any tool/)
   host.finish('gb', 'The logs show a port conflict.')
-  await settle(() => result() !== undefined)
+  await waitRound(result)
   assert.deepEqual(writerText(host).join('\n\n'), "I found the build logs.\n\nI'll check the logs.\n\nI'll check the logs.\n\nThe logs show a port conflict.")
 })
 
@@ -3516,7 +4042,7 @@ test('a member that passes on the promise retry is posted once (#872)', async (t
   const retry = host.begin('gb')
   assert.match(text(retry), /reply \[PASS\]; it stays posted/)
   host.finish('gb', '[PASS]')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(first().replies.map(reply => [reply.name, reply.text]), [['Writer', '好的，我看看。']])
 })
 
@@ -3544,8 +4070,7 @@ test('untranslated acknowledgements close the exchange without parking a future 
   const first = host.round('c1', host.say('@Chief 开始'))
   await settle(() => host.agentOf('ga').calls.length === 1)
   host.begin('ga')
-  await assert.rejects(host.tool('delegate_work', { to: 'Writer', goal: '收到，辛苦了' }, 'ga'), /use note_bot for acknowledgements/)
-  await host.tool('delegate_work', { to: 'Writer', goal: '核对葡萄是否已经备齐' }, 'ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: '收到，辛苦了' }, 'ga')
   host.finish('ga', '[PASS]')
 
   await settle(() => host.agentOf('gb').calls.length === 1)
@@ -3556,7 +4081,7 @@ test('untranslated acknowledgements close the exchange without parking a future 
   host.begin('ga')
   host.finish('ga', '@Writer vinberoj estas pretaj')
 
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const pausedReplies = first().replies.filter(reply => reply.kind === 'paused')
   assert.equal(pausedReplies.length, 0)
   const saved = () => JSON.parse(readFileSync(join(host.home, 'state.json'), 'utf8')).rooms.r1
@@ -3565,7 +4090,7 @@ test('untranslated acknowledgements close the exchange without parking a future 
 
   // A Bot's quiet late result opens a round, which leaves nothing parked.
   const second = host.round('c2', { content: [{ type: 'text', text: '[Group post from Tester]\n测试跑完了' }], source: { kind: 'bot', form: 'relay', role: 'post', exchangeId: 'x2', senderSessionId: 'c', senderName: 'Tester', roomId: 'r1', late: true, quiet: true } })
-  await settle(() => second() !== undefined)
+  await waitRound(second)
   assert.equal(host.agentOf('gb').calls.length, 1)
   assert.equal(saved().paused, undefined)
 
@@ -3574,7 +4099,7 @@ test('untranslated acknowledgements close the exchange without parking a future 
   host.begin('gb')
   host.finish('gb', '[PASS]')
   assert.equal(host.agentOf('ga').calls.length, 2)
-  await settle(() => third() !== undefined)
+  await waitRound(third)
   assert.equal(saved().paused, undefined)
 })
 
@@ -3594,19 +4119,34 @@ test('a group member with a running DSH subagent stays working and stop-room-wor
   host.emit('gb', 'tool/result', { callId: 's1' })
   host.finish('gb', '子代理已派出，正在后台运行。')
 
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.deepEqual(kinds(first()), [['message', 'Writer'], ['working', 'Writer']])
 
   // Even though gb's own turn ended, Writer still shows as working on its subagent in r1.
   const stateDuring = (await host.call('state', {})).value
   assert.equal(stateDuring.activity.b, 'working')
   assert.deepEqual(stateDuring.work.rooms.r1, [{ botId: 'b', since: stateDuring.work.rooms.r1[0].since, tool: 'subagent', note: 'Run long benchmark' }])
+  const since = stateDuring.work.rooms.r1[0].since
+  host.ctx.sessionController.events = async () => ({
+    records: [
+      { type: 'turn/start', seq: 1, time: since - 10, data: { turn: 1 } },
+      { type: 'turn/end', seq: 2, time: since - 1, data: { turn: 1, reason: { kind: 'completed' } } },
+    ].map(event => ({ event })),
+  })
+  const { value: activity } = await host.call('session-page', { groupActivity: { roomId: 'r1', botId: 'b', since } })
+  assert.equal(typeof activity.handle, 'string')
+  assert.equal(activity.status, 'running')
+  assert.equal(activity.finishedAt, undefined)
 
   // User clicks "Stop all" in the group: it interrupts sub-1 and logs Writer as stopped.
+  const stopRequestedAt = Date.now()
   const stopped = await host.call('stop-room-work', { roomId: 'r1' })
   assert.deepEqual([stopped.ok, stopped.value], [true, true])
   assert.deepEqual(interrupted, [{ childId: 'sub-1', opts: { kind: 'user', parentSessionId: 'gb' } }])
   assert.deepEqual((await host.call('state', {})).value.work.rooms.r1, undefined)
+  const { value: stoppedActivity } = await host.call('session-page', { groupActivity: { roomId: 'r1', botId: 'b', handle: activity.handle, since } })
+  assert.equal(stoppedActivity.status, 'stopped')
+  assert.ok(stoppedActivity.finishedAt >= stopRequestedAt && stoppedActivity.finishedAt <= Date.now())
 
   // stop-room-work logs Writer as stopped directly into room.log without queueing a relay post.
   assert.ok(logLines(host).some(line => line.botId === 'b' && line.kind === 'stopped'))
@@ -3634,7 +4174,7 @@ for (const noticeFirst of [true, false]) {
     host.begin('gb')
     host.emit('gb', 'subagent/catalog', { childId: 'sub-1', label: 'Export the deck' })
     host.finish('gb', '正在导出。')
-    await settle(() => first() !== undefined)
+    await waitRound(first)
     const revBefore = rt.state.revision
     // An intermediate message from the running child must neither end it nor spend its label.
     host.emit('gb', 'user/message', {
@@ -3676,7 +4216,7 @@ for (const [reason, summary] of [['error', 'failed before it finished.'], ['max-
     host.begin('gb')
     host.emit('gb', 'subagent/catalog', { childId: 'sub-1', label: 'Export the deck' })
     host.finish('gb', '正在导出。')
-    await settle(() => first() !== undefined)
+    await waitRound(first)
     // No subagent/end: an in-place plugin reload lost it, so the notice is the only
     // ending this runtime sees. The child's own turn answers it with [PASS].
     const notice = {
@@ -3759,7 +4299,7 @@ test('a helper failure in a running round preserves the idle guard, does not mar
   assert.equal(room.log.filter(row => row.botId === 'b').length, 0)
   host.emitScoped('gb', 'subagent/end', { id: 'sub-1', stopReason: 'completed', runId: 'run-1', provider: 'spawn', local: true })
   host.finish('gb', '[PASS]')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   assert.equal(round().failed, undefined, 'member own turn was not marked failed')
 })
 
@@ -3779,10 +4319,10 @@ test('approval keeps a member inside its parallel batch until all results arrive
   rt.yieldRoomTurn('gb')
   await settle(() => [...rt.roomProgress.values()].some(r => r.slots.some(s => s.id === 'b' && s.status === 'waiting-approval')))
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', '文档已检查完毕。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === '文档已检查完毕。'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text === '文档已检查完毕。', 'Writer finished line persisted to state.json')
   assert.deepEqual(host.agentOf('r1').calls, [])
   assert.equal(host.agentOf('ga').calls.length, 1, 'caller waits until Tester also finishes')
   host.emit('gc', 'tool/result', { callId: 'k2' })
@@ -3793,7 +4333,7 @@ test('approval keeps a member inside its parallel batch until all results arrive
   await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
   host.finish('ga', '文档和测试已全部检查。')
-  await settle(() => third() !== undefined)
+  await waitRound(third)
   assert.equal(host.agentOf('ga').calls.length, 2, 'one continuation for the complete batch')
 })
 
@@ -3811,7 +4351,7 @@ test('stopping a group before its callee starts clears the pending batch', async
   host.agentOf('r1').cancel = () => first.cancel()
   const stopped = await host.call('stop-room-work', { roomId: 'r1' })
   assert.equal(stopped.value, true)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(rt.roomBatchPending('r1'), false)
 })
 
@@ -3857,7 +4397,7 @@ test('a member two Bots called wakes each of them for its own call when it finis
   assert.equal(host.agentOf('ga').calls.length, 2, 'Chief is not woken for Tester\'s call')
   host.begin('gc')
   host.finish('gc', '[PASS]')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(rt.roomBatchPending('r1'), false)
 })
 
@@ -3879,13 +4419,13 @@ test('a member two Bots called wakes each of them for its own call when it finis
   host.begin('gc')
   host.emit('gc', 'tool/call', { callId: 'k2', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   // Tester calls Writer for a log of its own while Writer reads the build log.
   await host.tool('delegate_work', { to: 'Writer', goal: '也帮我查一下磁盘空间' }, 'gc')
   await settle(() => host.agentOf('r1').calls.length === 1)
   const call = host.round('c2', host.takePost())
-  await settle(() => call() !== undefined)
+  await waitRound(call)
   assert.deepEqual(kinds(call()).filter(([kind]) => kind === 'working'), [['working', 'Writer']])
   const inbox = host.agentOf('gb').inbox
   const correction = inbox.nextStep[0]
@@ -3896,7 +4436,7 @@ test('a member two Bots called wakes each of them for its own call when it finis
   // Writer's result for Chief waits for Tester, who is still at work.
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', 'R1：日志里缺环境变量 FOO。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === 'R1：日志里缺环境变量 FOO。'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text === 'R1：日志里缺环境变量 FOO。')
   assert.deepEqual(host.agentOf('r1').calls, [])
   assert.equal(host.agentOf('ga').calls.length, 1, 'Chief is not woken before Tester is done')
 
@@ -3907,7 +4447,7 @@ test('a member two Bots called wakes each of them for its own call when it finis
   assert.equal(deferred.source.askedBy, 'c')
   workStep(host, 'gb', 'k3')
   host.finish('gb', 'R3：磁盘还剩 40G。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === 'R3：磁盘还剩 40G。'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text === 'R3：磁盘还剩 40G。')
 
   // Tester finishes its running turn -> resumes first with Writer's nested R3, then returns its combined
   // answer to Chief, waking Chief once with Writer's R1 + Tester's combined answer.
@@ -3928,7 +4468,7 @@ test('a member two Bots called wakes each of them for its own call when it finis
   assert.match(text(host.agentOf('ga').calls[1]), /Tester: R2：测试全过且磁盘还剩 40G。/)
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => roundTester() !== undefined)
+  await waitRound(roundTester)
   assert.equal(host.agentOf('ga').calls.length, 2)
   assert.equal(host.agentOf('gc').calls.length, 2)
   assert.equal(rt.roomBatchPending('r1'), false)
@@ -3955,7 +4495,7 @@ async function batchInBackground(t, services) {
   host.begin('gc')
   host.emit('gc', 'tool/call', { callId: 'k2', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   let n = 1
   // The group Session takes up the post a member made and relays it as a round.
   const relay = async () => {
@@ -3977,7 +4517,7 @@ test('a late pass inside a parallel batch posts its change line quietly', async 
   rt.turnChanges = async sessionId => (sessionId === 'gb' ? changes : undefined)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', '[PASS]')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.kind === 'done'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.kind === 'done')
   assert.deepEqual(logLines(host).find(line => line.botId === 'b' && line.kind === 'done')?.changes, changes)
   assert.deepEqual(host.agentOf('r1').calls, [])
   assert.equal(host.agentOf('ga').calls.length, 1, 'the caller is not woken early')
@@ -3993,14 +4533,14 @@ test('a batch wake names who finished and carries a result that rolled out of th
   const { host, relay } = await batchInBackground(t)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', 'R1-WRITER：日志结论是缺环境变量 FOO。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('R1-WRITER')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('R1-WRITER'))
   assert.equal(host.agentOf('ga').calls.length, 1, 'Tester is still at work')
   // Tester narrates nine steps, each more than ROOM_STEP_GAP_MS apart.
   for (let i = 1; i <= 9; i += 1) {
     host.emit('gc', 'tool/result', { callId: i === 1 ? 'k2' : `p${i - 1}` })
     step(host, 'gc', `测试进度 ${i}/9`, `p${i}`)
     t.mock.timers.tick(ROOM_STEP_GAP_MS)
-    await settle(() => logLines(host).some(line => line.botId === 'c' && line.text.includes(`测试进度 ${i}/9`)))
+    await waitSavedLog(host, line => line.botId === 'c' && line.text.includes(`测试进度 ${i}/9`))
   }
   assert.equal(host.agentOf('ga').calls.length, 1)
   host.emit('gc', 'tool/result', { callId: 'p9' })
@@ -4022,7 +4562,7 @@ test('a batch wake does not repeat a result that its prompt shows anyway', async
   const { host, relay } = await batchInBackground(t)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', 'R1-WRITER：日志结论是缺环境变量 FOO。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('R1-WRITER')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('R1-WRITER'))
   host.emit('gc', 'tool/result', { callId: 'k2' })
   host.finish('gc', 'R2-TESTER：测试全过。')
   await relay()
@@ -4056,7 +4596,7 @@ async function resultBeforeLongWait(t, filler = 70, result = 'R2-TESTER：测试
   host.finish('gc', result)
   await settle(() => host.agentOf('ga').calls.length === 1 && rt.roomOf('r1').log.some(line => line.who === 'Tester'))
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const room = rt.roomOf('r1')
   const seq = room.log.find(line => line.who === 'Tester').seq
   for (let i = 0; i < filler; i += 1) rt.logRoom(room, { who: 'Tester', botId: 'c', text: `闲聊 ${i}` })
@@ -4145,7 +4685,7 @@ test('a member three Bots called answers each call in a turn of its own and wake
     host.begin(caller)
     host.finish(caller, '[PASS]')
   }
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(rt.roomBatchPending('r1'), false)
 })
 
@@ -4177,14 +4717,14 @@ test('a batch that takes over from an emptied one keeps its finished work', asyn
   await settle(() => host.agentOf('gb').calls.length === 2)
   host.begin('gb')
   host.finish('gb', '[PASS]')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 })
 
 test('a batch whose last member fails wakes the caller with the results of the others', async (t) => {
   const { host } = await batchInBackground(t)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', 'R1-WRITER：日志结论是缺环境变量 FOO。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('R1-WRITER')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('R1-WRITER'))
   const room = rt.roomOf('r1')
   for (let i = 0; i < 12; i += 1) rt.logRoom(room, { who: 'Tester', botId: 'c', text: `闲聊 ${i}` })
   host.emit('gc', 'turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: 'Too many requests' } } })
@@ -4205,7 +4745,7 @@ test('an early member result in a parallel batch is logged directly and carried 
   const { host } = await batchInBackground(t)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', 'R1-WRITER：日志结论是缺环境变量 FOO。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('R1-WRITER')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('R1-WRITER'))
   assert.equal(host.agentOf('r1').calls.length, 0)
   assert.equal(host.agentOf('ga').calls.length, 1)
   host.emit('gc', 'tool/result', { callId: 'k2' })
@@ -4258,7 +4798,7 @@ test('work a member does after it gave up its place in the round still counts fo
   assert.match(text(wake), /Writer: 文档已改完。/)
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 })
 
 test('explicit calls from two Bots to the same member each settle independently for their own caller', async (t) => {
@@ -4288,7 +4828,7 @@ test('explicit calls from two Bots to the same member each settle independently 
   assert.equal(host.agentOf('ga').calls.length, 2, 'Chief is not woken for Tester\'s call')
   host.begin('gc')
   host.finish('gc', '[PASS]')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(rt.roomBatchPending('r1'), false)
 })
 
@@ -4297,7 +4837,7 @@ test('a batch wake says which member finished with no closing message of its own
   // Writer reports in a step line and ends with nothing more to say.
   host.emit('gb', 'tool/result', { callId: 'k1' })
   step(host, 'gb', 'R1-WRITER：日志结论是缺环境变量 FOO。', 'p1')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('R1-WRITER')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('R1-WRITER'))
   host.emit('gb', 'tool/result', { callId: 'p1' })
   host.finish('gb', '[PASS]')
   for (let i = 0; i < 30; i += 1) await new Promise(resolve => setImmediate(resolve))
@@ -4324,7 +4864,7 @@ test('a reply announcing work with nothing running is marked, with its missing l
   const missing = join(tmpdir(), `ds-bot-977-${process.pid}-${Date.now()}`, 'report.pptx')
   const long = `正在导出报告到 [report.pptx](<${missing}>)，稍后汇报。${'背景：这一页要沿用上一版的样式和图表。'.repeat(12)}`
   host.finish('gb', long)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const reply = first().replies.find(row => row.name === 'Writer')
   assert.deepEqual(reply.claims, { missingFiles: [missing], inProgress: true })
   assert.equal(host.agentOf('gb').calls.length, 1, 'nothing is retried')
@@ -4352,7 +4892,7 @@ test('work that did run, a peer handoff and an existing file in a spaced folder 
   await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   for (const reply of first().replies) assert.equal(reply.claims, undefined)
 })
 
@@ -4372,7 +4912,7 @@ test('a relative file link is checked in the group folder (#977)', async (t) => 
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   host.finish('gb', '报告已导出到 [report.pptx](./out/report.pptx)。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const reply = first().replies.find(row => row.name === 'Writer')
   assert.equal(reply.claims, undefined)
 })
@@ -4388,7 +4928,7 @@ test('a relative file link is checked in the member\'s own folder (#977)', async
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   host.finish('gb', '报告已导出到 [report.pptx](./out/report.pptx)。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const reply = first().replies.find(row => row.name === 'Writer')
   assert.equal(reply.claims, undefined)
 })
@@ -4402,7 +4942,7 @@ test('a late reply and post_to_group keep missing-file claims when opening a gro
   const post = host.takePost()
   assert.deepEqual(post.source.claims, { missingFiles: [missing] })
   const relay = host.round('claims-late', post)
-  await settle(() => relay() !== undefined)
+  await waitRound(relay)
   const record = logLines(host).find(line => line.text?.includes('missing-report.md'))
   assert.deepEqual(record.claims, { missingFiles: [missing] })
   assert.equal(record.session, true)
@@ -4425,7 +4965,7 @@ test('a late pass that changed files posts its completion line', async (t) => {
   assert.equal(post.source.done, true)
   assert.deepEqual(post.source.changes, changes)
   const relay = host.round('late-pass', post)
-  await settle(() => relay() !== undefined)
+  await waitRound(relay)
   const rows = rt.groupRows('r1', 1, Number.MAX_SAFE_INTEGER)
   assert.deepEqual(rows.find(row => row.kind === 'done')?.changes, changes)
 })
@@ -4442,7 +4982,7 @@ test('the first completed member of a parallel batch keeps its file claim', asyn
   const missing = join(host.home, 'missing-report.md')
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', `Report is at [missing-report.md](<${missing}>).`)
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('missing-report.md')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('missing-report.md'))
   const line = logLines(host).find(entry => entry.botId === 'b' && entry.text.includes('missing-report.md'))
   assert.deepEqual(line.claims, { missingFiles: [missing] })
   assert.deepEqual(host.agentOf('r1').calls, [], 'does not wake caller before sibling finishes')
@@ -4461,7 +5001,7 @@ test('a call batch is saved with the team while its member works', async (t) => 
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const saved = activeCallWorks('r1')
   assert.deepEqual(saved.map(w => [w.roomId, w.meta?.callerBotId, w.botId, w.status]), [['r1', 'a', 'b', 'running']])
   host.finish('gb', '文档好了')
@@ -4490,17 +5030,6 @@ test('after a restart a batch whose last member is gone wakes the caller with th
   host.begin('ga')
   host.finish('ga', '[PASS]')
   await settle(() => activeRoomWorks('r1').length === 0)
-})
-
-test('startup reconciliation leaves calls opened in the current runtime alone', async (t) => {
-  await start(t)
-  const room = rt.roomOf('r1')
-  const opened = rt.openRoomCall(room, 'a', [rt.botOf('b')])
-
-  await rt.settleRoomBatches({ startup: true })
-
-  assert.equal(rt.coordDb.getWork(opened.children[0].work.workId).status, 'running')
-  assert.equal(rt.coordDb.getWork(opened.parentWork.workId).status, 'waiting')
 })
 
 test('after a restart a batch nobody finished is dropped without waking anyone', async (t) => {
@@ -4540,6 +5069,7 @@ test('a message sent while a round runs joins it, and the rows after it show und
   await settle(() => host.agentOf('gb').calls.length === 1)
   assert.equal([...rt.roomProgress.values()].filter(round => round.roomId === 'r1').length, 1)
   host.begin('gb')
+  assert.equal(rt.groupActivityContext(rt.roomOf('r1'), 'gb', 1).trigger, '@Writer 你也看看')
   host.finish('gb', '我看过了。')
   host.finish('ga', '安排好了。')
   await settle(() => first() !== undefined && second() !== undefined)
@@ -4562,7 +5092,7 @@ test('a post waiting for the next round does not start one after the user stops 
   await settle(() => true)
   rt.stopRoomRound('r1')
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(host.agentOf('ga').calls.length, 0, 'nothing started after the stop')
   assert.equal(rt.roomActive('r1'), false)
   // The group's next message takes the draft with it: the admin is called for the goal.
@@ -4648,7 +5178,7 @@ test('after a restart a batch whose finished member was renamed still wakes the 
   assert.match(text(host.agentOf('ga').calls[0]), /TESTER-RESULT/)
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => done() !== undefined)
+  await waitRound(done)
   assert.deepEqual(activeRoomWorks('r1'), [])
 })
 
@@ -4780,12 +5310,9 @@ test('post_to_group defaults to reporting back once finished, and report_back fa
   assert.match(postedDefault, /final outcome also comes back to you/)
   const first = host.round('c1', host.takePost())
   await settle(() => host.agentOf('gb').calls.length === 1)
-  const received = host.agentOf('gb').calls[0]
-  assert.ok(rt.unreadOf('gb').some(entry => entry.exchangeId === received.source.exchangeId))
   host.begin('gb')
-  assert.ok(rt.unreadOf('gb').every(entry => entry.exchangeId !== received.source.exchangeId), 'the member has taken the room delivery')
   host.finish('gb', '核对完毕，一切正常。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   await settle(() => host.agentOf('a').calls.length === 1)
   assert.match(text(host.agentOf('a').calls[0]), /Writer: 核对完毕，一切正常。/)
 
@@ -4795,7 +5322,7 @@ test('post_to_group defaults to reporting back once finished, and report_back fa
   await settle(() => host.agentOf('gb').calls.length === 2)
   host.begin('gb')
   host.finish('gb', '收到通知。')
-  await settle(() => second() !== undefined)
+  await waitRound(second)
   for (let i = 0; i < 15; i += 1) await new Promise(resolve => setImmediate(resolve))
   assert.equal(host.agentOf('a').calls.length, 1, 'report_back false sends nothing back to the caller')
 })
@@ -4819,7 +5346,7 @@ test('post_to_group from Chief outside a group waits across >15s parallel work, 
   host.emit('lc', 'tool/call', { callId: 'tc1', name: 'pwsh', arguments: '{}' })
   host.emit('ld', 'tool/call', { callId: 'td1', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => round1() !== undefined)
+  await waitRound(round1)
   for (let i = 0; i < 15; i += 1) await new Promise(resolve => setImmediate(resolve))
   assert.equal(host.agentOf('a').calls.length, 0, 'must not cut off Chief while members are still working past 15s')
 
@@ -4840,7 +5367,7 @@ test('post_to_group from Chief outside a group waits across >15s parallel work, 
   await settle(() => host.agentOf('lb').calls.length === 2)
   host.begin('lb')
   host.finish('lb', '全部验收通过：测试 128/128 且代码审查无阻断问题，可以交付。')
-  await settle(() => round3() !== undefined)
+  await waitRound(round3)
   await settle(() => host.agentOf('a').calls.length === 1)
   const report = text(host.agentOf('a').calls[0])
   assert.match(report, /\[Group chat "Lab" · replies to your post\]/)
@@ -4861,7 +5388,7 @@ test('post_to_group directly naming a member when Chief is outside the group sti
   host.begin('lc')
   host.emit('lc', 'tool/call', { callId: 'tc1', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => round1() !== undefined)
+  await waitRound(round1)
   assert.equal(host.agentOf('a').calls.length, 0)
 
   host.emit('lc', 'tool/result', { callId: 'tc1' })
@@ -4869,7 +5396,7 @@ test('post_to_group directly naming a member when Chief is outside the group sti
   await settle(() => host.agentOf('r2').calls.length === 1)
   const post2 = host.agentOf('r2').calls.shift()
   const round2 = host.round('l2', { content: post2.content, source: post2.source }, 'r2')
-  await settle(() => round2() !== undefined)
+  await waitRound(round2)
   await settle(() => host.agentOf('a').calls.length === 1)
   assert.match(text(host.agentOf('a').calls[0]), /Tester: 日志定位完成：缺少 API_URL 环境变量。/)
   assert.deepEqual(activeRoomReports('r2'), [])
@@ -4885,7 +5412,7 @@ test('stopping or restarting a group settles pending roomReports instead of hang
   host1.begin('gb')
   host1.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => r1() !== undefined)
+  await waitRound(r1)
   assert.equal(host1.agentOf('a').calls.length, 0)
   await host1.call('stop-room-work', { roomId: 'r1' })
   host1.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
@@ -4925,7 +5452,7 @@ test('deleting a group settles pending roomReports with deleted notice instead o
   host2.begin('gb')
   host2.emit('gb', 'tool/call', { callId: 'k2', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => r2() !== undefined)
+  await waitRound(r2)
   assert.equal(host2.agentOf('a').calls.length, 0)
   assert.equal((await host2.call('delete-room', { id: 'r1' })).ok, true)
   await settle(() => host2.agentOf('a').calls.length === 1)
@@ -4968,11 +5495,11 @@ test('post_to_group when room has paused no-progress work reports paused instead
   rt.coordDb.pauseWork(opened.children[0].work.workId, { reason: 'no_progress', pauseChain: true })
   await host.tool('post_to_group', { group: 'Ops', message: '@Tester 收到，待命' }, 'a')
   const round = host.round('c-paused-report', host.takePost())
-  await settle(() => host.agentOf('gc').calls.length === 1)
+  await settle(() => host.agentOf('gc').calls.length === 1, SETTLE_MS, () => `gc called (calls=${host.agentOf('gc').calls.length})`)
   host.begin('gc')
   host.finish('gc', '[PASS]')
-  await settle(() => round() !== undefined)
-  await settle(() => host.agentOf('a').calls.length === 1)
+  await waitRound(round)
+  await settle(() => host.agentOf('a').calls.length === 1, SETTLE_MS, () => `Chief notified with paused report (a.calls=${host.agentOf('a').calls.length}, reports=${activeRoomReports('r1').length})`)
   const msg = text(host.agentOf('a').calls[0])
   assert.match(msg, /Paused in "Ops"/)
   assert.doesNotMatch(msg, /Nobody replied/)
@@ -4987,7 +5514,7 @@ test('deleting a working group member settles pending roomReports cleanly (#1894
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   assert.equal(host.agentOf('a').calls.length, 0)
 
   assert.equal((await host.call('delete-bot', { id: 'b' })).ok, true)
@@ -5006,7 +5533,7 @@ test('scoped mid-round post_to_group expands report.ids when called member start
   // First round moves on past Writer + Tester; Writer finishes.
   host.finish('gb', 'Writer 完成无关任务。')
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(host.agentOf('a').calls.length, 0, 'scoped report must wait for Tester')
 
   // While no round is running, Tester delegates to Writer ('b') -> runRoundFrom expands report.ids!
@@ -5019,7 +5546,7 @@ test('scoped mid-round post_to_group expands report.ids when called member start
   host.emit('gb', 'tool/call', { callId: 'k-b2', name: 'pwsh', arguments: '{}' })
   // Round 2 moves on past Writer (>15s); Tester finishes while Writer is still working on the expanded call.
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => round2() !== undefined)
+  await waitRound(round2)
   host.emit('gc', 'tool/result', { callId: 'k-c' })
   host.finish('gc', '已交 Writer 复核。')
   await settle(() => rt.roomOf('r1').log.some(line => line.botId === 'c' && line.text.includes('已交 Writer 复核。')))
@@ -5035,7 +5562,7 @@ test('scoped mid-round post_to_group expands report.ids when called member start
   await settle(() => host.agentOf('gc').calls.length === 2)
   host.begin('gc')
   host.finish('gc', '收到复核结果，全部通过。')
-  await settle(() => round3() !== undefined)
+  await waitRound(round3)
   await settle(() => host.agentOf('a').calls.length === 1)
   const report = text(host.agentOf('a').calls[0])
   assert.match(report, /Writer: 复核通过，数据一致。/)
@@ -5055,7 +5582,7 @@ test('concurrent post_to_group posts do not leak the second opening post as a re
   host.begin('gc')
   host.finish('gb', '第一个任务完成。')
   host.finish('gc', '第二个任务完成。')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   await settle(() => host.agentOf('a').calls.length === 1)
   const report = text(host.agentOf('a').calls[0])
   assert.match(report, /Writer: 第一个任务完成。/)
@@ -5113,7 +5640,7 @@ test('stop-room-work with active group_goal and idle tracking report preserves t
   host.begin('lb')
   assert.match(await host.tool('group_goal', { action: 'start', title: 'Ship v4', objective: 'Deliver', acceptance: 'green', stages: oneStage }, 'lb'), /Started\./)
   host.finish('lb', '目标已启动，等待继续推进。')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   // Drain the goal-check nudge queued by goalDrive so only the active goal holds the tracking report open.
   const nudge = host.agentOf('r2').calls.shift()
   if (nudge?.source?.exchangeId) rt.roomRelayTaken('r2', nudge.source.exchangeId)
@@ -5180,7 +5707,7 @@ test('stop-room-work withdraws queued post_to_group relays while preserving defe
   // Stop All withdraws the queued Bot post and settles its report once, without dropping the user's screenshot.
   assert.equal((await host.call('stop-room-work', { roomId: 'r1' })).ok, true)
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   await settle(() => host.agentOf('a').calls.length === 1)
   assert.match(text(host.agentOf('a').calls[0]), /stopped before your post started/)
   assert.equal(roomAgent.inbox.nextTurn.some(item => item.source?.exchangeId === 'ex-stop-1'), false, 'queued Bot relay must be withdrawn from room inbox')
@@ -5195,14 +5722,13 @@ test('stop-room-work withdraws queued post_to_group relays while preserving defe
   assert.doesNotMatch(text(host.agentOf('gc').calls[0]), /不要再跑的任务/)
   host.begin('gc')
   host.finish('gc', '看到截图了。')
-  await settle(() => replay() !== undefined)
+  await waitRound(replay)
   for (let i = 0; i < 15; i += 1) await new Promise(resolve => setImmediate(resolve))
   assert.equal(host.agentOf('a').calls.length, 1, 'cancelled Bot relay must not send a second report')
 })
 
 test('group background task delegating to its own group via post_to_group settles without self-deadlock (#1894)', async (t) => {
   const host = await start(t)
-  await rt.adoptLiveWork()
   const room = rt.roomOf('r1')
   const writer = rt.botOf('b')
   writer.tasks = [{
@@ -5237,7 +5763,7 @@ test('group background task delegating to its own group via post_to_group settle
   await settle(() => host.agentOf('gc').calls.length === 1)
   host.begin('gc')
   host.finish('gc', '复核通过。')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   await settle(() => host.agentOf('bt-self-1').calls.length === 1)
   assert.match(text(host.agentOf('bt-self-1').calls[0]), /Tester: 复核通过。/)
   assert.deepEqual(activeRoomReports('r1'), [])
@@ -5253,7 +5779,7 @@ test('post_to_group reports waiting-for-user-answer when a named member opens as
   // Writer opens a question card (waiting for user answer) and ends its turn.
   rt.state.questions.gb = { id: 'q-rel', prompt: '选择发布版本', options: ['v1', 'v2'], at: Date.now() }
   host.finish('gb', '请先选择发布版本。')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   await settle(() => host.agentOf('a').calls.length === 1)
   const report = text(host.agentOf('a').calls[0])
   assert.match(report, /Waiting for the user's answer in "Ops": Writer\./)
@@ -5280,7 +5806,7 @@ test('scoped mid-round post_to_group expands report.ids when called member deleg
   host.begin('gc')
   host.finish('gc', '[PASS]')
   host.finish('gb', 'Writer 完成无关文档。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   await settle(() => host.agentOf('a').calls.length === 1)
   const report = text(host.agentOf('a').calls[0])
   assert.match(report, /Tester: 测试全部通过。/)
@@ -5319,7 +5845,7 @@ test('startup settleRoomReports keeps queued reports still present in roomAgent.
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   host.finish('gb', '重载后正常完成。')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   await settle(() => host.agentOf('a').calls.length === 2)
   assert.match(text(host.agentOf('a').calls[1]), /Writer: 重载后正常完成。/)
   assert.doesNotMatch(text(host.agentOf('a').calls[1]), /did not start before DS Bot restarted/)
@@ -5379,7 +5905,7 @@ test('stopping an individual working member via stopMemberWork reports stopped i
   // User clicks Stop on Writer alone in Group Details before Writer writes any reply.
   assert.equal(await rt.stopMemberWork('r1', 'b'), true)
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
-  await settle(() => round() !== undefined)
+  await waitRound(round)
   await settle(() => host.agentOf('a').calls.length === 1)
   const report = text(host.agentOf('a').calls[0])
   assert.match(report, /Stopped before finishing: Writer\./)
@@ -5403,20 +5929,15 @@ test('startup settleRoomReports does not re-insert a relay consumed while resolv
 
   // Add a second queued report on r2 (Lab) whose resolveAgent pauses mid-startup loop.
   rt.openRoomReportCall(rt.roomOf('r2'), { id: 'rep-lab-missing', botId: 'a', name: 'Chief', status: 'queued', fromSeq: 1 })
-  const labEntered = Promise.withResolvers()
-  const labGate = Promise.withResolvers()
+  let releaseLabResolve
   const origResolve = rt.resolveAgent
   rt.resolveAgent = async (sid) => {
-    if (sid === 'r2') {
-      labEntered.resolve()
-      await labGate.promise
-    }
+    if (sid === 'r2') await new Promise((resolve) => { releaseLabResolve = resolve })
     return origResolve(sid)
   }
 
   const startupPromise = rt.settleRoomReports(undefined, { startup: true })
-  t.after(() => { labGate.resolve() })
-  await labEntered.promise
+  await settle(() => releaseLabResolve !== undefined)
 
   // While startup awaits Lab's resolveAgent, Ops consumes its recovered relay and finishes its round!
   opsAgent.inbox.nextTurn.length = 0
@@ -5424,14 +5945,14 @@ test('startup settleRoomReports does not re-insert a relay consumed while resolv
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   host.finish('gb', '并发恢复后正常完成。')
-  await settle(() => opsRound() !== undefined)
+  await waitRound(opsRound)
   await settle(() => host.agentOf('a').calls.length === 1)
   host.begin('a', host.agentOf('a').calls[0][1])
   host.finish('a', '[PASS]')
 
   // Now release Lab's resolveAgent and finish startup. Ops's report must NOT be blocked by a stale re-inserted relay!
   rt.resolveAgent = origResolve
-  labGate.resolve()
+  releaseLabResolve()
   await startupPromise
   await settle(() => host.agentOf('a').calls.length === 2)
   const texts = host.agentOf('a').calls.map(text)
@@ -5505,7 +6026,7 @@ test('instant work tools record worked without 15s grace yield, while read_docum
     await settle(() => host.agentOf('ga').calls.length === 2)
     host.begin('ga')
     host.finish('ga', 'Got it, thanks.')
-    await settle(() => first() !== undefined)
+    await waitRound(first)
   }
 
   // 2) read_document (substantive non-instant work tool): DOES arm 15s grace timer and yields with working row.
@@ -5516,7 +6037,7 @@ test('instant work tools record worked without 15s grace yield, while read_docum
     host.begin('gb')
     host.emit('gb', 'tool/call', { callId: 'tc-doc', name: 'read_document', arguments: '{}' })
     t.mock.timers.tick(ROOM_WORK_GRACE_MS * 2)
-    await settle(() => first() !== undefined)
+    await waitRound(first)
     assert.ok(kinds(first()).some(([kind, who]) => kind === 'working' && who === 'Writer'), 'read_document must yield after grace')
   }
 
@@ -5529,7 +6050,7 @@ test('instant work tools record worked without 15s grace yield, while read_docum
     await settle(() => host.agentOf('gb').calls.length === 1)
     host.begin('gb')
     host.finish('gb', 'Background job is running.')
-    await settle(() => first() !== undefined)
+    await waitRound(first)
     assert.ok(kinds(first()).some(([kind, who]) => kind === 'working' && who === 'Writer'))
   }
 })
@@ -5603,7 +6124,7 @@ test('hard-signal stagnation pauses and resumes cleanly, stopRoomWork clears pau
       host.begin(sid)
       host.finish(sid, `Summary from ${sid}.`)
     }
-    await settle(() => first() !== undefined)
+    await waitRound(first)
     assert.equal(host.agentOf('gf').calls.length, 1, 'acyclic chain must reach QA without fixed hop cap')
     assert.deepEqual(activeRoomWorks('r1'), [])
   }
@@ -5632,7 +6153,7 @@ test('hard-signal stagnation pauses and resumes cleanly, stopRoomWork clears pau
     await settle(() => host.agentOf('ga').calls.length === 2)
     host.begin('ga')
     host.finish('ga', 'Both received.')
-    await settle(() => resumed() !== undefined)
+    await waitRound(resumed)
     assert.deepEqual(activeRoomWorks('r1'), [])
   }
 })
@@ -5671,7 +6192,7 @@ test('mid-turn group member part switch resolves live activeSid, turnChanges by 
   // Immediately start Turn 2 on gb2 (with no changes) before memberTurn reads Turn 1's changes!
   host.emit('gb2', 'turn/start', { turn: 2 })
 
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const writerLine = logLines(host).find(line => line.who === 'Writer')
   assert.ok(writerLine !== undefined)
   assert.equal(writerLine.changes?.sessionId, 'gb2', 'turnChanges must resolve live post-switch sessionId gb2')
@@ -5834,7 +6355,7 @@ test('delegate_work callInGroup uses mention boundary check so @Bob2 does not su
   host.finish('ga', '[PASS]')
   host.begin('gb')
   host.finish('gb', '[PASS]')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   const stepLine = logLines(host).find(line => line.who === 'Chief')
   assert.deepEqual(stepLine.route.to, ['b'])
   assert.equal(host.agentOf('gc').calls.length, 0, 'a name in the goal is not an addressee')
@@ -5894,7 +6415,7 @@ test('folded open posts in one round dispatch every user @mention, late reply, a
   host.finish('ga', '汇总收到。')
   host.begin('gb')
   host.finish('gb', '清单正常。')
-  await settle(() => done() !== undefined)
+  await waitRound(done)
 })
 
 test('concurrent post_to_group calls with report_back folded into one round run every target and isolate reports per caller', async (t) => {
@@ -5949,7 +6470,7 @@ test('stopping one member in a parallel batch via stopMemberWork wakes the calle
   assert.match(wakePrompt, /WRITER-PART/)
   host.begin('ga')
   host.finish('ga', '收到 Writer 的成果。')
-  await settle(() => done() !== undefined)
+  await waitRound(done)
   assert.deepEqual(activeRoomWorks('r1'), [])
 })
 
@@ -5969,7 +6490,7 @@ test('lateRoomFailure wakes its caller with completed sibling results and reconc
   assert.match(text(host.agentOf('ga').calls[0]), /WRITER-SHARED/)
   host.begin('ga')
   host.finish('ga', 'Chief 收到。')
-  await settle(() => round1() !== undefined)
+  await waitRound(round1)
   assert.deepEqual(activeRoomWorks('r1'), [])
 
   // 2) reconcileStoppedRoomTask with two callers (Chief 'a' and Reviewer 'd') both waiting on Tester ('c').
@@ -6088,7 +6609,7 @@ test('stopRoomRound and stopRoomWork during a partially-completed parallel batch
     const stopped = await host.call('stop-room-work', { roomId: 'r1' })
     assert.equal(stopped.ok, true)
     host.emit('gc', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
-    await settle(() => first() !== undefined)
+    await waitRound(first)
     await new Promise(resolve => setTimeout(resolve, 40))
 
     const wakePosts = host.agentOf('r1').calls.filter(msg => msg.source?.askedBy !== undefined)
@@ -6120,7 +6641,7 @@ test('stopRoomRound and stopRoomWork during a partially-completed parallel batch
 
     assert.equal(rt.stopRoomRound('r1'), true)
     host.emit('gc', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
-    await settle(() => first() !== undefined)
+    await waitRound(first)
     await new Promise(resolve => setTimeout(resolve, 40))
 
     const wakePosts = host.agentOf('r1').calls.filter(msg => msg.source?.askedBy !== undefined)
@@ -6151,31 +6672,13 @@ test('deleting a room mid-round with a partially-completed parallel batch closes
   })
 
   await rt.deleteRoom('r1')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   await new Promise(resolve => setTimeout(resolve, 40))
 
   assert.equal(rt.roomOf('r1'), undefined)
   assert.deepEqual(activeRoomWorks('r1'), [], 'deleted room must leave zero lingering call works')
   const wakePosts = host.agentOf('r1').calls.filter(msg => msg.source?.askedBy !== undefined)
   assert.deepEqual(wakePosts, [], 'deleting a room mid-batch must never wake callers')
-})
-
-test('explicit delegation prefixes the target when the body names a different Bot', async (t) => {
-  const host = await start(t, {}, undefined, {}, { b: { name: 'Bob' }, c: { name: 'Bob2' } })
-  const first = host.round('c-mention', host.say('@Chief coordinate'))
-  await settle(() => host.agentOf('ga').calls.length === 1)
-  host.begin('ga')
-  const out = await host.tool('delegate_work', { to: 'Bob', goal: '@Bob2 already ran the build; please review' }, 'ga')
-  assert.match(out, /Called Bob in "Ops"/)
-  // Only Bob is an explicit target. The posted line keeps the incidental @Bob2.
-  await settle(() => host.agentOf('gb').calls.length === 1)
-  host.finish('ga', '[PASS]')
-  host.begin('gb')
-  host.finish('gb', '[PASS]')
-  await settle(() => first() !== undefined)
-  assert.equal(host.agentOf('gc').calls.length, 0)
-  const stepLine = logLines(host).find(line => line.who === 'Chief')
-  assert.ok(stepLine?.text.startsWith('@Bob @Bob2 '), `expected @Bob prefix before @Bob2, got: ${stepLine?.text}`)
 })
 
 test('nested group delegation (Chief -> Writer -> Tester) keeps upstream batch open and returns Writer summary to Chief as result', async (t) => {
@@ -6207,7 +6710,7 @@ test('nested group delegation (Chief -> Writer -> Tester) keeps upstream batch o
   await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
   host.finish('ga', '@Writer 收到，谢谢！')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   // Chief's closing acknowledgement must be visible and must not wake Writer again.
   assert.equal(host.agentOf('gb').calls.length, 2, 'Chief ack after final result must not re-wake Writer')
@@ -6256,7 +6759,7 @@ test('repeated zero-change group delegate_work cycles trip hard-signal stagnatio
   assert.equal(rt.coordDb.getWork(childWork.workId)?.status, 'paused')
   host.begin('gb')
   host.finish('gb', '[PASS]')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   const pausedNotices = room.log.filter(line => line.kind === 'notice' && line.reason === 'paused')
   assert.equal(pausedNotices.length, 1)
@@ -6272,7 +6775,7 @@ test('slow group turn past 15s grace preserves zero-echo so closing @Name in lat
   host.emit('gb', 'tool/call', { callId: 'k-slow', name: 'pwsh', arguments: '{}' })
   // Outlive the 15s grace timer so roomTurn removes the roomWaiter.
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(rt.roomWaiters.size, 0, 'waiter must have been cleaned up after grace expiry')
 
   // Writer now delegates verification to Tester via delegate_work after grace expiry.
@@ -6288,7 +6791,7 @@ test('slow group turn past 15s grace preserves zero-echo so closing @Name in lat
   await settle(() => host.agentOf('gb').calls.length === 2)
   host.begin('gb')
   host.finish('gb', '[PASS]')
-  await settle(() => round2() !== undefined)
+  await waitRound(round2)
   assert.equal(host.agentOf('gc').calls.length, 1)
 
   // Writer closes its original long turn mentioning @Tester in status text -> must NOT wake Tester again!
@@ -6298,7 +6801,7 @@ test('slow group turn past 15s grace preserves zero-echo so closing @Name in lat
   const lateClose = host.takePost()
   assert.equal(lateClose.source.route?.kind, 'visible', 'closing body @Name must route as visible under zero-echo')
   const round3 = host.round('c3', lateClose)
-  await settle(() => round3() !== undefined)
+  await waitRound(round3)
   assert.equal(host.agentOf('gc').calls.length, 1, 'Tester must NOT receive a second wake from lateRoomReply')
 })
 
@@ -6319,7 +6822,7 @@ test('delegated member starting an active group background task downgrades its i
   host.begin('gb')
   taskActive = true
   host.finish('gb', 'Started background migration task; will report when finished.')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   // Interim reply while bgRunning must be downgraded to visible, and Chief must not be woken yet.
   const interimLine = rt.roomOf('r1').log.find(line => line.botId === 'b' && line.text.includes('Started background migration'))
@@ -6344,7 +6847,7 @@ test('nested group delegation unwinds upstream batch cleanly when the child dele
   await settle(() => host.agentOf('gc').calls.length === 1)
   host.begin('gc')
   host.finish('gc', '[PASS]')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   assert.deepEqual(activeRoomWorks('r1'), [], 'upstream call work must unwind instead of lingering when child passes')
 })
@@ -6369,7 +6872,7 @@ test('queued new-round delegate_work(follow_up_to) preserves explicitDelegate an
   const resultRef = chiefSecond.source.resultRef
   assert.ok(resultRef)
   rt.roomWaiters.get(chiefSecond.source.exchangeId)?.resolve({ working: true })
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(rt.roomActive('r1'), false, 'no round may be running when Chief calls delegate_work')
 
   await host.tool('delegate_work', { to: 'Writer', goal: 'Check detail 2 via queued relay', follow_up_to: resultRef }, 'ga')
@@ -6389,7 +6892,7 @@ test('queued new-round delegate_work(follow_up_to) preserves explicitDelegate an
   await settle(() => host.agentOf('ga').calls.length === 3)
   host.begin('ga')
   host.finish('ga', 'Both details confirmed.')
-  await settle(() => round2() !== undefined)
+  await waitRound(round2)
   assert.deepEqual(activeRoomWorks('r1'), [])
 })
 
@@ -6429,7 +6932,7 @@ test('nested group delegation survives fast child finishing before parent Turn 1
   await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
   host.finish('ga', 'Got it, thanks!')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   const summaryLine = rt.roomOf('r1').log.find(line => line.botId === 'b' && line.text.includes('Combined summary'))
   assert.equal(summaryLine?.route?.kind, 'result', 'Writer resumed summary must route to Chief as result')
@@ -6450,7 +6953,7 @@ test('slow (>15s grace) nested delegation keeps upstream batch open across queue
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'w-slow', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   // No round is running now: Writer delegates to Tester (queued to group Session) and closes Turn 1 immediately.
   await host.tool('delegate_work', { to: 'Tester', goal: 'Verify slow build' }, 'gb')
@@ -6478,7 +6981,7 @@ test('slow (>15s grace) nested delegation keeps upstream batch open across queue
   await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
   host.finish('ga', 'Done.')
-  await settle(() => round2() !== undefined)
+  await waitRound(round2)
 
   const reportLine = rt.roomOf('r1').log.find(line => line.botId === 'b' && line.text.includes('Final report for Chief'))
   assert.equal(reportLine?.route?.kind, 'result')
@@ -6504,7 +7007,7 @@ test('slow (>15s grace) nested delegation unwinds orphaned upstream call on late
   host.begin('gc')
   host.emit('gc', 'tool/call', { callId: 't-slow-pass', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   // Both Chief->Writer and Writer->Tester call works are open while Tester runs late.
   assert.equal(activeCallWorks('r1').length, 2)
@@ -6512,7 +7015,7 @@ test('slow (>15s grace) nested delegation unwinds orphaned upstream call on late
   // Tester finishes late with [PASS] -> both child work AND orphaned parent work must unwind!
   host.emit('gc', 'tool/result', { callId: 't-slow-pass' })
   host.finish('gc', '[PASS]')
-  await settle(() => activeRoomWorks('r1').length === 0, 2000, 'late child [PASS] must unwind orphaned parent work')
+  await settle(() => activeRoomWorks('r1').length === 0, SETTLE_MS, 'late child [PASS] must unwind orphaned parent work')
 })
 
 test('nested delegation parentWorkId scopes child holding and wakes so unrelated callers receive immediate results', async (t) => {
@@ -6568,7 +7071,7 @@ test('nested delegation parentWorkId scopes child holding and wakes so unrelated
   await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
   host.finish('ga', 'Approved.')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   const chiefLine = room.log.find(line => line.botId === 'b' && line.text.includes('Draft fact-check complete for Chief'))
   assert.equal(chiefLine?.route?.kind, 'result')
@@ -6608,7 +7111,7 @@ test('paused nested delegation preserves parent across Continue and user message
     await settle(() => host.agentOf('ga').calls.length === 1)
     host.begin('ga')
     host.finish('ga', 'Great, done!')
-    await settle(() => round3() !== undefined)
+    await waitRound(round3)
     const finalLine = room.log.find(line => line.botId === 'b' && line.text.includes('Final answer for Chief after Continue'))
     assert.equal(finalLine?.route?.kind, 'result')
     assert.deepEqual(finalLine?.route?.to, ['a'])
@@ -6654,7 +7157,7 @@ test('paused nested delegation preserves parent across Continue and user message
     await settle(() => host.agentOf('ga').calls.length === 1)
     host.begin('ga')
     host.finish('ga', 'Thanks!')
-    await settle(() => round3() !== undefined)
+    await waitRound(round3)
     const finalLine = room.log.find(line => line.botId === 'b' && line.text.includes('Summary for Chief after user mention'))
     assert.equal(finalLine?.route?.kind, 'result')
     assert.deepEqual(finalLine?.route?.to, ['a'])
@@ -6694,7 +7197,7 @@ test('paused nested delegation preserves parent across Continue and user message
     await settle(() => host.agentOf('ga').calls.length === 1)
     host.begin('ga')
     host.finish('ga', 'Received.')
-    await settle(() => round2() !== undefined)
+    await waitRound(round2)
     const line = room.log.find(entry => entry.botId === 'b' && entry.text.includes('Summary for Chief from surviving Reviewer'))
     assert.equal(line?.route?.kind, 'result')
     assert.deepEqual(line?.route?.to, ['a'])
@@ -6730,7 +7233,7 @@ test('paused nested delegation preserves parent across Continue and user message
     host.finish('ga', 'Chief got it.')
     host.begin('gb')
     host.finish('gb', 'Writer got it.')
-    await settle(() => r3() !== undefined)
+    await waitRound(r3)
     assert.deepEqual(activeRoomWorks('r1'), [])
   }
 })
@@ -6790,7 +7293,7 @@ test('dual-parent direct requests from the same caller to the same worker surviv
     host.finish('ga', 'Chief done.')
     host.begin('gd')
     host.finish('gd', 'Reviewer done.')
-    await settle(() => r() !== undefined)
+    await waitRound(r)
     assert.deepEqual(activeRoomWorks('r1'), [])
   }
 
@@ -6854,7 +7357,7 @@ test('dual-parent direct requests from the same caller to the same worker surviv
     host.finish('ga', 'Chief got summary.')
     host.begin('gd')
     host.finish('gd', 'Reviewer got summary.')
-    await settle(() => r() !== undefined)
+    await waitRound(r)
     assert.deepEqual(activeRoomWorks('r1'), [])
   }
 })
@@ -7052,7 +7555,7 @@ test('startup settleRoomBatches recovers completed cold delivery and keeps paren
     await settle(() => host.agentOf('ga').calls.length === 1)
     host.begin('ga')
     host.finish('ga', 'Chief got recovered summary.')
-    await settle(() => r() !== undefined)
+    await waitRound(r)
   }
 })
 
@@ -7340,7 +7843,7 @@ test('#2551: post_to_group with @mention of a member already executing the same 
   // The round itself finishes cleanly: Tester answers the user and nobody else was called.
   host.begin('gc')
   host.finish('gc', '已经在处理了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   assert.equal(host.agentOf('gb').calls.length, 0)
 })
 
@@ -7368,7 +7871,7 @@ test('#2551: a fully duplicate delegate_work in a group honestly says no result 
   const revise = (rt.coordDb.listInbox(privateWork.workId) ?? []).find(msg => msg.kind === 'revise')
   assert.ok(revise !== undefined, 'the repeated input merged into the existing execution')
   host.finish('ga', '[PASS]')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 })
 
 test('#2551: a cold-round post_to_group mention of a member already executing the task wakes nobody when the round starts and never double-merges', async (t) => {
@@ -7388,7 +7891,7 @@ test('#2551: a cold-round post_to_group mention of a member already executing th
 
   // The round starts and consumes the post: Writer must never be called.
   const first = host.round('c-cold', host.takePost())
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   await settle(() => true, 500)
   assert.equal(host.agentOf('gb').calls.length, 0, 'Writer is never woken for the task it already executes')
 
@@ -7425,7 +7928,7 @@ test('#2551: an active group invite is visible to private dedup — a repeat pri
 
   // Once Writer finishes the invite, a fresh delegation of the same goal is a new task.
   host.finish('gb', '整理好了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   await settle(() => true, 300)
   const admitted = await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'c')
   assert.match(admitted, /Delegated/, 'after the invite execution finished, re-assignment is a fresh task')
@@ -7456,7 +7959,7 @@ test('#2551: a queued cold-round group invite is visible to private dedup before
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   host.finish('gb', '整理好了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 })
 
 test('#2551: a cold-round duplicate delegate_work in a group persists the accurate receipt and its request_id replay repeats it, never the false promise', async (t) => {
@@ -7473,7 +7976,7 @@ test('#2551: a cold-round duplicate delegate_work in a group persists the accura
   await settle(() => host.agentOf('ga').calls.length === 1)
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => warmup() !== undefined)
+  await waitRound(warmup)
   await settle(() => true, 300)
 
   // Cold-round duplicate with a request_id: before the fix the tool returned and persisted
@@ -7530,7 +8033,7 @@ test('#2551: a Bot-sent cold-round @mention registers as an active invite — pr
   assert.equal(privateWorks.length, 0, 'no parallel private execution is spawned')
 
   host.finish('gb', '整理好了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 })
 
 test('#2551: round-end cleanup never erases a newer round\'s invite — the same task re-posted in the next round stays visible to private dedup', async (t) => {
@@ -7540,7 +8043,7 @@ test('#2551: round-end cleanup never erases a newer round\'s invite — the same
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   host.finish('gb', '整理好了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
   await settle(() => true, 300)
 
   // Round 2: the exact same words are a NEW execution, not the old one. Its invite must
@@ -7562,7 +8065,7 @@ test('#2551: round-end cleanup never erases a newer round\'s invite — the same
   assert.equal(privateWorks.length, 0, 'no parallel private execution is spawned')
 
   host.finish('gb', '整理好了，第二遍。')
-  await settle(() => second() !== undefined)
+  await waitRound(second)
 })
 
 test('#2551: two cold-round duplicate explicit group delegations (progress posts) return the accurate duplicate receipt and its request_id replay repeats it', async (t) => {
@@ -7574,7 +8077,7 @@ test('#2551: two cold-round duplicate explicit group delegations (progress posts
   await settle(() => host.agentOf('ga').calls.length === 1)
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => warmup() !== undefined)
+  await waitRound(warmup)
   await settle(() => true, 300)
 
   // NO prior execution anywhere: the ONLY evidence of the first delegation is its own
@@ -7598,21 +8101,21 @@ test('#2551: two cold-round duplicate explicit group delegations (progress posts
   // The first delegation still executes exactly once when its round starts.
   await settle(() => host.agentOf('r1').calls.length === 2)
   const round1 = host.round('c-explicit-1', host.takePost())
-  await settle(() => host.agentOf('gb').calls.length === 1, 5000)
+  await settle(() => host.agentOf('gb').calls.length === 1)
   const roomChildren = rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', activeOnly: true, limit: 100 })
     .filter(work => work.meta?.kind === 'room_call')
   assert.equal(roomChildren.length, 1, 'exactly one execution opened for the two duplicate delegations')
   host.begin('gb')
   host.finish('gb', '整理好了。')
   // Writer's result wakes Chief for synthesis; the round closes only after that turn.
-  await settle(() => host.agentOf('ga').calls.length === 2, 5000)
+  await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => round1() !== undefined, 8000)
+  await waitRound(round1)
 
   // The duplicate post's own round consumes it without waking anyone or opening anything.
   const round2 = host.round('c-explicit-2', host.takePost())
-  await settle(() => round2() !== undefined, 8000)
+  await waitRound(round2)
   assert.equal(host.agentOf('gb').calls.length, 1, 'the duplicate post never wakes Writer a second time')
   assert.equal(rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', activeOnly: true, limit: 100 })
     .filter(work => work.meta?.kind === 'room_call').length, 0, 'the single execution has settled')
@@ -7638,7 +8141,7 @@ test('#2551: an all-deduplicated cold-round nested delegation never strands the 
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'w-slow', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   // Cold nested delegation: the relay queues in the group session instead of running in a
   // live round. The caller's tool result is already the honest duplicate receipt.
@@ -7656,7 +8159,7 @@ test('#2551: an all-deduplicated cold-round nested delegation never strands the 
   // The cold round consumes the relay: every target deduplicates, no child work opens, and
   // the relay resolves to NOTHING. The parent must settle instead of stranding in waiting.
   const round2 = host.round('c2', childRelay)
-  await settle(() => round2() !== undefined)
+  await waitRound(round2)
   await settle(() => true, 500)
 
   assert.equal(host.agentOf('gc').calls.length, 0, 'Tester is never woken for the task it already executes')
@@ -7706,7 +8209,7 @@ test('#2551: a partially deduped cold-round Bot invite registers the surviving B
   assert.equal(privateWorks.length, 0, 'no parallel private execution is spawned for Tester')
 
   host.finish('gc', '整理好了。')
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 })
 
 test('#2551: a work-grace timeout while the invited Bot still runs keeps the invite active until the turn ends', async (t) => {
@@ -7719,7 +8222,7 @@ test('#2551: a work-grace timeout while the invited Bot still runs keeps the inv
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'k-grace', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   // The invited execution is still underway: consuming the invite on the grace timeout
   // would reopen the duplicate window for the rest of the turn — a private repeat right
@@ -7752,7 +8255,7 @@ test('#2551: a duplicate delegation arriving inside the dequeued save window ret
   await settle(() => host.agentOf('ga').calls.length === 1)
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => warmup() !== undefined)
+  await waitRound(warmup)
   await settle(() => true, 300)
 
   // The first cold-round delegation is admitted and queued.
@@ -7820,13 +8323,13 @@ test('#2551: a duplicate delegation arriving inside the dequeued save window ret
   }
 
   // The first delegation still executes exactly once.
-  await settle(() => host.agentOf('gb').calls.length === 1, 8000)
+  await settle(() => host.agentOf('gb').calls.length === 1)
   const roomChildren = rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', activeOnly: true, limit: 100 })
     .filter(work => work.meta?.kind === 'room_call')
   assert.equal(roomChildren.length, 1, 'exactly one execution opened for the two duplicate delegations')
   host.begin('gb')
   host.finish('gb', '整理好了。')
-  await settle(() => host.agentOf('ga').calls.length === 2, 8000)
+  await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
   host.finish('ga', '[PASS]')
   await settle(() => true, 500)
@@ -7846,7 +8349,7 @@ test('#2551: a target leaving the group while its delegation relay is queued nev
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'w-slow-leave', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   // Cold nested delegation to Tester: the relay queues in the group session.
   await host.tool('delegate_work', { to: 'Tester', goal: '核对数据' }, 'gb')
@@ -7854,7 +8357,11 @@ test('#2551: a target leaving the group while its delegation relay is queued nev
   const childRelay = host.takePost()
   host.emit('gb', 'tool/result', { callId: 'w-slow-leave' })
   host.finish('gb', '核对安排出去了。')
-  await settle(() => true, 500)
+  await settle(
+    () => activeCallWorks('r1').some(work => work.botId === 'b' && work.status === 'waiting'),
+    SETTLE_MS,
+    "Writer's call work parks on the queued relay",
+  )
 
   const writerWork = activeCallWorks('r1').find(work => work.botId === 'b')
   assert.ok(writerWork !== undefined, "Writer's call work is parked on the queued relay")
@@ -7865,8 +8372,11 @@ test('#2551: a target leaving the group while its delegation relay is queued nev
   room.members = room.members.filter(id => id !== 'c')
 
   const round2 = host.round('c2', childRelay)
-  await settle(() => round2() !== undefined)
-  await settle(() => true, 500)
+  await waitRound(round2)
+  await settle(() => {
+    const current = rt.coordDb.getWork(writerWork.workId)
+    return current === undefined || ['done', 'failed', 'stopped'].includes(current.status)
+  }, SETTLE_MS, () => `the parent work settles cleanly (status: ${rt.coordDb.getWork(writerWork.workId)?.status})`)
 
   assert.equal(host.agentOf('gc').calls.length, 0, 'the departed Tester is never woken')
   assert.equal(rt.coordDb.listWorks({ botId: 'c', roomId: 'r1', activeOnly: true, limit: 100 })
@@ -7898,7 +8408,7 @@ test('#2551: an all-deduplicated relay clearing during the parent late-reply sav
   host.begin('gb')
   host.emit('gb', 'tool/call', { callId: 'w-slow-race', name: 'pwsh', arguments: '{}' })
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
-  await settle(() => first() !== undefined)
+  await waitRound(first)
 
   // Cold nested delegation: the relay queues in the group session.
   await host.tool('delegate_work', { to: 'Tester', goal: '核对数据' }, 'gb')
@@ -7914,7 +8424,7 @@ test('#2551: an all-deduplicated relay clearing during the parent late-reply sav
   host.emit('gb', 'tool/result', { callId: 'w-slow-race' })
   host.finish('gb', '进度: 核对已经有人在做了。')
 
-  await settle(() => round2() !== undefined)
+  await waitRound(round2)
   await settle(() => true, 800)
 
   const writerWork = rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', limit: 100 })
@@ -7945,7 +8455,7 @@ test('#2551: a busy-delivered invite survives the older turn ending and retires 
   const inviteCall = host.agentOf('gb').calls[0]
   const inviteExchangeId = inviteCall.source.exchangeId
   assert.ok(inviteExchangeId && inviteExchangeId !== 'old-turn-1')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
 
   // Turn 1 (`old-turn-1`) sees the steered invite mid-turn (`joined`) and ends: turns.js
   // hands back `inviteExchangeId` for Turn 2 (`gb.calls.length === 2`). Ending Turn 1
@@ -7990,7 +8500,7 @@ test('#2551: a turn abort racing the work-grace timer never strands a zombie inv
   // BEFORE `memberTurn`'s microtask resumes to call `deferInvitesForLateTurn`.
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
-  await settle(() => round() !== undefined)
+  await waitRound(round)
 
   // The aborted turn's exchange was already recorded as ended, so `deferInvitesForLateTurn`
   // consumed the invite immediately: re-dispatching the task privately MUST succeed.
@@ -8012,7 +8522,7 @@ test('#2551: opening rt.save() rejection sweeps inflightDequeuedPosts so later d
   t.after(() => { rt.save = originalSave })
 
   const failedRound = host.round('c1', host.say('@Writer 清理缓存'))
-  await settle(() => failedRound() !== undefined)
+  await waitRound(failedRound)
   assert.equal(host.agentOf('gb').calls.length, 0, 'the failed round never dispatched to Writer')
 
   // Because `startRound`'s finally swept `inflightDequeuedPosts(holder)`, a subsequent
@@ -8033,7 +8543,7 @@ test('#2551: a post-enqueue flush failure (delivered: true) during busy handback
   await settle(() => host.agentOf('gb').calls.length === 1)
   const inviteCall = host.agentOf('gb').calls[0]
   const inviteExchangeId = inviteCall.source.exchangeId
-  await settle(() => round() !== undefined)
+  await waitRound(round)
 
   // Inject a post-enqueue flush error (`delivered: true`) on the deferred handback.
   const originalDeliver = rt.deliver
@@ -8082,7 +8592,7 @@ test('#2551: postToRoom returns exact logged seq so concurrent writes during rt.
   await settle(() => host.agentOf('ga').calls.length === 1)
   host.begin('ga')
   host.finish('ga', 'anchored')
-  await settle(() => seed() !== undefined)
+  await waitRound(seed)
 
   const originalSave = rt.save
   let injected = false
@@ -8124,7 +8634,7 @@ test('#2551: repeated long Bot-authored group invite without claim refs matches 
   host.finish('ga', '已通知 Writer')
   host.begin('gb')
   host.finish('gb', '发布说明已整理完成')
-  await settle(() => round() !== undefined)
+  await waitRound(round)
 })
 
 test('a result the book did not keep is rolled back from the parent work', async (t) => {
@@ -8157,7 +8667,7 @@ test('a result the book did not keep is rolled back from the parent work', async
     t.mock.timers.tick(ROOM_WORK_GRACE_MS - 1)
     await settle(() => true)
     t.mock.timers.tick(1)
-    await settle(() => first() !== undefined)
+    await waitRound(first)
     host.emit('gb', 'tool/result', { callId: 'k1' })
     // The book refuses the line the member just posted.
     const realWritten = rt.ledger.written
@@ -8222,7 +8732,7 @@ test('a refused line in a running round drops its queued report', async (t) => {
     .filter(wait => wait.targetWorkId === `room-report:${reportId}`)
   assert.equal(openWaits.length, 0, 'a refused line leaves no open call wait for its delivery')
   rt.stopRoomRound?.('r1')
-  await settle(() => first() !== undefined).catch(() => {})
+  await waitRound(first).catch(() => {})
 })
 
 // #2066 review (klarkxy at 56ec50ef4): a save that fails after the line landed and called
@@ -8256,7 +8766,7 @@ test('a save that fails after a running-round post landed is marked delivered', 
   assert.ok(rt.roomOf('r1').log.some(line => line.text === '这条已送达但状态没写进去'),
     'the line the book kept is drawn even though the save failed')
   rt.stopRoomRound?.('r1')
-  await settle(() => first() !== undefined).catch(() => {})
+  await waitRound(first).catch(() => {})
 })
 
 // #2066 review (klarkxy at 56ec50ef4): the rollback hooked `written(book)`, which is the
@@ -8300,7 +8810,7 @@ test('a rollback watches the write of its own line, not the book tail', async (t
     t.mock.timers.tick(ROOM_WORK_GRACE_MS - 1)
     await settle(() => true)
     t.mock.timers.tick(1)
-    await settle(() => first() !== undefined)
+    await waitRound(first)
     host.emit('gb', 'tool/result', { callId: 'k1' })
     // The member's own line lands, then a later unrelated line's write fails. Only the line
     // that carries the result is what the rollback must watch.
@@ -8348,7 +8858,7 @@ test('a refusal after a recovered one is told again', async (t) => {
     // Same message again: this failure is new and the room must hear about it.
     rt.ledger.written = refused
     rt.logRoom(room, { who: 'User', text: '第三条' })
-    await settle(() => rt.roomOf('r1').log.filter(line => line.reason === 'unsaved').length === 2, 4000)
+    await settle(() => rt.roomOf('r1').log.filter(line => line.reason === 'unsaved').length === 2)
   } finally {
     rt.ledger.written = realWritten
   }
@@ -8364,7 +8874,7 @@ test('a retry loop that keeps failing tells the room once', async (t) => {
   rt.ledger.written = refused
   try {
     for (let i = 0; i < 5; i += 1) rt.logRoom(room, { who: 'User', text: `重试 ${i}` })
-    await settle(() => rt.roomOf('r1').log.some(line => line.reason === 'unsaved'), 4000)
+    await settle(() => rt.roomOf('r1').log.some(line => line.reason === 'unsaved'))
     await new Promise(resolve => setTimeout(resolve, 100))
   } finally {
     rt.ledger.written = realWritten

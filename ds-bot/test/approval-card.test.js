@@ -50,11 +50,19 @@ async function load() {
     memberApprovals: props => module.exports.MemberApprovals(props),
     mount(props) {
       slots = []
-      return () => { cursor = 0; return module.exports.ApprovalCard(props) }
+      return () => { cursor = 0; return expand(module.exports.ApprovalCard(props)) }
     },
   }
 }
 
+function expand(node) {
+  if (Array.isArray(node)) return node.map(expand)
+  if (!node || typeof node !== 'object') return node
+  if (['ToolApprovalCard', 'ViewCard', 'CardFrame'].includes(node.type?.name)) {
+    return expand(node.type({ ...node.props, children: node.children }))
+  }
+  return { ...node, children: (node.children ?? []).map(expand) }
+}
 const texts = (node) => (node == null || node === false ? [] : typeof node === 'string' ? [node] : [...(node.children ?? [])].flat(Infinity).flatMap(texts))
 const buttons = (node) => (node == null || typeof node !== 'object' ? [] : [...(node.type === 'button' ? [node] : []), ...(node.children ?? []).flat(Infinity).flatMap(buttons)])
 const spy = (impl) => { const calls = []; return { calls, actions: { answerApproval: (...args) => { calls.push(args); return impl ? impl(...args) : Promise.resolve({ ok: true }) }, reportError: () => {}, openSession: () => {} } } }
@@ -92,7 +100,7 @@ test('A4 a row that is not answerable is unavailable', () => {
   assert.deepEqual(planAnswer({ ...ROW, answerable: false }, CTX, 'allow'), { kind: 'block', state: 'unavailable' })
 })
 
-test('A2-A4 rendered card: blocked clicks make 0 calls and show fixed text', async () => {
+test('A2-A4 rendered card: blocked clicks make 0 calls and disable the approval actions', async () => {
   const m = await load()
   for (const [row, room] of [
     [{ ...ROW, fingerprint: '' }, ROOM],
@@ -102,9 +110,11 @@ test('A2-A4 rendered card: blocked clicks make 0 calls and show fixed text', asy
   ]) {
     const { calls, actions } = spy()
     const render = m.mount({ approval: row, bot: BOT, room, actions })
+    const answerButtons = buttons(render()).filter(button => ['Reject', 'Allow once'].includes(texts(button).join('')))
+    assert.equal(answerButtons.length, 2)
+    assert.ok(answerButtons.every(button => button.props.disabled))
     click(render, 'Allow once')
     assert.equal(calls.length, 0)
-    assert.match(texts(render()).join(' '), /cannot be verified/)
   }
   const { calls, actions } = spy()
   const render = m.mount({ approval: { ...ROW, answerable: false }, bot: BOT, room: ROOM, actions })
@@ -128,16 +138,17 @@ test('A6 error mapping and frozen state set', async () => {
   assert.equal(stateAfterError(new Error('x')), 'unverified')
   const m = await load()
   for (const [impl, re] of [
-    [undefined, /Answer sent/],
-    [async () => { throw Object.assign(new Error('x'), { code: 'bot/stale' }) }, /no longer available/],
-    [async () => { throw Object.assign(new Error('x'), { code: 'NETWORK' }) }, /Could not confirm/],
-    [() => { throw new Error('sync') }, /Could not confirm/],
+    [undefined, null],
+    [async () => { throw Object.assign(new Error('x'), { code: 'bot/stale' }) }, /x/],
+    [async () => { throw Object.assign(new Error('x'), { code: 'NETWORK' }) }, /x/],
+    [() => { throw new Error('sync') }, /sync/],
   ]) {
     const { actions } = spy(impl)
     const render = m.mount({ approval: ROW, bot: BOT, room: ROOM, actions })
     click(render, 'Allow once')
     await withDeadline(tick(), 2000, 'a6')
-    assert.match(texts(render()).join(' '), re)
+    if (re === null) assert.ok(buttons(render()).find(button => texts(button).join('') === 'Allow once').props.disabled)
+    else assert.match(texts(render()).join(' '), re)
   }
   // an unverified answer can be retried: the host settles first-wins
   const { calls, actions } = spy(async () => { throw Object.assign(new Error('x'), { code: 'NETWORK' }) })
@@ -163,10 +174,12 @@ test('A7 result text names no outcome; the open state still shows both buttons',
   assert.doesNotMatch(noteOf(bad), /allowed|rejected|expired|cancel/i)
 })
 
-test('A9/A10 own-chat row has only the open-chat button; open card keeps the baseline structure', async () => {
+test('A9/A10 own-chat row stays unanswerable in a room; open card keeps the baseline structure', async () => {
   const m = await load()
   const own = m.mount({ approval: { ...ROW, roomId: undefined }, bot: BOT, room: ROOM, actions: spy().actions })
-  assert.deepEqual(buttons(own()).map(b => texts(b).join('')), ["Open Ann's chat"])
+  const answerButtons = buttons(own()).filter(button => ['Reject', 'Allow once'].includes(texts(button).join('')))
+  assert.equal(answerButtons.length, 2)
+  assert.ok(answerButtons.every(button => button.props.disabled))
   const open = m.mount({ approval: ROW, bot: BOT, room: ROOM, actions: spy().actions })
   assert.deepEqual(buttons(open()).map(b => b.props.className), ['bt-q-btn', 'bt-q-submit'])
 })

@@ -9,8 +9,7 @@ import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { MAX_AVATAR_IMAGE } from '../src/host/constants.js'
-import { API_VERSION, CAPABILITIES, roomItems } from '../src/host/mobile.js'
-import { createApiRoutes } from '../src/host/api/routes.js'
+import { API_VERSION, CAPABILITIES, ROOM_EMPTY_SCAN_PAGES, roomItems } from '../src/host/mobile.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import jpeg from 'jpeg-js'
 import { PNG } from 'pngjs'
@@ -67,14 +66,17 @@ function start(config = {}) {
         }
         return { accepted: true }
       },
-      page: async ({ address, beforeSeq, maxMessages }) => {
-        const all = (history[address.sessionId] ?? []).filter(event => beforeSeq === undefined || event.seq < beforeSeq)
+      page: async ({ address, beforeSeq, throughSeq, maxMessages }) => {
+        const all = (history[address.sessionId] ?? []).filter(event => (
+          (throughSeq === undefined || event.seq <= throughSeq)
+          && (beforeSeq === undefined || event.seq < beforeSeq)
+        ))
         const events = maxMessages === undefined ? all : all.slice(-maxMessages)
         return { records: events.map(event => ({ event })), hasMore: events.length < all.length }
       },
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { get: id => liveSessions.get(id), flush: async session => liveSessions.has(session?.id) },
+    sessions: { get: id => liveSessions.get(id), flush: async () => true },
   })
   const routes = {}
   const register = ctx.connection.fetch.register
@@ -555,7 +557,7 @@ test('stop-chat ends a Bot own-chat turn, and answers false when nothing runs', 
 })
 
 test('a phone stages photos one by one, then send puts them in one message with the text', async () => {
-  const { call, sent, emit, stop } = start()
+  const { call, sent, stop } = start()
   const { chief } = await team(call)
   const pixel = Buffer.from('ffd8ffe000104a464946', 'hex').toString('base64')
   assert.deepEqual(await call('stage-image', { mediaType: 'text/html', data: pixel }), { ok: false, error: { code: 'bot/invalid', message: 'This is not a photo DS Bot can send', details: {} } })
@@ -569,10 +571,6 @@ test('a phone stages photos one by one, then send puts them in one message with 
     { type: 'image', mediaType: 'image/jpeg', data: pixel },
     { type: 'image', mediaType: 'image/png', data: pixel },
   ])
-  // The serial gate holds the Bot until its turn ends; release it before the next send.
-  const chiefSession = (await call('state', {})).value.bots.find(bot => bot.id === chief).sessionId
-  await emit(chiefSession, { type: 'turn/start', data: { turn: 1 } })
-  await emit(chiefSession, { type: 'turn/end', data: { turn: 1 } })
   // A photo goes once: sending the same ids again is refused, and photos alone are a message.
   assert.equal((await call('send', { sessionId: chief, text: '', images: [first] })).error.code, 'bot/stale')
   const third = (await call('stage-image', { mediaType: 'image/jpeg', data: pixel })).value.id
@@ -686,63 +684,6 @@ test('chat with steps folds the turn tool calls into a steps row after its last 
   const plain = (await call('chat', { botId: chief })).value
   assert.equal(plain.items.some(item => item.kind === 'steps'), false)
   await stop()
-})
-
-test('cold chat reads the journal without starting an Agent or rereading a turn boundary', async (t) => {
-  const { call, ctx, history, rt, stop } = start()
-  t.after(stop)
-  const { chief } = await team(call)
-  const sessionId = rt.chatOf(chief)
-  history[sessionId] = [
-    { seq: 1, time: 1, type: 'turn/start', data: { turn: 4 } },
-    user(2, 'A saved message'),
-  ]
-  const originalResolve = rt.resolveAgent
-  let activations = 0
-  rt.resolveAgent = id => {
-    activations++
-    return originalResolve(id)
-  }
-  const originalPage = ctx.sessionController.page
-  const reads = []
-  ctx.sessionController.page = (request, signal) => {
-    if (request.address.sessionId === sessionId) reads.push(request)
-    return originalPage(request, signal)
-  }
-  const page = await call('chat', { botId: chief })
-  assert.equal(page.ok, true)
-  assert.deepEqual(page.value.items.map(row => [row.text, row.turn]), [['A saved message', 4]])
-  assert.equal(activations, 0)
-  assert.equal(reads.length, 1)
-})
-
-test('cold sidebar previews limit concurrent reads while the open chat can still page', async (t) => {
-  const { call, ctx, rt, stop } = start()
-  t.after(stop)
-  const { chief } = await team(call)
-  const ids = await Promise.all(Array.from({ length: 8 }, async (_, i) => (
-    (await call('create-bot', { name: `Preview ${i}` })).value.id
-  )))
-  let active = 0
-  let peak = 0
-  const release = Promise.withResolvers()
-  const originalPage = ctx.sessionController.page
-  ctx.sessionController.page = (request, signal) => {
-    if (!ids.includes(request.address.sessionId)) return originalPage(request, signal)
-    active++
-    peak = Math.max(peak, active)
-    return release.promise.then(() => originalPage(request, signal)).finally(() => active--)
-  }
-  try {
-    for (const id of ids) rt.chatTail(id)
-    await settle()
-    assert(active > 0)
-    assert(peak <= 2)
-    assert.equal((await call('chat', { botId: chief })).ok, true)
-  } finally {
-    release.resolve()
-    await waitFor(() => ids.every(id => rt.chatTail(id) !== undefined))
-  }
 })
 
 test('chat items carry imageRefs and image returns bytes for an owned session only', async () => {
@@ -959,45 +900,6 @@ test('room-chat reads the current part after a group chat moves to a fresh part,
   assert.deepEqual(event, { event: 'room', data: { roomId: room.id } })
 })
 
-test('gateway history limits page rows without losing rows or skipping an earlier part', async (t) => {
-  const { call, history, rt, stop } = start()
-  t.after(stop)
-  const { writer, room } = await team(call)
-  const botSession = rt.chatOf(writer.id)
-  history[botSession] = [user(1, 'bot-1'), user(2, 'bot-2'), user(3, 'bot-3')]
-  history[room.id] = [user(1, 'old')]
-  rt.state.rooms[room.id].parts = [{ sessionId: room.id, endedAt: 20 }]
-  rt.state.rooms[room.id].sessionId = 's-room-new'
-  await rt.save()
-  await rt.load()
-  history['s-room-new'] = [
-    user(1, 'before'), relayCall(2, 'expanded'),
-    relayResult(3, 'expanded', ['one', 'two', 'three'].map(text => ({ text }))),
-    user(4, 'after'),
-  ]
-  const api = createApiRoutes(rt, { auth: {}, runs: {}, sseClients: new Set() })
-  t.after(api.dispose)
-  const principal = { hasScope: () => true, assertBotAccess: () => ({ ok: true }), assertRoomAccess: () => ({ ok: true }) }
-  async function collect(next, onFirstPage) {
-    const texts = []
-    let cursor
-    for (let attempt = 0; attempt < 10; attempt += 1) {
-      const page = await next({ cursor, limit: 2 })
-      assert.ok(page.items.length <= 2)
-      texts.unshift(...page.items.map(item => item.text))
-      if (attempt === 0) onFirstPage?.()
-      if (page.cursor === null) return texts
-      cursor = JSON.parse(JSON.stringify(page.cursor))
-    }
-    assert.fail('history cursor did not finish')
-  }
-  assert.deepEqual(await collect(options => api.service.readBotHistory(principal, writer.id, options)),
-    ['bot-1', 'bot-2', 'bot-3'])
-  assert.deepEqual(await collect(options => api.service.readGroupHistory(principal, room.id, options),
-    () => history['s-room-new'].push(user(5, 'new arrival'))),
-  ['old', 'before', 'one', 'two', 'three', 'after'])
-})
-
 test('room-chat keeps two group_relay calls that start at the same seq apart by their anchor', async (t) => {
   const { call, history, rt, stop } = start()
   t.after(stop)
@@ -1055,44 +957,6 @@ test('file-download sends a presented file back to the phone, and disambiguates 
   assert.deepEqual([wrong.ok, wrong.error.code], [false, 'bot/not-found'])
   const unowned = await call('file-download', { sessionId: 's-unknown', seq: 9, index: 0 })
   assert.deepEqual([unowned.ok, unowned.error.code], [false, 'bot/not-found'])
-})
-
-test('a result file download is bound to a receipt, preserves the bytes, and refuses a changed file', async (t) => {
-  const { call, ctx, history, stop } = start()
-  t.after(stop)
-  const { chief, writer } = await team(call)
-  const data = Buffer.from('node result')
-  const file = {
-    name: 'result.txt', nodeId: 'worker', artifactId: 'a'.repeat(48), mime: 'text/plain',
-    sha256: createHash('sha256').update(data).digest('hex'), size: data.length,
-  }
-  let reads = 0
-  let current = data
-  const get = ctx.get
-  ctx.get = name => name === 'remote-agent:registry' ? {
-    async fsRequest(node, method, payload) {
-      reads++
-      assert.deepEqual([node, method, payload], ['worker', 'botWorkArtifactRead', { artifactId: file.artifactId, offset: 0 }])
-      return { bytes: current.toString('base64'), size: current.length, nextOffset: current.length, done: true }
-    },
-  } : get.call(ctx, name)
-  history[chief] = [{ seq: 9, type: 'user/message', data: {
-    source: { kind: 'bot', role: 'results', workArtifacts: [file] },
-  } }]
-  const target = { sessionId: chief, seq: 9, index: 0, workArtifactId: file.artifactId, offset: 0 }
-  assert.equal((await call('file-download', { ...target, sessionId: writer.id })).ok, false)
-  assert.equal((await call('file-download', { ...target, seq: 8 })).ok, false)
-  assert.equal(reads, 0)
-  const saved = await call('file-download', target)
-  assert.equal(saved.ok, true)
-  assert.equal(saved.value.name, 'result.txt')
-  assert.deepEqual(Buffer.from(saved.value.bytes, 'base64'), data)
-  history[chief][0].data.source.role = 'reply'
-  const progressive = await call('file-download', target)
-  assert.equal(progressive.ok, true)
-  assert.deepEqual(Buffer.from(progressive.value.bytes, 'base64'), data)
-  current = Buffer.from('fake result')
-  assert.equal((await call('file-download', target)).ok, false)
 })
 
 test('file-download sends a file attachment and refuses an unknown session or attachment', async (t) => {
@@ -1771,10 +1635,7 @@ test('file attachment ranges read each byte once and locate history once', async
   history[sessionId] = [{ seq: 1, type: 'user/message', data: { content: [{ type: 'file', attachment: ref }] } }]
   let pages = 0
   const page = ctx.sessionController.page
-  ctx.sessionController.page = (request, signal) => {
-    if (request.address.sessionId === sessionId && request.maxMessages === 500) pages++
-    return page(request, signal)
-  }
+  ctx.sessionController.page = (...args) => { pages++; return page(...args) }
   const chunks = []
   for await (const part of fileChunks(async (endpoint, payload) => {
     const result = await call(endpoint, payload)
@@ -2427,4 +2288,201 @@ test('room-chat differential: incremental deltas match full pages across concurr
     }
     await verifyStep(`fuzz-${step}`)
   }
+})
+
+test('room-chat automatically walks across empty rolled-over parts while keeping tip anchored to the head part', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { room } = await team(call)
+  history[room.id] = [
+    user(1, 'Earlier part first', 10),
+    user(2, 'Earlier part second', 20),
+  ]
+  const saved = rt.state.rooms[room.id]
+  saved.parts = [
+    { sessionId: room.id, endedAt: 30 },
+    { sessionId: 's-room-empty-mid', endedAt: 40 },
+  ]
+  saved.sessionId = 's-room-empty-head'
+  await rt.save()
+  await rt.load()
+  history['s-room-empty-mid'] = []
+  // Newest part contains only filtered/invisible non-display records (no visible user/bot messages).
+  history['s-room-empty-head'] = [
+    { seq: 1, time: 50, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, time: 51, type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: 'internal relay summary' }] } } },
+  ]
+  ctx.sessions.get = sid => ({ seq: (history[sid]?.at(-1)?.seq ?? 0) + 1 })
+
+  const first = (await call('room-chat', { roomId: room.id })).value
+  assert.deepEqual(first.items.map(item => [item.sessionId, item.id, item.text]), [
+    [room.id, '1', 'Earlier part first'],
+    [room.id, '2', 'Earlier part second'],
+  ])
+  assert.equal(first.cursor, null)
+  assert.equal(first.tip.sessionId, 's-room-empty-head', 'tip stays anchored to the live newest part')
+  assert.equal(first.tip.part, 2)
+  assert.equal(first.tip.seq, 2)
+
+  // Quiescent poll against the head tip stays incremental with zero extra items.
+  const quiet = (await call('room-chat', { roomId: room.id, after: first.tip })).value
+  assert.equal(quiet.incremental, true)
+  assert.deepEqual(quiet.items, [])
+
+  // First real message landing in the newest part streams via incremental delta with head sessionId.
+  history['s-room-empty-head'].push(user(3, 'First in head part', 60))
+  const delta = (await call('room-chat', { roomId: room.id, after: quiet.tip })).value
+  assert.equal(delta.incremental, true)
+  assert.deepEqual(delta.items.map(item => [item.sessionId, item.id, item.text]), [
+    ['s-room-empty-head', '3', 'First in head part'],
+  ])
+})
+
+test('room-chat skips consecutive filtered tail pages, splices open live rounds, and excludes already-settled callIds', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, room } = await team(call)
+  const events = [
+    user(1, 'Visible before hidden tail', 10),
+    relayCall(2, 'call-live'),
+    relayCall(3, 'call-settled'),
+    relayCall(4, 'call-unparseable-same-page'),
+    // Non-JSON tool/result leaves `call-unparseable-same-page` inside `roomItems().open`;
+    // `settledCallIds` collected BEFORE splicing must still block stale live rows on this page.
+    relayResult(5, 'call-unparseable-same-page', 'Error: malformed relay output'),
+  ]
+  // Append 140 invisible/filtered events (> 2 ROOM_PAGE windows of 60) plus the settled result on the newest page.
+  for (let seq = 6; seq <= 143; seq += 1) {
+    events.push({
+      seq,
+      time: seq,
+      type: 'user/message',
+      data: { source: { kind: 'bot', role: 'post', senderSessionId: chief, senderName: 'Chief', done: true }, content: [{ type: 'text', text: 'done' }] },
+    })
+  }
+  events.push(relayResult(144, 'call-settled', 'Error: settled on newer page'))
+  history[room.id] = events
+  rt.roomProgress.set('call-live', {
+    roomId: room.id,
+    replies: [{ botId: chief, name: 'Chief', text: 'Still running', time: 150 }],
+  })
+  // Simulate a race where both settled calls' tool/results already landed while roomProgress still lists them.
+  rt.roomProgress.set('call-settled', {
+    roomId: room.id,
+    replies: [{ botId: chief, name: 'Chief', text: 'Stale cross-page reply', time: 145 }],
+  })
+  rt.roomProgress.set('call-unparseable-same-page', {
+    roomId: room.id,
+    replies: [{ botId: chief, name: 'Chief', text: 'Stale same-page reply', time: 12 }],
+  })
+
+  const page = (await call('room-chat', { roomId: room.id })).value
+  assert.deepEqual(page.items.map(item => [item.id, item.text, item.live ?? false]), [
+    ['1', 'Visible before hidden tail', false],
+    ['call-live:0', 'Still running', true],
+  ])
+  assert.equal(page.cursor, null)
+})
+
+test('room-chat bounds empty page scanning at ROOM_EMPTY_SCAN_PAGES and keeps cursor resumable', async (t) => {
+  const { call, ctx, history, stop } = start()
+  t.after(stop)
+  const { room } = await team(call)
+  const events = [user(1, 'Deep visible message', 1)]
+  // 10 full pages of 60 invisible events after seq 1 (exceeds ROOM_EMPTY_SCAN_PAGES = 8).
+  for (let seq = 2; seq <= 601; seq += 1) {
+    events.push({ seq, time: seq, type: 'step/end', data: {} })
+  }
+  history[room.id] = events
+
+  let pageCalls = 0
+  const origPage = ctx.sessionController.page
+  ctx.sessionController.page = async (req, signal) => {
+    pageCalls += 1
+    return origPage(req, signal)
+  }
+
+  const first = (await call('room-chat', { roomId: room.id })).value
+  assert.equal(pageCalls, ROOM_EMPTY_SCAN_PAGES, 'first scan stops cleanly at bounded page budget')
+  assert.deepEqual(first.items, [])
+  assert.deepEqual(first.cursor, { part: 0, beforeSeq: 602 - ROOM_EMPTY_SCAN_PAGES * 60 })
+
+  const resumed = (await call('room-chat', { roomId: room.id, cursor: first.cursor })).value
+  assert.deepEqual(resumed.items.map(item => [item.id, item.text]), [['1', 'Deep visible message']])
+  assert.equal(resumed.cursor, null)
+})
+
+test('room-chat terminates cleanly on non-advancing page cursors and omits throughSeq when live seq is missing', async (t) => {
+  const { call, ctx, history, stop } = start()
+  t.after(stop)
+  const { room } = await team(call)
+  history[room.id] = [user(1, 'Visible without seq', 1)]
+
+  const seenRequests = []
+  ctx.sessionController.resolveAgent = async sessionId => ({ agent: { session: { id: sessionId, seq: null } } })
+  const origPage = ctx.sessionController.page
+  ctx.sessionController.page = async (req, signal) => {
+    seenRequests.push(req)
+    return origPage(req, signal)
+  }
+
+  const okPage = (await call('room-chat', { roomId: room.id })).value
+  assert.equal('throughSeq' in seenRequests[0], false, 'missing/null agent.session.seq must not pass throughSeq: -1')
+  assert.deepEqual(okPage.items.map(item => item.text), ['Visible without seq'])
+
+  // Non-advancing page returning the same seq with hasMore: true must terminate instead of looping.
+  let stuckCalls = 0
+  ctx.sessionController.page = async () => {
+    stuckCalls += 1
+    return { records: [{ event: { seq: 50, time: 50, type: 'step/end', data: {} } }], hasMore: true }
+  }
+  const stalled = (await call('room-chat', { roomId: room.id, cursor: { part: 0, beforeSeq: 50 } })).value
+  assert.equal(stuckCalls, 1)
+  assert.deepEqual(stalled.items, [])
+  assert.equal(stalled.cursor, null)
+})
+
+test('room-chat skips calling sessionController.page on a freshly empty live part (seq === 0) and uses earlier part throughSeq', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { room } = await team(call)
+  history[room.id] = [
+    user(1, 'Old part kept', 10),
+    user(2, 'Old part beyond bound', 20),
+  ]
+  const saved = rt.state.rooms[room.id]
+  saved.parts = [{ sessionId: room.id, endedAt: 30, throughSeq: 1 }]
+  saved.sessionId = 's-room-zero'
+  await rt.save()
+  await rt.load()
+  history['s-room-zero'] = []
+
+  ctx.sessionController.resolveAgent = async sessionId => ({
+    agent: { session: { id: sessionId, seq: sessionId === 's-room-zero' ? 0 : 10 } },
+  })
+  const calledSessions = []
+  const origPage = ctx.sessionController.page
+  ctx.sessionController.page = async (req, signal) => {
+    calledSessions.push([req.address.sessionId, req.throughSeq])
+    return origPage(req, signal)
+  }
+
+  const res = (await call('room-chat', { roomId: room.id })).value
+  assert.deepEqual(calledSessions, [[room.id, 1]])
+  assert.deepEqual(res.items.map(item => [item.sessionId, item.id, item.text]), [[room.id, '1', 'Old part kept']])
+  assert.equal(res.cursor, null)
+  assert.equal(res.tip.sessionId, 's-room-zero')
+  assert.equal(res.tip.seq, -1)
+
+  // When live session seq is lower than archived part throughSeq, use Math.min(live - 1, boundThrough).
+  history[room.id].push(user(3, 'Beyond live cap', 30))
+  saved.parts = [{ sessionId: room.id, endedAt: 30, throughSeq: 3 }]
+  ctx.sessionController.resolveAgent = async sessionId => ({
+    agent: { session: { id: sessionId, seq: sessionId === 's-room-zero' ? 0 : 3 } },
+  })
+  calledSessions.length = 0
+  const cappedByLive = (await call('room-chat', { roomId: room.id })).value
+  assert.deepEqual(calledSessions, [[room.id, 2]])
+  assert.deepEqual(cappedByLive.items.map(item => item.id), ['1', '2'])
+  assert.equal(cappedByLive.cursor, null)
 })

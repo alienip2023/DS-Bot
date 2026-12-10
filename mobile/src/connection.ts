@@ -2,6 +2,7 @@ import { Platform } from 'react-native'
 import { phoneName } from './phone-name.ts'
 import { RelayTransport, RpcClient, SecureTransport } from '../../link/src/index.ts'
 import type { PhoneIdentity, SavedComputer } from './store.ts'
+import { canSendCloudTokenToRelay, getCloudAccessToken, invalidateRelayAuthInfo, isAccountAuthError, loadCloudSession, resolveRelayTokenIssuer } from './team/cloud-auth.ts'
 import type { ConnectorsView } from './team/connectors.ts'
 import type { LearningProposal } from './screens/chat/learning.ts'
 
@@ -29,7 +30,7 @@ export interface Bot {
   // The DSH permission preset the Bot runs with; unset runs on the default one.
   permission?: string
   // A credential or balance failure that stops the Bot until the user fixes it (turns.js).
-  blocked?: { code: string; status?: number; provider?: string; at?: number }
+  blocked?: { code: string; status?: number; provider?: string; at?: number; roomId?: string; sessionId?: string }
   // The newest turn failure per part, cleared once a later turn succeeds (turns.js).
   failures?: Record<string, { turn?: number; code?: string; message?: string; provider?: string; at?: number }>
   color?: string
@@ -220,8 +221,24 @@ export interface MailRequest {
   status?: string
 }
 
+function openAndroidRelaySocket(url: string): WebSocket {
+  // React Native extends the browser constructor with native request headers.
+  const NativeWebSocket = WebSocket as new (url: string, protocols: undefined, options: { headers: Record<string, string> }) => WebSocket
+  return new NativeWebSocket(url, undefined, { headers: { Origin: '' } })
+}
+
 /** Opens the encrypted link to the computer. The pairing code goes only with the first connection. */
-export async function openLink(computer: SavedComputer, identity: PhoneIdentity, pairingCode?: string): Promise<RpcClient> {
+export async function openLink(
+  computer: SavedComputer,
+  identity: PhoneIdentity,
+  pairingCode?: string,
+  options?: { signal?: AbortSignal },
+): Promise<RpcClient> {
+  const signal = options?.signal
+  const throwIfAborted = () => {
+    if (signal?.aborted) throw Object.assign(new Error('Link dial aborted'), { code: 'LINK_ABORTED' })
+  }
+  throwIfAborted()
   let validServer = false
   try {
     const parsed = new URL(computer.server)
@@ -232,18 +249,58 @@ export async function openLink(computer: SavedComputer, identity: PhoneIdentity,
   if (!validServer) {
     throw Object.assign(new Error('Invalid relay server address'), { code: 'SERVER_UNREACHABLE' })
   }
-  const relay = new RelayTransport(computer.server, {
-    deviceId: identity.deviceId,
-    identityKey: identity.publicKey,
-    accessToken: identity.accessToken,
-    targetDeviceId: computer.hostDeviceId,
-  })
-  const secure = new SecureTransport(relay, identity, { deviceId: computer.hostDeviceId, identityKey: computer.hostKey }, {
-    hello: { name: phoneName(Platform.OS, Platform.constants as Parameters<typeof phoneName>[1]), ...(pairingCode === undefined ? {} : { pairingCode }) },
-  })
-  const client = new RpcClient(secure)
-  await client.connect()
-  return client
+  const allowCloudToken = canSendCloudTokenToRelay(computer.server)
+  const connectWith = async (forceRefresh: boolean): Promise<RpcClient> => {
+    throwIfAborted()
+    const session = allowCloudToken ? await loadCloudSession() : null
+    throwIfAborted()
+    const expectedIssuer = session
+      ? await resolveRelayTokenIssuer(computer.server, { bypassCache: forceRefresh, sessionIssuer: session.issuer })
+      : null
+    throwIfAborted()
+    const relay = new RelayTransport(computer.server, {
+      deviceId: identity.deviceId,
+      identityKey: identity.publicKey,
+      accessToken: identity.accessToken,
+      ...(Platform.OS === 'android' ? { createSocket: openAndroidRelaySocket } : {}),
+      ...(expectedIssuer ? { getAccountToken: () => getCloudAccessToken({ issuer: expectedIssuer, forceRefresh }) } : {}),
+      targetDeviceId: computer.hostDeviceId,
+    })
+    const secure = new SecureTransport(relay, identity, { deviceId: computer.hostDeviceId, identityKey: computer.hostKey }, {
+      hello: { name: phoneName(Platform.OS, Platform.constants as Parameters<typeof phoneName>[1]), ...(pairingCode === undefined ? {} : { pairingCode }) },
+    })
+    const client = new RpcClient(secure)
+    const onAbort = () => { void client.close().catch(() => {}) }
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        onAbort()
+        throwIfAborted()
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+    try {
+      await client.connect()
+      if (signal?.aborted) {
+        await client.close().catch(() => {})
+        throwIfAborted()
+      }
+      return client
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
+  try {
+    return await connectWith(false)
+  } catch (failure) {
+    if (signal?.aborted) throw failure
+    if (isAccountAuthError(failure)) {
+      invalidateRelayAuthInfo(computer.server)
+    }
+    if ((failure as { code?: unknown })?.code === 'ACCOUNT_AUTH_EXPIRED') {
+      return connectWith(true)
+    }
+    throw failure
+  }
 }
 
 /** Calls one DS Bot endpoint on the computer, the same one its window calls. */

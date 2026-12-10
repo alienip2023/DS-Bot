@@ -836,6 +836,47 @@ test('createTeam wires host speech service, switches back from Classic mode on B
   assert.doesNotMatch(appSrc, /\bNotificationWatcher\b/)
 })
 
+test('a desktop renderer reload reopens the selected chat on its current part', async () => {
+  const { sandbox, exports, readHook } = createHarness()
+  const selection = new Map()
+  sandbox.sessionStorage = {
+    getItem: key => selection.get(key) ?? null,
+    setItem: (key, value) => selection.set(key, value),
+    removeItem: key => selection.delete(key),
+  }
+  const main = { id: 'chief', name: 'Chief' }
+  let worker = { id: 'worker', name: 'Worker', sessionId: 'worker-first' }
+  sandbox.__testCall = async endpoint => endpoint === 'state' ? {
+    revision: 1, modelsKey: 'm1', mainBotId: main.id,
+    bots: worker ? [main, worker] : [main], rooms: [], agents: [],
+  } : {}
+
+  const first = exports.createTeam()
+  const stopFirst = first.start()
+  try {
+    await tick()
+    assert.equal(readHook(first.hooks.useShown), 'chief')
+    first.actions.openSession('worker')
+    assert.equal(readHook(first.hooks.useShown), 'worker-first')
+  } finally { stopFirst() }
+
+  worker = { ...worker, sessionId: 'worker-current' }
+  const reloaded = exports.createTeam()
+  const stopReloaded = reloaded.start()
+  try {
+    await tick()
+    assert.equal(readHook(reloaded.hooks.useShown), 'worker-current')
+  } finally { stopReloaded() }
+
+  worker = undefined
+  const afterRemoval = exports.createTeam()
+  const stopAfterRemoval = afterRemoval.start()
+  try {
+    await tick()
+    assert.equal(readHook(afterRemoval.hooks.useShown), 'chief')
+  } finally { stopAfterRemoval() }
+})
+
 test('sidebar toggles cleanly between shown and 0px hidden, persists width, and keeps single-column Bot layout and macOS rail toggle rules', () => {
   const { sandbox, exports, readHook } = createHarness()
   const team = exports.createTeam()
@@ -909,6 +950,43 @@ test('sidebar toggles cleanly between shown and 0px hidden, persists width, and 
   assert.doesNotMatch(macosCss, /\.bt-title-toggle|\.bt-leftcol/)
 })
 
+test('createTeam carries side-app opens on an unchanged state answer and persists file tabs', async () => {
+  const { sandbox, exports, readHook, storageMap } = createHarness()
+  let stateCalls = 0
+  const open = { openId: 'open-1', v: 1, app: 'canvas', sessionId: 's1', workspaceTag: 'tag', displayPath: 'draft.html' }
+  sandbox.__testCall = async (endpoint) => {
+    if (endpoint === 'state') {
+      stateCalls += 1
+      if (stateCalls === 1) {
+        return {
+          revision: 1, modelsKey: 'm1', browser: false, mainBotId: 'b1',
+          bots: [{ id: 'b1', name: 'Alpha', sessions: ['s1'] }], rooms: [], agents: [],
+        }
+      }
+      return { revision: 1, modelsKey: 'm1', unchanged: true, sideAppOpens: { s1: open } }
+    }
+    if (endpoint === 'update-check') return { available: false, phase: 'idle' }
+    return {}
+  }
+  const team = exports.createTeam()
+  const stop = team.start()
+  try {
+    await tick(); await tick()
+    assert.equal(readHook(team.hooks.useRoster).ready, true)
+    assert.deepEqual(plain(readHook(team.hooks.useUi).fileTabs), {})
+    await team.actions.refreshLocale()
+    await tick()
+    assert.deepEqual(plain(readHook(team.hooks.useRoster).sideAppOpens), { s1: open })
+    await team.actions.openSideApp('b1', { v: 1, app: 'reader', sessionId: 's1', workspaceTag: 'tag', displayPath: 'docs/a.md' })
+    const ui = readHook(team.hooks.useUi)
+    assert.equal(ui.view, 'reader')
+    assert.equal(ui.fileTab !== null, true)
+    assert.equal((storageMap.get('ds-bot:side-apps') ?? '').includes('docs/a.md'), true)
+  } finally {
+    stop()
+  }
+})
+
 test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores focus only on dismiss', async () => {
   const appStubs = {
     'characters.js': 'export const maskOf = () => ""',
@@ -916,6 +994,8 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'enter-key.js': 'export const sendsOnEnter = () => true; export const isImeComposing = () => false',
     'feedback.js': 'export const ErrorToast = () => null',
     'header.js': 'export const HeaderPill = () => null; export const ConnectionIslandPod = () => null',
+    'todo-island.js': 'export const TodoIslandPod = () => null; export const hasActiveTodos = () => false',
+    'classic-goal-island.js': 'export const ClassicGoalIslandPod = () => null',
     'island.js': 'export const DynamicIsland = () => null',
     'i18n.js': 'export const t = s => s; export const language = () => "en"',
     'icons.js': 'export const SidebarIcon = () => ({ type: "svg", props: { children: [] } })',
@@ -946,7 +1026,8 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'right-panel-tabs.js': 'export const buildWorkspaceTabs = () => []; export const buildWorkspacePluginMenuItems = () => []',
     'retryable-lazy.js': 'export const createChunkLoader = fn => fn; export const createRetryableLazy = () => () => null',
     'shortcuts.js': 'export const ShortcutsDialog = () => null; export const isMacPlatform = () => false; export const matchGlobalShortcut = (...args) => globalThis.__testMatchShortcut?.(...args) ?? null; export const resolveActiveModal = () => null; export const setLiveShortcutContext = () => {}',
-    'shortcuts-model.js': 'export const SHORTCUT_BY_ID = {}; export const isCommandAvailable = () => false; export const isShortcutRecording = () => false; export const shortcutsStore = { getSnapshot: () => ({}), subscribe: () => () => {} }; export const visibleClassicSessions = () => []; export const visibleSidebarTargets = () => globalThis.__testSidebarTargets ?? []',
+    'shortcuts-dialog.js': 'export const ShortcutsDialog = () => null',
+    'shortcuts-model.js': 'export const MOUSE_BACK_CODE = "MouseBack"; export const MOUSE_FORWARD_CODE = "MouseForward"; export const SHORTCUT_BY_ID = {}; export const dispatchShortcutMouseRecord = () => false; export const isCommandAvailable = () => false; export const isShortcutRecording = () => false; export const mouseButtonCodeOfEvent = () => ""; export const resolveMouseShortcutEvent = () => ({ id: null, matchedId: null, bound: false, binding: null }); export const shortcutsStore = { getSnapshot: () => ({}), subscribe: () => () => {} }; export const visibleClassicSessions = () => []; export const visibleSidebarTargets = () => globalThis.__testSidebarTargets ?? []',
     'sidebar-slots.js': 'export const useSidebarPanel = (_registry, id) => globalThis.__testSidebarPanels?.get(id); export const SidebarFooterActions = () => null; export const SidebarMainPanel = () => null; export const SidebarSlotRows = () => null',
     'slots.js': 'export const RIGHT_PANE_TAB_SLOT = "rp"; export const ShellOverlayHost = () => null; export const slots = {}; export const useSlotEntries = () => []',
     'team.js': 'export const createTeam = () => globalThis.__testTeam',

@@ -66,6 +66,7 @@ import * as releaseNotes from './src/host/release-notes.js'
 import * as dshUpdate from './src/host/dsh-update.js'
 import * as thinking from './src/host/thinking.js'
 import * as threadQueue from './src/host/thread-queue.js'
+import * as cloudAuth from './src/host/cloud-auth.js'
 import * as channel from './src/host/channel.js'
 import * as joinedTurn from './src/host/joined-turn.js'
 import * as nodeCards from './src/host/node-cards.js'
@@ -113,6 +114,7 @@ import * as capabilityShare from './src/host/capability-share.js'
 import * as waker from './src/host/waker.js'
 import { installBotCodeMode } from './src/host/bot-code-mode.js'
 import * as deepseekServices from './src/host/deepseek-services.js'
+import * as sideApp from './src/host/side-app.js'
 import * as mentions from './src/host/mentions.js'
 
 export { COLORS } from './src/host/constants.js'
@@ -144,7 +146,7 @@ export const MODULES = [
   images, avatarLibrary, appearance, secrets, connectors, capabilities, plugins, learning,
   schedules, browser, browserPlugins, computer, inbox, chatgpt, providerGate, usage, update, releaseNotes, dshUpdate,
   telemetry, thinking, threadQueue, mobile, sessionControls, feed, fonts, sessionFollow, jobs,
-  workspacePanel, engineSettings, messageFeedback, phone, im, externalApi, channel, remote,
+  workspacePanel, engineSettings, messageFeedback, cloudAuth, phone, im, externalApi, channel, remote,
   joinedTurn, nodeCards, joinedAttachments, nodeTeam, steerAsk, joinedPrompt, threadPrompt,
   mirrorGuard, joinedCreate, configSource, nodeConfig, joinedPage, officeSkills, goalSkills,
   maintenanceSkills, manualSkills, localAgents, botNetwork, botLink, convReplica, teamAct,

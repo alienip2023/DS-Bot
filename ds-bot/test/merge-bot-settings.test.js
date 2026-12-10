@@ -27,6 +27,7 @@ function walk(node, found = []) {
   if (Array.isArray(node)) { for (const child of node) walk(child, found); return found }
   if (node === null || node === undefined || typeof node !== 'object') return found
   found.push(node)
+  if (node.type?.name === 'RunModeCard') return walk(node.type(node.props), found)
   walk(node.props?.children, found)
   return found
 }

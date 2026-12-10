@@ -848,7 +848,7 @@ export function TeamSidebar(props) {
       activePanes: [],
       snapPx,
       clearInline(restorePanes) {
-        for (const col of state.activeCols) col.style.removeProperty('margin-left')
+        for (const col of state.activeCols) chatRoom.setColumnLeft(col, null)
         state.activeCols = []
         for (const pane of state.activePanes) {
           if (restorePanes && pane.isConnected) pane.style.left = `${state.finalPushed}px`
@@ -898,7 +898,7 @@ export function TeamSidebar(props) {
           col.style.transform = `translate3d(${Math.min(0, slide - width)}px,0,0)`
         }
         if (state.activeCols.length > 0) {
-          for (const center of state.activeCols) center.style.setProperty('margin-left', `${margin}px`, 'important')
+          for (const center of state.activeCols) chatRoom.setColumnLeft(center, margin)
         } else if (typeof document !== 'undefined') {
           chatRoom.setLeft(margin)
         }
@@ -1035,7 +1035,7 @@ export function TeamSidebar(props) {
       column.style.setProperty('--bt-lc-w', `${width}px`)
       const occupied = at.left === 'open' ? width : RAIL_WIDTH
       const push = Math.max(0, occupied - collapsedWidthRef.current)
-      for (const col of columns) col.style.setProperty('margin-left', `${push}px`, 'important')
+      for (const col of columns) chatRoom.setColumnLeft(col, push)
       for (const pane of panes) pane.style.left = `${occupied}px`
     }
     // A snap crossing arms the spring for the switch's glide; the timer takes it
@@ -1091,7 +1091,7 @@ export function TeamSidebar(props) {
         if (commitLanded && column.isConnected && !column.hasAttribute('data-leaving') && modeRef.current !== 'hidden' && dragState.landedPushed !== null) {
           chatRoom.setLeft(Math.max(0, dragState.landedPushed - collapsedWidthRef.current))
         }
-        for (const col of columns) { col.style.removeProperty('margin-left'); col.style.removeProperty('transition') }
+        for (const col of columns) { chatRoom.setColumnLeft(col, null); col.style.removeProperty('transition') }
         column.style.removeProperty('--bt-lc-w')
         delete column.dataset.folding
         chatRoom.hold(false)
@@ -1266,11 +1266,11 @@ export function TeamSidebar(props) {
   // The foot stands in for the shell's hidden footer: the account avatar, and on
   // the rail the inbox and new-chat buttons above it.
   const foot = wideContent
-    ? h('div', { className: 'bt-leftcol-foot' }, h(AccountLauncher, { seat: false, actions }), h(PluginsButton, { actions }), props.renderFooterActions?.(wideContent))
+    ? h('div', { className: 'bt-leftcol-foot' }, h(AccountLauncher, { seat: false, roster, actions }), h(PluginsButton, { actions }), props.renderFooterActions?.(wideContent))
     : h('div', { className: 'bt-leftcol-foot bt-leftcol-foot-rail' },
         h(InboxEntry, { roster, open: inboxOpen, rail: true, actions: rowActions }),
         h('button', { type: 'button', className: 'bt-round', 'aria-label': t('New…'), title: t('New…'), onClick: () => actions.openNewChat('new') }, h(PlusIcon)),
-        h(AccountLauncher, { seat: false, actions }),
+        h(AccountLauncher, { seat: false, roster, actions }),
         h(PluginsButton, { actions }),
         props.renderFooterActions?.(wideContent))
   const content = h('div', { className: wideContent ? 'bt-side' : 'bt-side bt-rail', onKeyDown: typeToSearch },
@@ -1441,13 +1441,19 @@ const NO_SNAPSHOT = () => null
 // `seat` is the shell's settings.launcher seat: at priority -10 the whale wins it
 // over a shell account plugin's own launcher (the Desktop's "··· More"), which comes
 // back in Agent mode; FooterAccount stands in while no seat exists at all.
-export function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSettings, actions: rawActions }) {
+export function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSettings, roster: rosterProp, hooks, actions: rawActions }) {
   const actions = rawActions && typeof rawActions.openSettings === 'function'
     ? rawActions
     : {
       ...rawActions,
       ...(typeof seatOpenSettings === 'function' ? { openSettings: (page) => seatOpenSettings(page) } : {}),
     }
+  const rosterSource = hooks?.roster
+  const syncedRoster = useSyncExternalStore(
+    rosterSource?.subscribe ?? NO_SUBSCRIBE,
+    rosterSource ? () => rosterSource.getSnapshot() : NO_SNAPSHOT,
+  )
+  const activeRoster = rosterProp ?? syncedRoster
   const [open, setOpen] = useState(false)
   useLayoutEffect(() => {
     if (!seat) return undefined
@@ -1482,9 +1488,18 @@ export function AccountLauncher({ seat = true, settingsOpen, openSettings: seatO
   const signedIn = signIn !== null && typeof ops.signOut === 'function' && account?.view?.status === 'credential-stored'
   const signedOut = signIn !== null && typeof actions.signIn === 'function' && account?.view?.status === 'signed-out'
   const accountT = actions.accountT?.() ?? (key => key)
+  const hasCloudAuth = typeof actions.cloudAuthStatus === 'function'
+  const cloudAuth = activeRoster?.cloudAuth ?? null
+  const cloudSignedIn = hasCloudAuth && Boolean(cloudAuth?.signedIn && cloudAuth?.user)
+  const cloudLabel = cloudSignedIn ? (cloudAuth.user.displayName || cloudAuth.user.email || '') : ''
+  const cloudReadOnly = Boolean(activeRoster?.readOnly)
   const [confirm, setConfirm] = useState(null)
   const [busy, setBusy] = useState(false)
   const [signOutError, setSignOutError] = useState('')
+  const askCloudSignOut = () => {
+    setSignOutError('')
+    setConfirm('cloud')
+  }
   const askSignOut = async () => {
     setSignOutError('')
     let state = 'none'
@@ -1498,7 +1513,8 @@ export function AccountLauncher({ seat = true, settingsOpen, openSettings: seatO
     setBusy(true)
     setSignOutError('')
     try {
-      await ops.signOut()
+      if (confirm === 'cloud') await actions.cloudAuthSignOut?.()
+      else await ops.signOut()
       setConfirm(null)
       setOpen(false)
     } catch (error) {
@@ -1532,18 +1548,28 @@ export function AccountLauncher({ seat = true, settingsOpen, openSettings: seatO
     ].filter(Boolean),
     typeof actions.setSurface === 'function' ? [[t('Classic Agent mode'), SwitchIcon, () => actions.setSurface('agent')]] : null,
   ].filter(Boolean)
-  if (signedIn) groups.push([[accountT('signOut'), SignOutIcon, askSignOut, undefined, true]])
-  else if (signedOut) groups.push([[t('Sign in to DeepSeek'), SignInIcon, () => actions.signIn()]])
+  if (hasCloudAuth) {
+    if (cloudSignedIn) groups.push([[t('Sign out'), SignOutIcon, askCloudSignOut, cloudLabel || undefined, true]])
+    else if (typeof actions.openSettings === 'function') groups.push([[t('Sign in to DS Bot'), SignInIcon, () => actions.openSettings('account')]])
+  } else if (signedIn) {
+    groups.push([[accountT('signOut'), SignOutIcon, askSignOut, undefined, true]])
+  } else if (signedOut) {
+    groups.push([[t('Sign in to DeepSeek'), SignInIcon, () => actions.signIn()]])
+  }
+  const confirmLabel = confirm === 'cloud' ? t('Sign out') : accountT('signOut')
+  const confirmText = confirm === 'cloud'
+    ? t('Sign out of your DS Bot account?')
+    : accountT(confirm === 'running' ? 'signOutRunningDescription' : confirm === 'unknown' ? 'signOutUnknownDescription' : 'signOutDescription')
   return h(Fragment, null,
     h('button', { ref: button, type: 'button', className: 'bt-account', 'aria-label': t('Account'), 'aria-haspopup': 'menu', 'aria-expanded': open, onClick: toggle },
       h('span', { className: 'bt-you', 'aria-hidden': true }, h(GearIcon))),
     open && box ? createPortal(h('div', { ref: menuRef, className: 'bt-menu bt-menu-up bt-account-menu', role: 'menu', 'aria-label': t('Account'), style: box },
-      confirm !== null ? h('div', { className: 'bt-confirm', role: 'alertdialog', 'aria-label': accountT('signOut') },
-        h('p', { className: 'bt-confirm-text' }, accountT(confirm === 'running' ? 'signOutRunningDescription' : confirm === 'unknown' ? 'signOutUnknownDescription' : 'signOutDescription')),
+      confirm !== null ? h('div', { className: 'bt-confirm', role: 'alertdialog', 'aria-label': confirmLabel },
+        h('p', { className: 'bt-confirm-text' }, confirmText),
         signOutError !== '' ? h('p', { className: 'bt-confirm-error', role: 'alert' }, signOutError) : null,
         h('div', { className: 'bt-confirm-row' },
           h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: cancelSignOut }, t('Cancel')),
-          h('button', { type: 'button', className: 'bt-confirm-go', disabled: busy, onClick: () => { void runSignOut() } }, accountT('signOut'))))
+          h('button', { type: 'button', className: 'bt-confirm-go', disabled: busy || (confirm === 'cloud' && cloudReadOnly), onClick: () => { void runSignOut() } }, confirmLabel)))
         : groups.map((group, index) => h(Fragment, { key: index },
           index > 0 ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
           group.map(([label, Icon, run, hint, stay]) => h('button', {

@@ -4,7 +4,7 @@
 // has it replaced by [secret:<NAME>] before it leaves.
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, copyFileSync, readFileSync, statSync } from 'node:fs'
-import { chmod, mkdir, unlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, unlink } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { approveEscalation, ESCALATION_TARGETS, validateEscalationArgs } from '@deepseek-ai/dsh-sandbox'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -16,8 +16,10 @@ import { createSecretRefs, hashShellValue, shellFileKey } from './secret-refs.js
 import { createDefaultProviderRegistry } from './secret-providers/registry.js'
 import { createSecretResolver } from './secret-providers/resolver.js'
 import { serviceOf } from './services.js'
-import { replaceFile } from './files.js'
+import { replaceFile, writeFileFlushed } from './files.js'
 import { output } from './tools.js'
+
+export const GROUP_SCHEDULE_LOCKED = 'The vault is locked or unavailable. Open Settings → Secrets before scheduling a group message.'
 
 export const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/
 export const ENV_PREFIX = 'DSH_SECRET_'
@@ -150,16 +152,33 @@ export function redactor(entries, { anonymous = false, metadata = [] } = {}) {
   if (pairs.length === 0) return Object.assign(text => text, { pendingAt: text => text.length })
   const seenNeedles = new Set()
   const unique = []
+  const byFirstChar = new Map()
+  let minNeedleLen = Infinity
+  let maxNeedleLen = 0
   for (const [needle, label, short] of pairs) {
     if (seenNeedles.has(needle)) continue
     seenNeedles.add(needle)
-    unique.push([needle, label, short])
+    const entry = [needle, label, short]
+    unique.push(entry)
+    const len = needle.length
+    if (len < minNeedleLen) minNeedleLen = len
+    if (len > maxNeedleLen) maxNeedleLen = len
+    const code = needle.charCodeAt(0)
+    let bucket = byFirstChar.get(code)
+    if (bucket === undefined) {
+      bucket = []
+      byFirstChar.set(code, bucket)
+    }
+    bucket.push(needle)
   }
   const mask = (text) => {
     if (typeof text !== 'string') return text
+    const textLen = text.length
+    if (textLen < minNeedleLen) return text
     const hits = []
-    for (const entry of unique) {
-      if (text.includes(entry[0])) hits.push(entry)
+    for (let i = 0; i < unique.length; i += 1) {
+      const entry = unique[i]
+      if (entry[0].length <= textLen && text.includes(entry[0])) hits.push(entry)
     }
     if (hits.length === 0) return text
     const positions = hits.map(entry => findNextMatch(text, entry, 0))
@@ -189,21 +208,50 @@ export function redactor(entries, { anonymous = false, metadata = [] } = {}) {
     }
     return cursor === 0 ? text : out + text.slice(cursor)
   }
-  mask.pendingAt = text => {
-    let hold = text.length
-    for (const [needle] of unique) {
-      for (let i = Math.max(0, text.length - needle.length); i < hold; i++) {
-        if (needle.startsWith(text.slice(i))) hold = i
-      }
+  const suffixMatchesPrefix = (needle, text, start, rem) => {
+    for (let k = 1; k < rem; k += 1) {
+      if (needle.charCodeAt(k) !== text.charCodeAt(start + k)) return false
     }
-    // A complete match can overlap the withheld suffix. Do not emit its prefix.
-    for (let previous = -1; previous !== hold;) {
-      previous = hold
-      for (const [needle] of unique) {
-        for (let i = Math.max(0, hold - needle.length + 1); i < hold; i++) {
-          if (text.startsWith(needle, i) && i + needle.length >= hold) hold = i
+    return true
+  }
+  mask.pendingAt = text => {
+    const textLen = text.length
+    let hold = textLen
+    const start = Math.max(0, textLen - maxNeedleLen)
+    outer: for (let i = start; i < textLen; i += 1) {
+      const bucket = byFirstChar.get(text.charCodeAt(i))
+      if (bucket === undefined) continue
+      const rem = textLen - i
+      for (let b = 0; b < bucket.length; b += 1) {
+        const needle = bucket[b]
+        if (needle.length >= rem && suffixMatchesPrefix(needle, text, i, rem)) {
+          hold = i
+          break outer
         }
       }
+    }
+    // When no needle prefix matches any suffix of `text`, no complete needle can end at
+    // or cross `textLen` either (any exact match ending at `textLen` would have matched above).
+    if (hold === textLen) return hold
+    // A complete match can overlap the withheld suffix. Do not emit its prefix.
+    while (hold > 0) {
+      const scanStart = Math.max(0, hold - maxNeedleLen + 1)
+      let nextHold = hold
+      overlap: for (let i = scanStart; i < hold; i += 1) {
+        const bucket = byFirstChar.get(text.charCodeAt(i))
+        if (bucket === undefined) continue
+        const minSpan = hold - i
+        for (let b = 0; b < bucket.length; b += 1) {
+          const needle = bucket[b]
+          // Strictly cross `hold` (`i + needle.length > hold`), matching `i >= hold - needle.length + 1`.
+          if (needle.length > minSpan && text.startsWith(needle, i)) {
+            nextHold = i
+            break overlap
+          }
+        }
+      }
+      if (nextHold === hold) break
+      hold = nextHold
     }
     return hold
   }
@@ -412,6 +460,33 @@ export function install(rt) {
     redact = redactor(entries)
     redactAnonymous = redactor(entries, { anonymous: true })
     redactedMessages = new WeakMap()
+    vaultMaskCache.clear()
+    vaultNameMaskCache.clear()
+  }
+  const MAX_VAULT_MASK_CACHE = 128
+  const vaultMaskCache = new Map()
+  const vaultNameMaskCache = new Map()
+  const secretRequestsSignature = (botId) => {
+    const all = state.secretRequests
+    if (!all) return ''
+    if (botId !== undefined) {
+      const list = all[botId]
+      if (!Array.isArray(list) || list.length === 0) return ''
+      return JSON.stringify(list.map(req => [req?.name ?? '', req?.purpose ?? '']))
+    }
+    const entries = []
+    for (const [k, list] of Object.entries(all)) {
+      if (!Array.isArray(list) || list.length === 0) continue
+      entries.push([k, list.map(req => [req?.name ?? '', req?.purpose ?? ''])])
+    }
+    return entries.length === 0 ? '' : JSON.stringify(entries)
+  }
+  const cacheSetBounded = (cache, key, value) => {
+    if (cache.size >= MAX_VAULT_MASK_CACHE) {
+      const oldest = cache.keys().next().value
+      if (oldest !== undefined) cache.delete(oldest)
+    }
+    cache.set(key, value)
   }
   const trackEphemeralPlaintext = (value, label, { id, expiresAt } = {}) => {
     if (typeof value !== 'string' || value.length < MIN_VALUE) return
@@ -457,14 +532,26 @@ export function install(rt) {
   let redactedMessages = new WeakMap()
   let refreshEnv = () => {}
   let refreshQueued = false
-  let seenStamp = ''
-  const fileStamp = () => {
+  let seenStamp = null
+  let inFlightCommitIdentity = ''
+  let syncPending = false
+  let reloadGeneration = 0
+  const statOf = (target) => {
     try {
-      const { ino, ctimeMs, mtimeMs, size } = statSync(path)
-      return `${ino}:${ctimeMs}:${mtimeMs}:${size}`
+      const { dev, ino, ctimeMs, mtimeMs, size } = statSync(target)
+      return {
+        id: `${dev}:${ino}:${mtimeMs}:${size}`,
+        stamp: `${ino}:${ctimeMs}:${mtimeMs}:${size}`,
+      }
     } catch {
-      return ''
+      return null
     }
+  }
+  const fileStamp = () => statOf(path)?.stamp ?? ''
+  const isOwnInFlightCommit = () => {
+    if (inFlightCommitIdentity === '') return false
+    const current = statOf(path)
+    return current !== null && current.id === inFlightCommitIdentity
   }
   const scheduleRefreshEnv = () => {
     if (refreshQueued) return
@@ -513,15 +600,33 @@ export function install(rt) {
   // that host owns secrets.json, so this host neither chmods nor writes backups and
   // re-reads before resolving or changing keys.
   let loadedReadOnly = false
-  const readOnlyNow = () => rt.readOnly() !== undefined || rt.hasLoaded?.() === false
+  const leaseAware = () => typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function'
+  const readOnlyNow = () => rt.readOnly() !== undefined
+    || rt.hasLoaded?.() === false
+    || (typeof rt.teamWriteAccess === 'function' && rt.teamWriteAccess() === undefined)
   // An existing secrets file that cannot be read is not an empty one: writing over it
   // would lose every key in it. While `blocked` holds the reason nothing is written,
   // and each load reads the file again (a busy file may only be briefly unreadable).
   let blocked
   const shouldReload = () => {
     if (loaded === null || blocked !== undefined) return true
-    if (!loadedReadOnly && rt.readOnly() === undefined) return false
-    if (loadedReadOnly && rt.readOnly() === undefined && rt.hasLoaded?.() !== false) return true
+    const roNow = readOnlyNow()
+    if (roNow && rt.hasLoaded?.() !== false) syncPending = true
+    // Atomic rename publishes secrets.json before the write continuation that records
+    // seenStamp can run. Only skip when the file currently at `path` still matches our
+    // own in-flight temp file's identity; any external replacement fails this check and
+    // reloads immediately.
+    if (isOwnInFlightCommit()) return false
+    if (syncPending) {
+      if (fileStamp() !== seenStamp) return true
+      if (!roNow) {
+        syncPending = false
+        return loadedReadOnly
+      }
+      return false
+    }
+    if (!loadedReadOnly && !roNow) return false
+    if (loadedReadOnly && !roNow) return true
     return fileStamp() !== seenStamp
   }
   const loadSecrets = () => {
@@ -578,7 +683,9 @@ export function install(rt) {
   // Synchronous on purpose: a shell resolves its environment without an await, so the
   // map must be full before the first resolve after a start reads it.
   const readSecretsSync = ({ declare = true } = {}) => {
+    reloadGeneration += 1
     loadedReadOnly = readOnlyNow()
+    syncPending = false
     let contents
     try {
       contents = readFileSync(path, 'utf8')
@@ -720,8 +827,30 @@ export function install(rt) {
   const persist = () => {
     if (blocked !== undefined) return Promise.reject(new Error(`The secrets file ${path} could not be read (${blocked}). DS Bot does not change it; fix or move the file and reload.`))
     const readOnly = rt.readOnly()
-    if (readOnly !== undefined) return Promise.reject(new Error(readOnly))
+    if (readOnly !== undefined) {
+      syncPending = true
+      return Promise.reject(Object.assign(new Error(readOnly), { code: 'bot/read-only' }))
+    }
     if (store.mode === 'encrypted' && (store.locked || store.passphrase === null)) return Promise.reject(new Error(LOCKED))
+    const useLease = leaseAware()
+    let lease
+    if (useLease) {
+      lease = rt.teamWriteLease()
+      try {
+        rt.assertTeamWriteLease(lease, 'secrets.json')
+      } catch (error) {
+        syncPending = true
+        return Promise.reject(error)
+      }
+    }
+    const assertLease = () => {
+      if (useLease) {
+        rt.assertTeamWriteLease(lease, 'secrets.json')
+      } else {
+        const currentReadOnly = rt.readOnly()
+        if (currentReadOnly !== undefined) throw Object.assign(new Error(currentReadOnly), { code: 'bot/read-only' })
+      }
+    }
     const payload = { version: 1, secrets: [...secrets.values()], ...(groupTombstones.length > 0 ? { groupTombstones } : {}) }
     let snapshot
     try {
@@ -729,17 +858,46 @@ export function install(rt) {
     } catch (error) {
       return Promise.reject(error)
     }
+    let commitId = ''
     const job = writing.then(async () => {
-      await mkdir(home, { recursive: true })
-      const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
+      let temp
+      let publishedRecorded = false
+      const recordPublished = () => {
+        if (publishedRecorded) return
+        publishedRecorded = true
+        const published = statOf(path)
+        if (commitId !== '' && published !== null && published.id === commitId) {
+          seenStamp = published.stamp
+        } else {
+          // Another process replaced or deleted secrets.json before our continuation ran
+          // (or the filesystem reassigned identity on rename). Use null so it never
+          // collides with ENOENT's '' stamp.
+          seenStamp = null
+          syncPending = true
+        }
+        if (commitId !== '' && inFlightCommitIdentity === commitId) inFlightCommitIdentity = ''
+      }
       try {
-        await writeFile(temp, snapshot, { encoding: 'utf8', mode: 0o600 })
+        assertLease()
+        await mkdir(home, { recursive: true })
+        temp = `${path}.${process.pid}.${randomUUID()}.tmp`
+        await writeFileFlushed(temp, snapshot, { encoding: 'utf8', mode: 0o600 })
         await chmod(temp, 0o600)
-        await replaceFile(temp, path)
-        seenStamp = fileStamp()
+        assertLease()
+        commitId = statOf(temp)?.id ?? ''
+        inFlightCommitIdentity = commitId
+        await replaceFile(temp, path, assertLease, { sync: useLease, onReplaced: recordPublished })
+        recordPublished()
+        if (syncPending && readOnlyNow()) void loadSecrets()
       } catch (error) {
-        await unlink(temp).catch(() => {})
+        if (temp !== undefined) await unlink(temp).catch(() => {})
+        // A failed write (for instance after losing the write lease) may coincide with
+        // an external update; force reconciliation on the next read/sync/write even if
+        // this host regains write ownership before reading.
+        syncPending = true
         throw error
+      } finally {
+        if (commitId !== '' && inFlightCommitIdentity === commitId) inFlightCommitIdentity = ''
       }
     })
     writing = job.catch(error => rt.warn('ds-bot: secrets write failed (%s)', reason(error)))
@@ -751,7 +909,7 @@ export function install(rt) {
     if (usedTimer !== null) return
     usedTimer = setTimeout(() => {
       usedTimer = null
-      if (loadedReadOnly || rt.readOnly() !== undefined || blocked !== undefined) return
+      if (loadedReadOnly || readOnlyNow() || blocked !== undefined || syncPending) return
       void mutate(() => persist()).catch(() => {})
     }, USED_SAVE_MS)
     usedTimer.unref?.()
@@ -1068,11 +1226,13 @@ export function install(rt) {
     return sessionId
   }
 
-  function cancelStoppedGroupSecretRequests(roomId, botId, { includeDirect = false } = {}) {
+  const groupRequestTurns = new WeakMap()
+  function cancelStoppedGroupSecretRequests(roomId, botId, { includeDirect = false, sessionId, turn } = {}) {
     const db = existingWritableCoordDb()
     let canceled = false
     for (const request of rt.own(state.secretRequests, botId) ?? []) {
       if (request.roomId !== roomId || (request.status !== 'pending' && request.answerPending !== true)) continue
+      if (Number.isInteger(turn) && (request.sessionId !== sessionId || groupRequestTurns.get(request) !== turn)) continue
       const wait = groupAnswerWait(db, request)
       if (wait === undefined) {
         if (!includeDirect || groupSecretSession(botId, request) === undefined) continue
@@ -1141,16 +1301,21 @@ export function install(rt) {
     if (typeof previous?.value === 'string' && previous.value.length >= MIN_VALUE) {
       writingPreviousPlaintext = { name, value: previous.value }
     }
+    const attempted = secrets.get(name)
+    const genBefore = reloadGeneration
     try {
       rebuildRedactor()
       await persist()
     } catch (error) {
-      groupTombstones = priorTombstones
-      const attempted = secrets.get(name)
       if (attempted !== previous && attempted?.kind === 'external') retireSecretValue(attempted)
       else if (attempted?.value !== previous?.value) trackEphemeralPlaintext(attempted?.value, name)
-      if (previous === undefined) secrets.delete(name)
-      else secrets.set(name, previous)
+      // Only restore pre-write memory if no newer disk state was loaded while persist() was in flight;
+      // otherwise rollback would resurrect a key another host already revoked.
+      if (reloadGeneration === genBefore) {
+        groupTombstones = priorTombstones
+        if (previous === undefined) secrets.delete(name)
+        else secrets.set(name, previous)
+      }
       throw error
     } finally {
       writingPreviousPlaintext = undefined
@@ -1401,16 +1566,20 @@ export function install(rt) {
       store.locked = false
       store.reason = null
       let persisted = false
+      const genBefore = reloadGeneration
       try {
         await persist()
         persisted = true
         await secretRefs.rekeyRefs({ fromPassphrase: null, toPassphrase: passphrase })
       } catch (error) {
-        if (persisted) {
-          await secretRefs.rekeyRefs({ fromPassphrase: passphrase, toPassphrase: null }).catch(() => {})
+        if (reloadGeneration === genBefore) {
+          if (persisted) {
+            await secretRefs.rekeyRefs({ fromPassphrase: passphrase, toPassphrase: null }).catch(() => {})
+          }
+          Object.assign(store, previous)
+          if (persisted) await persist().catch(() => {})
+          changed()
         }
-        Object.assign(store, previous)
-        if (persisted) await persist().catch(() => {})
         throw error
       }
       changed()
@@ -1438,19 +1607,22 @@ export function install(rt) {
       // decrypted so concurrent consumeRef calls never hit SECRET_STORE_LOCKED.
       store.passphrase = passphrase
       let persisted = false
+      const genBefore = reloadGeneration
       try {
         await persist()
         persisted = true
         await secretRefs.rekeyRefs({ fromPassphrase: passphrase, toPassphrase: null })
       } catch (error) {
-        if (persisted) {
-          await secretRefs.rekeyRefs({ fromPassphrase: null, toPassphrase: passphrase }).catch(() => {})
+        if (reloadGeneration === genBefore) {
+          if (persisted) {
+            await secretRefs.rekeyRefs({ fromPassphrase: null, toPassphrase: passphrase }).catch(() => {})
+          }
+          Object.assign(store, previous)
+          groupTombstones = priorTombstones
+          secrets.clear()
+          for (const secret of before) secrets.set(secret.name, secret)
+          if (persisted) await persist().catch(() => {})
         }
-        Object.assign(store, previous)
-        groupTombstones = priorTombstones
-        secrets.clear()
-        for (const secret of before) secrets.set(secret.name, secret)
-        if (persisted) await persist().catch(() => {})
         changed()
         throw error
       }
@@ -1776,11 +1948,12 @@ export function install(rt) {
 
   async function replaceGroupTombstones(transform) {
     const before = groupTombstones
+    const genBefore = reloadGeneration
     groupTombstones = before.map(transform).filter(entry => entry.bots.length > 0 || entry.rooms?.length > 0)
     try {
       await persist()
     } catch (error) {
-      groupTombstones = before
+      if (reloadGeneration === genBefore) groupTombstones = before
       throw error
     }
   }
@@ -1823,9 +1996,22 @@ export function install(rt) {
   const vaultProjectionMask = (botId, values = redactionEntries, earlier = [], { storage = false, roomId } = {}) => {
     if (store.locked || blocked !== undefined) return storage ? undefined
       : value => typeof value !== 'string' || value === '' ? value : '[hidden until vault unlocks]'
+    const cacheable = values === redactionEntries && earlier.length === 0
+    if (cacheable) {
+      const key = `${botId ?? ''}\x03${roomId ?? ''}\x03${secretRequestsSignature(botId)}`
+      const cached = vaultMaskCache.get(key)
+      if (cached !== undefined && cached.tombstones === groupTombstones) return cached.mask
+      const historical = matchedGroupTombstones(botId, roomId)
+      const metadata = groupVaultMetadata(botId, roomId)
+      const compiled = metadata.length === 0 && historical.length === 0
+        ? redactAnonymous
+        : redactor([...values, ...historical], { anonymous: true, metadata })
+      cacheSetBounded(vaultMaskCache, key, { mask: compiled, tombstones: groupTombstones })
+      return compiled
+    }
     const historical = matchedGroupTombstones(botId, roomId)
     const metadata = [...earlier, ...groupVaultMetadata(botId, roomId)]
-    return metadata.length === 0 && values === redactionEntries ? redactAnonymous
+    return metadata.length === 0 && historical.length === 0 && values === redactionEntries ? redactAnonymous
       : redactor([...values, ...historical], { anonymous: true, metadata })
   }
   const groupVaultMask = (sessionId, values, earlier, options) => isGroupSession(sessionId)
@@ -1845,7 +2031,14 @@ export function install(rt) {
   const redactGroupVaultArgument = (sessionId, value) => {
     if (!isGroupSession(sessionId)) return value
     if (store.locked || blocked !== undefined) return '[hidden until vault unlocks]'
-    const names = redactor([], { anonymous: true, metadata: groupVaultMetadata(rt.selfOf(sessionId)).map(({ name }) => ({ name })) })
+    const botId = rt.selfOf(sessionId)
+    const key = `${botId ?? ''}\x03${secretRequestsSignature(botId)}`
+    let cached = vaultNameMaskCache.get(key)
+    let names = cached !== undefined && cached.tombstones === groupTombstones ? cached.mask : undefined
+    if (names === undefined) {
+      names = redactor([], { anonymous: true, metadata: groupVaultMetadata(botId).map(({ name }) => ({ name })) })
+      cacheSetBounded(vaultNameMaskCache, key, { mask: names, tombstones: groupTombstones })
+    }
     const hasSensitiveKey = value => value !== null && typeof value === 'object'
       && Object.keys(value).some(key => names(key) !== key || hasSensitiveKey(value[key]))
     return hasSensitiveKey(value) ? '[secret]' : redactGroupVault(sessionId, value)
@@ -1925,10 +2118,11 @@ export function install(rt) {
     },
     output,
     async execute(args, exec) {
+      const id = exec.agent?.id
+      const activityTurn = rt.live?.get(id)?.turn
       await rt.load()
       await loadSecrets()
       if (store.locked) return LOCKED
-      const id = exec.agent?.id
       const bot = rt.botOf(callerOf(exec))
       if (bot === undefined) return 'Only Bots on the team can use request_secret.'
       const roomId = rt.groupOwners.get(id)?.roomId
@@ -1986,6 +2180,7 @@ export function install(rt) {
         status: 'pending',
         askedAt: now,
       }
+      if (roomId !== undefined && Number.isInteger(activityTurn)) groupRequestTurns.set(entry, activityTurn)
       list.push(entry)
       trimRequests(list)
       openCoordSecretWait(bot.id, id, entry)
@@ -2035,6 +2230,7 @@ export function install(rt) {
     const groupId = await executionGroup(exec)
     if (groupId !== undefined) await loadSecrets()
     if (groupId !== undefined && (store.locked || blocked !== undefined)) {
+      if (exec.name === 'group_schedule_create') throw new Error(GROUP_SCHEDULE_LOCKED)
       if (nativeJobShells.has(exec.name)) throw new Error(`Use ${VAULT_SHELL_TOOL} to run this command in the foreground while the vault is locked.`)
       if (nativeAgentLaunches.has(exec.name) || (exec.arguments?.run_in_background === true && (exec.name === 'terminal_send' || exec.name === 'workflow'))) {
         throw new Error('This tool cannot start asynchronous work in a group while the vault is locked.')
@@ -2053,6 +2249,10 @@ export function install(rt) {
     try {
       const result = await next()
       if (groupId !== undefined && (store.locked || blocked !== undefined)) {
+        if (exec.name === 'group_schedule_create') {
+          await rt.discardGroupSchedule(exec)
+          throw new Error(GROUP_SCHEDULE_LOCKED)
+        }
         const message = '[hidden until vault unlocks]'
         return { isError: true, error: { message }, content: [{ type: 'text', text: message }] }
       }
@@ -2139,8 +2339,8 @@ export function install(rt) {
 
   function resolveEnv(botForSession, declaredKeys, command = '', { referencedOnly = false, caseInsensitive = false, refusal } = {}) {
     if (rt.hasLoaded?.() === false) void rt.load()
-    if (loaded === null || loadedReadOnly || rt.readOnly() !== undefined || blocked !== undefined) {
-      if (loaded === null || fileStamp() !== seenStamp || (loadedReadOnly && rt.readOnly() === undefined && rt.hasLoaded?.() !== false)) {
+    if (loaded === null || loadedReadOnly || readOnlyNow() || blocked !== undefined || syncPending) {
+      if (shouldReload()) {
         readSecretsSync({ declare: declaredKeys === undefined })
         loaded = Promise.resolve()
       }

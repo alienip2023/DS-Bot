@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, posix, resolve, win32 } from 'node:path'
 import { bareToolName, metaToolName, metaToolTextName } from '../../shared/meta-tools.js'
-import { probeAntigravityQuota } from './quota.js'
+import { probeAntigravityQuota, probeClaudeQuota, probeCodexQuota, probeGrokQuota } from './quota.js'
 import { isInjectedGitConfigEnvKey } from '../git-config-env.js'
 import { isBundledExecutable } from './discover.js'
 
@@ -52,8 +52,8 @@ const CLIS = {
       },
     },
   },
-  'claude-code': { name: 'Claude Code', kind: 'claude', command: 'claude', args: [], version: ['--version'], signIn: 'claude', profileEnv: 'CLAUDE_CONFIG_DIR', defaultConfigDir: ['.claude'], signedIn: { args: ['auth', 'status'], fallback: { file: ['.claude', '.credentials.json'], envDir: 'CLAUDE_CONFIG_DIR' } } },
-  'codex-cli': { name: 'Codex CLI', kind: 'codex', command: 'codex', args: ['app-server', '--listen', 'stdio://'], version: ['--version'], signIn: 'codex login', profileEnv: 'CODEX_HOME', defaultConfigDir: ['.codex'], signedIn: { args: ['login', 'status'] } },
+  'claude-code': { name: 'Claude Code', kind: 'claude', command: 'claude', args: [], version: ['--version'], signIn: 'claude', profileEnv: 'CLAUDE_CONFIG_DIR', defaultConfigDir: ['.claude'], quota: { probe: probeClaudeQuota }, signedIn: { args: ['auth', 'status'], fallback: { file: ['.claude', '.credentials.json'], envDir: 'CLAUDE_CONFIG_DIR' } } },
+  'codex-cli': { name: 'Codex CLI', kind: 'codex', command: 'codex', args: ['app-server', '--listen', 'stdio://'], version: ['--version'], signIn: 'codex login', profileEnv: 'CODEX_HOME', defaultConfigDir: ['.codex'], quota: { probe: probeCodexQuota }, signedIn: { args: ['login', 'status'] } },
   'cursor-cli': {
     name: 'Cursor CLI', kind: 'acp', command: 'cursor-agent', args: ['acp'], version: ['--version'], signIn: 'cursor-agent login',
     // `cursor-agent status` validates over the network and requires either both OAuth
@@ -81,6 +81,10 @@ const CLIS = {
   'gemini-cli': { name: 'Gemini CLI', kind: 'acp', command: 'gemini', args: ['--acp'], version: ['--version'], signIn: 'gemini', signedIn: { file: ['.gemini', 'oauth_creds.json'] } },
   'antigravity': {
     name: 'Antigravity', kind: 'acp', command: 'agy', args: ['acp'], version: ['--version'], signIn: 'agy acp --login',
+    // agy retries a silent model stream after its own ten-minute timeout without
+    // an ACP update first. A running prompt with no active tool gets this much
+    // past the idle deadline so the backoff and the retried reply can still land.
+    turnIdleGraceMs: 2 * 60_000,
     quota: { minVersion: '1.5.20', probe: probeAntigravityQuota },
     // Antigravity stores OAuth credentials via go-keyring: macOS Keychain
     // (`gemini` / `antigravity`) on macOS and Windows Credential Manager
@@ -121,12 +125,26 @@ const CLIS = {
       'danger-full-access': ['default'],
     },
   },
-  'opencode': { name: 'OpenCode', kind: 'acp', command: 'opencode', args: ['acp'], version: ['--version'], signIn: 'opencode auth login', modelScopedThoughtLevels: true },
+  // `opencode auth logout` leaves an empty object in auth.json, so the file alone is not proof of a session.
+  // 2.x keeps its login in its own SQLite database; `auth.json` is a v1 leftover it neither
+  // writes nor deletes, so the probe reads the database first and only falls back to the file
+  // when no 2.x database exists. See probeOpenCodeAuth.
+  'opencode': {
+    name: 'OpenCode', kind: 'acp', command: 'opencode', args: ['acp'], version: ['--version'], signIn: 'opencode auth login', modelScopedThoughtLevels: true,
+    signedIn: { openCodeAuth: true },
+  },
   'cline': { name: 'Cline', kind: 'acp', command: 'cline', args: ['--acp'], version: ['--version'], signIn: 'cline auth', env: { CLINE_SESSION_BACKEND_MODE: 'local' } },
   'kilo': { name: 'Kilo CLI', kind: 'acp', command: 'kilo', commands: ['kilo', 'kilocode'], args: ['acp'], version: ['--version'], signIn: 'kilo auth' },
   'goose': { name: 'Goose', kind: 'acp', command: 'goose', args: ['acp'], version: ['--version'], signIn: 'goose configure' },
-  'grok-cli': { name: 'Grok CLI', kind: 'acp', command: 'grok', args: ['agent', 'stdio'], version: ['--version'], signIn: 'grok', signedIn: { grokAuth: true } },
-  'kimi-cli': { name: 'Kimi CLI', kind: 'acp', command: 'kimi', args: ['acp'], version: ['--version'], signIn: 'kimi login' },
+  'grok-cli': { name: 'Grok CLI', kind: 'acp', command: 'grok', args: ['agent', 'stdio'], version: ['--version'], signIn: 'grok', quota: { probe: probeGrokQuota }, signedIn: { grokAuth: true } },
+  // One route over two installs: Kimi Code 2.x reads KIMI_CODE_HOME then ~/.kimi-code, and
+  // Kimi CLI 1.x keeps its login in KIMI_SHARE_DIR (~/.kimi). See probeKimiAuth.
+  'kimi-cli': {
+    name: 'Kimi CLI', kind: 'acp', command: 'kimi', args: ['acp'], version: ['--version'], signIn: 'kimi login',
+    // A warm Kimi process keeps the old MCP endpoint on session/load (#3119).
+    sessionPerProcess: true,
+    signedIn: { kimiAuth: true },
+  },
   'qwen-code': { name: 'Qwen Code', kind: 'acp', command: 'qwen', args: ['--acp'], version: ['--version'], signIn: 'qwen', signedIn: { file: ['.qwen', 'oauth_creds.json'] } },
   'codebuddy': {
     name: 'CodeBuddy Code', kind: 'acp', command: 'codebuddy', commands: ['codebuddy', 'codebuddy-code'], args: ['--acp'], version: ['--version'], signIn: 'codebuddy',
@@ -351,6 +369,38 @@ export function validateProfileEnv(raw) {
     clean[key] = rawValue
   }
   return clean
+}
+
+// A configured folder can be gone (deleted, or a drive that is not mounted), and a CLI cannot start
+// in one: take the first candidate that really is a folder, and the last one when none is, so the
+// caller still gets a usable path instead of an ENOENT from spawn.
+export async function firstExistingFolder(candidates, isFolder) {
+  const list = (candidates ?? []).filter(folder => typeof folder === 'string' && folder !== '')
+  if (list.length === 0) return undefined
+  if (typeof isFolder !== 'function') return list[0]
+  for (const folder of list) {
+    if (await isFolder(folder).catch(() => false)) return folder
+  }
+  return list.at(-1)
+}
+
+// Where a local Agent's CLI starts: the folder DS Bot gives the Session, unless that folder is gone
+// (deleted, or a drive that is not mounted) — then where the Session really is, then the caller's
+// fallbacks. A path that does not exist would make `spawn` fail with ENOENT mid-turn.
+export async function cliStartFolder({
+  sessionId,
+  session,
+  resolveSession,
+  readSessionHeader,
+  sessionFolder,
+  isFolder,
+  fallbacks = [],
+}) {
+  const cold = session === undefined && typeof readSessionHeader === 'function'
+  const header = cold ? await readSessionHeader(sessionId) : session?.header
+  if (session === undefined && !cold && typeof resolveSession === 'function') session = await resolveSession(sessionId)
+  const folder = sessionFolder?.(cold ? { id: sessionId, header } : session)
+  return firstExistingFolder([folder, header?.cwd, ...fallbacks], isFolder)
 }
 
 export function profileEnvFor(baseRoute, profileDir, extraEnv = {}, { platform = process.platform } = {}) {

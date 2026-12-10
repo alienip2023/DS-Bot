@@ -30,42 +30,6 @@ function start(state, { config = {}, services } = {}) {
   return { ctx, call, stop, rt }
 }
 
-test('remote-tasks loads the ledger, filters either Bot role and applies the limit', async t => {
-  const { call, stop, rt } = start()
-  t.after(stop)
-  let loaded = false
-  const load = rt.load
-  rt.load = async () => { await load(); loaded = true }
-  const rows = [
-    { taskId: 'unrelated', fromId: 'other', toId: 'helper' },
-    { taskId: 'sent', fromId: 'chief', toId: 'worker' },
-    { taskId: 'received', fromId: 'worker', toId: 'chief' },
-  ]
-  rt.listRemoteTasks = async () => { assert.equal(loaded, true); return rows }
-  assert.deepEqual(await call('remote-tasks', { botId: 'chief', limit: 1 }), { ok: true, value: { tasks: [rows[1]] } })
-  assert.deepEqual(await call('remote-tasks', { botId: 'chief' }), { ok: true, value: { tasks: rows.slice(1) } })
-  assert.deepEqual(await call('remote-tasks', { botId: 42 }), { ok: true, value: { tasks: rows } })
-})
-
-test('remote-tasks returns an empty list when its module is absent', async t => {
-  const { call, stop, rt } = start()
-  t.after(stop)
-  delete rt.listRemoteTasks
-  assert.deepEqual(await call('remote-tasks'), { ok: true, value: { tasks: [] } })
-})
-
-test('remote-tasks warns and returns an empty list when the ledger rejects', async t => {
-  const { ctx, call, stop, rt } = start()
-  t.after(stop)
-  const error = new Error('ledger unavailable')
-  const warnings = []
-  ctx.warn = (...args) => warnings.push(args)
-  rt.listRemoteTasks = async () => { throw error }
-  assert.deepEqual(await call('remote-tasks', { botId: 'chief' }), { ok: true, value: { tasks: [] } })
-  assert.equal(warnings.length, 1)
-  assert.equal(warnings[0][1], error)
-})
-
 test('approval context reads full group messages through the ledger interface', async t => {
   const { rt, stop } = start()
   t.after(async () => { await rt.ledger.flush(); await stop() })
@@ -86,8 +50,7 @@ test('approval context reads full group messages through the ledger interface', 
   ])
 })
 
-// Listeners run in registration order (the union of upstream's modules and the fork's
-// remote-worker / roster / memory-federation / routines modules); the team tools are not in this list
+// Listeners run in registration order; the team tools are not in this list
 // because they are registered per Bot session scope, not globally.
 test('apply registers listeners and effects in a fixed order', (t) => {
   const { ctx, stop } = start()
@@ -95,12 +58,10 @@ test('apply registers listeners and effects in a fixed order', (t) => {
   assert.deepEqual(ctx.calls, [
     'effect ds-bot: diagnostics log',
     'effect ds-bot: state lock',
-    'provide dsBotRoster',
     'effect ds-bot: session recovery',
     'on workspace/session-archived',
     'on workspace/session-unarchiving',
     'effect ds-bot: session lifecycle',
-    'effect ds-bot: coordination store',
     'effect ds-bot: coordination db',
     'effect ds-bot: ledger',
     'on session/event',
@@ -109,6 +70,9 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on agent/pre-step (prepend)',
     'on agent/assistant-stream',
     'on session/event',
+    'on agent/inbox/claimed',
+    'on agent/inbox/discarded',
+    'on agent/error',
     'on agent/request-error (prepend)',
     'on llm/adapters-updated',
     'on credentials/reference-updated',
@@ -117,7 +81,6 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on agent/disposed',
     'effect ds-bot: auxiliary llm retry',
     'on tools/pre-execute (prepend)',
-    'on agent/request-error',
     'on subagent/start',
     'on subagent/end',
     'on agent/inbox/claimed',
@@ -130,8 +93,6 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on agent/inbox/inserted',
     'on agent/assistant-stream',
     'on session/event',
-    'on session/event',
-    'effect ds-bot: scheduler hand-offs',
     'effect ds-bot: lost hand-offs',
     'effect ds-bot: requests dedup cache',
     'on session/event',
@@ -139,11 +100,6 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on agent/disposed',
     'on workspace/session-archived',
     'effect ds-bot: session pool',
-    'effect ds-bot: visible delivery turns',
-    'effect ds-bot: remote worker waits',
-    'effect ds-bot: joined roster',
-    'effect ds-bot: peer roster',
-    'provide remote-agent:peer-roster',
     'effect ds-bot: privacy cache',
     'on tools/execute',
     'on session-manager/session-deleted',
@@ -160,23 +116,24 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on tools/change',
     'tools guard',
     'on agent/created',
-    'on agent/turn-stopping',
+    'on agent/pre-step',
     'on system-prompt/assemble',
     'on llm/stream',
     'on session/event',
     'on agent/disposed',
     'effect ds-bot: deepseek services',
+    // side-app.js: the write/edit diff-base capture, then the module's own cleanup.
+    'on tools/execute',
+    'effect ds-bot: side apps',
     'effect ds-bot: chat index',
     'effect ds-bot: group rounds',
     'on session/event',
     'effect ds-bot: group step lines',
     'on llm/stream',
-    'effect ds-bot: goal reminders',
     'on agent/created',
     'on agent/disposed',
     'on commands/change',
     'effect ds-bot: command shield cleanup',
-    'on tools/pre-execute',
     'on session/event',
     'on tools/pre-execute (prepend)',
     'on tools/result',
@@ -187,9 +144,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: extra folders section',
     'prompt bot-extra-folders 10315',
     'effect ds-bot: resume lifecycle',
-    'on agent/inbox/discarded',
     'on session/event',
-    'effect ds-bot: resume interrupted turns',
     'effect ds-bot: memory recovery',
     'effect ds-bot: memory section',
     'prompt bot-memory 10320',
@@ -198,9 +153,9 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on agent/disposed',
     'effect ds-bot: memory review',
     'effect ds-bot: memory tidy',
-    'effect ds-bot: memory federation',
     'effect ds-bot: Bot compaction',
     'on agent/created',
+    'on session/event',
     'effect ds-bot: wake parts that wait for their run mode',
     'on agent/pre-step (prepend)',
     'on system-prompt/assemble (prepend)',
@@ -211,7 +166,6 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on workspace/session-activity',
     'on agent/status',
     'on llm/stream',
-    'effect ds-bot: sidebar history reads',
     'on session/event',
     'on agent/disposed',
     // bot-tasks.js: retired L3/L4 cleanup, send-admission RPC tracking, and group-relay discard hooks.
@@ -236,25 +190,24 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on session/event',
     'on agent/created',
     'effect ds-bot: capabilities',
-    'provide dsBotPlugins',
-    'provide dsBotBrowser',
     'effect ds-bot: plugins',
+    'on plugin-manager/changed',
+    'on tools/execute',
     'on agent/status',
     'effect ds-bot: learning',
     'on agent/disposed',
     'on workspace/session-archived',
-    'on session/event',
-    'on session/disposed',
-    'effect ds-bot: Bot routines',
     'on tools/pre-execute',
     'on tools/execute',
     'on agent/inbox/inserted',
+    'on agent/created',
     'on agent/status',
     'on agent/created',
     'on agent/disposed',
     'on tools/change',
     'on user-questions/request (prepend)',
     'on tools/pre-execute',
+    'on tools/result',
     'on tools/execute',
     'on session/event',
     'on llm/stream',
@@ -264,6 +217,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: computer use',
     'effect ds-bot: inbox',
     'on llm/stream',
+    'on llm-pi-ai/request-headers',
     'on llm/stream',
     'effect ds-bot: provider concurrency gate',
     'effect ds-bot: usage ledger',
@@ -274,8 +228,6 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on session-telemetry/record',
     'on session/event',
     'effect ds-bot: telemetry',
-    'on session/event',
-    'effect ds-bot: thread queue',
     'on session/event',
     'effect ds-bot: mobile room signals',
     'on user-questions/request (prepend)',
@@ -302,6 +254,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: session follows',
     'effect ds-bot: background jobs',
     'effect ds-bot: engine-settings passive session cache',
+    'effect ds-bot: cloud auth',
     'on session/event',
     'effect ds-bot: im',
     'on agent/inbox/inserted',
@@ -314,33 +267,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'route GET,HEAD /api/bot/workspace-media',
     'route POST /api/bot',
     'effect ds-bot: load state',
-    'provide remote-agent:bot-turn',
-    'provide remote-agent:bot-stop',
-    'provide remote-agent:bot-action',
-    'provide remote-agent:bot-attach',
-    'effect ds-bot: node team check',
-    'effect ds-bot: joined late reply listeners',
-    'effect ds-bot: persistent joined queue',
-    'on api-session/added',
-    'on agent/created (prepend)',
-    'on agent/inbox/inserted (prepend)',
-    'effect ds-bot: joined Bot mirror guard',
-    'provide remote-agent:bot-create',
-    'effect ds-bot: model gateway',
-    'provide remote-agent:bot-page',
-    'provide remote-agent:bot-update',
-    'provide remote-agent:bot-delete',
     'effect ds-bot: local agents',
-    'effect ds-bot: Bot network',
-    'provide remote-agent:bot-work-artifact',
-    'effect ds-bot: work across machines',
-    'on session/event',
-    'effect ds-bot: node Bot pages as copies',
-    'effect ds-bot: team act',
-    'effect ds-bot: shared capabilities',
-    'effect ds-bot: joined Bot settings',
-    'provide ds-bot:apply-model-sync',
-    'provide ds-bot:answer-approval',
   ])
 })
 

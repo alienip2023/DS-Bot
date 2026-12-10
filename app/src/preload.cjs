@@ -113,6 +113,14 @@ if (startPage !== undefined) {
       ipcRenderer.on('ds-bot:shortcut', handler)
       return () => { ipcRenderer.removeListener('ds-bot:shortcut', handler) }
     },
+    onNavigateHistory: (run) => {
+      if (typeof run !== 'function') return () => {}
+      const handler = (_event, direction) => {
+        if (direction === 'back' || direction === 'forward') run(direction)
+      }
+      ipcRenderer.on('ds-bot:navigate-history', handler)
+      return () => { ipcRenderer.removeListener('ds-bot:navigate-history', handler) }
+    },
     onCloseActive: (run) => {
       if (typeof run !== 'function') return () => {}
       ipcRenderer.removeAllListeners('ds-bot:close-active')
@@ -838,6 +846,7 @@ function updatesBridge() {
     open: () => ipcRenderer.invoke('ds-bot:app-update-open'),
     download: () => ipcRenderer.invoke('ds-bot:app-update-download'),
     setAutoUpdate: enabled => ipcRenderer.invoke('ds-bot:app-update-auto', enabled === true),
+    setChannel: channel => ipcRenderer.invoke('ds-bot:app-update-channel', channel),
     subscribe(listener) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }

@@ -1,27 +1,11 @@
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { registerHooks } from 'node:module'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
-import { cleanVersion, IN_PLACE_IDLE_TIMEOUT_MS, install, newer, ROLLBACK_REPAIR_TIMEOUT_MS, sourceOf, repoSlug } from '../src/host/update.js'
+import { cleanVersion, IN_PLACE_IDLE_TIMEOUT_MS, install, isEligiblePluginUpdate, newer, ROLLBACK_REPAIR_TIMEOUT_MS, sourceOf } from '../src/host/update.js'
 
-const GITHUB_LATEST = 'https://api.github.com/repos/alienip2023/DS-Bot/releases/latest'
-const FORK_PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-// Exercise upstream registry behavior with a release manifest and fork routing with
-// the real manifest, using the same update implementation for both.
-const PKG = { ...FORK_PKG, version: FORK_PKG.version.split('-')[0], repository: { ...FORK_PKG.repository, url: 'git+https://github.com/Fei2411/DS-Bot.git' } }
-const upstreamFixture = new URL('../src/host/update.js?release-fixture', import.meta.url)
-const hook = registerHooks({ load(url, context, next) {
-  const result = next(url, context)
-  if (url !== upstreamFixture.href) return result
-  return { ...result, source: String(result.source).replace(
-    "const PKG = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))",
-    `const PKG = ${JSON.stringify(PKG)}`,
-  ) }
-} })
-const { install: releaseInstall } = await import(upstreamFixture.href)
-hook.deregister()
+const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const flush = async () => { for (let index = 0; index < 14; index += 1) await Promise.resolve() }
 // Longer chains than `flush` covers: wait until the update leaves 'installing', yielding
 // to I/O callbacks so async atomic rollback writes and repairs always settle.
@@ -61,7 +45,7 @@ test('startup update checks wait 90 seconds, but manual checks run immediately',
 })
 
 // The update module alone, on a stub plugin manager and a scripted fetch.
-function start({ fork = false, source, registries, answers = {}, result = { application: 'restart-required' }, remove = { application: 'applied' }, enable = { application: 'applied', changed: true }, config = {}, profileDir, profile, loader, runPluginCommand, home, pnpmCommand }) {
+function start({ source, registries, answers = {}, result = { application: 'restart-required' }, remove = { application: 'applied' }, enable = { application: 'applied', changed: true }, config = {}, profileDir, profile, loader, runPluginCommand, home, pnpmCommand }) {
   const fetched = []
   const installs = []
   const removes = []
@@ -94,7 +78,7 @@ function start({ fork = false, source, registries, answers = {}, result = { appl
     ...(runPluginCommand ? { runPluginCommand } : {}),
     warn: (...args) => warnings.push(args),
   }
-  ;(fork ? install : releaseInstall)(rt)
+  install(rt)
   return { rt, fetched, installs, removes, enables, warnings, dispose: () => dispose?.() }
 }
 
@@ -140,7 +124,7 @@ test('a registry install finds the newest version on the next registry and insta
   assert.equal(view.latest, '9.0.0')
   assert.equal(view.current, PKG.version)
   assert.equal(view.source, 'registry')
-  assert.equal(view.notesUrl, 'https://github.com/Fei2411/DS-Bot/releases')
+  assert.equal(view.notesUrl, 'https://github.com/Fei-Craft/DS-Bot/releases')
   assert.equal(rt.updateStart().phase, 'installing')
   await flush()
   assert.deepEqual(installs, [[`${PKG.name}@9.0.0`, { registry: 'https://registry.npmmirror.com/' }]])
@@ -221,10 +205,10 @@ test('in the desktop app, which updates as a whole, it never asks the network an
 })
 
 test('the star count comes from the repository, is kept for an hour, and survives a failed answer', async () => {
-  const repo = 'https://api.github.com/repos/Fei2411/DS-Bot'
+  const repo = 'https://api.github.com/repos/Fei-Craft/DS-Bot'
   const answers = { [repo]: new Error('offline') }
   const { rt, fetched } = start({ source: `${PKG.name}@^${PKG.version}`, answers })
-  assert.equal(rt.updateView().repoUrl, 'https://github.com/Fei2411/DS-Bot')
+  assert.equal(rt.updateView().repoUrl, 'https://github.com/Fei-Craft/DS-Bot')
   assert.equal(await rt.repoStars(), null)
   answers[repo] = { stargazers_count: 42 }
   assert.equal(await rt.repoStars(), 42)
@@ -616,79 +600,6 @@ test('a note that cannot be read is warned about and deleted', async () => {
   assert.equal(existsSync(join(home, 'update.json')), false)
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
 })
-
-{
-const PKG = FORK_PKG
-/* ── Fork-priority update branch ─────────────────────────────────── */
-
-test('fork build: registry 来源（真实安装形态 ds-bot@0.2.7），GitHub 无新版 → available=false，installs 为空，不查 registry', async () => {
-  const { rt, fetched, installs } = start({
-    fork: true,
-    source: `${PKG.name}@0.2.7`,
-    answers: {
-      // GitHub returns same version as installed (no update)
-      [GITHUB_LATEST]: { tag_name: 'v' + PKG.version },
-      // Registry endpoint present but must NOT be fetched for fork builds
-      [`https://registry.npmjs.org/${PKG.name}/latest`]: { version: '0.2.7' },
-    },
-  })
-  const view = await rt.updateCheck()
-  assert.equal(view.available, false, 'no update should be available')
-  assert.deepEqual(installs, [], 'installs must be empty')
-  assert.equal(fetched.some(u => u.includes('registry.npmjs.org')), false,
-    'registry URL must NOT be queried for a fork build')
-})
-
-// A release newer than whatever this package is: 99 fork builds on (the fixture must not go stale at each version bump).
-const NEWER = PKG.version.replace(/fork\.(\d+)$/, (_, n) => `fork.${Number(n) + 99}`)
-
-test('fork build: registry 来源（真实安装形态 ds-bot@0.2.7），GitHub 有新版 → available=true，安装 github: spec，不查 registry', async () => {
-  const { rt, fetched, installs } = start({
-    fork: true,
-    source: `${PKG.name}@0.2.7`,
-    answers: {
-      // GitHub has a newer release
-      [GITHUB_LATEST]: { tag_name: `v${NEWER}` },
-      // Registry endpoint present but must NOT be fetched
-      [`https://registry.npmjs.org/${PKG.name}/latest`]: { version: '0.2.7' },
-    },
-    result: { application: 'restart-required', version: NEWER },
-  })
-  const view = await rt.updateCheck()
-  assert.equal(view.available, true)
-  assert.equal(view.latest, NEWER)
-  assert.equal(fetched.some(u => u.includes('registry.npmjs.org')), false,
-    'registry URL must NOT be queried for a fork build')
-  rt.updateStart()
-  await flush()
-  assert.ok(installs.some(([spec]) => spec === `github:alienip2023/DS-Bot#v${NEWER}&path:/ds-bot`),
-    `install spec 应精确等于 github:alienip2023/DS-Bot#v${NEWER}&path:/ds-bot`)
-})
-
-test('变异验证：恢复 registry 回落 → fork build 查了 registry（行为变异）', async () => {
-  // Behavioral mutation test: with the real code, a fork build must NOT query
-  // the registry endpoint. If the 'else if' guard is removed (restoring the
-  // old 'if (found === null) { ... registry ... }' fallback), this test goes red
-  // because the registry URL appears in `fetched`.
-  const { rt, fetched } = start({
-    fork: true,
-    source: `${PKG.name}@0.2.7`,
-    answers: {
-      [GITHUB_LATEST]: { tag_name: 'v' + PKG.version }, // no update on GitHub
-      [`https://registry.npmjs.org/${PKG.name}/latest`]: { version: '0.2.7' },
-    },
-  })
-  await rt.updateCheck()
-  assert.equal(fetched.some(u => u.includes('registry.npmjs.org')), false,
-    'fork build must not query registry — if this fails, the else-if guard was removed (mutation detected)')
-})
-
-test('fork build: repoSlug 返回 alienip2023/DS-Bot（package.json 已改）', () => {
-  const slug = repoSlug()
-  assert.equal(slug, 'alienip2023/DS-Bot')
-})
-
-}
 
 test('issue #2574 regression: already-installed never removes the plugin before installing when cancelled or failed', async () => {
   const home = newHome()
@@ -1520,4 +1431,40 @@ test('disposal does not deadlock on pluginManager.installBundle HMR reconciliati
   assert.equal(runCalls, 0, 'late already-installed refusal after disposal must never start upgradeInPlace')
   rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('plugin update channel supports alpha dist-tag and guards against same-core rollback', async () => {
+  assert.equal(isEligiblePluginUpdate('0.4.7-alpha.1', '0.4.6', 'stable'), false)
+  assert.equal(isEligiblePluginUpdate('0.4.7-alpha.1', '0.4.6', 'alpha'), true)
+  assert.equal(isEligiblePluginUpdate('0.4.7', '0.4.7-alpha.3', 'alpha'), false)
+  assert.equal(isEligiblePluginUpdate('0.4.7', '0.4.7-alpha.3', 'stable'), false)
+  assert.equal(isEligiblePluginUpdate('0.4.8', '0.4.7-alpha.3', 'stable'), true)
+
+  const { rt, fetched } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateChannel: 'alpha', updateRegistry: 'https://registry.example' },
+    answers: {
+      [`https://registry.example/${PKG.name}/alpha`]: { version: '9.1.0-alpha.2' },
+      [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' },
+    },
+  })
+  const view = await rt.updateCheck({ fresh: true })
+  assert.equal(view.channel, 'alpha')
+  assert.equal(view.latest, '9.1.0-alpha.2')
+  assert.equal(view.available, true)
+  assert.ok(fetched.includes(`https://registry.example/${PKG.name}/alpha`))
+
+  // When stable channel sees an older latest and alpha tag exists, stable ignores alpha completely.
+  const { rt: stableRt, fetched: stableFetched } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateChannel: 'stable', updateRegistry: 'https://registry.example' },
+    answers: {
+      [`https://registry.example/${PKG.name}/alpha`]: { version: '9.1.0-alpha.2' },
+      [`https://registry.example/${PKG.name}/latest`]: { version: PKG.version },
+    },
+  })
+  const stableView = await stableRt.updateCheck({ fresh: true })
+  assert.equal(stableView.channel, 'stable')
+  assert.equal(stableView.available, false)
+  assert.equal(stableFetched.includes(`https://registry.example/${PKG.name}/alpha`), false)
 })

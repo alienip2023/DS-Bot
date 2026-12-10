@@ -1,37 +1,16 @@
-// Approvals. A member's group Session is hidden, so DSH's approval card never shows
-// there and the turn would wait forever: DS Bot answers those requests itself, from
-// the group chat. A Bot's own chat keeps DSH's card, but DS Bot can answer those too
-// (IM chats, the phone app): the request is raced — whichever side answers first wins,
-// and the other card withdraws. A Bot or group set to `review` has a model look at the
-// request first (approval-review.js) and falls back to the card.
-import { createHash, randomUUID } from 'node:crypto'
-import { isAbsolute, join, sep } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { isAbsolute, sep } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { cleanText } from './diagnostics.js'
 import { REFERENCE_KIND, REPLY_KIND, VAULT_SHELL_TOOL } from './constants.js'
 import { ReviewError, copyFor, reviewApproval, reviewContext, reviewError, reviewSessionIds, reverifyInspections, REVIEW_TIMEOUT_MS } from './approval-review.js'
-import { AUDIT_DIR, createAuditWriter } from './approval-audit.js'
 import { isFileTool, resolveFileTargets } from './native-targets.js'
 import { ESCALATION } from './extra-folders.js'
+import { hostShutdownSignal } from './resume.js'
 
-const OUTCOMES = Object.freeze({ allow: 'allowed-once', reject: 'rejected' })
+const OUTCOMES = { allow: 'allowed-once', reject: 'rejected' }
 const TERMINAL_WORK_STATUSES = new Set(['done', 'failed', 'stopped'])
 const FILE_ESCALATION_TOOLS = new Set(['write', 'edit', 'apply_patch'])
-// The three outcome values an approval can settle with; `unavailable` and `expired` are not among them.
-export const APPROVAL_OUTCOME_VALUES = Object.freeze({ allow: 'allowed-once', reject: 'rejected', cancel: 'cancelled' })
-
-// The request fingerprint binds an answer to the one request it was shown for:
-//   sha256(sessionId \0 toolName \0 callId \0 at)
-// all taken from the DSH `approval/request` event (`request.agent.session.id ?? request.agent.id`,
-// `request.toolName`, `request.callId`) plus the entry's open time. A missing callId is ''.
-export const approvalFingerprint = (sessionId, tool, callId, at) => createHash('sha256')
-  .update([String(sessionId), String(tool), String(callId ?? ''), String(at)].join('\u0000')).digest('hex')
-
-const stale = (message) => Object.assign(new Error(message), { code: 'bot/stale' })
-
-// Persisted approval results kept in state.json, by fingerprint; the oldest go first.
-export const APPROVAL_RESULTS_MAX = 200
-const table = value => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {})
 const sessionOf = agent => agent?.session?.id ?? agent?.id
 const keyOf = (agent, callId) => JSON.stringify([sessionOf(agent), callId])
 
@@ -116,36 +95,9 @@ function extractDiagnosticOperand(command) {
 
 export function install(rt) {
   const { ctx } = rt
-  // Only the host that saves the team writes the audit and the critical state; a host
-  // without a store (unit harnesses) or a read-only one writes neither.
-  const canPersist = () => rt.state !== undefined && typeof rt.save === 'function' && rt.readOnly?.() === undefined
-  const audit = createAuditWriter({
-    dir: typeof rt.home === 'string' && rt.home !== '' ? join(rt.home, AUDIT_DIR) : '',
-    writable: canPersist,
-    warn: (...args) => rt.warn?.(...args),
-  })
-  rt.approvalAudit = audit
-  // The result and the Session's resume position are written with save({required:true}),
-  // which resolves only once state.json holds them (temp file, then rename).
-  const recordResult = (entry, result) => {
-    const state = rt.state
-    const results = { ...table(state.approvalResults) }
-    delete results[entry.fingerprint]
-    results[entry.fingerprint] = { result, at: Date.now(), sessionId: entry.sessionId }
-    const keys = Object.keys(results)
-    for (const key of keys.slice(0, Math.max(0, keys.length - APPROVAL_RESULTS_MAX))) delete results[key]
-    state.approvalResults = results
-    const cursors = { ...table(state.resumeCursor) }
-    const since = rt.turnSince?.(entry.sessionId)
-    cursors[entry.sessionId] = { ...(since !== undefined ? { since } : {}), approval: 'settled', fp: entry.fingerprint }
-    state.resumeCursor = cursors
-  }
-  const persistResult = (entry, result) => {
-    recordResult(entry, result)
-    return rt.save({ required: true })
-  }
-  /** @type {Map<string, {id:string, sessionId:string, botId:string, roomId?:string, tool:string, reason:string, detail:{text?:string, code?:string}, at:number, fingerprint:string, answer?:(outcome:string, marker?:string, actor?:string)=>void}>} */
   const pending = new Map()
+  // Set while the plugin tears down: a shutdown leaves its approval waits open for the next start.
+  let shuttingDown = false
   // Bounded in-process record of privacy approval IDs so post-settlement lookups
   // (e.g. scrubbing legacy IM `a:` cards on settle) stay fail-closed even without coordDb.
   const recentPrivacyIds = new Set()
@@ -168,7 +120,7 @@ export function install(rt) {
       try { listener(kind, data) } catch (error) { rt.warn('ds-bot: approval listener failed: %s', error) }
     }
   }
-  const view = ({ answer, cancelReview, toManual, cancel, ownerSessionId, lineageSessionIds, prepareAlways, settling, coordWait: _coordWait, given, audited, privacy: _, ...entry }) => {
+  const view = ({ answer, cancelReview, toManual, isAborted, ownerSessionId, lineageSessionIds, prepareAlways, answering, coordWait: _coordWait, activityTurn: _activityTurn, privacy: _, ...entry }) => {
     const taskSessionId = rt.taskOwners?.has(entry.sessionId) ? entry.sessionId : ownerSessionId ?? entry.sessionId
     const liveTask = entry.taskId === undefined ? rt.taskOwners?.get(taskSessionId) : undefined
     const liveEntry = liveTask === undefined ? undefined : rt.taskBySession?.(taskSessionId)?.task
@@ -229,7 +181,6 @@ export function install(rt) {
           tool: entry.tool,
           reason: entry.reason,
           sessionId: entry.sessionId,
-          fingerprint: entry.fingerprint,
           ownerSessionId: entry.ownerSessionId,
           ...(entry.botId !== undefined ? { botId: entry.botId } : {}),
           ...(entry.roomId !== undefined ? { roomId: entry.roomId } : {}),
@@ -427,23 +378,21 @@ export function install(rt) {
     const original = request.signal
     const linked = new AbortController()
     const reviewer = new AbortController()
-    const at = Date.now()
-    const toolName = String(request.toolName ?? '')
-    const vaultShell = owner.roomId !== undefined && toolName === VAULT_SHELL_TOOL
+    const vaultShell = owner.roomId !== undefined && request.toolName === VAULT_SHELL_TOOL
     const sanitize = value => rt.redactGroupVault?.(owner.ownerSessionId, value) ?? value
     const displayReason = vaultShell ? undefined : cleanDisplayReason(sanitize(request.displayReason))
     const privacy = request.privacy === true || explicit?.kind === 'privacy'
     if (privacy) rememberPrivacyId(id)
     const entry = {
       id, sessionId: owner.sessionId, ownerSessionId: owner.ownerSessionId, lineageSessionIds: owner.lineageSessionIds,
+      activityTurn: owner.sessionId === owner.ownerSessionId ? rt.live?.get(owner.sessionId)?.turn : undefined,
       ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
       ...(owner.roomId ? { roomId: owner.roomId } : {}),
       ...(owner.taskId ? { taskId: owner.taskId, ...(owner.taskTitle ? { taskTitle: owner.taskTitle } : {}) } : {}),
-      tool: toolName, reason: vaultShell ? 'Run a vault command with approval.' : sanitize(String(request.reason ?? '')).slice(0, 500),
+      tool: String(request.toolName ?? ''), reason: vaultShell ? 'Run a vault command with approval.' : sanitize(String(request.reason ?? '')).slice(0, 500),
       ...(displayReason ? { displayReason } : {}),
       ...(privacy ? { privacy: true } : {}),
-      detail: vaultShell ? {} : sanitize(rt.callDetail?.(owner.sessionId, request.callId, owner.ownerSessionId)) ?? {}, at,
-      fingerprint: approvalFingerprint(owner.sessionId, toolName, request.callId, at),
+      detail: vaultShell ? {} : sanitize(rt.callDetail?.(owner.sessionId, request.callId, owner.ownerSessionId)) ?? {}, at: Date.now(),
     }
     const automatic = enabled(owner)
     if (automatic) entry.review = { status: 'reviewing' }
@@ -465,47 +414,30 @@ export function install(rt) {
         auditWritten = true
         void record(entry, decision).catch(error => rt.warn('ds-bot: approval audit not saved: %s', error))
       }
-      // Returns the outcome actually given, or undefined when the entry was already
-      // settled. If the audit record cannot be cleared the outcome can only be a denial.
-      // `marker` is set by the answer path, which has already persisted the result and
-      // written the audit line; any other settlement (abort, DSH's card, the review
-      // model, cancel) publishes first and appends its audit line right after.
-      const settle = (outcome, { reviewed = false, marker, actor = 'host' } = {}) => {
-        if (!pending.has(id)) return undefined
+      const settle = (outcome, reviewed = false) => {
+        if (!pending.has(id)) return false
         pending.delete(id)
         clearTimeout(timer)
         original?.removeEventListener('abort', abort)
         reviewer.abort()
         linked.abort()
         if (request.signal === linked.signal) request.signal = original
-        let given = outcome
-        try {
-          rt.noteApproval?.(owner.ownerSessionId, undefined)
-        } catch (error) {
-          rt.warn('ds-bot: approval audit clear failed, denying: %s', error)
-          given = outcome === OUTCOMES.allow ? 'cancelled' : outcome
-        }
-        if (marker === undefined && !audit.enabled()) marker = 'unaudited'
-        entry.given = given
-        settleCoordWait(entry.coordWait, entry, given, reviewed)
+        // A host shutdown is not an answer: leaving the wait open is what lets the next start
+        // tell the Bot it was waiting for this approval, instead of cancelling it on the way out.
+        // The signal can reach us before the teardown does, so its reason counts as well.
+        if (!shuttingDown && !hostShutdownSignal(request.signal?.reason)) settleCoordWait(entry.coordWait, entry, outcome, reviewed)
         const settledTaskId = entry.taskId ?? rt.taskOwners?.get(owner.sessionId)?.taskId ?? rt.taskOwners?.get(owner.ownerSessionId)?.taskId
-        emit('settled', { id, outcome: given, ...(settledTaskId ? { taskId: settledTaskId } : {}), ...(marker !== undefined ? { audit: marker } : {}) })
-        if (entry.audited === undefined) void audit.append({ ts: Date.now(), actor, entry, result: given, phase: 'settled' })
-        return given
+        emit('settled', { id, outcome, ...(settledTaskId ? { taskId: settledTaskId } : {}) })
+        return true
       }
-      const complete = (outcome, options) => {
-        const given = settle(outcome, options)
-        if (given !== undefined) resolve(given)
-        return given
+      const complete = (outcome, reviewed = false) => {
+        const didSettle = settle(outcome, reviewed)
+        if (didSettle) resolve(outcome)
+        return didSettle
       }
       // The original request itself ended — a shell kill, a session teardown or
       // the user cancelling. That lifecycle terminal state is audited as
       // `cancelled` exactly once, before the in-memory settlement closes.
-      const finalizeReview = (decision) => {
-        const given = complete(OUTCOMES[decision.decision], { reviewed: true, actor: 'review' })
-        if (given === undefined) return
-        auditFinal(given === OUTCOMES[decision.decision] ? decision : { decision: 'cancelled', reasonCode: 'cancelled' })
-      }
       const cancelEntry = () => {
         if (!pending.has(id)) return
         auditFinal({ decision: 'cancelled', reasonCode: 'cancelled' })
@@ -513,7 +445,7 @@ export function install(rt) {
       }
       const abort = cancelEntry
       const manual = reasonCode => {
-        if (!pending.has(id) || manualStarted || entry.settling) return
+        if (!pending.has(id) || manualStarted) return
         manualStarted = true
         clearTimeout(timer)
         // Card copy is host-controlled: keyed by the reason code, never the
@@ -530,19 +462,11 @@ export function install(rt) {
         rt.yieldRoomTurn?.(yieldSession)
         if (owner.roomId !== undefined || owner.taskId !== undefined) return
         request.signal = linked.signal
-        // DSH's card is asked a microtask later. An answer that got there first is being
-        // saved before it takes effect (answerApproval): it has won, so the card is not
-        // asked, and a card that answers meanwhile does not override it (an abort still does).
-        const SKIPPED = Symbol('answered first')
-        Promise.resolve().then(() => (entry.settling ? SKIPPED : next())).then(outcome => {
-          if (outcome === SKIPPED || entry.settling) return
-          if (outcome !== 'unavailable' || owner.ownerSessionId !== owner.sessionId) complete(outcome, { actor: 'card' })
-        }, error => {
-          if (entry.settling) return
-          if (settle('cancelled') !== undefined) reject(error)
-        })
+        Promise.resolve().then(next).then(outcome => {
+          if (outcome !== 'unavailable' || owner.ownerSessionId !== owner.sessionId) complete(outcome)
+        }, error => { if (settle('cancelled')) reject(error) })
       }
-      entry.answer = (outcome, marker, actor) => complete(outcome, { marker, actor })
+      entry.answer = complete
       entry.cancel = cancelEntry
       // Invalidation — fresh user input or a mode change — supersedes the
       // review rather than cancelling the request: audited as superseded once,
@@ -552,25 +476,14 @@ export function install(rt) {
         auditFinal({ decision: 'superseded', reasonCode: 'superseded' })
         reviewer.abort()
       }
+      entry.coordWait = openCoordWait(entry, owner)
       entry.toManual = () => {
         if (automatic && pending.has(id) && entry.review?.status === 'reviewing') {
           manual('superseded')
         }
       }
-      // The audit note is part of the approval path: if it cannot be written the request
-      // is not shown or answerable, and the caller gets a denial, never an allow.
-      try {
-        rt.noteApproval?.(owner.ownerSessionId, { tool: entry.tool, reason: entry.reason.slice(0, 200), ...(entry.privacy ? { privacy: true } : {}) })
-      } catch (error) {
-        rt.warn('ds-bot: approval audit write failed, denying: %s', error)
-        return resolve('cancelled')
-      }
-      entry.coordWait = openCoordWait(entry, owner)
+      entry.isAborted = () => original?.aborted === true
       pending.set(id, entry)
-      void audit.append({ ts: at, actor: owner.botId, entry, phase: 'open' })
-      // The open position stays in inflight.json (noteApproval above); state.json takes the
-      // settled one, so opening an approval does not change the team's revision.
-      rt.approvalWaiting?.(entry)
       original?.addEventListener('abort', abort, { once: true })
       emit('open', view(entry))
       // "Always allow" is offered only for direct (non-subagent) Bot/group file-tool sandbox
@@ -578,7 +491,7 @@ export function install(rt) {
       // matching auto-allow escalation handler. Browser write prompts stay one-time (preauthorization
       // lives in Browser settings); shell commands, privacy gates, private Bots, local agents,
       // classic sessions, and subagent child sessions stay strictly one-time.
-      if (canPersist() && owner.botId !== undefined
+      if (owner.botId !== undefined
         && owner.sessionId === owner.ownerSessionId
         && !privacy
         && !explicit
@@ -586,8 +499,7 @@ export function install(rt) {
         && FILE_ESCALATION_TOOLS.has(entry.tool)
         && entry.reason.startsWith(ESCALATION)
         && execution?.arguments
-        && typeof rt.resolvableExtraDirs === 'function'
-        && typeof rt.prepareGrantExtraDirs === 'function') {
+        && typeof rt.resolvableExtraDirs === 'function') {
         void rt.resolvableExtraDirs({
           session: request.agent?.session,
           botId: owner.botId,
@@ -595,7 +507,7 @@ export function install(rt) {
           name: entry.tool,
           args: execution.arguments,
         }).then((dirs) => {
-          if (!pending.has(id) || entry.settling || !Array.isArray(dirs) || dirs.length === 0) return
+          if (!pending.has(id) || entry.answering || !Array.isArray(dirs) || dirs.length === 0) return
           const scopeRoom = owner.roomId ? rt.roomOf(owner.roomId) : undefined
           const groupScoped = scopeRoom?.workDir !== undefined
           const scope = groupScoped ? 'group' : 'bot'
@@ -628,7 +540,7 @@ export function install(rt) {
         request, owner, evidence, validateEvidence, signal: reviewer.signal,
         onModel: model => { if (pending.has(id)) { entry.review.model = model; changed(entry) } },
       }), timeout]).then(async decision => {
-        if (!pending.has(id) || entry.settling) return
+        if (!pending.has(id) || entry.answering) return
         if (reviewer.signal.aborted || !enabled(owner)) throw reviewError('superseded', 'Automatic review was invalidated')
         if (decision.decision === 'manual') {
           manual(decision.reasonCode)
@@ -638,8 +550,9 @@ export function install(rt) {
         // A deterministic hard-floor refusal is final when it is produced:
         // later context or evidence drift cannot reopen it as a manual card.
         if (decision.hardFloor === true) {
-          if (!pending.has(id) || entry.settling) return
-          finalizeReview(decision)
+          if (!pending.has(id) || entry.answering) return
+          complete(OUTCOMES[decision.decision], true)
+          auditFinal(decision)
           return
         }
         if (JSON.stringify(await reviewContext(rt, owner, reviewer.signal)) !== JSON.stringify(decision.context)) {
@@ -649,14 +562,15 @@ export function install(rt) {
         // The observations the verdict relied on must still hold at settlement;
         // the final re-verify and the settlement share this synchronous chain.
         await reverifyInspections(rt, decision.observations, reviewer.signal)
-        if (!pending.has(id) || entry.settling) return
+        if (!pending.has(id) || entry.answering) return
         if (reviewer.signal.aborted || !enabled(owner)) throw reviewError('superseded', 'Automatic review was invalidated')
         // The verdict settles in memory before its record is written: even a
         // save that hangs forever cannot un-decide it, and nothing written
         // later can overwrite this terminal outcome.
-        finalizeReview(decision)
+        complete(OUTCOMES[decision.decision], true)
+        auditFinal(decision)
       }).catch(error => {
-        if (!pending.has(id) || entry.settling) return
+        if (!pending.has(id) || entry.answering) return
         // Every automatic failure opens the human card with its own reason: a
         // review that could not conclude is not a verdict on the action. The
         // card and the audit are idempotent on their own — a superseded audit
@@ -668,23 +582,14 @@ export function install(rt) {
     })
   }
 
-  // Earlier coordination waits have no fingerprint. Bind a refreshed card to
-  // the immutable wait id without accepting a fingerprint from an older card.
-  const coordFingerprint = (wait, meta, id) => {
-    if (typeof meta.sessionId !== 'string' || meta.sessionId === '') return undefined
-    if (typeof meta.fingerprint === 'string' && /^[a-f0-9]{64}$/.test(meta.fingerprint)) return meta.fingerprint
-    if (typeof meta.botId !== 'string' || !meta.botId || typeof meta.tool !== 'string' || !meta.tool) return undefined
-    return approvalFingerprint(meta.sessionId, meta.tool, 'recovered:' + id, meta.at ?? wait.createdAt)
-  }
-  const coordApprovals = () => {
-    const readOnly = rt.readOnly?.() !== undefined
+  const readOnlyCoordApprovals = () => {
+    if (rt.readOnly?.() === undefined) return []
     const db = readableCoordDb()
     if (!db) return []
     try {
       return db.listWaits({ kind: 'approval', status: 'open', limit: 200 }).map((wait) => {
         const meta = wait.meta ?? {}
         const id = meta.approvalId ?? (wait.targetId.startsWith('approval:') ? wait.targetId.slice(9) : wait.waitId)
-        const fingerprint = coordFingerprint(wait, meta, id)
         return {
           id,
           sessionId: meta.sessionId ?? '',
@@ -695,8 +600,7 @@ export function install(rt) {
           reason: String(meta.reason ?? ''),
           detail: {},
           at: meta.at ?? wait.createdAt,
-          ...(typeof fingerprint === 'string' ? { fingerprint } : {}),
-          answerable: !readOnly && !db.readonly && typeof fingerprint === 'string' && !recovering.has(id),
+          answerable: false,
         }
       })
     } catch {
@@ -706,189 +610,134 @@ export function install(rt) {
 
   const approvalsView = () => {
     const live = [...pending.values()].map(view)
+    if (rt.readOnly?.() === undefined) return live
     const seen = new Set(live.map(item => item.id))
-    for (const item of coordApprovals()) {
+    for (const item of readOnlyCoordApprovals()) {
       if (!seen.has(item.id)) live.push(item)
     }
     return live
   }
   const approvalById = id => pending.get(String(id ?? ''))
+  rt.groupTurnApprovalIds = (sessionId, turn) => [...pending.values()]
+    .filter(entry => entry.sessionId === sessionId && entry.activityTurn === turn && entry.answer && !entry.privacy)
+    .map(entry => entry.id)
   const approvalReviewsView = () => rt.state.approvalReviews ?? []
   const waitsForApproval = (sessionId) => {
     if ([...pending.values()].some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))) return true
-    return coordApprovals().some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))
+    if (rt.readOnly?.() !== undefined) {
+      return readOnlyCoordApprovals().some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))
+    }
+    return false
   }
   const hasPendingApproval = sessionId => [...pending.values()].some(
     entry => entry.sessionId === sessionId
       || entry.ownerSessionId === sessionId
       || entry.lineageSessionIds?.includes(sessionId),
   )
-  const checkBinding = (entry, binding, sessionId) => {
-    if (binding !== undefined && binding !== null
-      && (typeof binding.sessionId !== 'string' || typeof binding.fingerprint !== 'string'
-        || binding.sessionId !== entry.sessionId || binding.fingerprint !== entry.fingerprint)) {
-      throw stale('This approval no longer matches the request it was shown for')
-    }
-    if (sessionId !== entry.sessionId) {
-      throw Object.assign(new Error('Only the owning session can answer this approval'), { code: 'bot/forbidden' })
-    }
-  }
-  const recovering = new Set()
-  function answerRecoveredApproval(id, choice, binding, sessionId) {
+  function answerApproval(id, choice) {
     const key = String(id ?? '')
-    const db = writableCoordDb()
-    if (!db || !canPersist() || recovering.has(key) || typeof choice !== 'string' || !Object.hasOwn(OUTCOMES, choice)) {
-      throw stale('This approval is no longer open')
-    }
-    const wait = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${key}`, limit: 1 })[0]
-    const meta = wait?.meta ?? {}
-    const fingerprint = wait && coordFingerprint(wait, meta, key)
-    if (typeof fingerprint !== 'string' || !binding) {
-      throw stale('This approval no longer matches the request it was shown for')
-    }
-    const entry = { ...meta, id: key, fingerprint, detail: {} }
-    checkBinding(entry, binding, sessionId)
-    const outcome = OUTCOMES[choice]
-    const saved = rt.state.approvalResults?.[fingerprint]
-    if (saved?.sessionId === sessionId && saved.result !== outcome) {
-      throw stale('A different outcome was already recorded for this approval')
-    }
-    recovering.add(key)
-    const run = (async () => {
-      try {
-        await persistResult(entry, outcome)
-      } catch (error) {
-        recordResult(entry, 'cancelled')
-        throw error
-      }
-      const marker = await audit.append({ ts: Date.now(), actor: 'unknown', entry, result: outcome, phase: 'settled' })
-      let res
-      try {
-        const summary = `[Approval ${outcome}] ${meta.tool || 'tool'}${meta.reason ? `: ${meta.reason}` : ''}`
-        res = db.resolveWait({
-          waitId: wait.waitId,
-          status: 'resolved',
-          resolution: { approvalId: key, outcome, reviewed: false },
-          inboxMessage: {
-            kind: 'answer',
-            senderAddress: 'user',
-            dedupKey: `approval:${key}`,
-            bodyPreview: summary,
-            payload: { approvalId: key, tool: meta.tool ?? '', outcome, reviewed: false, role: 'approval', text: summary },
-          },
-        })
-        if (res?.resolved !== true) throw stale('This approval is no longer open')
-      } catch (error) {
-        // A SQLite write error can be retried using the same durable answer.
-        // If another terminal result won, retain the authoritative SQLite result.
-        const actual = res?.wait?.resolution?.outcome
-        if (typeof actual === 'string' && actual !== outcome) await persistResult(entry, actual)
-        throw error
-      }
-      if (res.workWoken === true) {
-        void Promise.resolve(rt.kickScheduler?.({ botId: meta.botId, workId: wait.workId })).catch(() => {})
-      }
-      emit('settled', { id: key, outcome, audit: marker, ...(meta.taskId ? { taskId: meta.taskId } : {}) })
-      return outcome
-    })().finally(() => recovering.delete(key))
-    run.catch(() => {})
-    return run
-  }
-
-  // A supplied binding must still match the original card. The caller must also name
-  // the owning Session, either through that binding or separately.
-  //
-  // On the host that saves the team the answer is persisted before it is published:
-  // the result goes to state.json (save({required:true})), then the audit line, and only
-  // then the engine's request resolves and `settled` is emitted; the returned promise
-  // resolves after that. If the save fails the approval settles 'cancelled' and the
-  // promise rejects with the save error. A read-only host (or one without a store)
-  // answers as before, synchronously, and marks the settlement 'unaudited'.
-  // The checks below stay synchronous: an id that is closed or already being settled
-  // throws bot/stale at once, so the first answer wins.
-  function answerApproval(id, choice, binding, sessionId = binding?.sessionId) {
-    const entry = pending.get(String(id ?? ''))
-    if (entry === undefined) return answerRecoveredApproval(id, choice, binding, sessionId)
-    if (entry.answer === undefined || entry.settling) throw stale('This approval is no longer open')
-    checkBinding(entry, binding, sessionId)
-    const always = choice === 'always'
-    const unavailable = () => Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
-    if (always && (!binding || !canPersist() || typeof entry.prepareAlways !== 'function')) throw unavailable()
-    if (!always && (typeof choice !== 'string' || !Object.hasOwn(OUTCOMES, choice))) {
-      throw Object.assign(new Error('Choose allow or reject'), { code: 'bot/invalid' })
-    }
-    const outcome = always ? OUTCOMES.allow : OUTCOMES[choice]
-    if (!canPersist()) {
-      entry.answer(outcome, 'unaudited', 'unknown')
-      return undefined
-    }
-    entry.settling = true
-    // The user's answer stands over the model's: stop a review still under way.
-    entry.cancelReview?.()
-    const run = (async () => {
-      let prepared
-      if (always) {
-        try {
-          prepared = await entry.prepareAlways()
-          if (!pending.has(entry.id)) throw stale('This approval is no longer open')
-          if (!canPersist() || !prepared?.verifySync?.() || typeof prepared.commit !== 'function') throw unavailable()
-        } catch (error) {
-          if (pending.has(entry.id)) {
-            entry.settling = false
-            entry.toManual?.()
-          }
-          throw error
+    const entry = pending.get(key)
+    if (entry?.answer) {
+      if (choice === 'always') {
+        if (!entry.alwaysAllow || typeof entry.prepareAlways !== 'function') {
+          throw Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
         }
+        if (entry.answering) throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+        // Two-phase validate -> settle -> commit: reserve the approval and cancel automatic
+        // review synchronously while keeping the tool blocked until Phase 1 validation succeeds.
+        // If validation fails, release the reservation so the approval stays open and answerable.
+        // Only once validation passes and the entry is still live and unaborted do we settle
+        // `allowed-once` synchronously and commit the pre-validated grant.
+        entry.cancelReview()
+        if (entry.isAborted?.()) {
+          entry.cancel()
+          throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+        }
+        entry.answering = true
+        return (async () => {
+          let prepared
+          try {
+            prepared = await entry.prepareAlways()
+          } catch (error) {
+            if (pending.has(key)) {
+              entry.answering = false
+              if (entry.isAborted?.()) entry.cancel()
+              else entry.toManual?.()
+            }
+            throw error
+          }
+          if (!pending.has(key) || entry.isAborted?.()) {
+            if (pending.has(key)) entry.cancel()
+            throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+          }
+          if (typeof prepared?.verifySync === 'function' && !prepared.verifySync()) {
+            entry.answering = false
+            entry.toManual?.()
+            throw Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
+          }
+          const settled = entry.answer('allowed-once')
+          if (!settled) {
+            throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+          }
+          return await prepared.commit()
+        })()
       }
-      try {
-        await persistResult(entry, outcome)
-      } catch (error) {
-        // The answer was not saved: the in-memory copy must not hold it either, or a
-        // later save would write an allow that was never published.
-        recordResult(entry, 'cancelled')
-        entry.settling = false
-        entry.answer('cancelled', undefined, 'host')
-        throw error
-      }
-      // Settled meanwhile by another path (an abort): that outcome stands, and the saved
-      // result follows it.
-      if (!pending.has(entry.id)) {
-        if (entry.given !== undefined && entry.given !== outcome) await persistResult(entry, entry.given).catch(() => {})
-        throw stale('This approval is no longer open')
-      }
-      const marker = await audit.append({ ts: Date.now(), actor: 'unknown', entry, result: outcome, phase: 'settled' })
-      // An abort during the append settled it (and wrote its own, later audit line).
-      if (!pending.has(entry.id)) {
-        if (entry.given !== undefined && entry.given !== outcome) await persistResult(entry, entry.given).catch(() => {})
-        throw stale('This approval is no longer open')
-      }
-      // Folder eligibility may have changed while the result and audit were being written.
-      // A cancelled or no-longer-eligible request never commits a durable folder grant.
-      if (prepared && (!canPersist() || !prepared.verifySync())) {
-        entry.answer('cancelled', undefined, 'host')
-        await persistResult(entry, 'cancelled')
-        throw unavailable()
-      }
-      entry.audited = true
-      const given = entry.answer(outcome, marker, 'unknown')
-      if (given !== outcome) {
-        if (given !== undefined) await persistResult(entry, given)
-        if (always) throw unavailable()
-        return given
-      }
-      if (prepared) return prepared.commit()
-      return given
-    })()
-    // IM answers without awaiting; the rejection is still handled there by its caller's
-    // own path, and never left unhandled here.
-    run.catch(() => {})
-    return run
-  }
-  // A Session that leaves its group (or a task that ends) has no card left to answer from.
-  const cancelApprovals = sessionId => {
-    for (const entry of pending.values()) {
-      if (entry.lineageSessionIds.includes(sessionId)) entry.cancel()
+      if (!Object.hasOwn(OUTCOMES, choice)) throw Object.assign(new Error('Choose allow or reject'), { code: 'bot/invalid' })
+      if (entry.answering) throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+      entry.answer(OUTCOMES[choice])
+      return
     }
+    if (!Object.hasOwn(OUTCOMES, choice)) {
+      throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+    }
+    // Recovery path: settle a persisted open approval wait in coordination.sqlite if present.
+    const existingDb = readableCoordDb()
+    const db = existingDb && !existingDb.readonly ? existingDb : null
+    if (db) {
+      try {
+        const wait = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${key}`, limit: 1 })[0]
+        if (wait !== undefined) {
+          const meta = wait.meta ?? {}
+          const outcome = OUTCOMES[choice]
+          const summary = `[Approval ${outcome}] ${meta.tool || 'tool'}${meta.reason ? `: ${meta.reason}` : ''}`
+          const res = db.resolveWait({
+            waitId: wait.waitId,
+            status: 'resolved',
+            resolution: { approvalId: key, outcome, reviewed: false },
+            inboxMessage: {
+              kind: 'answer',
+              senderAddress: 'user',
+              dedupKey: `approval:${key}`,
+              bodyPreview: summary,
+              payload: {
+                approvalId: key,
+                tool: meta.tool ?? '',
+                outcome,
+                reviewed: false,
+                role: 'approval',
+                text: summary,
+              },
+            },
+          })
+          if (res?.workWoken === true) {
+            void Promise.resolve(rt.kickScheduler?.({ botId: meta.botId, workId: wait.workId })).catch(() => {})
+          }
+          emit('settled', { id: key, outcome, ...(meta.taskId ? { taskId: meta.taskId } : {}) })
+          return
+        }
+      } catch { /* fall through to stale */ }
+    }
+    throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+  }
+  const cancelApprovals = (sessionId, turn) => {
+    let cancelled = false
+    for (const entry of pending.values()) {
+      if (!entry.lineageSessionIds.includes(sessionId)) continue
+      if (Number.isInteger(turn) && (entry.sessionId !== sessionId || entry.activityTurn !== turn)) continue
+      entry.cancel()
+      cancelled = true
+    }
+    return cancelled
   }
   const cancelApprovalReviews = ({ botId, roomId } = {}) => {
     for (const entry of pending.values()) {
@@ -896,6 +745,7 @@ export function install(rt) {
     }
   }
   ctx.effect?.(() => () => {
+    shuttingDown = true
     for (const entry of Array.from(pending.values())) entry.cancel?.()
     pending.clear()
     approvalListeners.clear()
@@ -918,10 +768,5 @@ export function install(rt) {
       return false
     }
   }
-  // On a node, an approval reaches the hub as a card in the roster report (node-cards.js) and is answered
-  // there with bot/action card-answer. The roster goes out every few seconds; publish at once when a card
-  // opens or settles so the hub shows it (and drops it) without that wait.
-  onApproval(() => { void Promise.resolve(rt.publishSkillRoster?.()).catch(() => {}) })
-
   Object.assign(rt, { approvalsView, approvalById, approvalReviewsView, waitsForApproval, hasPendingApproval, answerApproval, cancelApprovals, cancelApprovalReviews, onApproval, requestActionApproval, isPrivacyApproval })
 }
