@@ -162,6 +162,16 @@ test('inbox ordering, dedupKey idempotency, ready deduplication, priority order,
   assert.equal(claimedFg.notes[0].kind, 'note')
 })
 
+test('listInbox throughSeq excludes rows added after a delivery snapshot', (t) => {
+  const { db } = makeDb(t)
+  const work = db.ensureForegroundWork({ botId: 'botA' }).work
+  const first = db.receiveMessage({ workId: work.workId, kind: 'result', bodyPreview: 'first' }).message
+  const later = db.receiveMessage({ workId: work.workId, kind: 'result', bodyPreview: 'later' }).message
+
+  assert.deepEqual(db.listInbox(work.workId, { throughSeq: first.seq }).map(row => row.seq), [first.seq])
+  assert.deepEqual(db.listInbox(work.workId, { afterSeq: first.seq, throughSeq: later.seq }).map(row => row.seq), [later.seq])
+})
+
 test('claim/yield atomic race check: revision or new waking inbox blocks stale yield, silent note does not', (t) => {
   const { db } = makeDb(t)
   const w = db.createWork({ botId: 'botB', kind: 'task', title: 'pricing' }).work

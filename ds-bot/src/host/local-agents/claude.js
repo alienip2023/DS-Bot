@@ -154,6 +154,10 @@ class ClaudeSession {
     return classifyResumeFailure(this.resumeState)
   }
 
+  get resumeMissing() {
+    return this.resumeId !== undefined && this.resumeState.rejected === true
+  }
+
   write(message) {
     try {
       if (this.child === undefined) return
