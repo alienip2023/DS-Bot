@@ -110,10 +110,8 @@ test('stop_bot on a joined Bot sends bot/stop and reports the node\'s answer', a
 
   w.registry.emit('botStopResult', { requestId: frame.payload.requestId, ok: true, stopped: true })
   const reply = await pending
-  assert.equal(reply, 'Stopped Remote on box-1. It is told why in a new turn, whose reply comes back to you.')
-  const told = w.frames.find(f => f.type === 'bot/turn')
-  assert.ok(told, 'the stopped Bot is told why through the existing turn path')
-  assert.equal(told.payload.text, 'stop now')
+  assert.match(reply, /^Stopped Remote in its turn on box-1\./)
+  assert.equal(w.frames.some(f => f.type === 'bot/turn'), false, 'stopping must not wake the Bot to reply')
 })
 
 test('stop_bot leaves a sibling Bot on the same node running until its own reply', async t => {
@@ -250,11 +248,20 @@ test('a turn opened after the stop still reports a real bridge-down', async (t) 
   const mirrorReady = w.rt.createSession(REMOTE + ' (mirror)')
   const first = w.rt.deliver({ fromId: 'a', toId: REMOTE, text: 'keep going', role: 'request', wait: true })
   await mirrorReady
-  await settle(40)
+  const firstDeadline = Date.now() + 2_000
+  while (!w.frames.some(f => f.type === 'bot/turn') && Date.now() < firstDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  const firstTurn = w.frames.find(f => f.type === 'bot/turn')
+  assert.ok(firstTurn, 'the first exchange reached the node before it was stopped')
 
   const pending = w.tool('stop_bot', { bot: 'Remote', reason: 'stop now' }, 'a')
-  await settle()
+  const stopDeadline = Date.now() + 2_000
+  while (!w.frames.some(f => f.type === 'bot/stop') && Date.now() < stopDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
   const frame = w.frames.find(f => f.type === 'bot/stop')
+  assert.ok(frame, 'the stop reached the node')
   w.registry.emit('botStopResult', { requestId: frame.payload.requestId, ok: true, stopped: true })
   await pending
   w.registry.emit('nodeOffline', { nodeId: 'n1' })

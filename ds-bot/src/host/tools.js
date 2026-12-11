@@ -7,6 +7,7 @@ import { machinesOf } from './bot-network.js'
 import { formatRemoteTask } from './remote-tasks.js'
 import { botsRoot } from './bots-root.js'
 import { AC_NEEDED } from './node-compat.js'
+import { settleStoppedTurns, stopOnNode } from './joined-turn.js'
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -2097,13 +2098,36 @@ export function install(rt) {
       const target = rt.findBot(args.bot)
       if (target === undefined) refuse(`No Bot named ${args.bot}. Team: ${Object.values(state.bots).map(bot => bot.name).join(', ')}`)
       if (target.id === sender.id) refuse('You cannot stop yourself.')
+      if (target.origin === 'peer') refuse(`${target.name} belongs to another machine and is read-only here, so it cannot be stopped from this hub.`)
       const { running } = activeSessions(target.id)
       const activeTasks = (target.tasks ?? []).filter(task => task && ['running', 'waiting_work', 'waiting_approval'].includes(task.status))
       const openWorks = hasCoordDb()
         ? rt.coordDb.listWorks({ botId: target.id, activeOnly: true, limit: 200 })
             .filter(w => w.kind !== 'foreground' && w.originKind !== 'request_dedup')
         : []
-      if (running.length === 0 && activeTasks.length === 0 && openWorks.length === 0) {
+      const joined = joinedShadow(target) && target.worker?.home === 'remote'
+      let joinedPlace
+      let joinedStopped = false
+      if (joined) {
+        const result = await stopOnNode(rt, target)
+        joinedPlace = String(target.worker?.hostname ?? '').trim() || String(target.worker?.nodeId ?? '').trim() || 'its machine'
+        if (!result.ok) {
+          const detail = result.error === 'bridge-down' ? 'the bridge to that machine is down'
+            : result.error === 'no-answer' ? 'the node did not answer the stop request within 15 seconds'
+              : result.error === 'no-remote-identity' ? 'its remote identity is missing'
+                : `the node refused the request${result.error ? `: ${result.error}` : ''}`
+          refuse(`${target.name} could not be stopped on ${joinedPlace} because ${detail}.`)
+        }
+        if (!result.stopped && activeTasks.length === 0 && openWorks.length === 0) {
+          refuse(`${target.name} is not running right now on ${joinedPlace}, so there is nothing to stop.`)
+        }
+        joinedStopped = result.stopped
+        rt.stopJoinedTurn?.(target.id, { notifyNode: false })
+        let registry
+        try { registry = rt.ctx?.get?.('remote-agent:registry') } catch { registry = undefined }
+        settleStoppedTurns(registry, target.worker?.nodeId, target.worker?.remoteBotId)
+      }
+      if (!joined && running.length === 0 && activeTasks.length === 0 && openWorks.length === 0) {
         refuse(`${target.name} is not running right now, so there is nothing to stop. Use delegate_work to assign work.`)
       }
       const nonTaskRunning = running.filter(sessionId => !rt.taskOwners?.has(sessionId))
@@ -2118,6 +2142,7 @@ export function install(rt) {
         }
       }
       const places = nonTaskRunning.map(whereOf)
+      if (joinedStopped) places.push(`its turn on ${joinedPlace}`)
       if (activeTasks.length > 0) {
         await rt.stopAllTasksOfBot?.(target, why, { tasks: activeTasks })
         places.push(`${activeTasks.length} background task${activeTasks.length === 1 ? '' : 's'}`)

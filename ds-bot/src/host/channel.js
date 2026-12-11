@@ -17,7 +17,7 @@ import { nodeCan } from './node-compat.js'
 import { ensureMirrorSession, hasPromptRequest } from './mirror.js'
 import { mirrorTurnOpen } from './joined-mirror-writer.js'
 import { joinedBusy as joinedTurnRunning, startPageTurn, startSideTurn } from './executor.js'
-import { JOINED_TURN_TIMEOUT_MS } from './joined-turn.js'
+import { JOINED_TURN_TIMEOUT_MS, joinedTurnsRunning } from './joined-turn.js'
 import { createTurnTracker } from './turn-tracker.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
@@ -1531,6 +1531,15 @@ export function install(rt) {
           await rt.load()
           const bot = rt.botOf(String(body.botId ?? ''))
           if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
+          if (joinedShadow(bot)) {
+            return ok({
+              remote: true,
+              nodeId: bot.worker?.nodeId ?? null,
+              hostname: bot.worker?.hostname ?? null,
+              running: joinedTurnsRunning(rt, bot),
+              startedAt: rt.joinedInFlight?.get(bot.id)?.startedAt ?? null,
+            })
+          }
           const projections = ctx.get?.('sessionProjections')
           if (projections === undefined) return ok(null)
           const sessionId = rt.chatOf(bot.id)
