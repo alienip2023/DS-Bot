@@ -1,15 +1,12 @@
 // Team tools: the roster, bot-to-bot delegations & notes, group chat settings and posts,
 // and question/view cards. Backed by `rt.coordDb` + `rt.kickScheduler()` + D1/D4 adapter.
 import { isRemoteBot, validateClarification } from './bot-link.js'
-import { NODE_NO_MAIN } from './node-team.js'
-import { canManage as teamCanManage, forwardTeamAct } from './team-act.js'
-import { deleteBotTool, isNodeBot, updateNodeBot } from './node-bot-tools.js'
-import { listenBotStopResult, settleStoppedTurns } from './joined-turn.js'
-import { directoryOf, machinesOf } from './bot-network.js'
+import { canManage as teamCanManage, forwardTeamAct, onNode } from './team-act.js'
+import { deleteBotTool } from './node-bot-tools.js'
+import { machinesOf } from './bot-network.js'
 import { formatRemoteTask } from './remote-tasks.js'
 import { botsRoot } from './bots-root.js'
 import { AC_NEEDED } from './node-compat.js'
-import { skillShareStatus } from './skill-share.js'
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -2244,7 +2241,7 @@ export function install(rt) {
     },
     output,
     async execute(args, exec) {
-      if (workerRole() === 'worker') return forwardTeamAct(rt, exec, 'delete_bot', args)
+      if (onNode(rt)) return forwardTeamAct(rt, exec, 'delete_bot', args)
       return deleteBotTool(rt, exec, args, { nodeRole: false })
     },
   }))

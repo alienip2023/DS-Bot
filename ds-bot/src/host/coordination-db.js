@@ -2217,6 +2217,19 @@ export function openCoordinationDb({
         const claimToken = `clm_${idGenerator()}`
         const maxSeq = stmt.maxInboxSeq.get(work.work_id).max_seq
         const unreadRows = stmt.unreadInbox.all(work.work_id)
+        const firstForegroundReport = work.kind === 'foreground'
+          ? unreadRows.find(row => {
+            if (row.kind !== 'result') return false
+            const payload = fromJson(row.payload_json)
+            return payload?.callMeta?.foregroundReport !== null
+              && typeof payload?.callMeta?.foregroundReport === 'object'
+              && !Array.isArray(payload.callMeta.foregroundReport)
+          })
+          : undefined
+        const claimedInboxSeq = firstForegroundReport?.seq ?? maxSeq
+        const claimedRows = firstForegroundReport === undefined
+          ? unreadRows
+          : unreadRows.filter(row => row.seq <= claimedInboxSeq)
 
         stmt.deleteReady.run(work.work_id)
         // `claimed_from_seq` freezes the contiguous consumed watermark at claim time:
@@ -2238,14 +2251,14 @@ export function openCoordinationDb({
               meta_json = ?,
               updated_at = ?
           WHERE work_id = ?
-        `).run(claimToken, toSql(owner), ts, maxSeq, work.last_consumed_seq ?? 0, ts, nextMetaJson, ts, work.work_id)
+        `).run(claimToken, toSql(owner), ts, claimedInboxSeq, work.last_consumed_seq ?? 0, ts, nextMetaJson, ts, work.work_id)
 
-        const unread = unreadRows.map(mapInbox)
+        const unread = claimedRows.map(mapInbox)
         return {
           work: mapWork(stmt.getWork.get(work.work_id)),
           claimToken,
           claimedRevision: work.revision,
-          claimedInboxSeq: maxSeq,
+          claimedInboxSeq,
           unreadMessages: unread.filter(msg => msg.kind !== 'note'),
           notes: unread.filter(msg => msg.kind === 'note'),
         }

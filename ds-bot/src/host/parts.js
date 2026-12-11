@@ -6659,7 +6659,14 @@ export function install(rt) {
       // A part already moving reads the pick when it makes its fresh part.
       if (switches.has(sessionId)) continue
       const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
-      if (agent !== undefined && await followPreset(agent)) started = true
+      if (agent === undefined) continue
+      if (agent.status !== 'idle' && typeof agent.whenIdle === 'function') {
+        void Promise.resolve().then(() => agent.whenIdle())
+          .then(() => followPreset(agent))
+          .catch(error => rt.warn('ds-bot: preset check for %s after its turn failed: %s', agent.id, error))
+        continue
+      }
+      if (await followPreset(agent)) started = true
     }
     return started
   }

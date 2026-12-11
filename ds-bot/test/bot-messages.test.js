@@ -218,7 +218,7 @@ test('a request steered into a running turn is recorded once and answered in a t
   assert.equal(agents.get('a')?.calls.length ?? 0, 0)
   const [kind, again] = agents.get('b').calls[1]
   assert.equal(kind, 'followup')
-  assert.match(textOf(again.content), /^\[Work #W\d+ from Chief · you read it during your last task; complete it now\]\nwhich year is the data\?$/)
+  assert.match(textOf(again.content), /^\[Message from Chief · you read it during your last task; answer it now\]\nwhich year is the data\?$/)
   assert.equal(again.source.deferred, true)
   assert.equal(again.source.exchangeId, steered.source.exchangeId)
   assert.deepEqual((await exchanges()).map(entry => entry.role), ['request'])
@@ -281,7 +281,7 @@ test('a request from a name with brackets keeps its body when replayed after the
   const [kind, again] = agents.get('b').calls[1]
   assert.equal(kind, 'followup')
   assert.equal(again.source.exchangeId, steered.source.exchangeId)
-  assert.match(textOf(again.content), /^\[Work #W\d+ from R\]2 · you read it during your last task; complete it now\]\n/)
+  assert.match(textOf(again.content), /^\[Message from R\]2 · you read it during your last task; answer it now\]\n/)
   assert.ok(textOf(again.content).endsWith(`\n${body}`))
 })
 
@@ -640,7 +640,7 @@ test('a joined request crosses a part switch and is handed back in the new part'
   assert.match(textOf(replies[0][1].content), /^\[Work(?:\s+#W\d+)? completed by Writer[^\n]*\]\ndone$/)
   assert.equal(handedBack()[0], 'followup')
   assert.equal(handedBack()[1].source.exchangeId, 'e1')
-  assert.match(textOf(handedBack()[1].content), /^\[Work(?:\s+#W\d+)? from Chief · you read it during your last task; complete it now\]\nmore$/)
+  assert.match(textOf(handedBack()[1].content), /^\[Message from Chief · you read it during your last task; answer it now\]\nmore$/)
 })
 
 // Each Session takes up the newest message it was sent as its next turn.
@@ -981,7 +981,7 @@ test('a result read during other work comes back in a turn of its own and goes o
   await settled(() => callsOf(agents, 'b').length === 3)
   const [kind, again] = callsOf(agents, 'b')[2]
   assert.equal(kind, 'followup')
-  assert.match(textOf(again.content), /^\[Work #W\d+ completed by Tester · closed · you read it during your last task; go on with the work it is for now · for the work Chief \[ops\] asked you for; your answer goes to Chief \[ops\] once everything you handed on is back\]\nreviewed$/)
+  assert.match(textOf(again.content), /^\[Reply from Tester · you read it during your last task; go on with the work it is for now · for the work Chief \[ops\] asked you for; your answer goes to Chief \[ops\] once everything you handed on is back\]\nreviewed$/)
   assert.deepEqual(callsOf(agents, 'a'), [])
   take('b')
   end('b', 'done after the review')

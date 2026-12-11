@@ -55,7 +55,7 @@ export function install(rt) {
     'answerMissed', 'waitsWork', 'workAsker', 'workImOrigin', 'mergeWorkImOrigin',
     'rememberImReplyOrigin', 'imReplyOrigin', 'answerText', 'sameWork', 'settleSubWork',
     'ownsWork', 'holdWork', 'hasHeldWork', 'abandonWork', 'abandonedWork', 'subWorkRun', 'nameSubWork', 'upstreamOf',
-    'needInputWorksFor', 'openWorksBetween', 'waitingView', 'pausedWorksView', 'statusOf',
+    'needInputWorksFor', 'openWorksBetween', 'waitingView', 'pausedWorksView', 'statusOf', 'resetBotLoops',
     'reconcileLostWorks',
   ].map(key => [key, rt[key]]))
 
@@ -369,6 +369,7 @@ export function install(rt) {
       }
     }
     if (changed) save()
+    scheduler.resetBotLoops?.(botId)
   }
   function checkPairLoop(fromId, toId, { callerWorked = false, text = '', followUp = false } = {}) {
     if (!fromId || !toId || fromId === toId) return { ok: true }
