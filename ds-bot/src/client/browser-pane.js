@@ -13,7 +13,6 @@ import { SPRING_LEAD, SPRING_POP, SPRING_SHAPE, SPRING_TAP, SPRING_TRAIL, reduce
 import { FLIGHT_ENDS, INTENT_MS, createFlight, flightEnd, flightStart, planFlight, uniqueIds } from './mark-flight.js'
 import { DetailsDrawer } from './details-drawer.js'
 import { SideChatView } from './side-chat.js'
-import { TaskReaderView } from './bot-tasks.js'
 import { panelHasStrip, sideChatsOf, stripMenuKeys } from './side-model.js'
 import { FileIcon, FolderIcon, SideIcon, TerminalIcon, CheckIcon } from './icons.js'
 import { CanvasIcon, ReaderIcon } from './side-app-icons.js'

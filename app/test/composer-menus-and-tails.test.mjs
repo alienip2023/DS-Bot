@@ -1224,7 +1224,7 @@ test('group chat composer intercepts /new-part @Bot and preserves draft on valid
     await tick()
     await tick()
     tree = inst.render()
-    assert.equal(composerInput(tree).props.value, '/new', 'menu selection must preserve draft when all Bots are busy')
+    assert.equal(composerInput(tree).props.value, '/new-part', 'menu refusal restores the full command for retry')
     assert.match(textOf(tree), /Wait for Chief to finish before starting a new part/)
 
     // 6. Selecting `/new-part` from the `/` menu while a file is attached refuses without calling host or clearing draft.
@@ -1243,6 +1243,14 @@ test('group chat composer intercepts /new-part @Bot and preserves draft on valid
     assert.equal(groupCalls.length, callsBeforeAttach, 'menu /new-part with attachment must not call groupNewPart')
     assert.equal(composerInput(tree).props.value, '/new-part', 'draft must stay on attachment refusal from menu')
     assert.match(textOf(tree), /attachments/)
+
+    // Tab completes the command without triggering the group RPC.
+    const callsBeforeTab = groupCalls.length
+    composerInput(inst.render()).props.onChange({ target: { value: '/new', selectionStart: 4 } })
+    composerInput(inst.render()).props.onKeyDown({ key: 'Tab', preventDefault() {} })
+    assert.equal(composerInput(inst.render()).props.value, '/new-part ')
+    assert.equal(groupCalls.length, callsBeforeTab)
+
   } finally {
     inst.unmount()
     storageMap.clear()

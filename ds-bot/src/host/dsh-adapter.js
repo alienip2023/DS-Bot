@@ -476,6 +476,8 @@ export function install(rt) {
   const activeClaims = new Map()
   /** @type {Map<string, string>} workId -> sessionId */
   const activeWorkClaims = new Map()
+  /** @type {Map<string, string>} owner/jobId -> workId */
+  const jobWorkOwners = new Map()
   /** @type {Map<string, Map<string, {work:object, deliveryStatus:object, retryAfter?:number}>>} sessionId -> workId -> parked startup adoption waiting for the active turn */
   const heldAdoptions = new Map()
   /** @type {Map<string, {sessionId:string, claimToken:string, deliveryKey:string, inflight:number}>} workId -> recovery ownership retained across held-adoption backoff and retry handoff */
@@ -2363,37 +2365,145 @@ export function install(rt) {
     retryTimer.unref?.()
   }
 
+  const activeWorkExternalWaitReasons = (coordDb, work) => {
+    const reasons = []
+    try {
+      if (coordDb.listWaits({ workId: work.workId, status: 'open', limit: null }).some(wait => wait.required)) {
+        reasons.push('required_wait')
+      }
+    } catch {
+      reasons.push('wait_state_unavailable')
+    }
+
+    const workSubagents = rt.subagentsForWork?.(work.sessionId, work.workId) ?? []
+    if (workSubagents.length > 0) reasons.push('subagent')
+
+    const registeredJobs = Array.isArray(work.meta?.activeDshJobs) ? work.meta.activeDshJobs : []
+    const jobSessions = new Set([
+      ...registeredJobs.map(job => job?.sessionId),
+      ...workSubagents,
+    ].filter(sessionId => typeof sessionId === 'string' && sessionId !== ''))
+    for (const sessionId of jobSessions) {
+      const ownedIds = new Set(registeredJobs
+        .filter(job => job?.sessionId === sessionId && typeof job.jobId === 'string')
+        .map(job => job.jobId))
+      if (ownedIds.size === 0) continue
+      let running
+      try {
+        running = rt.runningJobs?.(sessionId)
+      } catch {
+        running = undefined
+      }
+      if (!Array.isArray(running) || running.some(job => ownedIds.has(job.id))) {
+        reasons.push('background_job')
+        break
+      }
+    }
+    return reasons
+  }
+
+  rt.workHasExternalActivity = (work) => {
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (!coordDb || !work?.workId) return false
+    return activeWorkExternalWaitReasons(coordDb, work).length > 0
+  }
+
+  const workOwningRegisteredJob = (coordDb, owner) => {
+    const activeClaim = activeClaims.get(owner)
+    if (activeClaim !== undefined) return activeClaim.workId
+    try {
+      for (const work of coordDb.listWorks({ statuses: ['running', 'waiting'], limit: null })) {
+        if (rt.subagentsForWork?.(work.sessionId, work.workId)?.includes(owner)) return work.workId
+      }
+    } catch { /* best-effort */ }
+    return undefined
+  }
+
+  const updateWorkJob = (coordDb, workId, owner, jobId, settled) => {
+    const work = coordDb.getWork(workId)
+    if (!work) return
+    const activeDshJobs = Array.isArray(work.meta?.activeDshJobs) ? work.meta.activeDshJobs : []
+    const exists = activeDshJobs.some(job => job?.sessionId === owner && job?.jobId === jobId)
+    if (!settled && exists) return
+    if (settled && !exists) return
+    const nextJobs = settled
+      ? activeDshJobs.filter(job => job?.sessionId !== owner || job?.jobId !== jobId)
+      : [...activeDshJobs, { sessionId: owner, jobId }]
+    coordDb.updateWorkMeta(workId, meta => {
+      const next = { ...meta }
+      if (nextJobs.length > 0) next.activeDshJobs = nextJobs
+      else delete next.activeDshJobs
+      return next
+    })
+  }
+
+  const offWorkJobEvents = ctx.on?.('session/event', (session, event) => {
+    if (event?.type !== 'job/registered' && event?.type !== 'job/settled') return
+    const { owner, jobId } = event.data ?? {}
+    if (typeof owner !== 'string' || owner === '' || owner !== session?.id
+      || typeof jobId !== 'string' || jobId === '') return
+    let coordDb
+    try {
+      coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    } catch {
+      return
+    }
+    if (!coordDb || coordDb.isClosed?.()) return
+
+    const key = `${owner}\u0000${jobId}`
+    if (event.type === 'job/registered') {
+      const workId = workOwningRegisteredJob(coordDb, owner)
+      if (!workId) return
+      try {
+        updateWorkJob(coordDb, workId, owner, jobId, false)
+        jobWorkOwners.set(key, workId)
+      } catch (error) {
+        rt.warn?.('ds-bot: recording work-owned job %s failed: %s', jobId, error?.message ?? error)
+      }
+      return
+    }
+
+    let workId = jobWorkOwners.get(key)
+    if (workId === undefined) {
+      try {
+        workId = coordDb.listWorks({ activeOnly: true, limit: null })
+          .find(work => work.meta?.activeDshJobs?.some(job => job?.sessionId === owner && job?.jobId === jobId))?.workId
+      } catch { /* best-effort */ }
+    }
+    if (workId === undefined) return
+    try {
+      updateWorkJob(coordDb, workId, owner, jobId, true)
+      jobWorkOwners.delete(key)
+    } catch (error) {
+      rt.warn?.('ds-bot: clearing work-owned job %s failed: %s', jobId, error?.message ?? error)
+    }
+  })
+
   const collectExternalWaitSessions = (coordDb) => {
-    const busy = collectBusySessions()
+    const busySessionIds = collectBusySessions()
+    const busyWorkIds = new Set()
     try {
       const candidateWorks = coordDb.listWorks({ statuses: ['waiting', 'idle'], limit: null })
       for (const work of candidateWorks) {
         const sid = work.sessionId
-        if (!sid || busy.has(sid)) continue
-        if ((rt.runningJobs?.(sid)?.length ?? 0) > 0
-          || rt.hasSubagents?.(sid) === true
-          || rt.waitsForApproval?.(sid) === true
-          || isSessionTurnLive(sid)
-          || liveInboxHasPendingMessages(sid)) {
-          busy.add(sid)
-        }
+        if (!sid || busySessionIds.has(sid)) continue
+        if (isSessionTurnLive(sid) || liveInboxHasPendingMessages(sid)) busySessionIds.add(sid)
+        if (activeWorkExternalWaitReasons(coordDb, work).length > 0) busyWorkIds.add(work.workId)
       }
     } catch { /* best-effort */ }
-    return busy
+    return { busySessionIds, busyWorkIds }
   }
 
-  const anyCandidateSessionActive = (sessionIds) => {
+  const anyCandidateSessionActive = (work, sessionIds) => {
     for (const s of sessionIds) {
       if (typeof s !== 'string' || s === '') continue
       if (isSessionTurnLive(s)
-        || liveInboxHasPendingMessages(s)
-        || (rt.runningJobs?.(s)?.length ?? 0) > 0
-        || rt.hasSubagents?.(s) === true
-        || rt.waitsForApproval?.(s) === true) {
+        || liveInboxHasPendingMessages(s)) {
         return true
       }
     }
-    return false
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    return activeWorkExternalWaitReasons(coordDb, work).length > 0
   }
 
   const candidateSessionsForWork = (work, claimSid) => {
@@ -2455,7 +2565,7 @@ export function install(rt) {
     if (!work || work.status !== 'running') return { requeued: false, reason: 'not_running' }
     const claimSid = activeWorkClaims.get(workId)
     const candidateSids = candidateSessionsForWork(work, claimSid)
-    if (anyCandidateSessionActive(candidateSids)) {
+    if (anyCandidateSessionActive(work, candidateSids)) {
       return { requeued: false, reason: 'session_active' }
     }
     const activeClaim = claimSid !== undefined ? activeClaims.get(claimSid) : undefined
@@ -2536,7 +2646,7 @@ export function install(rt) {
       const currentClaimSid = activeWorkClaims.get(workId)
       const currentSids = candidateSessionsForWork(latest, currentClaimSid)
       currentSids.add(querySid)
-      if (anyCandidateSessionActive(currentSids)) {
+      if (anyCandidateSessionActive(latest, currentSids)) {
         return { requeued: false, reason: 'session_active' }
       }
       const deadAndUnconsumed = (status?.status === 'not_found' && status?.truncated !== true)
@@ -2612,11 +2722,11 @@ export function install(rt) {
         }
       } catch { /* best-effort */ }
     }
-    const busySessionIds = collectExternalWaitSessions(coordDb)
+    const { busySessionIds, busyWorkIds } = collectExternalWaitSessions(coordDb)
     let healed = { swept: 0, cancelledWaits: 0, archivedCalls: 0, results: [] }
     if (typeof coordDb.reconcileRuntimeInvariants === 'function') {
       try {
-        healed = coordDb.reconcileRuntimeInvariants({ reason, busySessionIds })
+        healed = coordDb.reconcileRuntimeInvariants({ reason, busySessionIds, busyWorkIds })
       } catch (error) {
         if (!disposed && !isWriteLeaseLossError(error)) {
           rt.warn?.('ds-bot: runtime coordination reconcile failed: %s', error?.message ?? error)
@@ -3780,11 +3890,9 @@ export function install(rt) {
         })
         if (res.settled) emitWorkSettled({ outcome: 'stopped', ...res })
       } else {
-        const openReqWaits = coordDb.listWaits({ workId: active.workId, status: 'open' }).filter(w => w.required)
-        const hasRunningJobs = (rt.runningJobs?.(sessionId)?.length ?? 0) > 0
-        const hasPendingApproval = rt.waitsForApproval?.(sessionId) === true
-        const hasActiveSubagents = rt.hasSubagents?.(sessionId) === true
-        if (openReqWaits.length > 0 || hasRunningJobs || hasPendingApproval || hasActiveSubagents) {
+        const externalWaitReasons = activeWorkExternalWaitReasons(coordDb, work)
+        if (externalWaitReasons.length > 0) {
+          rt.warn?.('ds-bot: work %s yielded while its own external activity remains active (%s)', active.workId, externalWaitReasons.join(', '))
           if (activeAuth) {
             coordDb.yieldWork({
               workId: active.workId,
@@ -4461,6 +4569,7 @@ export function install(rt) {
     idleWatchers.clear()
     activeClaims.clear()
     activeWorkClaims.clear()
+    jobWorkOwners.clear()
     heldAdoptions.clear()
     adoptionRecoveryClaims.clear()
     adoptionActivationRetryAttempts.clear()
@@ -4485,6 +4594,7 @@ export function install(rt) {
     for (const off of coordDbUnsubscribers.splice(0)) {
       try { off() } catch {}
     }
+    try { offWorkJobEvents?.() } catch {}
     dispatchErrorListeners.clear()
     workSettledListeners.clear()
   }, 'ds-bot: dsh adapter')
@@ -4718,14 +4828,17 @@ export function install(rt) {
     adoptQueuedDelivery: (work, sessionId) => adoptActiveDelivery(work, sessionId, { status: 'queued' }),
     onWorkSettled,
     emitWorkSettled,
-    settleUnadmittedDelivery(sessionId, turn, info, failure) {
+    settleUnadmittedDelivery(sessionId, turn, info, failure, { toolCount } = {}) {
       const active = activeClaims.get(sessionId)
-      if (active !== undefined && !infoMatchesClaim(info, active)) return
+      if (active !== undefined && !infoMatchesClaim(info, active)) return false
       notifyTurnLifecycle({
         type: failure === undefined ? 'turn/aborted' : 'turn/failed', sessionId, turn, info,
         reasonKind: failure === undefined ? 'aborted' : 'error',
-        isUserTurn: false, hadUserMessage: false, ...(failure === undefined ? {} : { failure }),
+        isUserTurn: false, hadUserMessage: false,
+        ...(Number.isFinite(toolCount) ? { toolCount } : {}),
+        ...(failure === undefined ? {} : { failure }),
       })
+      return true
     },
     notifyTurnLifecycle,
   })

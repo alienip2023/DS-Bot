@@ -27,7 +27,7 @@ function world(t, { offline = false, reject = false, state, hostSchedule = true 
   const ctx = fakeContext({ services: { ...(hostSchedule ? { schedule } : {}), 'remote-agent:registry': registry } })
   const sessions = new Map([['mirror', new Session('mirror')]])
   const rt = {
-    ctx, state: state ?? { bots: { writer: local, [joined.id]: joined }, threads: {} },
+    ctx, teamTools: [], state: state ?? { bots: { writer: local, [joined.id]: joined }, threads: {} },
     chatOwners: new Map([['part-1', 'writer'], ['mirror', joined.id]]), groupOwners: new Map(), pastOwners: new Map(),
     load: async () => {},
     loadSecrets: async () => {}, groupVaultMask: () => undefined, groupVaultUnavailable: () => false,
@@ -176,7 +176,7 @@ test('record_routine pauses and resumes a recurring schedule without replaying m
   assert.match(await w.callTool(pause, 'mirror'), /No such routine/i)
   assert.match(await w.callTool(pause), /paused/i)
   assert.equal(w.persisted.at(-1).routines[task.id].status, 'paused')
-  assert.equal(JSON.parse(await w.callTool({ action: 'list' })).status, 'paused')
+  assert.equal(JSON.parse(await w.callTool({ action: 'list' }))[0].status, 'paused')
   assert.match(await w.callTool({ action: 'update', routine_id: task.id, when: { every_seconds: 180 } }), /updated/i)
   const [paused] = await w.rt.routines.view()
   assert.equal(paused.status, 'paused')

@@ -101,9 +101,10 @@ export function answerFailure(record, proposal, failure) {
 // The cards a Session draws: the host's proposals and its settled ones, plus the cards a
 // failed answer keeps up for another try. A stale answer puts nothing back.
 export function proposalCards({ proposals = [], settled = [], failures = {} }) {
-  const visible = [...settled.filter(entry => !proposals.some(proposal => proposal.id === entry.id)), ...proposals]
+  const visible = new Map(settled.map(proposal => [proposal.id, proposal]))
+  for (const proposal of proposals) visible.set(proposal.id, proposal)
   for (const entry of Object.values(failures)) {
-    if (!proposals.some(proposal => proposal.id === entry.proposal.id) && !visible.some(proposal => proposal.id === entry.proposal.id)) visible.push(entry.proposal)
+    if (!visible.has(entry.proposal.id)) visible.set(entry.proposal.id, entry.proposal)
   }
-  return visible.sort((a, b) => (a.at ?? 0) - (b.at ?? 0))
+  return [...visible.values()].sort((a, b) => (a.at ?? 0) - (b.at ?? 0))
 }

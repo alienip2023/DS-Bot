@@ -9,7 +9,6 @@ import { sendsOnEnter } from './enter-key.js'
 import { relativeShort } from './text.js'
 import { AppAccessCard, ToolApprovalCard } from './approval-card.js'
 import { hostText, mdLabels, t } from './i18n.js'
-import { rowBinding } from './approval-card-model.js'
 import { isActiveTask, tasksForChat } from './bot-task-summary.js'
 
 export { ACTIVE_TASK_STATUSES, isActiveTask, SidebarTaskPill, taskCountsOf, tasksForChat } from './bot-task-summary.js'

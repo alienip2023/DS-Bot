@@ -452,6 +452,20 @@ test('hybrid preserves hidden registered names for toolOrder without exposing th
   assert.deepEqual(assembled.tools.map(tool => tool.name), ['run_code', 'read'])
 })
 
+test('program tool views use getAll when the host no longer exposes definitions or executable', async t => {
+  const { executor, agent } = await boot(t)
+  const available = new Map([['read', { name: 'read' }], ['hidden', { name: 'hidden' }]])
+  Object.assign(executor.ctx.tools, {
+    definitions: undefined,
+    executable: undefined,
+    getAll: scope => scope === agent ? available : new Map(),
+  })
+
+  const view = executor.programToolSet({ agent }).view(agent)
+
+  assert.deepEqual([...view.keys()], ['read'])
+})
+
 test('hybrid unions explicit knownNames from both composed executors', async t => {
   const { executor } = await boot(t)
   executor.native.describe = () => ({ schemas: [], knownNames: ['hidden', 'shared'] })

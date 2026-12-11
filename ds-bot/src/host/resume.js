@@ -11,6 +11,26 @@ import { isActiveTask } from './threads.js'
 import { terminalWorkResultText } from './work-result.js'
 
 export const RESUME_DELAY_MS = 3000
+const STARTUP_DELIVERY_CONCURRENCY = 3
+const STARTUP_EARLY_DISPATCH_CONCURRENCY = 2
+
+async function runBounded(items, concurrency, worker, onError) {
+  if (items.length === 0) return
+  const limit = Math.max(1, Math.min(items.length, Math.floor(Number(concurrency) || 1)))
+  let next = 0
+  const runners = Array.from({ length: limit }, async () => {
+    while (next < items.length) {
+      const index = next
+      next += 1
+      try {
+        await worker(items[index], index)
+      } catch (error) {
+        onError?.(error, items[index], index)
+      }
+    }
+  })
+  await Promise.all(runners)
+}
 
 export const resumeText = record => [
   'DeepSeek Harness restarted while you were working on this, so your last turn stopped before it finished.',
@@ -207,7 +227,7 @@ export function install(rt) {
     if (work === undefined || work === null) return false
     if (work.kind === 'foreground') return false
     if (work.roomId !== undefined && work.roomId !== null) return false
-    if (work.originKind === 'group' || work.originKind === 'request_dedup' || work.originKind === 'api') return false
+    if (work.originKind === 'group' || work.originKind === 'request_dedup' || work.originKind === 'api' || work.originKind === 'remote_handoff') return false
     if (work.apiRunId !== undefined && work.apiRunId !== null) return false
     // Paused and verification-needed works are user-visible recovery state: they carry
     // their meaning in `pauseDetail`, never in inbox rows, so they are never shells.
@@ -1043,7 +1063,7 @@ export function install(rt) {
           && work.sessionId !== ''
           && !(work.kind === 'room_work' && (work.originKind === 'group' || work.originKind === 'group_report')))
         .map(work => work.workId)
-      const deliveryReconciliations = []
+      const deliveryJobs = []
       for (const work of interrupted) {
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
         // Group-relay-managed room_call / room_caller works are reconciled via `groups.js` (`settleRoomBatches`),
@@ -1101,21 +1121,36 @@ export function install(rt) {
         // is deliberately conservative: a non-live outcome only delays archival to a later
         // restart, while a missing mark can retire the Session underneath its resumed turn.
         liveTaskSessions.add(sessionId)
-        const task = reconcileInterruptedDelivery(work, sessionId, query)
-          .catch(error => rt.warn?.('ds-bot: reconciling interrupted delivery for %s failed: %s', work.workId, error?.message ?? error))
-        deliveryReconciliations.push(task)
+        deliveryJobs.push({ work, sessionId, query })
       }
 
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       // Give work that was already ready before interrupted recovery an immediate
-      // scheduler pass before waiting for the slowest D2 probe. Rows requeued or
-      // retired by startup recovery itself stay behind reconciliation: dispatching
-      // them here can settle a legacy task before its upgrade migration runs.
+      // scheduler pass before waiting for the slowest D2 probe, bounded so cold
+      // session activations do not flood the host concurrently with reconciliation.
+      const positiveConcurrency = (value, fallback) => (Number.isInteger(value) && value > 0 ? value : fallback)
+      const earlyDispatchConcurrency = positiveConcurrency(rt.config?.startupEarlyDispatchConcurrency, STARTUP_EARLY_DISPATCH_CONCURRENCY)
       if (readyBeforeInterruptedRecovery.length > 0) {
-        void Promise.all(readyBeforeInterruptedRecovery.map(workId => rt.kickScheduler?.({ workId })))
-          .catch(error => rt.warn?.('ds-bot: early startup dispatch failed: %s', error?.message ?? error))
+        void runBounded(readyBeforeInterruptedRecovery, earlyDispatchConcurrency, async (workId) => {
+          if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+          try {
+            await rt.kickScheduler?.({ workId })
+          } catch (error) {
+            rt.warn?.('ds-bot: early startup dispatch failed: %s', error?.message ?? error)
+          }
+        })
       }
-      await Promise.allSettled(deliveryReconciliations)
+      // Cap concurrent startup D2 reads so 10-40 cold Sessions do not contend for
+      // the event loop and starve each other into simultaneous 30s timeouts, while
+      // keeping >1 slot so one genuinely hung Session cannot head-of-line block others.
+      const deliveryConcurrency = positiveConcurrency(rt.config?.startupDeliveryConcurrency, STARTUP_DELIVERY_CONCURRENCY)
+      await runBounded(deliveryJobs, deliveryConcurrency, async ({ work, sessionId, query }) => {
+        if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+        if (rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) return
+        await reconcileInterruptedDelivery(work, sessionId, query)
+      }, (error, { work }) => {
+        rt.warn?.('ds-bot: reconciling interrupted delivery for %s failed: %s', work.workId, error?.message ?? error)
+      })
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       const foreground = await foregroundRecoveries(coordDb)
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
@@ -1181,19 +1216,19 @@ export function install(rt) {
       // (or killed between them) self-heals here instead of deadlocking silently forever.
       try {
         const busySessionIds = new Set()
+        const busyWorkIds = new Set()
         const agents = rt.ctx?.get?.('agents')
         for (const work of coordDb.listWorks({ statuses: ['running', 'waiting', 'idle'], limit: null })) {
           const sid = work.sessionId
-          if (!sid || busySessionIds.has(sid)) continue
+          if (!sid) continue
           const agentStatus = agents?.get?.(sid)?.status
-          if ((agentStatus !== undefined && agentStatus !== 'idle')
-            || (rt.runningJobs?.(sid)?.length ?? 0) > 0
-            || rt.hasSubagents?.(sid) === true
-            || rt.waitsForApproval?.(sid) === true) {
+          if (agentStatus !== undefined && agentStatus !== 'idle') {
             busySessionIds.add(sid)
+            continue
           }
+          if (rt.workHasExternalActivity?.(work) === true) busyWorkIds.add(work.workId)
         }
-        coordDb.sweepStarvedWaitingWorks?.({ busySessionIds })
+        coordDb.sweepStarvedWaitingWorks?.({ busySessionIds, busyWorkIds })
       } catch (error) {
         rt.warn?.('ds-bot: starved-waiter invariant sweep failed: %s', error?.message ?? error)
       }
@@ -1208,7 +1243,7 @@ export function install(rt) {
   // Process-local tracker for direct `rt.deliver()` messages (e.g. `role: 'kickoff'`)
   // queued in DSH awaiting `user/message`, so `greetingOut()` / `unreadOf()` stays exact
   // without writing any `inflight.json` file.
-  /** @type {Map<string, Map<string, {exchangeId:string, role?:string, work?:string, replyTo?:string}>>} */
+  /** @type {Map<string, Map<string, {exchangeId:string, role?:string, work?:string, askWork?:string, replyTo?:string}>>} */
   const pendingDirectBySession = new Map()
   /** @type {Map<string, string>} exchangeId -> sessionId */
   const pendingDirectIndex = new Map()
@@ -1235,7 +1270,7 @@ export function install(rt) {
     if (typeof workId !== 'string' || workId === '') return
     for (const [sessionId, map] of pendingDirectBySession.entries()) {
       for (const [exchangeId, entry] of map.entries()) {
-        if (entry.work === workId || entry.exchangeId === workId) {
+        if (entry.work === workId || entry.askWork === workId || entry.exchangeId === workId) {
           map.delete(exchangeId)
           pendingDirectIndex.delete(exchangeId)
         }

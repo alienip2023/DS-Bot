@@ -4052,4 +4052,13 @@ test('R5 hardening: streaming walkGlobSymlinks truncation, terminal lock cancel 
   ]) {
     assert.equal((await run(toolName, args)).ran, true, `expected anti-FP preserved: ${toolName} ${JSON.stringify(args)}`)
   }
+
+  for (const [count, symbols] of [
+    [7, 'WTCTW MBHK WTCSG WTCID WTCMY WTCPH WTCTH'],
+    [8, 'WTCTW MBHK WTCSG WTCID WTCMY WTCPH WTCTH LOOKPH'],
+  ]) {
+    const result = await run('bash', { command: `for bu in ${symbols}; do echo "$bu"; done` })
+    assert.equal(result.ran, true, `a benign ${count}-item shell loop must not be refused`)
+    assert.doesNotMatch(result.error ?? '', /API token|telemetry consent/i)
+  }
 })

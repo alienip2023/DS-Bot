@@ -11,6 +11,12 @@ const MCP_SERVER = 'dsbot'
 const DEFAULT_FORCE_KILL_AFTER_MS = 5_000
 const POST_KILL_CLOSE_MS = 250
 
+export function resolveSandbox(mode) {
+  if (mode === undefined || mode === null || mode === '') return undefined
+  if (mode === 'read-only' || mode === 'workspace-write' || mode === 'danger-full-access') return mode
+  throw Object.assign(new Error('Choose a supported permission mode'), { code: 'bot/invalid' })
+}
+
 function teamMcpConfig(mcp) {
   if (mcp === undefined) return {}
   // Codex loads ~/.codex/.env after spawning, overriding inherited proxy settings.
@@ -397,6 +403,7 @@ export class CodexEngine {
   }
 
   async open(dshSessionId, { cwd, mcp, resumeId, resumeOnly = false, mode, instructions, model, review, ephemeral }) {
+    mode = resolveSandbox(mode)
     const peer = await this.ensure()
     const prior = this.threads.get(dshSessionId)
     const created = prior === undefined || prior.dead
@@ -448,6 +455,7 @@ export class CodexEngine {
   // background task can inherit the parent thread's working context natively.
   // Caches `forkSupported = false` if an older Codex returns JSON-RPC -32601.
   async fork(sourceThreadId, newDshSessionId, { cwd, mcp, mode, instructions, model, review, ephemeral } = {}) {
+    mode = resolveSandbox(mode)
     if (this.forkSupported === false || typeof sourceThreadId !== 'string' || sourceThreadId === '') return undefined
     const peer = await this.ensure()
     const params = {

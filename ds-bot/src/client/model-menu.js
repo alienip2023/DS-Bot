@@ -298,25 +298,6 @@ export function makePick({ bot, current, actions, run, onPick, close }) {
   }
 }
 
-// The menu body (no hooks, so it renders on its own): an optional notice, the pickable models grouped
-// by provider, then `unavailable` — models the picker's source lists but the Bot's host cannot run
-// (a remote Bot's node has not synced them). Those are greyed out and cannot be picked; each row
-// says why in `reason`.
-function modelChoices({ roster, current, onPick, unavailable = [], notice, opening = 0, bare = false, query = '' }) {
-  const models = roster.models ?? []
-  return h(Fragment, null,
-    notice ? h('div', { className: 'bt-model-notice', role: 'note' }, notice) : null,
-    models.length > 0 ? h(ModelRows, { roster, current, onPick, opening, query })
-      : (unavailable.length > 0 || bare ? null : h('div', { className: 'bt-model-none' }, t('No models are set up in DeepSeek Harness yet.'))),
-    unavailable.length > 0 ? h('div', { className: 'bt-model-group', role: 'presentation' }, t('Not synced to the node yet')) : null,
-    unavailable.map(model => h('button', {
-      key: `off:${model.ref}`, type: 'button', role: 'menuitem', className: 'bt-model-off', disabled: true, 'aria-disabled': true,
-      title: model.reason,
-    },
-    h('span', { className: 'bt-menu-label' }, model.name),
-    h('span', { className: 'bt-menu-hint' }, model.reason))))
-}
-
 export const Caret = () => h('svg', { className: 'bt-model-caret', width: 12, height: 12, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: 'M5.5 8l4.5 4.5L14.5 8' }))
 
 // A local agent's list comes from its CLI, which only its own menu asks: the menu opens

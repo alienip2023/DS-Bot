@@ -368,7 +368,7 @@ export function install(rt) {
   }
   const liveAdmissionEvidence = (sid, requestId) => liveAdmissionKind(sid, requestId) !== undefined ? true : undefined
 
-  const waitForClaimedAdmission = (sessionId, agent, requestId, holdsRequest, timeoutMs = 5000) => {
+  const waitForClaimedAdmission = (sessionId, agent, requestId, holdsRequest) => {
     if (holdsRequest()) return Promise.resolve(true)
     if (disposed || !isClaimedInTurn(agent, requestId)) return Promise.resolve(false)
     if (typeof ctx.on !== 'function') return Promise.resolve(false)

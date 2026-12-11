@@ -9,7 +9,16 @@ import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { validateViewAnswer } from 'deep-view/core'
 import { validateOnePasswordConfig } from './secret-providers/onepassword.js'
 import { splitRef } from './text.js'
-import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
+import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, HISTORY_TIMEOUT_MS, MAX_USAGE_MODEL_COLORS, ROUTE, THREAD_TITLE_MAX } from './constants.js'
+import { mainThreadId, threadOf, threadsOfBot } from './bot-store.js'
+import { joinedRouteRefusal, joinedShadow } from './roster-join.js'
+import { collectPrompt, hasAttachments, stageFileParts, stashAttachments } from './joined-attachments.js'
+import { nodeCan } from './node-compat.js'
+import { ensureMirrorSession, hasPromptRequest } from './mirror.js'
+import { mirrorTurnOpen } from './joined-mirror-writer.js'
+import { joinedBusy as joinedTurnRunning, startPageTurn, startSideTurn } from './executor.js'
+import { JOINED_TURN_TIMEOUT_MS } from './joined-turn.js'
+import { createTurnTracker } from './turn-tracker.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
 import { listClassicSubagents, readClassicTrace } from './classic-session.js'
@@ -21,6 +30,7 @@ import { diagnosticsRoutes } from './diagnostics.js'
 import { phoneRoutes } from './phone.js'
 import { telemetryRoutes } from './telemetry.js'
 import { sideAppRoutes } from './side-app.js'
+import { taskCopyEntry } from './conv-replica.js'
 
 // Remaining inline `switch (endpoint)` cases in `handle()` below. Kept in exact parity with
 // the AST of `switch (endpoint)` (guarded by `test/channel-registry.test.js`) and ratcheted
@@ -31,7 +41,8 @@ export const INLINE_CHANNEL_ROUTES = Object.freeze([
   'provider-key', 'provider-add', 'provider-models', 'provider-detail', 'provider-save', 'provider-remove',
   'duplicate-bot', 'set-prefs', 'exchange', 'exchange-text', 'file-text', 'earlier',
   'session-trace', 'session-subagents', 'session-mentions',
-  'chat', 'run-stats', 'usage', 'room-progress', 'group-search', 'changes-check', 'group-rows', 'group-relay-replies',
+  'chat',
+  'run-stats', 'usage', 'room-progress', 'group-search', 'changes-check', 'group-rows', 'group-relay-replies',
   'create-bot', 'update-bot', 'abandon-work', 'resume-work', 'cancel-work', 'resume-room-pause',
   'resume', 'new-part', 'recover-session',
   'background-add', 'background-picture', 'set-chat-background',
@@ -231,7 +242,271 @@ const MEMORY_LIMIT_SCOPES = new Set(['group', 'bot', 'team'])
 const MEMORY_LIMIT_MIN = 1_000
 const MEMORY_LIMIT_MAX = 200_000
 
+export function threadView(thread, live) {
+  return {
+    id: thread.id,
+    botId: thread.botId,
+    title: thread.title,
+    createdAt: thread.createdAt,
+    updatedAt: thread.updatedAt,
+    archived: thread.archived === true,
+    model: thread.model ?? null,
+    effort: thread.effort ?? null,
+    workDir: thread.workDir ?? null,
+    sessionId: thread.sessionId ?? null,
+    parentThreadId: thread.parentThreadId ?? null,
+    parentTurn: thread.parentTurn ?? null,
+    lastSeq: thread.lastSeq ?? 0,
+    unread: thread.unread ?? 0,
+    running: live?.running?.threadId === thread.id ? 1 : 0,
+    queued: (live?.queued ?? []).filter(item => item.threadId === thread.id).length,
+    isMain: thread.id === mainThreadId(thread.botId),
+  }
+}
+
+async function historySeedTurn(controller, request, firstEvent, signal) {
+  if (firstEvent?.type === 'turn/start') return undefined
+  let beforeSeq = firstEvent?.seq
+  while (Number.isInteger(beforeSeq)) {
+    const back = await controller.page({ ...request, beforeSeq }, signal)
+    const events = back.records.map(record => record.event)
+    const lastStart = events.findLast(event => event.type === 'turn/start')
+    if (lastStart !== undefined) return Number.isInteger(lastStart.data?.turn) ? lastStart.data.turn : undefined
+    if (!back.hasMore || events.length === 0 || events[0].seq >= beforeSeq) return undefined
+    beforeSeq = events[0].seq
+  }
+  return undefined
+}
+
+async function threadPage(rt, ctx, thread, cursor) {
+  const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+  const session = ctx.get?.('agents')?.get?.(thread.sessionId)?.session ?? ctx.get?.('sessions')?.get?.(thread.sessionId)
+  const request = {
+    address: { kind: 'session', sessionId: thread.sessionId },
+    ...(Number.isSafeInteger(session?.seq) ? { throughSeq: session.seq - 1 } : {}),
+    ...(Number.isInteger(cursor?.beforeSeq) ? { beforeSeq: cursor.beforeSeq } : {}),
+    maxMessages: 60,
+  }
+  const page = await ctx.sessionController.page(request, signal)
+  const events = page.records.map(record => record.event)
+  const seedTurn = session === undefined && page.hasMore
+    ? await historySeedTurn(ctx.sessionController, request, events[0], signal)
+    : undefined
+  return {
+    sessionId: thread.sessionId,
+    items: rt.displayItems(thread.sessionId, events, session, seedTurn),
+    cursor: page.hasMore && events.length > 0 ? { beforeSeq: events[0].seq } : null,
+  }
+}
+
 export { errorCode }
+
+export function trackerSweepMs(rt) {
+  return (rt.joinedTurnTimeoutMs ?? JOINED_TURN_TIMEOUT_MS) + 60_000
+}
+
+/**
+ * Create the sendUser function for a given rt.
+ * Exported for testing; install() consumes it via Object.assign(rt, { sendUser }).
+ * @param {object} rt
+ * @param {{ ctx: object, ownThreadTarget: Function }} deps
+ */
+export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forgetOwnerPrompt } = {}) {
+  return async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, callerSupplied = providedRequestId !== undefined, wait = false, mode = 'queue', queueReceipt = false, keepForeground = false, ownerComposer = false, confirmAdmission = false, threadQueueAdmitted = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
+    const requestId = providedRequestId ?? randomUUID()
+    const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
+    const hasFiles = Array.isArray(files) && files.length > 0
+    const stageAttachments = async (sessionId, joined = false) => {
+      if (!hasFiles) return content
+      const uploads = (ctx ?? rt.ctx)?.get?.('fileUploads')
+      if (!joined && typeof uploads?.uploadStream !== 'function') {
+        throw Object.assign(new Error('File uploads are not available on this host'), { code: 'bot/refused' })
+      }
+      const blocks = Array.isArray(content) ? [...content] : []
+      for (const file of files) {
+        await checkFileDispatch?.()
+        if (!joined && typeof file.receiptId === 'string' && file.receiptId !== '' && file.targetSessionId === sessionId) {
+          blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: file.receiptId })
+          continue
+        }
+        if (file.load === undefined && file.bytes === undefined) {
+          throw Object.assign(new Error('A file did not arrive. Send it again.'), { code: 'bot/stale' })
+        }
+        const cached = fileReceipts?.get(file.id)
+        const index = file.contentIndex ?? blocks.length
+        if (!joined && cached !== undefined && cached.sessionId === sessionId) {
+          blocks.splice(index, 0, { type: 'file', receiptId: cached.receiptId })
+          continue
+        }
+        const timeout = AbortSignal.timeout(30_000)
+        const signal = dispatchSignal ? AbortSignal.any([dispatchSignal, timeout]) : timeout
+        const bytes = file.load !== undefined ? await file.load(signal) : file.bytes
+        await checkFileDispatch?.()
+        signal.throwIfAborted()
+        const name = sanitizeFileName(file.name) || 'upload.bin'
+        if (joined) {
+          blocks.splice(index, 0, { type: 'file', name, data: bytes })
+          continue
+        }
+        const receipt = await uploads.uploadStream({
+          sessionId, name, signal, data: (async function* () { yield bytes })(),
+        })
+        await checkFileDispatch?.()
+        fileReceipts?.set(file.id, { sessionId, receiptId: receipt.receiptId })
+        blocks.splice(index, 0, { type: 'file', receiptId: receipt.receiptId })
+      }
+      return blocks
+    }
+    // Joined shadow: ensureMirrorSession + startPageTurn (user message on the page first, node answer after)
+    const directBot = rt.botOf(ref)
+    const joinedBot = joinedShadow(directBot) ? directBot
+      : joinedShadow(rt.bySessionId(ref)) ? rt.bySessionId(ref)
+      : null
+    if (joinedBot) {
+      // A message already taken is acknowledged, not run again (its upload receipts were spent the first time).
+      const session = await ensureMirrorSession(rt, joinedBot)
+      // On its way to the node right now counts as taken too (the page shows it only once the node's copy comes back).
+      const inFlight = rt.joinedInFlight?.get(joinedBot.id)?.requestId === requestId || [...(rt.joinedSide?.get(joinedBot.id) ?? [])].some(record => record.requestId === requestId)
+      if (inFlight || hasPromptRequest(session, requestId) || hasAttachments(requestId) || rt.joinedQueue?.has(joinedBot.id, requestId)) return { accepted: true }
+      const prompt = await collectPrompt(rt, joinedBot, await stageAttachments(joinedBot.sessionId, true), { sessionId: joinedBot.sessionId, requestId })
+      await checkFileDispatch?.()
+      beforePrompt?.()
+      const text = prompt.text
+      stashAttachments(requestId, prompt.collected)
+      if (mode === 'steer' && rt.joinedStopping?.has(joinedBot.id) !== true && (joinedTurnRunning(rt, joinedBot.id) || mirrorTurnOpen(rt, joinedBot.id)) && rt.joinedConcurrent !== false && nodeCan(rt, joinedBot, 'steer')) {
+        try {
+          const started = startSideTurn({ rt, bot: joinedBot, text, requestId, tracker: rt.turnTracker, timeoutMs: rt.joinedTurnTimeoutMs ?? JOINED_TURN_TIMEOUT_MS })
+          await started.sent
+          if (wait === true) return started.done
+          return { accepted: true }
+        } catch (error) {
+          if (error?.code !== 'E_BUSY') throw error
+        }
+      }
+      // A turn is running: accept now, show the message now, start it when that turn ends.
+      const queuedBehind = joinedTurnRunning(rt, joinedBot.id) || rt.joinedStopping?.has(joinedBot.id) === true ||
+        mirrorTurnOpen(rt, joinedBot.id) || rt.joinedQueue?.hasWork(joinedBot.id) === true
+      if (queuedBehind) {
+        const queued = await rt.joinedQueue.enqueue(joinedBot.id, { requestId, text, abortStale: true })
+        if (wait === true && queued !== undefined) return queued.done
+        return { accepted: true, queued: true }
+      }
+      // One in-flight turn per Bot (the same table the page's prompt takeover uses); the
+      // user's message is on the page before the node answers.
+      const started = startPageTurn({ rt, bot: joinedBot, text, requestId, tracker: rt.turnTracker, timeoutMs: rt.joinedTurnTimeoutMs ?? JOINED_TURN_TIMEOUT_MS })
+      // The page is a copy of the node Bot's chat (conv-replica.js): a message that could not leave is the caller's
+      // error, not a line on the page. A programmatic caller (a routine) needs the real outcome, so it awaits the turn.
+      await started.sent
+      if (wait === true) return started.done
+      return { accepted: true }
+    }
+    // Original path for non-joined
+    const _ctx = ctx ?? rt.ctx
+    const resolveTarget = () => {
+      const past = rt.pastOwners.get(ref)
+      const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
+      const ownSession = typeof ownThreadTarget === 'function' ? ownThreadTarget(ref, past)
+        : rt.botOf(ref) ? rt.chatOf(ref)
+          : past !== undefined && past.roomId === undefined
+            ? threadCurrentOfPart(rt.botOf(past.botId), ref) ?? rt.chatOf(past.botId) : undefined
+      return ownSession ?? (room !== undefined ? rt.sessionOfRoom(room) : ref)
+    }
+    let sessionId = resolveTarget()
+    // Match the composer policy. Only legacy hidden work or an explicit immediate-handoff
+    // preference moves the chat before prompt admission.
+    const ownerBotId = rt.chatOwners.get(sessionId)
+    const owner = ownerBotId !== undefined && !rt.groupOwners.has(sessionId) && !rt.taskOwners?.has(sessionId) ? rt.botOf(ownerBotId) : undefined
+    const shouldMove = !keepForeground && owner !== undefined
+      && (rt.mustIsolateHiddenWork?.(owner, sessionId) === true || rt.steerHandsOff?.(owner, sessionId) === true)
+    const findAdmission = async () => {
+      const found = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
+      if (found !== undefined) {
+        if (found.admitted !== true) return undefined
+        return { sessionId: found.sessionId ?? sessionId, requestId, alreadyAdmitted: true, durable: found.durable === true, userMessage: found.userMessage === true }
+      }
+      if (await rt.isAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied, durable: queueReceipt })) {
+        return { sessionId, requestId, alreadyAdmitted: true, durable: queueReceipt }
+      }
+    }
+    const admittedBefore = await findAdmission()
+    if (admittedBefore !== undefined) return admittedBefore
+    let handoffFallback = false
+    if (shouldMove) {
+      try {
+        sessionId = await rt.handoffForeground(owner, sessionId)
+      } catch (error) {
+        if (rt.chatOf(ownerBotId) !== sessionId || rt.taskOwners?.has(sessionId)) throw error
+        handoffFallback = true
+        rt.warn('ds-bot: foreground handoff for %s failed before commit; queueing on the current chat: %s', sessionId, error)
+      }
+      const admittedAfter = await findAdmission()
+      if (admittedAfter !== undefined) return admittedAfter
+    }
+    await rt.ensureCapabilities(sessionId)
+    if (confirmAdmission) {
+      const current = resolveTarget()
+      if (current !== sessionId) {
+        sessionId = current
+        const admittedAfterSwitch = await findAdmission()
+        if (admittedAfterSwitch !== undefined) return admittedAfterSwitch
+        await rt.ensureCapabilities(sessionId)
+      }
+    }
+    const liveEntry = owner === undefined ? undefined : rt.live?.get(sessionId)
+    const activeInfo = liveEntry?.info ?? liveEntry?.claimed?.find(item => item?.silent !== true)
+    const hiddenPeerTurn = owner !== undefined && rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo) === true
+    const promptMode = !handoffFallback && !hiddenPeerTurn && mode === 'steer' ? 'steer' : 'queue'
+    const request = {
+      requestId,
+      sessionId,
+      // 'steer' joins the turn running on this Session (a node asked for it); everything else waits.
+      mode: promptMode,
+      // A file that came as bytes (a node Bot's attachment from the hub) is staged for the Session the message goes to
+      // now, after any move to a fresh chat above: the core's prompt resolves a receipt against that Session's Agent.
+      content: await stageFileParts(rt, sessionId, await stageAttachments(sessionId)),
+    }
+    // This turn already went through sendThreadTurn above (or is a joined turn); the
+    // prompt gate must let it pass instead of queueing it behind itself.
+    // Linked clients choose their own idempotency key, which must not claim another channel's ID.
+    const registerOwner = ownerComposer && !requestId.startsWith('im:') && !requestId.startsWith('api:')
+    if (registerOwner) markOwnerPrompt?.(sessionId, requestId)
+    const sendPrompt = async (modeToUse) => {
+      await checkFileDispatch?.()
+      if (checkFileDispatch !== undefined && hasFiles && sessionId !== resolveTarget()) {
+        throw Object.assign(new Error('The destination chat changed while staging attachments. Retry with a new Idempotency-Key.'), {
+          status: 409, code: 'api/attachment-target-changed',
+        })
+      }
+      if (beforeGroupPrompt?.(sessionId) === false) return false
+      beforePrompt?.()
+      const prompt = { ...request, mode: modeToUse }
+      if (confirmAdmission) rt.retargetThreadSend?.(ref, sessionId, requestId)
+      if (threadQueueAdmitted || confirmAdmission) rt.markThreadPromptAdmitted?.(prompt)
+      try {
+        await _ctx.sessionController.prompt(prompt, AbortSignal.timeout(30_000))
+        return true
+      } catch (error) {
+        if (rt.isCorruptSessionError?.(error)) throw await rt.decorateCorruptSessionError(sessionId, error)
+        throw error
+      }
+    }
+    let accepted = false
+    try {
+      try {
+        if (!await sendPrompt(promptMode)) return { sessionId, requestId, deferred: true }
+      } catch (error) {
+        if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
+        if (!await sendPrompt('queue')) return { sessionId, requestId, deferred: true }
+      }
+      rt.clearCorruptSession?.(sessionId)
+      accepted = true
+      rt.noteSendPrompted?.(sessionId, requestId)
+      return { sessionId, requestId, alreadyAdmitted: false, durable: false }
+    } finally {
+      if (registerOwner && !accepted) forgetOwnerPrompt?.(sessionId, requestId)
+    }
+  }
+}
 
 export function install(rt) {
   installBtw(rt)
@@ -306,13 +581,26 @@ export function install(rt) {
   }
 
   const readOnlyTasksForBot = (bot) => {
-    const base = rt.taskViewOf?.(bot) ?? []
+    const base = [...(rt.taskViewOf?.(bot) ?? [])]
+    const seen = new Set(base.map(item => item.id))
+    for (const taskId of Object.keys(rt.state?.replicas?.[bot.id]?.tasks ?? {})) {
+      const copy = taskCopyEntry(rt, bot.id, taskId)
+      if (!copy || seen.has(taskId)) continue
+      seen.add(taskId)
+      base.push({
+        id: taskId,
+        sessionId: copy.sessionId,
+        title: copy.title || 'Background task',
+        status: 'standing',
+        ...(copy.startedAt != null ? { startedAt: copy.startedAt } : {}),
+        viewable: true,
+      })
+    }
     const db = readOnlyCoord()
     if (!db) return base
     try {
       const works = db.listWorks({ botId: bot.id, kind: 'task', limit: 100 }).filter(w => w.apiRunId === null && w.originKind !== 'request_dedup')
       if (works.length === 0) return base
-      const seen = new Set(base.map(item => item.id))
       const merged = [...base]
       for (const work of works) {
         const taskId = work.meta?.taskId ?? work.meta?.legacyTaskId ?? (work.workId.startsWith('task:') ? work.workId.slice(5) : work.workId)
@@ -733,6 +1021,87 @@ export function install(rt) {
   registerChannelRoutes('cloud-auth', cloudAuthRoutes(rt))
   registerChannelRoutes('phone', phoneRoutes(rt))
   registerChannelRoutes('parts', partsRoutes(rt))
+  registerChannelRoutes('threads', {
+    'threads': { readOnly: true, handler: async ({ body }) => {
+      await rt.load()
+      const bot = rt.botOf(String(body.botId ?? ''))
+      if (bot === undefined) throw Object.assign(new Error('Unknown Bot'), { code: 'bot/not-found' })
+      const live = rt.threadQueueLive?.(bot.id) ?? { running: null, queued: [] }
+      return { botId: bot.id, threads: threadsOfBot(state, bot.id).map(thread => threadView(thread, live)) }
+    } },
+    'thread-owner': { readOnly: true, handler: async ({ body }) => {
+      await rt.load()
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+      if (sessionId === '') return null
+      const full = rt.bySessionIdFull?.(sessionId)
+      return full === undefined ? null : { botId: full.botId, threadId: full.threadId }
+    } },
+    'thread-create': { handler: async ({ body }) => {
+      await rt.load()
+      const created = await rt.createThread({ botId: body.botId, title: body.title, model: body.model, effort: body.effort, workDir: body.workDir })
+      const live = rt.threadQueueLive?.(created.thread.botId) ?? { running: null, queued: [] }
+      return { thread: threadView(created.thread, live), sessionId: created.sessionId }
+    } },
+    'thread-rename': { handler: async ({ body }) => {
+      await rt.load()
+      const thread = threadOf(state, String(body.threadId ?? ''))
+      if (thread === undefined) throw Object.assign(new Error('Unknown thread'), { code: 'bot/not-found' })
+      const title = String(body.title ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim()
+      if (title === '' || title.length > THREAD_TITLE_MAX) throw Object.assign(new Error(`A thread title is 1–${THREAD_TITLE_MAX} characters`), { code: 'bot/invalid' })
+      thread.title = title
+      thread.updatedAt = Date.now()
+      await rt.save()
+      return { thread: threadView(thread, rt.threadQueueLive?.(thread.botId)) }
+    } },
+    'thread-archive': { handler: async ({ body }) => {
+      await rt.load()
+      const thread = threadOf(state, String(body.threadId ?? ''))
+      if (thread === undefined) throw Object.assign(new Error('Unknown thread'), { code: 'bot/not-found' })
+      if (thread.id === mainThreadId(thread.botId)) throw Object.assign(new Error('The Main thread cannot be archived'), { code: 'bot/refused' })
+      const live = rt.threadQueueLive?.(thread.botId) ?? { running: null, queued: [] }
+      if (live.running !== null || live.queued.length > 0) throw Object.assign(new Error('This Bot is still answering; wait for it to finish'), { code: 'bot/busy' })
+      thread.archived = body.archived !== false
+      thread.updatedAt = Date.now()
+      await rt.save()
+      return { thread: threadView(thread, live) }
+    } },
+    'thread-queue': { readOnly: true, handler: async ({ body }) => {
+      await rt.load()
+      const bot = rt.botOf(String(body.botId ?? ''))
+      if (bot === undefined) throw Object.assign(new Error('Unknown Bot'), { code: 'bot/not-found' })
+      if (joinedShadow(bot)) return { botId: bot.id, items: rt.joinedQueue.list(bot.id) }
+      const live = rt.threadQueueLive?.(bot.id) ?? { running: null, queued: [] }
+      return { botId: bot.id, items: live.queued }
+    } },
+    'thread-queue-cancel': { handler: async ({ body }) => {
+      await rt.load()
+      const bot = rt.botOf(String(body.botId ?? ''))
+      if (bot === undefined) throw Object.assign(new Error('Unknown Bot'), { code: 'bot/not-found' })
+      if (joinedShadow(bot)) return await rt.joinedQueue.cancel(bot.id, String(body.queueId ?? ''))
+      return rt.threadQueueCancel?.(bot.id, String(body.queueId ?? '')) ?? { cancelled: false, remaining: 0 }
+    } },
+  })
+  registerChannelRoutes('joined-settings', {
+    'joined-ensure': { handler: async ({ body }) => {
+      const botId = String(body?.botId ?? '')
+      await rt.load()
+      const bot = rt.botOf(botId)
+      if (!joinedShadow(bot)) throw Object.assign(new Error('Not a joined Bot'), { code: 'bot/refused' })
+      try {
+        const session = await ensureMirrorSession(rt, bot)
+        return { sessionId: session?.id ?? rt.botOf(botId)?.sessionId }
+      } catch (error) {
+        throw Object.assign(new Error(`Could not open the Bot's page: ${error?.message ?? error}`), { code: 'bot/refused' })
+      }
+    } },
+    'joined-settings': { handler: async ({ body, remote }) => {
+      if (remote) throw Object.assign(new Error('This setting is only available on the computer'), { code: 'bot/refused' })
+      await rt.load()
+      const bot = rt.botOf(body.id)
+      if (!joinedShadow(bot)) throw Object.assign(new Error('Not a joined Bot'), { code: 'bot/not-found' })
+      return rt.joinedSettings(bot, 'read', {})
+    } },
+  })
 
   const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
 
@@ -995,6 +1364,8 @@ export function install(rt) {
       if (registered !== undefined) {
         return ok(await registered.handler({ body, signal, remote, meta, readOnly }))
       }
+      const joinedRefusal = joinedRouteRefusal(rt, endpoint, body)
+      if (joinedRefusal !== undefined) return fail(joinedRefusal, 'bot/refused')
       switch (endpoint) {
         case 'state': {
           if (typeof body.locale === 'string' && /^[a-z]{2,3}(-[\w-]+)?$/i.test(body.locale)) uiLocale = body.locale
@@ -1071,9 +1442,15 @@ export function install(rt) {
           return ok(await rt.saveProvider(body))
         case 'provider-remove':
           return ok(await rt.removeProvider(String(body.provider ?? '')))
-        case 'duplicate-bot':
+        case 'duplicate-bot': {
           await rt.load()
+          const bot = rt.botOf(body.id)
+          if (joinedShadow(bot)) {
+            if (remote) return fail('This setting is only available on the computer', 'bot/refused')
+            return ok(await rt.joinedSettings(bot, 'duplicate', {}))
+          }
           return ok(await rt.duplicateBot(body.id))
+        }
         case 'set-prefs':
           await rt.load()
           await setPrefs(body, requests, { remote })
@@ -1129,9 +1506,22 @@ export function install(rt) {
             return refs === undefined ? [] : [[seq, refs]]
           })))
         }
-        case 'chat':
+        case 'chat': {
           await rt.load()
+          if (typeof body.threadId === 'string' && body.threadId !== '') {
+            const bot = rt.botOf(String(body.botId ?? ''))
+            if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
+            const thread = threadOf(state, body.threadId)
+            if (thread === undefined || thread.botId !== bot.id) return fail('Unknown thread', 'bot/not-found')
+            if (thread.id !== mainThreadId(bot.id)) {
+              if (typeof thread.sessionId !== 'string' || thread.sessionId === '') {
+                return ok({ sessionId: null, items: [], cursor: null })
+              }
+              return ok(await threadPage(rt, ctx, thread, body.cursor))
+            }
+          }
           return ok(await rt.chatPage(String(body.botId ?? ''), body.cursor ?? undefined, body.steps === true))
+        }
         // DSH's own whole-log figures for the current part of a Bot's chat, the ones its
         // status bar shows; a window without that bar shows them in the Bot's details.
         // Local CLI agents run many internal tool steps inside one DSH turn, so their
@@ -1200,9 +1590,29 @@ export function install(rt) {
           const bot = await rt.createBot({ name: body.name, role: body.role, color: body.color, instructions: body.instructions, brief: body.brief, avatar: body.avatar, model: body.model, effort: body.effort, workDir: body.workDir, agentPreset: body.agentPreset, section: body.section, sectionId: body.sectionId })
           return ok(bot)
         }
-        case 'update-bot':
+        case 'update-bot': {
           await rt.load()
-          return ok(await rt.updateBot(body.id, body))
+          const bot = rt.botOf(body.id)
+          if (bot?.origin === 'peer') return fail('This Bot belongs to another machine and is read-only', 'bot/refused')
+          if (joinedShadow(bot)) {
+            if (body.extraDirs !== undefined || body.private !== undefined) {
+              if (remote) return fail('This setting is only available on the computer', 'bot/refused')
+              if (Object.keys(body).filter(key => key !== 'id').length !== 1) return fail('Save this setting separately', 'bot/invalid')
+              if (body.private === true && (rt.isMain(body.id) || Object.values(state.rooms).some(room => room.members?.includes(body.id)))) {
+                return fail('Leave its group chats before making it private', 'bot/refused')
+              }
+              return ok(await rt.joinedSettings(bot, body.extraDirs !== undefined ? 'extra-folders' : 'privacy', body))
+            }
+            const result = await rt.joinedUpdateBot(body.id, body)
+            return result.ok ? ok(result) : fail(result.error, 'bot/refused')
+          }
+          try {
+            return ok(await rt.updateBot(body.id, body))
+          } catch (error) {
+            if (error?.code === 'E_BOT_MODEL_MANAGED_BY_HUB') return fail(error.message, 'bot/managed-model')
+            throw error
+          }
+        }
         // Give up one wait for a hand-off that will not come back: only that sub-work
         // closes, with an explicit result for the work above it.
         case 'abandon-work':
@@ -1391,7 +1801,7 @@ export function install(rt) {
             const readOnly = rt.readOnly()
             if (readOnly !== undefined) return fail(readOnly, 'bot/read-only')
           }
-          await rt.answerApproval(body.id, body.choice)
+          await rt.answerApproval(body.id, body.choice, body.binding, body.sessionId)
           return ok(true)
         // A stop that fails partway still parks the goal, or it wakes the admin again.
         case 'stop-member-work':
@@ -1528,9 +1938,15 @@ export function install(rt) {
         case 'capability-save':
         case 'capability-delete':
         case 'capability-approve':
-        case 'bot-capability':
+        case 'bot-capability': {
           await rt.load()
+          const bot = endpoint === 'bot-capability' ? rt.botOf(body.botId) : undefined
+          if (joinedShadow(bot)) {
+            if (remote) return fail('This setting is only available on the computer', 'bot/refused')
+            return ok(await rt.joinedSettings(bot, 'capability', body))
+          }
           return ok(await rt.capabilityEndpoint(endpoint, body))
+        }
         case 'schedules':
         case 'schedule-enable':
         case 'schedule-create':
@@ -1632,11 +2048,23 @@ export function install(rt) {
           const text = String(body.text ?? '').trim()
           const ids = Array.isArray(body.images) ? body.images.map(String) : []
           const fileIds = Array.isArray(body.files) ? body.files.map(String) : []
-          if ((text === '' && ids.length === 0 && fileIds.length === 0) || typeof body.sessionId !== 'string') return fail('Nothing to send', 'bot/invalid')
+          const targetRef = typeof body.threadId === 'string' && body.threadId !== '' ? body.threadId : body.sessionId
+          if ((text === '' && ids.length === 0 && fileIds.length === 0) || typeof targetRef !== 'string' || targetRef === '') return fail('Nothing to send', 'bot/invalid')
           if (new Set(ids).size !== ids.length || new Set(fileIds).size !== fileIds.length) return fail('Duplicate attachment reference', 'bot/invalid')
           const callerRequestId = typeof body.requestId === 'string' && body.requestId.trim() !== '' ? body.requestId.trim() : undefined
           const requestId = callerRequestId ?? randomUUID()
           const mode = body.mode === 'steer' ? 'steer' : 'queue'
+          await rt.load()
+          const targetSessionId = resolveSendTarget(targetRef)
+          const targetFull = rt.bySessionIdFull?.(targetSessionId)
+          const targetThread = typeof body.threadId === 'string' && body.threadId !== ''
+            ? threadOf(state, body.threadId)
+            : targetFull === undefined ? undefined : threadOf(state, targetFull.threadId)
+          if (typeof body.threadId === 'string' && body.threadId !== ''
+            && (targetThread === undefined || (targetFull !== undefined && targetThread.botId !== targetFull.botId))) {
+            return fail('Unknown thread', 'bot/not-found')
+          }
+          if (targetThread?.archived === true) return fail('This thread is archived', 'bot/thread-archived')
           sweepStaged(Date.now())
           const images = ids.map(id => staged.get(id))
           const missingImage = images.some(entry => entry === undefined)
@@ -1644,10 +2072,8 @@ export function install(rt) {
           const missingFile = files.some(entry => entry === undefined)
           if (missingImage || missingFile) {
             if (callerRequestId !== undefined) {
-              await rt.load()
-              const targetSessionId = resolveSendTarget(body.sessionId)
               const admittedBefore = await rt.findAdmittedForSend?.({
-                ref: body.sessionId,
+                ref: targetRef,
                 sessionId: targetSessionId,
                 requestId: callerRequestId,
                 callerSupplied: true,
@@ -1661,7 +2087,7 @@ export function install(rt) {
                     userMessage: admittedBefore.userMessage === true,
                   },
                   callerRequestId,
-                  body.sessionId,
+                  targetRef,
                 )
                 return isConfirmedDurableNow(confirmed)
                   ? ok(true)
@@ -1693,13 +2119,23 @@ export function install(rt) {
             }
           }
           let delivered
-          try {
-            await rt.load()
+          const directBot = rt.botOf(targetRef)
+          const owner = targetThread !== undefined ? { botId: targetThread.botId, threadId: targetThread.id }
+            : targetFull ?? (directBot === undefined ? undefined : { botId: directBot.id, threadId: mainThreadId(directBot.id) })
+          const recipient = rt.botOf(owner?.botId)
+          const remoteJoined = recipient !== undefined && joinedShadow(recipient)
+          const requireDurable = meta?.http === true && recipient !== undefined
+            && !remoteJoined && recipient.origin !== 'peer' && recipient.worker?.home !== 'remote'
+            && !rt.groupOwners.has(targetSessionId) && !rt.roomOf(targetSessionId)
+          const steerRunning = mode === 'steer' && owner?.botId !== undefined
+            && rt.threadQueueLive?.(owner.botId)?.running?.sessionId === targetSessionId
+          const run = async (threadQueueAdmitted = false) => {
             delivered = await rt.sendUser({
-              sessionId: body.sessionId,
+              sessionId: targetRef,
               requestId,
               callerSupplied: callerRequestId !== undefined,
               ownerComposer: meta?.ownerComposer === true,
+              threadQueueAdmitted,
               mode,
               content: [
                 ...(text === '' ? [] : [{ type: 'text', text }]),
@@ -1707,9 +2143,35 @@ export function install(rt) {
               ],
               ...(files.length > 0 ? { files } : {}),
             })
+          }
+          let queued
+          try {
+            if (typeof rt.sendThreadTurn === 'function' && !steerRunning) {
+              queued = await rt.sendThreadTurn({
+                botId: owner?.botId,
+                threadId: owner?.threadId,
+                sessionId: targetSessionId,
+                requestId,
+                kind: 'send',
+                preview: text.slice(0, 120),
+                text: ids.length > 0 || files.length > 0 ? '' : text,
+                durableReceipt: requireDurable,
+                signal,
+                run: () => run(true),
+              })
+            } else {
+              await run()
+            }
           } catch (error) {
             restoreClaimed()
             throw error
+          }
+          if (queued?.queued === true) {
+            if (!requireDurable) return ok(true)
+            if (queued.durable === true) return ok(true)
+            restoreClaimed()
+            rt.threadQueueCancel?.(owner?.botId, queued.queueId)
+            return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId })
           }
           // Once DSH accepts the prompt, the attachments belong to that admitted message and
           // must not be restored to staging even if durability confirmation subsequently fails.
@@ -1720,7 +2182,11 @@ export function install(rt) {
           if (delivered?.deferred === true) {
             return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: delivered.requestId ?? requestId })
           }
-          const confirmed = await confirmSendForHttp(delivered, requestId, body.sessionId)
+          // A joined Bot's page is a read-only replica. Its user message is written by the node and arrives later
+          // over team/conv, after the node has accepted this prompt. Confirming the Hub mirror's local Session here
+          // races that authoritative copy and can report failure while the node is already running the message.
+          if (remoteJoined && delivered?.accepted === true) return ok(true)
+          const confirmed = await confirmSendForHttp(delivered, requestId, targetRef)
           if (!isConfirmedDurableNow(confirmed)) {
             return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
           }
@@ -2024,7 +2490,14 @@ export function install(rt) {
               return fail('Full access is available on the computer', 'bot/refused')
             }
             await rt.load()
-            return ok(await rt.computerEndpoint(endpoint.slice('computer-'.length), body, signal))
+            await rt.load()
+            const bot = rt.botOf(body.botId)
+            const operation = endpoint.slice('computer-'.length)
+            if (joinedShadow(bot)) {
+              if (remote) return fail('This setting is only available on the computer', 'bot/refused')
+              return ok(await rt.joinedSettings(bot, operation, body))
+            }
+            return ok(await rt.computerEndpoint(operation, body, signal))
           }
           if (endpoint.startsWith('plugins-')) {
             return ok(await rt.pluginEndpoint(endpoint.slice('plugins-'.length), body, signal))
@@ -2089,6 +2562,8 @@ export function install(rt) {
   }
 
   function resolveSendTarget(ref) {
+    const thread = threadOf(state, ref)
+    if (thread !== undefined) return thread.id === mainThreadId(thread.botId) ? rt.chatOf(thread.botId) : thread.sessionId
     const past = rt.pastOwners.get(ref)
     const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
     return ownThreadTarget(ref, past) ?? (room !== undefined ? rt.sessionOfRoom(room) : ref)
@@ -2547,114 +3022,16 @@ export function install(rt) {
     return confirmed
   }
 
-  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, callerSupplied = providedRequestId !== undefined, mode = 'queue', ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
-    const requestId = providedRequestId ?? randomUUID()
-    const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
-    const resolveTarget = () => resolveSendTarget(ref)
-    const sessionId = resolveTarget()
-    const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
-    if (admittedBefore?.admitted === true) {
-      return {
-        sessionId: admittedBefore.sessionId,
-        requestId,
-        alreadyAdmitted: true,
-        durable: admittedBefore.durable === true,
-        userMessage: admittedBefore.userMessage === true,
-      }
-    }
-    let blocks = content
-    const hasFiles = Array.isArray(files) && files.length > 0
-    if (hasFiles) {
-      const uploads = ctx.get?.('fileUploads')
-      if (typeof uploads?.uploadStream !== 'function') {
-        throw Object.assign(new Error('File uploads are not available on this host'), { code: 'bot/refused' })
-      }
-      blocks = Array.isArray(content) ? [...content] : []
-      for (const file of files) {
-        if (checkFileDispatch !== undefined) await checkFileDispatch()
-        if (typeof file.receiptId === 'string' && file.receiptId !== '' && file.targetSessionId === sessionId) {
-          blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: file.receiptId })
-          continue
-        }
-        const cached = fileReceipts?.get(file.id)
-        if (cached?.sessionId === sessionId) {
-          blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: cached.receiptId })
-          continue
-        }
-        if (file.load === undefined && file.bytes === undefined) {
-          throw Object.assign(new Error('A file did not arrive. Send it again.'), { code: 'bot/stale' })
-        }
-        const timeout = AbortSignal.timeout(30_000)
-        const signal = dispatchSignal ? AbortSignal.any([dispatchSignal, timeout]) : timeout
-        const bytes = file.load !== undefined ? await file.load(signal) : file.bytes
-        if (checkFileDispatch !== undefined) await checkFileDispatch()
-        signal.throwIfAborted()
-        const receipt = await uploads.uploadStream({
-          sessionId,
-          name: sanitizeFileName(file.name) || 'upload.bin',
-          data: (async function* () { yield bytes })(),
-          signal,
-        })
-        if (checkFileDispatch !== undefined) await checkFileDispatch()
-        fileReceipts?.set(file.id, { sessionId, receiptId: receipt.receiptId })
-        blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: receipt.receiptId })
-      }
-    }
-    await rt.ensureCapabilities(sessionId)
-    // Never inject user `mode: 'steer'` into a running hidden peer delegation turn:
-    // degrade cleanly to `'queue'` so foreground user input stays in the user's turn.
-    const ownerBotId = rt.chatOwners.get(sessionId)
-    const liveEntry = ownerBotId !== undefined ? rt.live?.get(sessionId) : undefined
-    const activeInfo = liveEntry?.info ?? liveEntry?.claimed?.find(item => item?.silent !== true)
-    const hiddenPeerTurn = ownerBotId !== undefined && rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo) === true
-    const promptMode = mode === 'steer' && !hiddenPeerTurn ? 'steer' : 'queue'
-    // Linked clients choose their own idempotency key; it must not claim another channel's ID.
-    const registerOwner = ownerComposer && !requestId.startsWith('im:') && !requestId.startsWith('api:')
-    if (registerOwner) {
-      const pending = ownerPrompts.get(sessionId) ?? new Set()
-      pending.add(requestId)
-      ownerPrompts.set(sessionId, pending)
-    }
-    let accepted = false
-    try {
-      const sendPrompt = async (modeToUse) => {
-        if (checkFileDispatch !== undefined) await checkFileDispatch()
-        if (checkFileDispatch !== undefined && hasFiles && sessionId !== resolveTarget()) {
-          throw Object.assign(new Error('The destination chat changed while staging attachments. Retry with a new Idempotency-Key.'), {
-            status: 409, code: 'api/attachment-target-changed',
-          })
-        }
-        try {
-          if (beforeGroupPrompt?.(sessionId) === false) return false
-          beforePrompt?.()
-          await ctx.sessionController.prompt({
-            requestId,
-            sessionId,
-            mode: modeToUse,
-            content: blocks,
-          }, AbortSignal.timeout(30_000))
-          return true
-        } catch (error) {
-          if (rt.isCorruptSessionError?.(error)) {
-            throw await rt.decorateCorruptSessionError(sessionId, error)
-          }
-          throw error
-        }
-      }
-      try {
-        if (!await sendPrompt(promptMode)) return { sessionId, requestId, deferred: true }
-      } catch (error) {
-        if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        if (!await sendPrompt('queue')) return { sessionId, requestId, deferred: true }
-      }
-      rt.clearCorruptSession?.(sessionId)
-      accepted = true
-      rt.noteSendPrompted?.(sessionId, requestId)
-      return { sessionId, requestId, alreadyAdmitted: false, durable: false }
-    } finally {
-      if (registerOwner && !accepted) forgetOwnerPrompt(sessionId, requestId)
-    }
+  const markOwnerPrompt = (sid, requestId) => {
+    const pending = ownerPrompts.get(sid) ?? new Set()
+    pending.add(requestId)
+    ownerPrompts.set(sid, pending)
   }
+  const sendUser = createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forgetOwnerPrompt })
+  rt.turnTracker = createTurnTracker()
+  const sweepTimer = setInterval(() => rt.turnTracker.sweep(Date.now(), trackerSweepMs(rt)), 30_000)
+  sweepTimer.unref?.()
+  ctx.effect(() => () => clearInterval(sweepTimer), 'ds-bot: turn tracker sweep')
 
   // The user's answer to an ask_user card, from the web or an IM chat. A Bot id or an
   // earlier part of its own chat means the current one.

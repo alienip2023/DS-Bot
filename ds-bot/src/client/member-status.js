@@ -7,6 +7,8 @@ import { SPRING_SHAPE, SPRING_TAP, spring, useLinger } from './motion.js'
 import { AppAccessCard, ToolApprovalCard } from './approval-card.js'
 import { t } from './i18n.js'
 import { rowBinding } from './approval-card-model.js'
+
+export const approvalBinding = rowBinding
 import { OPEN, STATUS_KEY, taskUrgency } from './task-board.js'
 
 // -------------------------------------------------------------------------

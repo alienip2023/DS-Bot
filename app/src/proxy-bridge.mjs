@@ -1,7 +1,8 @@
 // Local loopback HTTP/CONNECT proxy bridge in the Electron main process.
 //
-// Both the main process (`createFetch()`) and the DSH Host child process (`hostEnv()`) route
-// outbound HTTP(S) traffic through this bridge so every request honors:
+// The main process (`createFetch()`), Electron's own net requests of the updater
+// (`sessionProxy()`) and the DSH Host child process (`applyHostEnv()`) route outbound HTTP(S)
+// traffic through this bridge so every request honors:
 // 1) DS Bot's proxy setting (`system` / `custom` / `direct`) with live hot-switching,
 // 2) macOS/Windows/Linux OS system proxy, PAC scripts, HTTP/HTTPS proxies, and SOCKS4/SOCKS5
 //    (including remote DNS resolution via SOCKS5 ATYP 0x03),
@@ -542,6 +543,8 @@ export async function createProxyBridge({
   timeoutMs = CONNECT_TIMEOUT_MS,
   allowLoopbackTargets = false,
   log = console,
+  badGatewayLogWindowMs = 60_000,
+  now = Date.now,
 } = {}) {
   const secret = randomBytes(24).toString('hex')
   const expectedAuth = `Basic ${Buffer.from(`dsbot:${secret}`).toString('base64')}`
@@ -656,11 +659,51 @@ export async function createProxyBridge({
     return resolved
   }
 
+  const MAX_BAD_GATEWAY_LOG_WINDOW_MS = 5 * 60_000
+  const MAX_BAD_GATEWAY_LOG_KEYS = 256
+  const effectiveBadGatewayWindowMs = Number.isFinite(badGatewayLogWindowMs) && badGatewayLogWindowMs > 0
+    ? badGatewayLogWindowMs
+    : 0
+  const maxBadGatewayWindowMs = Math.max(MAX_BAD_GATEWAY_LOG_WINDOW_MS, effectiveBadGatewayWindowMs)
+  const badGatewayLogState = new Map()
+
   const warnBadGateway = (method, host, port, error) => {
     const rawCode = typeof error?.code === 'string' ? error.code : ''
     const code = ALLOWED_BAD_GATEWAY_CODES.has(rawCode) ? rawCode : 'UPSTREAM_ERROR'
     const reason = safeBadGatewayReason(error)
-    log?.warn?.(`DS Bot: proxy bridge 502 for ${method} ${formatHost(host)}:${String(port)} (${code}: ${reason})`)
+    const summary = `${method} ${formatHost(host)}:${String(port)} (${code}: ${reason})`
+    if (effectiveBadGatewayWindowMs === 0) {
+      log?.warn?.(`DS Bot: proxy bridge 502 for ${summary}`)
+      return
+    }
+    const currentTime = now()
+    if (!Number.isFinite(currentTime)) {
+      log?.warn?.(`DS Bot: proxy bridge 502 for ${summary}`)
+      return
+    }
+    const entry = badGatewayLogState.get(summary)
+    const elapsed = entry === undefined ? Infinity : currentTime - entry.lastLoggedAt
+    if (entry !== undefined && elapsed >= 0 && elapsed < entry.windowMs) {
+      entry.suppressed += 1
+      badGatewayLogState.delete(summary)
+      badGatewayLogState.set(summary, entry)
+      return
+    }
+    const suppressed = entry ? entry.suppressed : 0
+    let nextWindowMs = effectiveBadGatewayWindowMs
+    if (entry !== undefined && elapsed >= 0 && elapsed < maxBadGatewayWindowMs * 2) {
+      nextWindowMs = suppressed > 0
+        ? Math.min(entry.windowMs * 2, maxBadGatewayWindowMs)
+        : entry.windowMs
+    }
+    badGatewayLogState.delete(summary)
+    if (badGatewayLogState.size >= MAX_BAD_GATEWAY_LOG_KEYS) {
+      const oldestKey = badGatewayLogState.keys().next().value
+      if (oldestKey !== undefined) badGatewayLogState.delete(oldestKey)
+    }
+    badGatewayLogState.set(summary, { lastLoggedAt: currentTime, windowMs: nextWindowMs, suppressed: 0 })
+    const suffix = suppressed > 0 ? ` (suppressed ${String(suppressed)} similar warnings)` : ''
+    log?.warn?.(`DS Bot: proxy bridge 502 for ${summary}${suffix}`)
   }
 
   const handleHttpRequest = (req, res, { expectContinue = false } = {}) => {
@@ -1171,11 +1214,30 @@ export async function createProxyBridge({
     return mod.fetch(input, init ? { ...init, dispatcher } : { dispatcher })
   }
 
+  // Electron's own net stack (electron-updater on Windows and in an AppImage) cannot take an
+  // undici dispatcher, so its session reaches the bridge as a fixed proxy instead and answers
+  // the bridge's Basic challenge through the request's `login` event.
+  const sessionProxy = () => (closed
+    ? null
+    : {
+        mode: 'fixed_servers',
+        proxyRules: `http=127.0.0.1:${String(bridgePort)};https=127.0.0.1:${String(bridgePort)}`,
+      })
+  const answerLogin = authInfo => (!closed
+    && authInfo?.isProxy === true
+    && String(authInfo.scheme ?? '').toLowerCase() === 'basic'
+    && authInfo.realm === 'DS Bot'
+    && stripBrackets(authInfo.host) === '127.0.0.1'
+    && Number(authInfo.port) === bridgePort
+    ? { username: 'dsbot', password: secret }
+    : null)
+
   const close = async () => {
     if (closed) return
     closed = true
     for (const socket of activeSockets) socket.destroy()
     activeSockets.clear()
+    badGatewayLogState.clear()
     for (const dispatcher of activeDispatchers) {
       try { await dispatcher.close() } catch { /* ignore close errors */ }
     }
@@ -1184,5 +1246,5 @@ export async function createProxyBridge({
     await new Promise(resolve => server.close(() => resolve()))
   }
 
-  return { port: bridgePort, proxyUrl, applyHostEnv, createFetch, close }
+  return { port: bridgePort, proxyUrl, applyHostEnv, createFetch, sessionProxy, answerLogin, close }
 }

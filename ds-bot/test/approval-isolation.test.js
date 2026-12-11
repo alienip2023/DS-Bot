@@ -110,11 +110,11 @@ test('6 same bot, two threads: only one turn runs at a time', async () => {
   const bot = await makeBot(w)
   const created = await w.call('thread-create', { botId: bot.id, title: 'Second' })
   assert.equal(created.ok, true, JSON.stringify(created))
-  const threadId = created.value.id ?? created.value.thread?.id
-  assert.equal(typeof threadId, 'string')
+  const sessionId = created.value.sessionId
+  assert.equal(typeof sessionId, 'string')
   const first = await w.call('send', { sessionId: bot.id, text: 'first' })
   assert.equal(first.ok, true, JSON.stringify(first))
-  const second = await w.call('send', { threadId, text: 'second' })
+  const second = await w.call('send', { sessionId, text: 'second' })
   assert.equal(second.ok, true, JSON.stringify(second))
   await new Promise(r => setTimeout(r, 20))
   const texts = () => w.prompts.map(entry => entry.request.content[0].text)

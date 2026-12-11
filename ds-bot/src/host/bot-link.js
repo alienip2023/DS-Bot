@@ -517,7 +517,7 @@ async function onClarification(rt, msg) {
     if (rt.state.works?.[id] !== work) return
     const reason = 'The task that delegated this work has ended.'
     const snapshot = rt.cancelWork(id, { reason })
-    await rt.abortWorkExecution(snapshot, { reason })
+    if (snapshot !== undefined) await rt.abortLegacyWorkExecution?.(snapshot, { reason })
   }
   if (callerTaskEnded()) {
     await cancelForEndedCaller()

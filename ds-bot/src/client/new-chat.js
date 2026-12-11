@@ -9,7 +9,7 @@ import { t } from './i18n.js'
 import { sendsOnEnter } from './enter-key.js'
 import { PasteCard, foldPastedText } from './paste-card.js'
 import { sendDraft } from './send-request.js'
-
+import { botRowClick, remoteHomeOf } from './row-actions.js'
 
 export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [query, setQuery] = useState('')
@@ -76,9 +76,7 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
       await actions.setFlags(bot.id, { ...(bot.hidden ? { hidden: false } : {}), ...(sectionId ? { sectionId } : {}) })
     }
     if (text && !await send(bot.id, text, draftSend)) return
-    actions.openSession(bot.id)
-    close()
-
+    if (await botRowClick(remoteHomeOf(bot), bot.id, actions) !== false) close()
   })
   const createBot = () => {
     if (busy) return

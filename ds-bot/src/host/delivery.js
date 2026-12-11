@@ -706,7 +706,7 @@ export function install(rt) {
         } catch (error) {
           throw withAdmission(error, error?.delivered ?? false)
         }
-        rt.notePendingDelivery?.(targetSessionId, { exchangeId, transferId: resolvedTransferId, role, work, replyTo, ...(taskId ? { taskId } : {}) })
+        rt.notePendingDelivery?.(targetSessionId, { exchangeId, transferId: resolvedTransferId, role, work, askWork, replyTo, ...(taskId ? { taskId } : {}) })
       }
       try {
         await ctx.sessions.flush(currentAgent.session)

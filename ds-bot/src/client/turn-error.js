@@ -265,6 +265,7 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
   // A sign-in started here to leave a failing key route, with the model the Bot was on.
   const [joining, setJoining] = useState(null)
   const blocked = blockedForFailure(bot, data.code, sessionId)
+  const shown = blocked?.code ?? data.code
 
   const provider = blocked?.provider ?? host?.provider ?? providerOf(bot, roster)
   const status = data.status ?? blocked?.status

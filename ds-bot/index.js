@@ -141,7 +141,7 @@ export const MODULES = [
   diagnostics, branding, store, sessionRecovery, sessionLifecycle, contextRuntime, coordinationStores, ledger, mentions, dshAdapter, models, providers,
   permissions, turns, steer, steerLatency, handoffs, requests, sessionPool, delivery, remoteTasks,
   workerBridge, rosterJoin, roster, federation, folders, privacy, agents, prompt, timeContext,
-  hostContext, tools, issueReport, deepseekServices, chatIndex, groups, goals, agentCommands,
+  hostContext, tools, issueReport, deepseekServices, sideApp, chatIndex, groups, goals, agentCommands,
   tasks, approvals, extraFolders, resume, memory, memoryFederation, parts, botTasks, changes,
   images, avatarLibrary, appearance, secrets, connectors, capabilities, plugins, learning,
   schedules, browser, browserPlugins, computer, inbox, chatgpt, providerGate, usage, update, releaseNotes, dshUpdate,

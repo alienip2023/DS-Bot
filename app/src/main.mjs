@@ -9,7 +9,7 @@ import './install-socket-tos-guard.mjs'
 import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, safeStorage, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
 import { createChatGPTSignIn } from './chatgpt-signin.mjs'
 import { createChatGPTRelay } from './chatgpt-relay.mjs'
-import { createChatGPTBridge } from './chatgpt-bridge.mjs'
+import { CHATGPT_METHODS, createChatGPTBridge } from './chatgpt-bridge.mjs'
 import { createProxyBridge } from './proxy-bridge.mjs'
 import { readEnvProxyConfig, readProxyPrefs, stripBrackets, toChromiumProxyConfig, writeProxyPrefs } from './proxy-prefs.mjs'
 import { createWebFetchBridge } from './web-fetch.mjs'
@@ -152,6 +152,14 @@ let logs
 let rawOutput
 let host
 let chatgpt
+const CHATGPT_STARTUP_DEFER_MS = 15_000
+const chatgptStartupDeferMs = () => {
+  const raw = process.env.DS_BOT_CHATGPT_DEFER_MS?.trim()
+  if (raw === undefined || raw === '') return CHATGPT_STARTUP_DEFER_MS
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : CHATGPT_STARTUP_DEFER_MS
+}
+const chatgptGates = new WeakMap()
 let webFetch
 let proxyBridge
 let appFetch
@@ -210,6 +218,12 @@ async function applySessionProxy(ses) {
   await ses.setProxy(config)
 }
 
+// electron-updater's session goes through the bridge, which follows the setting live, so the
+// update check and download honor the same proxy as the rest of the app: the launch
+// environment and $DSH_HOME/.env in `system` mode, and SOCKS proxies with credentials, which
+// Chromium's own `system` and `fixed_servers` modes do not.
+const updaterSessionProxy = config => proxyBridge?.sessionProxy() ?? config
+
 async function applyProxyToAllSessions() {
   const { config, auth } = toChromiumProxyConfig(currentProxyPrefs())
   proxyChromiumAuth = auth
@@ -217,7 +231,8 @@ async function applyProxyToAllSessions() {
   const updaterSession = session.fromPartition?.('electron-updater', { cache: false })
   await Promise.allSettled([
     Promise.resolve(session.defaultSession?.setProxy?.(config)),
-    Promise.resolve(updaterSession?.setProxy?.(config)),
+    Promise.resolve(updaterSession?.setProxy?.(updaterSessionProxy(config)))
+      .then(() => updaterSession?.closeAllConnections?.()),
     browserGuests ? browserGuests.applyProxy(ses => ses?.setProxy?.(config)) : Promise.resolve(),
   ])
 }
@@ -334,7 +349,7 @@ app.on('login', (event, _webContents, details, authInfo, callback) => {
   else callback()
 })
 // The tray icon goes away with the app, and a late answer to the close notice hides nothing.
-app.once('will-quit', () => { clearPendingMenuActions(); shell.dispose(); botViews?.dispose(); updates?.stop(); webFetch?.close(); void chatgpt?.close(); void proxyBridge?.close() })
+app.once('will-quit', () => { clearPendingMenuActions(); chatgptGates.get(host)?.cancel(); shell.dispose(); botViews?.dispose(); updates?.stop(); webFetch?.close(); void chatgpt?.close(); void proxyBridge?.close() })
 
 // A packaged app started through an 8.3 short path or a junction restarts once on the
 // canonical path: the lock below and every path the Host sees then agree with the long
@@ -379,6 +394,7 @@ if (canonical !== undefined) {
     },
     onUpdate: (name) => { updateAct(name) },
     onImport: (name, value) => { importFlow?.act(name, value) },
+    onRevealed: () => { chatgptGates.get(host)?.onRevealed() },
   })
   // A second launch shows the window that is showing: the start window until the hand-off
   // (also after a failed start), then the team window, built anew when it is gone.
@@ -476,8 +492,67 @@ function ensureChatGPT() {
   return chatgpt
 }
 
+function createChatGPTGate(child) {
+  let open = false
+  let cancelled = false
+  let fallbackTimer
+  let revealTimer
+  const pending = []
+  const clearTimers = () => {
+    clearTimeout(fallbackTimer)
+    clearTimeout(revealTimer)
+    fallbackTimer = undefined
+    revealTimer = undefined
+  }
+  const send = response => { if (!cancelled) child.send(response) }
+  const release = () => {
+    if (cancelled || open) return
+    open = true
+    clearTimers()
+    const queued = pending.splice(0)
+    if (queued.length === 0) return
+    const bridge = ensureChatGPT()
+    for (const message of queued) bridge.handle(message, send)
+  }
+  return {
+    handle(message) {
+      if (cancelled || typeof message?.id !== 'string' || !CHATGPT_METHODS.has(message.method)) return
+      if (open || message.method !== 'chatgpt:status' || pending.length >= 32) {
+        if (!open) release()
+        ensureChatGPT().handle(message, send)
+        return
+      }
+      // Defer background startup `chatgpt:status` past engine boot and splash handoff so
+      // a synchronous macOS Keychain / `safeStorage.decryptString()` prompt never freezes startup.
+      pending.push(message)
+    },
+    armFallback() {
+      if (cancelled || open) return
+      if (startWindow?.revealed) {
+        revealTimer ??= setTimeout(release, 0)
+        revealTimer.unref?.()
+        return
+      }
+      if (fallbackTimer !== undefined) return
+      fallbackTimer = setTimeout(release, chatgptStartupDeferMs())
+      fallbackTimer.unref?.()
+    },
+    onRevealed() {
+      if (cancelled || open) return
+      revealTimer ??= setTimeout(release, 0)
+      revealTimer.unref?.()
+    },
+    cancel() {
+      cancelled = true
+      clearTimers()
+      pending.length = 0
+    },
+  }
+}
+
 function stopHost() {
   stopping = true
+  chatgptGates.get(host)?.cancel()
   hostStop ??= (host?.stop() ?? Promise.resolve()).catch((error) => { console.error(error) }).finally(() => { stopped = true })
   return hostStop
 }
@@ -518,14 +593,17 @@ async function prepare() {
     ? (async () => {
         const proxyAt = Date.now()
         proxyPrefs = readProxyPrefs(proxyPrefsFile())
-        await applyProxyToAllSessions().catch((error) => { console.error('DS Bot: proxy session setup failed:', error) })
-        proxyBridge = await createProxyBridge({
-          getPrefs: () => currentProxyPrefs(),
-          resolveSystemProxy: url => session.defaultSession.resolveProxy(url),
-          getEnvProxy: getCachedEnvProxy,
-          log: console,
-        })
-        appFetch = proxyBridge.createFetch()
+        try {
+          proxyBridge = await createProxyBridge({
+            getPrefs: () => currentProxyPrefs(),
+            resolveSystemProxy: url => session.defaultSession.resolveProxy(url),
+            getEnvProxy: getCachedEnvProxy,
+            log: console,
+          })
+          appFetch = proxyBridge.createFetch()
+        } finally {
+          await applyProxyToAllSessions().catch((error) => { console.error('DS Bot: proxy session setup failed:', error) })
+        }
         startupStep('proxyBridge', proxyAt)
       })()
     : Promise.resolve()
@@ -645,6 +723,7 @@ async function retry() {
 // load against a Host that is stopped, nor take its cookie for the new one's.
 function forgetHost() {
   clearTimeout(mainRecoveryTimer)
+  chatgptGates.get(host)?.cancel()
   clearRecoveryState?.()
   stopReloadWatch?.()
   stopReloadWatch = undefined
@@ -656,6 +735,7 @@ function forgetHost() {
 async function stopOld(options) {
   const old = host
   if (old === undefined) return
+  chatgptGates.get(old)?.cancel()
   await old.stop(options).catch((error) => { console.error(error) })
   if (host === old) host = undefined
 }
@@ -719,6 +799,7 @@ async function boot(mine) {
   const engine = await startEngine(mine)
   if (engine === undefined || mine !== attempt) return
   startWindow.done('engine')
+  chatgptGates.get(host)?.armFallback()
   await mainCreated
   if (mine !== attempt || mainWindow === undefined) return
   startWindow.teamLoading()
@@ -898,8 +979,10 @@ function newHost() {
     output: hostOutput,
     redactOutput: false,
   })
+  const chatgptGate = createChatGPTGate(child)
+  chatgptGates.set(child, chatgptGate)
   child.onMessage(message => {
-    if (message?.type === 'ds-bot:chatgpt') ensureChatGPT().handle(message, response => child.send(response))
+    if (message?.type === 'ds-bot:chatgpt') chatgptGate.handle(message)
     webFetch?.handle(message, response => child.send(response))
   })
   return child
@@ -1009,6 +1092,7 @@ async function importStep(mine) {
       warmed: async () => {
         await up
         warmStopped = true
+        chatgptGates.get(warm)?.cancel()
         await warm.stop()
         if (host === warm) host = undefined
         if (mine === attempt) startWindow.engineDown()
@@ -1942,9 +2026,13 @@ function startUpdates() {
   if (process.platform === 'win32' || process.platform === 'linux') {
     if (!updaterLoginBound && typeof electronUpdater?.autoUpdater?.on === 'function') {
       updaterLoginBound = true
+      // A challenge nobody answers is refused, so the check fails instead of waiting forever.
       electronUpdater.autoUpdater.on('login', (authInfo, callback) => {
-        const creds = resolveProxyLogin(undefined, authInfo)
+        const creds = proxyBridge?.sessionProxy()
+          ? proxyBridge.answerLogin(authInfo)
+          : resolveProxyLogin(undefined, authInfo)
         if (creds) callback(creds.username, creds.password)
+        else callback()
       })
     }
     // The update ends the app: the window closes for good, and the Host stops before the

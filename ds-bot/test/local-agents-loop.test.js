@@ -271,7 +271,7 @@ test('a Session with no Bot on a local route asks for the CLI permission prompt 
   assert.match(texts(agent), /allowed via allow-once/)
 })
 
-test('a Session with no Bot uses its full-access sandbox and asks on a CLI prompt (#2466)', async (t) => {
+test('a Session with no Bot follows its own full-access preset without asking for approval (#2466)', async (t) => {
   const requests = []
   const { ctx, agent, rt } = await bootWithoutBot(t, {
     preset: 'danger-full-access',
@@ -280,8 +280,8 @@ test('a Session with no Bot uses its full-access sandbox and asks on a CLI promp
   send(agent, 'ask-permission')
   await waitForIdle(ctx, agent)
   assert.equal(rt.localAgentLaunchPreset(agent.session.id), 'danger-full-access')
-  assert.equal(requests.length, 1)
-  assert.match(texts(agent), /denied/)
+  assert.equal(requests.length, 0)
+  assert.doesNotMatch(texts(agent), /denied/)
 })
 
 test('a Session with no Bot on Auto review still asks for the CLI permission prompt (#2466)', async (t) => {
@@ -297,7 +297,7 @@ test('a Session with no Bot on Auto review still asks for the CLI permission pro
   assert.match(texts(agent), /allowed via allow-once/)
 })
 
-test('a Session with no Bot follows the sandbox its preset writes through (#2466)', async (t) => {
+test('a Session with no Bot follows a full-access sandbox resolved by its preset (#2466)', async (t) => {
   const requests = []
   const { ctx, agent, rt } = await bootWithoutBot(t, {
     preset: 'workspace-write',
@@ -307,8 +307,8 @@ test('a Session with no Bot follows the sandbox its preset writes through (#2466
   send(agent, 'ask-permission')
   await waitForIdle(ctx, agent)
   assert.equal(rt.localAgentLaunchPreset(agent.session.id), 'danger-full-access')
-  assert.equal(requests.length, 1)
-  assert.match(texts(agent), /denied/)
+  assert.equal(requests.length, 0)
+  assert.doesNotMatch(texts(agent), /denied/)
 })
 
 test('a local agent refuses to review its own pending action instead of stalling (#2466)', async () => {

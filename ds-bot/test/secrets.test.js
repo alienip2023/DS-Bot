@@ -738,7 +738,8 @@ test('a deleted Bot leaves every scope list and takes its cards along', async (t
   t.after(bench.stop)
   await bench.call('secret-set', { name: 'API_KEY', value: fresh(), scope: ['b2', 'c3'], purpose: 'p' })
   await bench.tool('request_secret', { name: 'OTHER_KEY', purpose: 'x' }, 'c3')
-  assert.equal((await bench.call('delete-bot', { id: 'c3' })).ok, true)
+  const deletion = await bench.call('delete-bot', { id: 'c3' })
+  assert.equal(deletion.ok, true, JSON.stringify(deletion.error))
   const team = await bench.view()
   assert.deepEqual(team.secrets[0].scope, ['b2'])
   assert.equal(team.secretRequests.c3, undefined)
@@ -838,6 +839,31 @@ test('group shells that could background and local CLI sessions receive no vault
   assert.deepEqual(rt.secretEnvForSession('b2'), { DSH_SECRET_GROUP_TEST_KEY: value })
   assert.equal(rt.hiddenTeamToolsFor('b2').has('vault_shell'), true)
   assert.equal(rt.hiddenTeamToolsFor('g-b2').has('vault_shell'), false)
+})
+
+test('group vault shell resolves the native tool through the DSH 0.2.3 tools API', async t => {
+  const bench = start()
+  t.after(bench.stop)
+  const lookedUp = []
+  Object.assign(bench.ctx.tools, {
+    executable: undefined,
+    get: name => { lookedUp.push(name); return { name } },
+  })
+  bench.ctx.get('shellEnv').collect = () => ({})
+  bench.ctx.provide('shell', {
+    resolve: spec => spec,
+    execute: async () => ({ result: async () => ({
+      stdout: { text: 'ok' }, stderr: { text: '' }, exitCode: 0, timedOut: false,
+    }) }),
+  })
+  bench.ctx.provide('workingDirectory', { ensure: async () => 'C:\\workspace' })
+
+  const result = await bench.tool('vault_shell', { command: 'echo ok', description: 'Check the shell' }, 'g-b2', {
+    signal: new AbortController().signal,
+  })
+
+  assert.deepEqual(lookedUp, [process.platform === 'win32' ? 'pwsh' : 'bash'])
+  assert.equal(result.text, 'ok\n[exit code: 0]')
 })
 
 test('Codex replaces a group CLI process that previously received vault values', async (t) => {

@@ -138,8 +138,10 @@ export class CodeModeExecutor {
       dispose() {},
       view(scope) {
         if (scope !== input.agent) return new Map()
-        const admitted = input.toolSet?.view(scope) ?? new Map(tools.definitions(scope)
-          .filter(tool => tools.executable(tool.name, scope) === tool).map(tool => [tool.name, tool]))
+        const admitted = input.toolSet?.view(scope) ?? (typeof tools.getAll === 'function'
+          ? tools.getAll(scope)
+          : new Map(tools.definitions(scope)
+            .filter(tool => tools.executable(tool.name, scope) === tool).map(tool => [tool.name, tool])))
         let entries = [...admitted]
         if (hybrid) entries = entries.filter(([, tool]) => isProgramTool(tool))
         if (filterTools !== undefined) {

@@ -120,6 +120,19 @@ test('bot/create, bot/update, bot/delete, bot/history keep every field', { skip 
   }
 })
 
+test('a model-only joined Bot update uses the hub model-sync receipt when available', async () => {
+  const { rt, registry, bot, frames } = recorder()
+  const calls = []
+  registry.syncBotModel = async (nodeId, payload) => {
+    calls.push({ nodeId, payload })
+    return { ok: true, applied: [payload.botId] }
+  }
+  const result = await joinedUpdateBot(rt, bot.id, { model: 'deepseek/flash', effort: 'high' })
+  assert.deepEqual(result, { ok: true, model: 'deepseek/flash', effort: 'high' })
+  assert.deepEqual(calls, [{ nodeId: 'n1', payload: { botId: 'b1', modelRef: 'deepseek/flash', effort: 'high' } }])
+  assert.equal(frames.length, 0)
+})
+
 test('a joined Bot receives the node default preset through AC', { skip }, async () => {
   const { NodeRegistry } = await load('hub/node-registry.js')
   const { handleBotUpdateFrame } = await load('bot-update.js')

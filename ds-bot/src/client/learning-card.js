@@ -7,7 +7,7 @@ import { CheckIcon, MemoryIcon, PencilIcon } from './icons.js'
 import { spring, SPRING_TAP, useLinger } from './motion.js'
 import { useEscape } from './overlay-hooks.js'
 import { ViewCard } from './ui/card.js'
-
+import { SwitchRow } from './ui/controls.js'
 import { IslandPanel, IslandPod } from './ui/island.js'
 import { lruGet, lruSet } from './lru.js'
 

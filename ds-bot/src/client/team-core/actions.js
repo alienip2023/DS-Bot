@@ -40,10 +40,6 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     noteClientError(where, error)
     ui.set(state => ({ ...state, toast: { text: error?.message ?? String(error), token: Date.now() } }))
   }
-  // A plain note (not a failure): the same toast, without an entry in the diagnostics log.
-  const notice = (text) => {
-    ui.set(state => ({ ...state, toast: { text: String(text), token: Date.now() } }))
-  }
   // Does this Bot already have a local mirror session to open? The host always sends
   // `sessionId` (channel.js view(): rt.chatOf(bot.id)), and chatOf falls back to the Bot's
   // own id until the mirror session is created on the first send, so only a sessionId
@@ -577,7 +573,12 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
           }
         }
       }
-      return after(send())
+      return send().then((value) => {
+        // Refresh team state in the background once the host confirms durability so a slow
+        // `state` pull never keeps the composer locked on an already-accepted draft.
+        void Promise.resolve(after(Promise.resolve(value))).catch(() => {})
+        return value
+      })
     },
     stageImage: (mediaType, data, name, signal) => call('stage-image', { mediaType, data, ...(name ? { name } : {}) }, signal),
     stageFile: (name, data, mediaType, signal) => call('stage-file', { name, data, ...(mediaType ? { mediaType } : {}) }, signal),

@@ -174,6 +174,36 @@ export async function joinedUpdateBot(rt, botId, patch) {
   const node = online.find(n => n.nodeId === nodeId)
   if (!node) return { ok: false, error: 'node-offline' }
 
+  // Newer ai-cluster hubs expose a durable model-sync RPC. Prefer it for a
+  // model/effort-only edit so the node applies the hub choice through the same
+  // runtime path used by cluster-wide synchronization. Keep bot/update for
+  // mixed profile edits and older nodes.
+  const modelOnly = (patch.model !== undefined || patch.effort !== undefined)
+    && patch.instructions === undefined
+    && patch.workDir === undefined
+    && patch.memoryConfig === undefined
+    && patch.agentPreset === undefined
+    && PROFILE_FIELDS.every(key => patch[key] === undefined)
+  if (modelOnly && typeof registry.syncBotModel === 'function') {
+    const modelRef = patch.model === undefined ? bot.model : patch.model
+    if (typeof modelRef === 'string' && modelRef.trim() !== '') {
+      const synced = await registry.syncBotModel(nodeId, {
+        botId: remoteBotId,
+        modelRef,
+        ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+      })
+      if (!synced?.ok) return { ok: false, error: synced?.error ?? 'model-sync-failed' }
+      if (!bot.worker) bot.worker = {}
+      bot.worker.model = modelRef
+      bot.model = modelRef
+      if (patch.effort === null || patch.effort === '') delete bot.effort
+      else if (patch.effort !== undefined) bot.effort = patch.effort
+      delete bot.blocked
+      await rt.save?.()
+      return { ok: true, model: bot.model ?? null, effort: bot.effort ?? null }
+    }
+  }
+
   // The memory backend rides along with `bot/update`, but only to a node that can take
   // it: a node older than ra 0.10.1-fork.76 rejects a frame whose only content is
   // memoryConfig and sends no result, which would leave the hub waiting 30 seconds.

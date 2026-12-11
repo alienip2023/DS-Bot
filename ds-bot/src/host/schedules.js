@@ -8,6 +8,7 @@
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { isContextOnlySource } from './context-messages.js'
+import { installBotRoutines } from './bot-routines.js'
 import { GROUP_SCHEDULE_LOCKED, redactDeep } from './secrets.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 
@@ -189,6 +190,8 @@ function selectorOf(when) {
 
 export function install(rt) {
   const { ctx, state } = rt
+  const routines = installBotRoutines(rt)
+  rt.routines = routines
   const SCHEDULE_ATTACH_GRACE_MS = rt.config?.scheduleAttachWaitMs ?? 10_000
   let service = null
   let disposed = false
@@ -561,8 +564,9 @@ export function install(rt) {
   }
 
   async function schedulesView({ remote = false } = {}) {
+    const routinesView = await routines.view()
     if (service === null) {
-      if (restartRequired) return { available: false, tasks: [], restartRequired: true }
+      if (restartRequired) return { available: false, tasks: routinesView, restartRequired: true }
       const pm = pluginManagerOf()
       const target = await findScheduleTarget(pm)
       let canEnable = false
@@ -602,7 +606,7 @@ export function install(rt) {
       }
       return {
         available: false,
-        tasks: [],
+        tasks: routinesView,
         ...(canEnable ? { canEnable: true } : {}),
         ...(reason !== undefined ? { reason } : {}),
         ...(error !== undefined ? { error } : {}),
@@ -626,7 +630,7 @@ export function install(rt) {
       tasks.push(mask === undefined ? task : projectSchedule(task, mask))
     }
     // DSH 0.2.1 keeps tasks by Session and has no pause.
-    return { available: true, canPause: hostWide(service), tasks }
+    return { available: true, canPause: hostWide(service), tasks: [...tasks, ...routinesView] }
   }
 
   const endpoints = {
@@ -682,21 +686,30 @@ export function install(rt) {
     },
     async 'schedule-create'(body) {
       if (service === null) throw invalid('Automation tasks are off in DSH')
-      const bot = rt.botOf(body.target)
-      const room = rt.roomOf(body.target)
+      const routine = body.target?.kind === 'bot'
+      const bot = rt.botOf(routine ? body.target.botId : body.target)
+      const room = routine ? undefined : rt.roomOf(body.target)
       if (bot === undefined && room === undefined) throw invalid('No such Bot or group chat')
       const title = String(body.title ?? '').trim()
       const prompt = String(body.prompt ?? '').trim()
       if (title === '') throw invalid('Give the task a name')
       if (title.length > MAX_TITLE) throw invalid(`Keep the name under ${MAX_TITLE} characters`)
       if (prompt === '') throw invalid('Say what the Bot should do')
-      const sessionId = bot ? rt.chatOf(bot.id) : rt.sessionOfRoom(room)
       const selector = selectorOf(body.when)
+      if (routine) {
+        await routines.create({ target: body.target, title, prompt, selector })
+        return schedulesView()
+      }
+      const sessionId = bot ? rt.chatOf(bot.id) : rt.sessionOfRoom(room)
       if (hostWide(service)) await service.create({ title, prompt, timing: timingOf(selector), target: { kind: 'session', sessionId } })
       else await service.create(sessionId, { title, prompt, ...selector })
       return schedulesView()
     },
     async 'schedule-delete'(body) {
+      if (body.target?.kind === 'bot') {
+        await routines.remove(body)
+        return schedulesView()
+      }
       if (service === null) throw invalid('Automation tasks are off in DSH')
       if (ownerOf(body.sessionId) === undefined) throw invalid('No such task')
       if (hostWide(service)) {
@@ -712,6 +725,10 @@ export function install(rt) {
     // The edit names the version it read, so a delivery that ended a one-time task or a
     // Bot's own change in between is not overwritten; a conflict reads the task again.
     async 'schedule-pause'(body) {
+      if (body.target?.kind === 'bot') {
+        await routines.setActive({ id: body.id, target: body.target, active: body.active === true })
+        return schedulesView()
+      }
       if (service === null) throw invalid('Automation tasks are off in DSH')
       if (!hostWide(service)) throw invalid('No such task')
       const active = body.active === true

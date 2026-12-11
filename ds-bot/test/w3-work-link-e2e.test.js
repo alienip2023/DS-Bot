@@ -346,7 +346,13 @@ test('a node can ask the caller for a decision and continue the same work in Mai
   secondWorker.end('')
   assert.equal(n10.w.rt.state.works[id].state, 'paused')
   assert.equal((await n10.w.call('resume-work', { id })).ok, true)
-  await until(() => delivered(hub).filter(d => d.message.source.role === 'ask_back').length === 2, 'the resumed question reaches the caller')
+  await until(() => delivered(hub).filter(d => d.message.source.role === 'ask_back').length === 2, 'the resumed question reaches the caller').catch(error => {
+    const stateOf = ({ rt }) => {
+      const work = rt.state.works[id]
+      return { state: work?.state, closed: rt.state.closedWorks[id]?.status, sequence: work?.clarification?.sequence, pending: work?.clarification?.pending?.sequence, received: work?.clarification?.received?.admitted }
+    }
+    throw new Error(JSON.stringify({ hub: stateOf(hub), node: stateOf(n10.w), delivered: delivered(hub).map(d => d.message.source.role) }), { cause: error })
+  })
   const secondQuestion = delivered(hub).filter(d => d.message.source.role === 'ask_back').at(-1).message
   assert.equal(secondQuestion.source.askWork, id)
   assert.match(textOf(secondQuestion), /Confirm the unit\?$/)
@@ -782,9 +788,10 @@ test('scheduler recovery waits for the real remote result without publishing a l
   await hub.rt.adoptLiveWork()
   assert.equal(db.getWork('old-remote-claim').status, 'waiting')
 
+  assert.equal(hub.rt.state.works[dispatch.id]?.remote?.coordParentId, parentId)
   runTurn(n10.w, 'e10', delivery.message, 'verified build result')
   await until(() => delivered(hub).length === 1, 'the real result reached the caller')
-  assert.equal(db.getWork(dispatch.id).status, 'done')
+  assert.equal(db.getWork(dispatch.id).status, 'done', JSON.stringify(delivered(hub).map(({ message }) => message.source.role)))
   assert.match(textOf(delivered(hub)[0].message), /verified build result/)
   const book = (await hub.call('exchange', { a: 'chief', b: 'joined:node010:e10' })).value
   assert.deepEqual(book.map(entry => [entry.role, entry.text]), [

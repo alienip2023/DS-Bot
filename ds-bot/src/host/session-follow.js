@@ -556,7 +556,8 @@ export function install(rt) {
       if (name === 'group-activity-stop') return rt.stopRoomActivity(selection, () => requireLiveActivity(body))
       if (!rt.groupTurnApprovalIds(selection.sessionId, selection.turn).includes(body.id)) throw stale('This group approval is no longer open')
       if (body.choice !== 'allow' && body.choice !== 'reject') throw invalid('Choose allow or reject')
-      await rt.answerApproval(body.id, body.choice)
+      const approval = rt.approvalById?.(body.id)
+      await rt.answerApproval(body.id, body.choice, approval && { sessionId: approval.sessionId, fingerprint: approval.fingerprint }, selection.sessionId)
       return true
     }
     if (name !== 'page') throw missing(`Unknown endpoint session-${name}`)

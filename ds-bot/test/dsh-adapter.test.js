@@ -119,6 +119,9 @@ function makeFakeCtx({
       }
       return next()
     },
+    emitSessionEvent(session, event) {
+      for (const handler of listeners.get('session/event') ?? []) handler(session, event)
+    },
     dispose() {
       while (cleanups.length > 0) cleanups.pop()()
     },
@@ -1171,13 +1174,23 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     // Stop w2 silently so steps 3 & 4 isolate w1's slow-job yield and parent wakeup cleanly.
     rt.coordDb.stopWork(w2.workId, { reason: 'test_cleanup', notifyParents: false })
 
+    ctx.emitSessionEvent({ id: 'sess-shared' }, {
+      type: 'job/registered',
+      data: { owner: 'sess-shared', jobId: 'job-1', toolCall: { callId: 'tool-1', rootCallId: 'tool-1' } },
+    })
     // 3. `turn/ended` while `runningJobs(sessionId)` is non-empty -> yields to `waiting`, does NOT prematurely settle `done`!
     rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-shared', turn: 1, source: sharedAgent.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-shared', turn: 1, reasonKind: 'completed', text: 'Waiting on slow job' })
     assert.equal(rt.coordDb.getWork(w1.workId).status, 'waiting')
+    rt.reconcileScheduler({ reason: 'test_owned_job_wait', kick: false })
+    assert.equal(rt.coordDb.getWork(w1.workId).status, 'waiting', 'reconciliation must keep a work waiting for its own running job')
 
     // 4. Once jobs finish and w1 resumes & completes, `settleWork` forwards rich `resultMeta` (`replyTo`, `workRef`, `senderName`, protocol header)!
     activeJobs = []
+    ctx.emitSessionEvent({ id: 'sess-shared' }, {
+      type: 'job/settled',
+      data: { owner: 'sess-shared', jobId: 'job-1', status: 'completed' },
+    })
     rt.coordDb.receiveMessage({ workId: w1.workId, kind: 'answer', bodyPreview: 'Job done', wake: true })
     await rt.kickScheduler({ workId: w1.workId })
     rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-shared', turn: 2, source: sharedAgent.followups[1].msg.source })
@@ -1217,6 +1230,84 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(parentAgent.followups.length, 1)
     assert.equal(rt.coordDb.getWork(fgP.workId).status, 'idle')
     assert.equal(rt.coordDb.getWork(grpWork.workId).status, 'waiting')
+    ctx.dispose()
+  })
+
+  it('settles a delegated reply while unrelated session activity remains active', async () => {
+    const home = makeHome()
+    const calleeAgent = makeFakeAgent('sess-callee')
+    const callerAgent = makeFakeAgent('sess-caller')
+    const ctx = makeFakeCtx({
+      agentsMap: new Map([
+        ['sess-callee', calleeAgent],
+        ['sess-caller', callerAgent],
+      ]),
+    })
+    const rt = {
+      ctx,
+      home,
+      state: {
+        bots: {
+          caller: { id: 'caller', name: 'Caller', sessionId: 'sess-caller' },
+          callee: { id: 'callee', name: 'Callee', sessionId: 'sess-callee' },
+        },
+        rooms: {},
+        works: {},
+      },
+      load: async () => {},
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async id => ctx.get('agents').get(id),
+      runningJobs: sid => sid === 'sess-callee' ? [{ id: 'old-unrelated-job' }] : [],
+      waitsForApproval: sid => sid === 'sess-callee',
+      hasSubagents: sid => sid === 'sess-callee',
+      subagentsForWork: () => [],
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+    installResume(rt)
+    await rt.adoptLiveWork()
+
+    const parent = rt.coordDb.getForegroundWork('caller')
+    const { work } = rt.coordDb.createWork({
+      workId: 'w-reply-with-unrelated-activity',
+      botId: 'callee',
+      kind: 'task',
+      parentWorkId: parent.workId,
+      sessionId: 'sess-callee',
+    })
+    rt.coordDb.createCall({
+      parentWorkId: parent.workId,
+      childWorkId: work.workId,
+      callerBotId: 'caller',
+      calleeBotId: 'callee',
+      returnAddress: parent.logicalAddress,
+      initialMessage: { bodyPreview: 'Finish this delegated work' },
+    })
+    rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'Finish this delegated work', wake: true })
+    await rt.kickScheduler({ workId: work.workId })
+
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-callee', turn: 1, source: calleeAgent.followups[0].msg.source })
+    rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-callee', turn: 1, reasonKind: 'completed', text: 'Delegated work is complete' })
+    await new Promise(resolve => setImmediate(resolve))
+    await rt.kickScheduler()
+
+    assert.equal(rt.coordDb.getWork(work.workId).status, 'done')
+    assert.equal(rt.coordDb.listCalls({ childWorkId: work.workId })[0].status, 'done')
+    assert.equal(callerAgent.followups.length, 1)
+    assert.equal(callerAgent.followups[0].msg.source.role, 'reply')
+
+    const { work: starved } = rt.coordDb.createWork({
+      workId: 'w-starved-with-unrelated-activity',
+      botId: 'callee',
+      kind: 'task',
+      sessionId: 'sess-callee',
+      status: 'waiting',
+    })
+    rt.reconcileScheduler({ reason: 'test_unrelated_activity', kick: false })
+    assert.equal(rt.coordDb.getWork(starved.workId).status, 'queued', 'unrelated session activity must not block recovery of this work')
     ctx.dispose()
   })
 

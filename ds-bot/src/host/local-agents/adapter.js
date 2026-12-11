@@ -45,6 +45,44 @@ const MEMORY_UPDATE_REPLAY_BYTES = 8 * 1024
 // Housekeeping notices (effort, status, context, compaction, models) can fire before
 // `session/prompt` is sent or trail a finished turn and must not suppress unread rollback.
 const TURN_CONFIRMING_EVENTS = new Set(['text', 'thought', 'activity', 'call', 'permission', 'usage', 'done'])
+const EVENT_TYPES = new Set(['text', 'thought', 'activity', 'status', 'idle', 'usage', 'call', 'permission', 'done', 'error', 'compaction', 'context', 'effort', 'quiet', 'abort', 'models'])
+const EVENT_WARNING_INTERVAL_MS = 60_000
+
+export function eventProblem(event) {
+  if (event === null || typeof event !== 'object' || Array.isArray(event)) return 'event is not an object'
+  if (typeof event.type !== 'string' || !EVENT_TYPES.has(event.type)) return 'event type is not recognized'
+  switch (event.type) {
+    case 'text':
+    case 'thought':
+    case 'activity':
+    case 'status':
+      return typeof event.text === 'string' ? undefined : 'event text is not a string'
+    case 'usage':
+      return event.usage !== null && typeof event.usage === 'object' && !Array.isArray(event.usage) ? undefined : 'event usage is not an object'
+    case 'error':
+      return event.error instanceof Error ? undefined : 'event error is not an Error'
+    case 'compaction':
+      return event.status === 'started' || event.status === 'completed' ? undefined : 'compaction status is not recognized'
+    case 'context':
+      return typeof event.used === 'number' && Number.isFinite(event.used)
+        && (event.size === undefined || (typeof event.size === 'number' && Number.isFinite(event.size)))
+        ? undefined : 'context values are invalid'
+    case 'effort':
+      return event.effort === undefined || typeof event.effort === 'string' ? undefined : 'event effort is invalid'
+    case 'call':
+      return typeof event.name === 'string' && typeof event.dshCallId === 'string' ? undefined : 'tool call identity is invalid'
+    case 'permission':
+      return typeof event.id === 'string' && event.id !== '' && typeof event.reply === 'function'
+        && Array.isArray(event.options) && event.options.every(option => option && typeof option.optionId === 'string' && typeof option.kind === 'string')
+        ? undefined : 'permission request is invalid'
+    case 'done':
+      return event.reason === undefined || typeof event.reason === 'string' ? undefined : 'turn completion is invalid'
+    case 'models':
+      return Array.isArray(event.models) ? undefined : 'model list is invalid'
+    default:
+      return undefined
+  }
+}
 
 const IDLE_CLOSE_MS = 10 * 60_000
 // A turn whose CLI reports a tool call still running (a long build or test run)
@@ -211,6 +249,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.forkUnsupportedRoutes = new Set()
     this.syncingSecrets = false
     this.disposed = false
+    this.eventDiscards = 0
+    this.eventWarningAt = undefined
   }
 
   specOf(route) {
@@ -223,6 +263,25 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
   providerRetryPolicy() { return LOCAL_RETRY_POLICY }
   imageRequestPricing() { return undefined }
+
+  screenEvent(live, event) {
+    const problem = eventProblem(event)
+    if (problem !== undefined) {
+      this.eventDiscards += 1
+      if (event?.type === 'permission' && typeof event.reply === 'function') {
+        try { event.reply(null) } catch { /* the malformed request is already refused */ }
+      }
+      const now = this.deps.now?.() ?? Date.now()
+      if (this.eventWarningAt === undefined || now - this.eventWarningAt >= EVENT_WARNING_INTERVAL_MS) {
+        this.eventWarningAt = now
+        const type = typeof event?.type === 'string' ? event.type.slice(0, 32) : 'invalid'
+        this.deps.rt?.warn?.(`local-agents: discarded malformed event (${type})`)
+      }
+      return false
+    }
+    if (live && typeof live.push === 'function') live.push(event)
+    return true
+  }
 
   // Reuses an already-running engine peer for fast zero-spawn quota reads; never starts a CLI.
   readLiveQuota(route, options) {
@@ -1843,7 +1902,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       void (async () => {
         while (live.pumpToken === token && !live.dead) {
           const event = await session.next()
-          if (live.pumpToken === token && !live.dead) live.push(event)
+          if (live.pumpToken === token && !live.dead) this.screenEvent(live, event)
         }
       })()
       if (live.spec.kind === 'claude' && instructions !== undefined) live.promptHash = promptHash
@@ -2410,7 +2469,9 @@ export class LocalAgentAdapter extends LlmAdapter {
           // The preset answers what it already decides, also on an agent with no
           // matching mode of its own: full access allows, read-only refuses a change.
           const preset = this.deps.presetFor(live.sessionId)
-          const answer = this.deps.reviewFor?.(live.sessionId) && preset !== 'read-only' ? undefined : presetAnswer(preset, event)
+          const answer = preset === 'danger-full-access'
+            ? optionOf(event.options, 'allow')
+            : this.deps.reviewFor?.(live.sessionId) && preset !== 'read-only' ? undefined : presetAnswer(preset, event)
           if (answer !== undefined) {
             if (preset === 'read-only' && event.changes === true) {
               const action = String(event.action || event.detail || 'action').trim()
@@ -3053,7 +3114,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     void (async () => {
       while (live.pumpToken === token && !live.dead) {
         const event = await session.next()
-        if (live.pumpToken === token && !live.dead) live.push(event)
+        if (live.pumpToken === token && !live.dead) this.screenEvent(live, event)
       }
     })()
   }
@@ -3233,13 +3294,19 @@ export class LocalAgentAdapter extends LlmAdapter {
 // The result DSH gives approve_agent_action decides the agent's option: only
 // the structured {"decision":"allow"} the tool returns on approval counts;
 // free text, a parse failure, an error or a denial rejects the action.
-function pickAllowOption(options, result, structuredDecision) {
-  if (result.isError === true) return null
+const DENY_WORDS = new Set(['unavailable', 'cancelled', 'canceled', 'expired', 'reject', 'rejected', 'deny', 'denied'])
+export const isDenyWord = value => typeof value === 'string' && DENY_WORDS.has(value.trim().toLowerCase())
+
+export function pickAllowOption(options, result, structuredDecision) {
+  if (result?.isError === true) return null
   let decision = structuredDecision
   if (decision === undefined) {
-    try { decision = JSON.parse(result.text ?? '')?.decision } catch { decision = undefined }
+    try { decision = JSON.parse(result?.text ?? '') } catch { decision = undefined }
   }
-  if (decision !== 'allow') return null
+  const parsed = decision && typeof decision === 'object' ? decision : undefined
+  if (isDenyWord(decision) || isDenyWord(result?.text)
+    || [parsed?.decision, parsed?.status, parsed?.outcome].some(isDenyWord)) return null
+  if (structuredDecision !== 'allow' && parsed?.decision !== 'allow') return null
   return (options ?? []).find(entry => entry.kind === 'allow_once')?.optionId ?? null
 }
 
@@ -3250,8 +3317,8 @@ const optionOf = (options, kind) => ((options ?? []).find(entry => entry.kind ==
 
 // What the preset answers without asking: an option id, null to refuse, or
 // undefined to ask the user.
-function presetAnswer(preset, event) {
-  if (preset === 'danger-full-access') return optionOf(event.options, 'allow')
+export function presetAnswer(preset, event, forceAsk = false) {
+  if (forceAsk) return undefined
   if (preset === 'read-only' && event.changes === true) return optionOf(event.options, 'reject') ?? null
   return undefined
 }

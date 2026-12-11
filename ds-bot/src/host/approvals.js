@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto'
-import { isAbsolute, sep } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { isAbsolute, join, sep } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { cleanText } from './diagnostics.js'
 import { REFERENCE_KIND, REPLY_KIND, VAULT_SHELL_TOOL } from './constants.js'
@@ -7,12 +7,39 @@ import { ReviewError, copyFor, reviewApproval, reviewContext, reviewError, revie
 import { isFileTool, resolveFileTargets } from './native-targets.js'
 import { ESCALATION } from './extra-folders.js'
 import { hostShutdownSignal } from './resume.js'
+import { AUDIT_DIR, createAuditWriter } from './approval-audit.js'
 
 const OUTCOMES = { allow: 'allowed-once', reject: 'rejected' }
+export const APPROVAL_OUTCOME_VALUES = Object.freeze({ allow: 'allowed-once', reject: 'rejected', cancel: 'cancelled' })
+export const APPROVAL_RESULTS_MAX = 200
+const table = value => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {})
 const TERMINAL_WORK_STATUSES = new Set(['done', 'failed', 'stopped'])
 const FILE_ESCALATION_TOOLS = new Set(['write', 'edit', 'apply_patch'])
 const sessionOf = agent => agent?.session?.id ?? agent?.id
 const keyOf = (agent, callId) => JSON.stringify([sessionOf(agent), callId])
+
+export function approvalFingerprint(sessionId, tool, callId, at) {
+  return createHash('sha256').update([String(sessionId), String(tool), String(callId ?? ''), String(at)].join('\u0000')).digest('hex')
+}
+
+function fingerprintOfWait(meta, id, createdAt) {
+  return meta.fingerprint ?? approvalFingerprint(meta.sessionId ?? '', meta.tool ?? '', id, meta.at ?? createdAt)
+}
+
+function checkAnswerBinding(entry, binding, callerSessionId) {
+  const ownedByCaller = callerSessionId === entry.sessionId
+  if (binding !== undefined && binding !== null) {
+    if (binding?.sessionId !== entry.sessionId || binding?.fingerprint !== entry.fingerprint) {
+      throw Object.assign(new Error('This approval has changed; refresh it before answering'), { code: 'bot/stale' })
+    }
+  }
+  if (callerSessionId !== undefined && !ownedByCaller) {
+    throw Object.assign(new Error('This approval belongs to another Session'), { code: 'bot/forbidden' })
+  }
+  if ((binding === undefined || binding === null) && !ownedByCaller) {
+    throw Object.assign(new Error('The approval must be answered from its owning Session'), { code: 'bot/forbidden' })
+  }
+}
 
 function cleanDisplayReason(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
@@ -95,7 +122,31 @@ function extractDiagnosticOperand(command) {
 
 export function install(rt) {
   const { ctx } = rt
+  const canPersist = () => rt.state !== undefined && typeof rt.save === 'function' && rt.readOnly?.() === undefined
+  const audit = createAuditWriter({
+    dir: typeof rt.home === 'string' && rt.home !== '' ? join(rt.home, AUDIT_DIR) : '',
+    writable: canPersist,
+    warn: (...args) => rt.warn?.(...args),
+  })
+  rt.approvalAudit = audit
+  const recordResult = (entry, result) => {
+    const results = { ...table(rt.state.approvalResults) }
+    delete results[entry.fingerprint]
+    results[entry.fingerprint] = { result, at: Date.now(), sessionId: entry.sessionId }
+    const keys = Object.keys(results)
+    for (const key of keys.slice(0, Math.max(0, keys.length - APPROVAL_RESULTS_MAX))) delete results[key]
+    rt.state.approvalResults = results
+    const cursors = { ...table(rt.state.resumeCursor) }
+    const since = rt.turnSince?.(entry.sessionId)
+    cursors[entry.sessionId] = { ...(since !== undefined ? { since } : {}), approval: 'settled', fp: entry.fingerprint }
+    rt.state.resumeCursor = cursors
+  }
+  const persistResult = (entry, result) => {
+    recordResult(entry, result)
+    return rt.save({ required: true })
+  }
   const pending = new Map()
+  const recoveredSettlements = new Set()
   // Set while the plugin tears down: a shutdown leaves its approval waits open for the next start.
   let shuttingDown = false
   // Bounded in-process record of privacy approval IDs so post-settlement lookups
@@ -182,6 +233,7 @@ export function install(rt) {
           reason: entry.reason,
           sessionId: entry.sessionId,
           ownerSessionId: entry.ownerSessionId,
+          fingerprint: entry.fingerprint,
           ...(entry.botId !== undefined ? { botId: entry.botId } : {}),
           ...(entry.roomId !== undefined ? { roomId: entry.roomId } : {}),
           ...(entry.taskId !== undefined ? { taskId: entry.taskId, ...(entry.taskTitle ? { taskTitle: entry.taskTitle } : {}) } : {}),
@@ -394,6 +446,13 @@ export function install(rt) {
       ...(privacy ? { privacy: true } : {}),
       detail: vaultShell ? {} : sanitize(rt.callDetail?.(owner.sessionId, request.callId, owner.ownerSessionId)) ?? {}, at: Date.now(),
     }
+    entry.fingerprint = approvalFingerprint(entry.sessionId, entry.tool, request.callId, entry.at)
+    try {
+      rt.noteApproval?.(entry.sessionId, { tool: entry.tool, reason: entry.reason.slice(0, 200) })
+    } catch (error) {
+      rt.warn('ds-bot: approval audit write failed, denying: %s', error)
+      return 'cancelled'
+    }
     const automatic = enabled(owner)
     if (automatic) entry.review = { status: 'reviewing' }
     return new Promise((resolve, reject) => {
@@ -414,8 +473,8 @@ export function install(rt) {
         auditWritten = true
         void record(entry, decision).catch(error => rt.warn('ds-bot: approval audit not saved: %s', error))
       }
-      const settle = (outcome, reviewed = false) => {
-        if (!pending.has(id)) return false
+      const settle = (outcome, reviewed = false, marker, actor = 'host') => {
+        if (!pending.has(id)) return undefined
         pending.delete(id)
         clearTimeout(timer)
         original?.removeEventListener('abort', abort)
@@ -425,15 +484,25 @@ export function install(rt) {
         // A host shutdown is not an answer: leaving the wait open is what lets the next start
         // tell the Bot it was waiting for this approval, instead of cancelling it on the way out.
         // The signal can reach us before the teardown does, so its reason counts as well.
-        if (!shuttingDown && !hostShutdownSignal(request.signal?.reason)) settleCoordWait(entry.coordWait, entry, outcome, reviewed)
+        let given = outcome
+        try {
+          rt.noteApproval?.(entry.sessionId, undefined)
+        } catch (error) {
+          rt.warn('ds-bot: approval audit clear failed, denying: %s', error)
+          if (outcome === OUTCOMES.allow) given = 'cancelled'
+        }
+        if (!shuttingDown && !hostShutdownSignal(request.signal?.reason)) settleCoordWait(entry.coordWait, entry, given, reviewed)
         const settledTaskId = entry.taskId ?? rt.taskOwners?.get(owner.sessionId)?.taskId ?? rt.taskOwners?.get(owner.ownerSessionId)?.taskId
-        emit('settled', { id, outcome, ...(settledTaskId ? { taskId: settledTaskId } : {}) })
-        return true
+        entry.given = given
+        if (marker === undefined && !audit.enabled()) marker = 'unaudited'
+        emit('settled', { id, outcome: given, ...(settledTaskId ? { taskId: settledTaskId } : {}), ...(marker !== undefined ? { audit: marker } : {}) })
+        if (entry.audited === undefined) void audit.append({ ts: Date.now(), actor, entry, result: given, phase: 'settled' })
+        return given
       }
-      const complete = (outcome, reviewed = false) => {
-        const didSettle = settle(outcome, reviewed)
-        if (didSettle) resolve(outcome)
-        return didSettle
+      const complete = (outcome, reviewed = false, marker, actor) => {
+        const given = settle(outcome, reviewed, marker, actor)
+        if (given !== undefined) resolve(given)
+        return given !== undefined
       }
       // The original request itself ended — a shell kill, a session teardown or
       // the user cancelling. That lifecycle terminal state is audited as
@@ -484,6 +553,7 @@ export function install(rt) {
       }
       entry.isAborted = () => original?.aborted === true
       pending.set(id, entry)
+      void audit.append({ ts: entry.at, actor: entry.botId ?? 'unknown', entry, phase: 'open' })
       original?.addEventListener('abort', abort, { once: true })
       emit('open', view(entry))
       // "Always allow" is offered only for direct (non-subagent) Bot/group file-tool sandbox
@@ -570,7 +640,7 @@ export function install(rt) {
         complete(OUTCOMES[decision.decision], true)
         auditFinal(decision)
       }).catch(error => {
-        if (!pending.has(id) || entry.answering) return
+        if (!pending.has(id) || entry.answering || entry.settling) return
         // Every automatic failure opens the human card with its own reason: a
         // review that could not conclude is not a verdict on the action. The
         // card and the audit are idempotent on their own — a superseded audit
@@ -582,17 +652,17 @@ export function install(rt) {
     })
   }
 
-  const readOnlyCoordApprovals = () => {
-    if (rt.readOnly?.() === undefined) return []
+  const coordApprovals = () => {
     const db = readableCoordDb()
     if (!db) return []
     try {
       return db.listWaits({ kind: 'approval', status: 'open', limit: 200 }).map((wait) => {
         const meta = wait.meta ?? {}
         const id = meta.approvalId ?? (wait.targetId.startsWith('approval:') ? wait.targetId.slice(9) : wait.waitId)
+        const sessionId = meta.sessionId ?? ''
         return {
           id,
-          sessionId: meta.sessionId ?? '',
+          sessionId,
           ...(meta.botId !== undefined ? { botId: meta.botId } : {}),
           ...(meta.roomId !== undefined ? { roomId: meta.roomId } : {}),
           ...(meta.taskId !== undefined ? { taskId: meta.taskId, ...(meta.taskTitle ? { taskTitle: meta.taskTitle } : {}) } : {}),
@@ -600,7 +670,8 @@ export function install(rt) {
           reason: String(meta.reason ?? ''),
           detail: {},
           at: meta.at ?? wait.createdAt,
-          answerable: false,
+          fingerprint: fingerprintOfWait(meta, id, wait.createdAt),
+          answerable: rt.readOnly?.() === undefined && db.readonly !== true,
         }
       })
     } catch {
@@ -610,9 +681,8 @@ export function install(rt) {
 
   const approvalsView = () => {
     const live = [...pending.values()].map(view)
-    if (rt.readOnly?.() === undefined) return live
     const seen = new Set(live.map(item => item.id))
-    for (const item of readOnlyCoordApprovals()) {
+    for (const item of coordApprovals()) {
       if (!seen.has(item.id)) live.push(item)
     }
     return live
@@ -624,21 +694,23 @@ export function install(rt) {
   const approvalReviewsView = () => rt.state.approvalReviews ?? []
   const waitsForApproval = (sessionId) => {
     if ([...pending.values()].some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))) return true
-    if (rt.readOnly?.() !== undefined) {
-      return readOnlyCoordApprovals().some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))
-    }
-    return false
+    return coordApprovals().some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))
   }
   const hasPendingApproval = sessionId => [...pending.values()].some(
     entry => entry.sessionId === sessionId
       || entry.ownerSessionId === sessionId
       || entry.lineageSessionIds?.includes(sessionId),
   )
-  function answerApproval(id, choice) {
+  function answerApproval(id, choice, binding, callerSessionId = binding?.sessionId) {
     const key = String(id ?? '')
     const entry = pending.get(key)
     if (entry?.answer) {
+      if (entry.settling) throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+      checkAnswerBinding(entry, binding, callerSessionId)
       if (choice === 'always') {
+        if (binding === undefined || binding === null) {
+          throw Object.assign(new Error('Always allow requires a current approval binding'), { code: 'bot/refused' })
+        }
         if (!entry.alwaysAllow || typeof entry.prepareAlways !== 'function') {
           throw Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
         }
@@ -675,7 +747,30 @@ export function install(rt) {
             entry.toManual?.()
             throw Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
           }
-          const settled = entry.answer('allowed-once')
+          let settled
+          if (canPersist()) {
+            entry.settling = true
+            try {
+              await persistResult(entry, 'allowed-once')
+            } catch (error) {
+              recordResult(entry, 'cancelled')
+              entry.settling = false
+              entry.answer('cancelled')
+              throw error
+            }
+            const marker = await audit.append({ ts: Date.now(), actor: 'unknown', entry, result: 'allowed-once', phase: 'settled' })
+            if (!pending.has(entry.id) || entry.isAborted?.()) {
+              if (entry.given !== undefined && entry.given !== 'allowed-once') await persistResult(entry, entry.given).catch(() => {})
+              throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+            }
+            entry.audited = true
+            entry.answering = false
+            entry.settling = false
+            settled = entry.answer('allowed-once', false, marker, 'unknown')
+            if (entry.given !== 'allowed-once') await persistResult(entry, entry.given).catch(() => {})
+          } else {
+            settled = entry.answer('allowed-once')
+          }
           if (!settled) {
             throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
           }
@@ -684,8 +779,39 @@ export function install(rt) {
       }
       if (!Object.hasOwn(OUTCOMES, choice)) throw Object.assign(new Error('Choose allow or reject'), { code: 'bot/invalid' })
       if (entry.answering) throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
-      entry.answer(OUTCOMES[choice])
-      return
+      const outcome = OUTCOMES[choice]
+      entry.cancelReview()
+      if (!canPersist()) {
+        entry.answer(outcome, false, 'unaudited', 'unknown')
+        return undefined
+      }
+      entry.settling = true
+      const run = (async () => {
+        try {
+          await persistResult(entry, outcome)
+        } catch (error) {
+          recordResult(entry, 'cancelled')
+          entry.settling = false
+          entry.answer('cancelled')
+          throw error
+        }
+        if (!pending.has(entry.id)) {
+          if (entry.given !== undefined && entry.given !== outcome) await persistResult(entry, entry.given).catch(() => {})
+          throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+        }
+        const marker = await audit.append({ ts: Date.now(), actor: 'unknown', entry, result: outcome, phase: 'settled' })
+        if (!pending.has(entry.id)) {
+          if (entry.given !== undefined && entry.given !== outcome) await persistResult(entry, entry.given).catch(() => {})
+          throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+        }
+        entry.audited = true
+        entry.settling = false
+        entry.answer(outcome, false, marker, 'unknown')
+        if (entry.given !== outcome) await persistResult(entry, entry.given).catch(() => {})
+        return entry.given
+      })()
+      run.catch(() => {})
+      return run
     }
     if (!Object.hasOwn(OUTCOMES, choice)) {
       throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
@@ -698,32 +824,55 @@ export function install(rt) {
         const wait = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${key}`, limit: 1 })[0]
         if (wait !== undefined) {
           const meta = wait.meta ?? {}
+          const fingerprint = fingerprintOfWait(meta, key, wait.createdAt)
+          checkAnswerBinding({
+            sessionId: meta.sessionId,
+            ownerSessionId: meta.ownerSessionId,
+            lineageSessionIds: meta.lineageSessionIds ?? [],
+            fingerprint,
+          }, binding, callerSessionId)
+          if (!canPersist()) throw Object.assign(new Error('This approval cannot be answered from a read-only window'), { code: 'bot/read-only' })
+          if (recoveredSettlements.has(key)) throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
+          recoveredSettlements.add(key)
           const outcome = OUTCOMES[choice]
-          const summary = `[Approval ${outcome}] ${meta.tool || 'tool'}${meta.reason ? `: ${meta.reason}` : ''}`
-          const res = db.resolveWait({
-            waitId: wait.waitId,
-            status: 'resolved',
-            resolution: { approvalId: key, outcome, reviewed: false },
-            inboxMessage: {
-              kind: 'answer',
-              senderAddress: 'user',
-              dedupKey: `approval:${key}`,
-              bodyPreview: summary,
-              payload: {
-                approvalId: key,
-                tool: meta.tool ?? '',
-                outcome,
-                reviewed: false,
-                role: 'approval',
-                text: summary,
+          return (async () => {
+            try {
+            const recovered = { sessionId: meta.sessionId, fingerprint }
+            try {
+              await persistResult(recovered, outcome)
+            } catch (error) {
+              recordResult(recovered, 'cancelled')
+              throw error
+            }
+            const summary = `[Approval ${outcome}] ${meta.tool || 'tool'}${meta.reason ? `: ${meta.reason}` : ''}`
+            const res = db.resolveWait({
+              waitId: wait.waitId,
+              status: 'resolved',
+              resolution: { approvalId: key, outcome, reviewed: false },
+              inboxMessage: {
+                kind: 'answer',
+                senderAddress: 'user',
+                dedupKey: `approval:${key}`,
+                bodyPreview: summary,
+                payload: {
+                  approvalId: key,
+                  tool: meta.tool ?? '',
+                  outcome,
+                  reviewed: false,
+                  role: 'approval',
+                  text: summary,
+                },
               },
-            },
-          })
-          if (res?.workWoken === true) {
-            void Promise.resolve(rt.kickScheduler?.({ botId: meta.botId, workId: wait.workId })).catch(() => {})
-          }
-          emit('settled', { id: key, outcome, ...(meta.taskId ? { taskId: meta.taskId } : {}) })
-          return
+            })
+            if (res?.workWoken === true) {
+              void Promise.resolve(rt.kickScheduler?.({ botId: meta.botId, workId: wait.workId })).catch(() => {})
+            }
+            emit('settled', { id: key, outcome, ...(meta.taskId ? { taskId: meta.taskId } : {}) })
+            return outcome
+            } finally {
+              recoveredSettlements.delete(key)
+            }
+          })()
         }
       } catch { /* fall through to stale */ }
     }
