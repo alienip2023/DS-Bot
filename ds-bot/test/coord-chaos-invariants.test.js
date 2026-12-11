@@ -563,6 +563,38 @@ describe('Coordination core stabilization & seeded chaos invariants (#2808)', ()
     assert.equal(db.getWork('task:bg-job').status, 'queued')
   })
 
+  it('does not assign unregistered session jobs to one of multiple works sharing the session', async () => {
+    const home = makeHome('external-wait-ambiguous')
+    const db = openCoordinationDb({ home })
+    openDbs.push(db)
+
+    const env = createMockRuntime(db, { reconcileIntervalMs: 0 })
+    env.ensureSession('sess-shared-jobs')
+    db.createWork({
+      workId: 'task:owned-job',
+      botId: 'worker-1',
+      kind: 'task',
+      status: 'waiting',
+      sessionId: 'sess-shared-jobs',
+      meta: { activeDshJobs: [{ sessionId: 'sess-shared-jobs', jobId: 'owned-job' }] },
+    })
+    db.createWork({
+      workId: 'task:unrelated',
+      botId: 'worker-2',
+      kind: 'task',
+      status: 'waiting',
+      sessionId: 'sess-shared-jobs',
+    })
+
+    // The recorded job belongs to the first work. The unregistered job is ambiguous,
+    // so it must not keep the unrelated work out of the invariant sweep.
+    env.runningJobsBySession.set('sess-shared-jobs', [{ id: 'owned-job' }, { id: 'unregistered-job' }])
+    const result = env.rt.reconcileScheduler({ reason: 'periodic_reconcile', kick: false })
+    assert.equal(result.swept, 1)
+    assert.equal(db.getWork('task:owned-job').status, 'waiting')
+    assert.equal(db.getWork('task:unrelated').status, 'queued')
+  })
+
   it('reconcileRuntimeInvariants cancels stale required call waits on idle foreground works and wakes unread results', () => {
     const home = makeHome('idle-stale-wait')
     const db = openCoordinationDb({ home })

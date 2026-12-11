@@ -2399,6 +2399,23 @@ export function install(rt) {
         break
       }
     }
+
+    const sessionId = work.sessionId
+    if (typeof sessionId === 'string' && sessionId !== '' && !jobSessions.has(sessionId)) {
+      let running
+      let sessionWorks
+      try {
+        running = rt.runningJobs?.(sessionId)
+        sessionWorks = coordDb.listWorksBySessionId?.(sessionId, { activeOnly: true, limit: null })
+      } catch {
+        running = undefined
+        sessionWorks = undefined
+      }
+      if (Array.isArray(sessionWorks) && sessionWorks.length === 1 && sessionWorks[0]?.workId === work.workId) {
+        if (Array.isArray(running) && running.length > 0) reasons.push('background_job')
+        if (rt.hasSubagents?.(sessionId) === true) reasons.push('subagent')
+      }
+    }
     return reasons
   }
 
