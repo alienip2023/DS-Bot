@@ -42,7 +42,7 @@ import { taskCopyEntry } from './conv-replica.js'
 // the AST of `switch (endpoint)` (guarded by `test/channel-registry.test.js`) and ratcheted
 // down as domains migrate to `registerChannelRoutes`.
 export const INLINE_CHANNEL_ROUTES = Object.freeze([
-  'state', 'models', 'presets', 'efforts', 'thinking', 'providers',
+  'state', 'federation', 'models', 'presets', 'efforts', 'thinking', 'providers',
   'chatgpt', 'chatgpt-sign-in', 'chatgpt-cancel', 'chatgpt-sign-out', 'chatgpt-models',
   'provider-key', 'provider-add', 'provider-models', 'provider-detail', 'provider-save', 'provider-remove',
   'duplicate-bot', 'set-prefs', 'exchange', 'exchange-text', 'file-text', 'earlier',
@@ -1477,6 +1477,10 @@ export function install(rt) {
           const out = { ...view(), liveKey: answer.key, ...liveValue }
           return ok(body.avatars === 'ref' ? rt.slimAvatars(out) : out)
         }
+        case 'federation': {
+          if (body.level === undefined) return ok(rt.federationView?.() ?? { level: state.prefs?.federation ?? 'off' })
+          return ok(await rt.setFederationLevel(body.level))
+        }
         case 'models':
           await rt.catalog({ fresh: true })
           return ok({ modelsKey: modelsKey() })
@@ -1770,6 +1774,7 @@ export function install(rt) {
           return ok(await rt.avatarLibraryDelete(String(body.id ?? '')))
         case 'delete-bot':
           await rt.load()
+          if (rt.botOf(body.id)?.origin === 'peer') return fail('This Bot belongs to another machine and is read-only', 'bot/refused')
           await rt.deleteBot(body.id)
           return ok(view())
         case 'private-release':

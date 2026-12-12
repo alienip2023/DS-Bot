@@ -112,6 +112,17 @@ export function BtwDock({ sessionId, useRoster, actions }) {
   return h('div', { className: 'bt-btw-dock' }, cards.map(card => h(BtwCardView, { key: card.id, card, compact: true, sessionId, actions })))
 }
 
+// Compatibility entry used by the request registry and older transcript callers.
+export function BtwTail({ ctx }) {
+  const { sessionId, actions, use } = ctx
+  const partCards = useSessionBtwCards(use.roster, sessionId)
+  const canWatch = typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function'
+  const facts = useTurnFacts(sessionId, actions, canWatch && partCards.length > 0)
+  const cards = canWatch && partCards.length > 0 ? dockCards(partCards, facts) : EMPTY_CARDS
+  if (cards.length === 0) return null
+  return cards.map(card => h('div', { key: card.id, className: 'bt-q-inline' }, h(BtwCardView, { card, compact: true, sessionId, actions })))
+}
+
 export function BtwTurnTail({ turn, sessionId, useRoster, actions }) {
   const partCards = useSessionBtwCards(useRoster, sessionId)
   const facts = useTurnFacts(sessionId, actions, partCards.length > 0)

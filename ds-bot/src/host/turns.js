@@ -16,6 +16,7 @@ import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
 import { httpStatusOfError, INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf, REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID } from './overload.js'
 import { ensureSessionInboxFlushed, markSessionInboxDirty, serviceOf } from './services.js'
+import { wrapControllerMethod } from './controller-wrap.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
 // until it is fixed (`bot.blocked`, for the repair card). Temporary overload codes
@@ -24,6 +25,35 @@ export const BLOCKING_CODES = new Set(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL
 // Automatic loop/runaway pauses: stop visibly so the user can steer or click Continue,
 // without auto-waking queued inbox messages behind them.
 export const PAUSED_CODES = new Set(['TURN_PAUSED_LOOP', 'TURN_PAUSED_SWITCH_LIMIT'])
+
+// Compatibility hook for hosts that install prompt-rejection diagnostics
+// independently of the main turns installer.
+export function installPromptReasons(rt, placeOf = id => id) {
+  const { ctx } = rt
+  return wrapControllerMethod(ctx, ctx?.sessionController, 'prompt', prompt => async function (request, ...rest) {
+    try {
+      return await prompt.call(this, request, ...rest)
+    } catch (error) {
+      const id = request?.sessionId
+      if (id === undefined || (rt.roomOf?.(id) === undefined && !rt.isBotSession?.(id))) throw error
+      const reason = typeof error?.details?.reason === 'string' && error.details.reason !== ''
+        ? cleanText(error.details.reason, { redact: rt.redactSecrets })
+        : undefined
+      rt.noteFailure?.({
+        source: 'prompt',
+        text: `prompt rejected for ${placeOf(id)}${reason === undefined ? '' : `: ${reason}`}`,
+        code: error?.code,
+        where: placeOf(id),
+        sessionId: id,
+      })
+      if (reason !== undefined) {
+        error.message = `${error?.message ?? 'prompt rejected'} — ${reason}`
+        error.details = { ...error.details, reason }
+      }
+      throw error
+    }
+  }, 'ds-bot: prompt rejection reasons')
+}
 // Failures where the session itself cannot safely run a deferred coordination handback
 // without user repair/unpause or fresh part recovery (which already ran via `switched`).
 const UNRECOVERABLE_SESSION_FAILURE_CODES = new Set([

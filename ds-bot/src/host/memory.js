@@ -32,6 +32,7 @@ import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import { HarnessError, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { REPLY_KIND } from './constants.js'
+export { MEMORY_BACKENDS } from './constants.js'
 import { isActiveTask, openSessions } from './threads.js'
 import { replaceFile, replaceFileSync, syncDir, syncFile, writeFileFlushed, writeFileFlushedSync } from './files.js'
 import { assembleLlmStream } from './models.js'
@@ -93,6 +94,49 @@ const FAILED = 'memory/failed'
 // A call to save nothing at all.
 const EMPTY = 'memory/empty'
 const NEWS_TEXT_MAX = 160
+
+const LEGACY_ID = /^[\w-]{1,128}$/
+const legacySafeId = id => (LEGACY_ID.test(String(id)) ? String(id) : createHash('sha256').update(String(id)).digest('hex').slice(0, 32))
+const SCOPED_ID = /^[A-Za-z0-9_-]{1,128}$/
+export function safeScopeId(id) {
+  const value = String(id)
+  if (SCOPED_ID.test(value)) return value
+  const plain = value.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'id'
+  return `${plain}-${createHash('sha256').update(value).digest('hex').slice(0, 8)}`
+}
+export const clusterBotDirName = clusterBotId => `cluster.${safeScopeId(clusterBotId)}`
+const botScopeMounts = new Map()
+export function scopeKey(scope) {
+  if (scope?.kind === 'team') return 'team'
+  if (scope?.kind === 'group') return `group:${scope.roomId}`
+  if (scope?.kind === 'clusterBot') return `clusterBot:${scope.clusterBotId}`
+  if (scope?.kind === 'bot' && scope.nodeId === undefined) return `bot:${scope.botId}`
+  return undefined
+}
+export const nodeKey = nodeId => `node:${nodeId}`
+export const remoteBotKey = (nodeId, botId) => `joined:${nodeId}:${botId}`
+export function scopeDir(root, scope) {
+  if (scope?.kind === 'team') return join(root, 'team')
+  if (scope?.kind === 'group') return join(root, 'groups', legacySafeId(scope.roomId))
+  if (scope?.kind === 'node') return join(root, 'nodes', safeScopeId(scope.nodeId))
+  if (scope?.kind === 'clusterBot') return join(root, 'bots', clusterBotDirName(scope.clusterBotId))
+  if (scope?.kind === 'bot' && scope.nodeId !== undefined) return join(root, 'nodes', safeScopeId(scope.nodeId), 'bots', safeScopeId(scope.botId))
+  return join(root, 'bots', legacySafeId(scope?.botId))
+}
+export function registerBotScopeMount(root, clusterBotId, legacyBotId) {
+  const key = scopeDir(resolve(root), { kind: 'clusterBot', clusterBotId })
+  const mounts = botScopeMounts.get(key) ?? new Set()
+  mounts.add(scopeDir(resolve(root), { kind: 'bot', botId: legacyBotId }))
+  botScopeMounts.set(key, mounts)
+  return [...mounts]
+}
+export function removeBotScopeMount(root, clusterBotId, legacyBotId) {
+  const key = scopeDir(resolve(root), { kind: 'clusterBot', clusterBotId })
+  const mounts = botScopeMounts.get(key)
+  const removed = mounts?.delete(scopeDir(resolve(root), { kind: 'bot', botId: legacyBotId })) ?? false
+  if (mounts?.size === 0) botScopeMounts.delete(key)
+  return removed
+}
 const SNAPSHOT_PRUNE_MS = 30 * 60_000
 const SNAPSHOT_PRUNE_BATCH = 8
 // The re-add guard: an entry memory dropped is not silently re-added within this
@@ -142,6 +186,15 @@ export function install(rt) {
 
   const reviewOn = () => config.memoryReview !== false && state.prefs.memoryReview !== false
   const root = join(home, 'memory')
+  const registerLegacyMounts = () => {
+    for (const bot of Object.values(state.bots)) {
+      if (typeof bot.clusterBotId === 'string' && bot.clusterBotId !== ''
+        && existsSync(scopeDir(root, { kind: 'bot', botId: bot.id }))) {
+        registerBotScopeMount(root, bot.clusterBotId, bot.id)
+      }
+    }
+  }
+  registerLegacyMounts()
   const journalPath = join(root, 'journal.jsonl')
   // The half-written row of the change log, kept beside it as the evidence it is.
   const tornPath = join(root, 'journal.torn')
@@ -151,13 +204,34 @@ export function install(rt) {
   // Ids are Session ids; anything else becomes a hash, so no id can leave the folder.
   const safeId = id => (/^[\w-]{1,128}$/.test(id) ? id : createHash('sha256').update(String(id)).digest('hex').slice(0, 32))
   const TEAM = { kind: 'team' }
-  const ownScope = botId => ({ kind: 'bot', botId })
+  const ownScope = botId => {
+    const clusterBotId = state.bots[botId]?.clusterBotId
+    return typeof clusterBotId === 'string' && clusterBotId !== ''
+      ? { kind: 'clusterBot', clusterBotId } : { kind: 'bot', botId }
+  }
+  const scopeBotId = scope => (scope.kind === 'clusterBot'
+    ? Object.values(state.bots).find(bot => bot.clusterBotId === scope.clusterBotId)?.id
+    : scope.kind === 'bot' && scope.nodeId === undefined ? scope.botId : undefined)
+  const isOwnScope = (scope, botId) => scopeKey(scope) !== undefined && scopeKey(scope) === scopeKey(ownScope(botId))
   const groupScope = roomId => ({ kind: 'group', roomId })
-  const dirOf = scope => (scope.kind === 'team' ? join(root, 'team') : scope.kind === 'group' ? join(root, 'groups', safeId(scope.roomId)) : join(root, 'bots', safeId(scope.botId)))
-  const scopeKey = scope => (scope.kind === 'team' ? 'team' : scope.kind === 'group' ? `group:${scope.roomId}` : `bot:${scope.botId}`)
+  const dirOf = scope => scopeDir(root, scope)
+  const scopeKey = scope => (scope.kind === 'team' ? 'team' : scope.kind === 'group' ? `group:${scope.roomId}` : scope.kind === 'clusterBot' ? `clusterBot:${scope.clusterBotId}` : `bot:${scope.botId}`)
+  const logKeyOf = scope => {
+    const local = scopeKey(scope)
+    if (local !== undefined && scope.kind !== 'node' && !(scope.kind === 'bot' && scope.nodeId !== undefined)) return local
+    if (scope.kind === 'node') return nodeKey(scope.nodeId)
+    if (scope.kind === 'bot' && scope.nodeId !== undefined) return remoteBotKey(scope.nodeId, scope.botId)
+    return undefined
+  }
+  const logPlaceOf = scope => (scope.nodeId === undefined ? {} : { nodeId: scope.nodeId, ...(scope.kind === 'bot' ? { remoteBotId: scope.botId } : {}) })
   // A private Bot's before/after text never goes into the team-wide change log.
-  const journalFor = (scope, op) => {
-    const botId = scope?.startsWith('bot:') ? scope.slice(4) : undefined
+  const journalFor = (scope, op, nodeId) => {
+    if (nodeId !== undefined) {
+      const dir = join(root, 'nodes', safeScopeId(nodeId))
+      return { path: join(dir, 'journal.jsonl'), torn: join(dir, 'journal.torn') }
+    }
+    const botId = scope?.startsWith('clusterBot:') ? scopeBotId({ kind: 'clusterBot', clusterBotId: scope.slice(11) })
+      : scope?.startsWith('bot:') ? scope.slice(4) : undefined
     const archived = (state.privateArchives ?? []).find(entry => entry.id === botId)
     if (op === 'archive' || (botId === undefined || (!rt.isPrivate(botId) && archived === undefined))) return { path: journalPath, torn: tornPath }
     const dir = archived?.archivePath ?? dirOf(ownScope(botId))
@@ -165,7 +239,7 @@ export function install(rt) {
   }
   // The group a Session speaks in, an earlier part of it included: none for a Bot's
   // own chat. Writes check membership again, so a member that has left writes nothing.
-  const roomIdOf = sessionId => rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId ?? rt.pastOwners.get(sessionId)?.roomId
+  const roomIdOf = sessionId => rt.groupOwners?.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId ?? rt.pastOwners?.get(sessionId)?.roomId
   // The Bot whose model keeps a group's memory: its admin, else its first member.
   const keeperOf = room => rt.botOf(room.admin) ?? room.members.map(id => rt.botOf(id)).find(Boolean)
 
@@ -234,6 +308,8 @@ export function install(rt) {
       return { topic, file, path: join(dir, file), content, ...parseMemory(content) }
     })
   }
+  const mountedFiles = scope => scope.kind !== 'clusterBot' ? []
+    : [...botScopeMounts.get(resolve(dirOf(scope))) ?? []].flatMap(dir => loadScope({ kind: 'bot', botId: basename(dir) }).map(file => ({ ...file, mountedFrom: dir })))
   const loadScopeAsync = async (scope) => {
     const dir = dirOf(scope)
     const names = await topicNamesAsync(scope)
@@ -387,7 +463,10 @@ export function install(rt) {
     const topics = await recallEntriesAsync(scope, names)
     return [...(main?.entries ?? []), ...topics]
   }
-  const mainLimit = scope => state.prefs.memoryLimits?.[scope.kind] ?? MEMORY_LIMITS[scope.kind]
+  const mainLimit = scope => {
+    const kind = scope.kind === 'clusterBot' ? 'bot' : scope.kind
+    return state.prefs.memoryLimits?.[kind] ?? MEMORY_LIMITS[kind]
+  }
   const fileName = file => (file.topic === undefined ? MAIN : `topic [[${file.topic}]]`)
 
   const leaseAware = () => typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function'
@@ -1291,6 +1370,7 @@ export function install(rt) {
   ctx.effect(() => {
     void rt.load().then(async () => {
       if (snapshotPruneStopped) return
+      registerLegacyMounts()
       await recover()
       if (snapshotPruneStopped) return
       await pruneInBackground()
@@ -1314,7 +1394,8 @@ export function install(rt) {
   const writable = (scope, actor) => {
     captureWriteLease('memory')
     const botActor = actor?.id === 'user' ? undefined : actor?.id
-    const gone = [scope.kind === 'bot' ? scope.botId : undefined, botActor].some(id => id !== undefined && rt.botOf(id) === undefined)
+    const scopeBotId = scopeBotIdOf(scope)
+    const gone = [scopeBotId, botActor].some(id => id !== undefined && rt.botOf(id) === undefined)
     if (gone) throw Object.assign(new Error('That Bot has been deleted'), { code: GONE })
     if (scope.kind === 'group' && rt.roomOf(scope.roomId) === undefined) throw Object.assign(new Error('That group chat has been deleted'), { code: GONE })
     const denied = botActor === undefined ? undefined : writeDenied(scope, botActor)
@@ -1347,11 +1428,26 @@ export function install(rt) {
   function writeDenied(scope, botId) {
     if (scope.kind === 'team') return writesTeam(botId) ? undefined : 'Only Main Bots and group admins write the team memory. Ask a Main Bot with delegate_work what the team should know.'
     if (scope.kind === 'group') return rt.roomOf(scope.roomId)?.members.includes(botId) ? undefined : 'Only the members of a group chat write its memory.'
+    if (scope.kind === 'clusterBot') {
+      const actor = rt.botOf(botId)
+      return actor?.clusterBotId === scope.clusterBotId ? undefined : 'Only the Bot that owns this shared memory can change it.'
+    }
+    if (scope.kind === 'node') {
+      const worker = rt.botOf(botId)?.worker
+      const nodeId = worker?.home === 'remote' ? worker.nodeId : undefined
+      return nodeId === scope.nodeId || rt.isMain(botId) ? undefined : 'Only the Bots on that node write its memory.'
+    }
+    if (scope.nodeId !== undefined) {
+      const worker = rt.botOf(botId)?.worker
+      const remoteBotId = worker?.home === 'remote' && worker.nodeId === scope.nodeId ? worker.remoteBotId : undefined
+      return remoteBotId === scope.botId || rt.isMain(botId) ? undefined : 'Only that remote Bot (or a Main Bot here) can change its memory.'
+    }
     if (scope.botId !== botId && rt.isPrivate(scope.botId)) return 'That Bot is private. Ask the user to share what you need.'
     if (scope.botId !== botId && !rt.isMain(botId)) return 'Only a Main Bot can change another Bot\'s memory. Use delegate_work or note_bot to tell that Bot instead.'
     return undefined
   }
-  const labelOf = (scope, botId) => (scope.kind === 'team' ? 'the team memory' : scope.kind === 'group' ? 'the group memory' : scope.botId === botId ? 'your memory' : `${rt.botOf(scope.botId)?.name ?? 'that Bot'}'s memory`)
+  const scopeBotIdOf = scope => scopeBotId(scope)
+  const labelOf = (scope, botId) => (scope.kind === 'team' ? 'the team memory' : scope.kind === 'group' ? 'the group memory' : isOwnScope(scope, botId) ? 'your memory' : `${rt.botOf(scopeBotIdOf(scope))?.name ?? 'that Bot'}'s memory`)
 
   // The words an entry may not hold.
   const secretEntry = text => (rt.redactSecrets?.(text) ?? text) !== text || looksSecret(text)
@@ -1599,6 +1695,17 @@ export function install(rt) {
     return found[0]
   }
 
+  function findWritable(scope, files, topic, wanted, label) {
+    const pool = topic === undefined ? files : files.filter(file => file.topic === topic)
+    if (matchEntries(allEntries(pool), wanted).length === 0) {
+      const mounted = mountedFiles(scope).filter(file => topic === undefined || file.topic === topic)
+      if (matchEntries(allEntries(mounted), wanted).length > 0) {
+        throw Object.assign(new Error('Mounted memory is read-only.'), { code: REFUSED })
+      }
+    }
+    return findOne(files, topic, wanted, label)
+  }
+
   // The entry keeps its place; `topic` only narrows where to look.
   function replaceEntry({ scope, topic, match, text, meta, actor, label, topicOnly = false, signal, select }) {
     return queued(async () => {
@@ -1606,7 +1713,7 @@ export function install(rt) {
       writable(scope, actor)
       await checkGroupMemoryWrite(scope, [text])
       const files = await loadScopeAsync(scope)
-      const old = select === undefined ? findOne(files, topic, match, label) : await select(files)
+      const old = select === undefined ? findWritable(scope, files, topic, match, label) : await select(files)
       if (topicOnly && old.file.topic === undefined) throw Object.assign(new Error('Changing a team entry that every conversation reads requires always: true.'), { code: DENIED })
       const duplicate = allEntries(files).find(entry => squash(entry.text) === squash(text) && !(entry.file === old.file && entry.line === old.line))
       if (duplicate !== undefined) {
@@ -1658,7 +1765,7 @@ export function install(rt) {
       await recoverPending()
       writable(scope, actor)
       const files = await loadScopeAsync(scope)
-      const old = select === undefined ? findOne(files, topic, match, label) : await select(files)
+      const old = select === undefined ? findWritable(scope, files, topic, match, label) : await select(files)
       if (topicOnly && old.file.topic === undefined) {
         throw Object.assign(new Error('Removing a team entry that every conversation reads requires always: true. Pass always: true only if you intend to delete an always-loaded entry from team MEMORY.md.'), { code: DENIED })
       }
@@ -3631,8 +3738,9 @@ export function install(rt) {
   // Archive rows move whole folders and are not undone this way.
 
   const journalScope = key => (key === 'team' ? TEAM
-    : typeof key === 'string' && key.startsWith('bot:') ? ownScope(key.slice(4))
-      : typeof key === 'string' && key.startsWith('group:') ? groupScope(key.slice(6))
+    : typeof key === 'string' && key.startsWith('clusterBot:') ? { kind: 'clusterBot', clusterBotId: key.slice(11) }
+      : typeof key === 'string' && key.startsWith('bot:') ? ownScope(key.slice(4))
+        : typeof key === 'string' && key.startsWith('group:') ? groupScope(key.slice(6))
         : undefined)
 
   // The logs a panel's scopes write to: the shared log, plus a private Bot's own
@@ -4022,6 +4130,22 @@ export function install(rt) {
 
   Object.assign(rt, {
     memoryEnabled: true, renewMemory, freshMemoryView, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryReviews, learningMemoryLines,
+    memoryHost: Object.freeze({
+      TEAM,
+      ownScope,
+      groupScope,
+      dirOf,
+      mainLimit,
+      loadScope,
+      readScope: scope => settled(() => [...loadScope(scope), ...mountedFiles(scope)]),
+      addEntry,
+      replaceEntry,
+      removeEntry,
+      entryProblem,
+      secretEntry,
+      logKeyOf,
+      logPlaceOf,
+    }),
     memoryEdit: body => withMemoryProjection(body, () => memoryEdit(body)),
     memoryAdd: body => withMemoryProjection(body, () => memoryAdd(body)),
     hasGroupMemory: roomId => existsSync(dirOf(groupScope(roomId))) || existsSync(summaryPath(roomId)),

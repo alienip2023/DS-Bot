@@ -279,6 +279,45 @@ export function WidgetDock({ sessionId, useRoster, useCards, useHeldCards, actio
   )
 }
 
+// Compatibility entry used by the request registry and older transcript callers.
+export function ViewTail({ ctx }) {
+  const { sessionId, actions, use } = ctx
+  const view = use.roster(value => value.views?.[sessionId])
+  const drawn = ctx.useDrawn(view?.callId)
+  const held = ctx.useHeld('view', view?.id)
+  const inPart = (view?.callSessionId ?? sessionId) === sessionId
+  const handedOff = inPart && Boolean(view?.callId) && drawn && !held
+  const visible = view !== undefined && !handedOff
+  const [exiting, setExiting] = useState(null)
+  const prevRef = useRef({ sessionId, view: undefined, handedOff: false })
+  useEffect(() => {
+    const prev = prevRef.current
+    prevRef.current = { sessionId, view, handedOff }
+    if (visible) {
+      if (exiting) setExiting(null)
+      return undefined
+    }
+    if (prev.sessionId === sessionId && prev.view !== undefined && !prev.handedOff && view === undefined && !reducedMotion() && typeof setTimeout === 'function') {
+      setExiting(prev.view)
+      const timer = setTimeout(() => setExiting(null), 150)
+      return () => clearTimeout(timer)
+    }
+    if (exiting) setExiting(null)
+    return undefined
+  }, [sessionId, view?.id, visible])
+  if (!visible) {
+    if (view === undefined && exiting) {
+      return wrapCellBoundary(
+        h('div', { className: 'bt-q-inline', 'data-leaving': '' }, h(ViewCard, { key: exiting.id, title: exiting.title ?? '', view: exiting.view, busy: true })),
+        { name: 'show_view', resetKey: `${sessionId}:${exiting.id}:leaving`, actions },
+      )
+    }
+    return null
+  }
+  const key = JSON.stringify([sessionId, view.id])
+  return wrapCellBoundary(h(PendingView, { key, sessionId, view, actions, inline: false }), { name: 'show_view', resetKey: key, actions })
+}
+
 // An answered view rides on the reply message itself: the settled card, read-only.
 export function AnsweredView({ node }) {
   const data = node.data ?? {}

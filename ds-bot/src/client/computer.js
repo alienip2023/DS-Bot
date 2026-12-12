@@ -226,6 +226,18 @@ export function AppAccessDock({ sessionId, useRoster, useCards, useHeldCards, us
   return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false, readOnly })
 }
 
+// Compatibility entry used by the request registry and older transcript callers.
+export function AppAccessTail({ ctx }) {
+  const { sessionId, actions, use } = ctx
+  const bot = use.roster(value => value.byId?.[sessionId])
+  const readOnly = use.roster(value => Boolean(value?.readOnly))
+  const ask = use.computer(map => (bot ? Object.values(map.asks ?? {}).find(item => item.botId === bot.id && item.roomId === undefined) : undefined))
+  const drawn = ctx.useDrawn(ask?.callId)
+  const held = ctx.useHeld('computer-app', ask?.id)
+  if (!bot || ask === undefined || !actions.computerAppAnswer || (drawn && !held)) return null
+  return h('div', { className: 'bt-q-inline' }, h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false, readOnly }))
+}
+
 // ---- The handoff card's computer variant ----
 const HANDOFF_TITLES = {
   login: 'Sign-in needed',
@@ -295,6 +307,18 @@ export function ComputerHandoffDock({ sessionId, useRoster, useCards, useHeldCar
   return h(PendingComputerHandoff, { key: JSON.stringify([sessionId, holdKey]), sessionId, bot, hold, actions, inline: false })
 }
 
+// Compatibility entry used by the request registry and older transcript callers.
+export function ComputerHandoffTail({ ctx }) {
+  const { sessionId, actions, use } = ctx
+  const bot = use.roster(value => value.byId?.[sessionId])
+  const hold = use.computer(map => (bot ? map.holds?.[bot.id] : undefined))
+  const holdKey = hold?.callId ?? hold?.id
+  const drawn = ctx.useDrawn(holdKey)
+  const held = ctx.useHeld('handoff', holdKey)
+  if (!bot || holdKey === undefined || !actions.computerHoldAnswer || (drawn && !held)) return null
+  return h('div', { className: 'bt-q-inline' }, h(PendingComputerHandoff, { key: JSON.stringify([sessionId, holdKey]), sessionId, bot, hold, actions, inline: false }))
+}
+
 // The settled card, for a persisted computer handoff reply.
 export function SettledComputerHandoff({ handoff }) {
   const skipped = handoff.outcome === 'skipped'
@@ -343,6 +367,12 @@ export function ComputerIndicator({ useComputer, useRoster, actions }) {
               h('span', { className: 'bt-cbar-stopsq' }))),
     ]),
     leases.length > 1 ? h('button', { type: 'button', className: 'bt-cbar-all', onClick: () => void actions.computerStop(null, true) }, t('Stop all')) : null)
+}
+
+// Older callers called this island component directly. Keep the same live lease
+// rendering while the current UI names the component ComputerIndicator.
+export function ComputerIslandPod(props) {
+  return h(ComputerIndicator, props)
 }
 
 export const COMPUTER_CSS = `

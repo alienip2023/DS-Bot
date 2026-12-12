@@ -109,6 +109,25 @@ export function HandoffDock({ sessionId, useRoster, useCards, useHeldCards, useB
   })
 }
 
+// Compatibility entry used by the request registry and older transcript callers.
+export function HandoffTail({ ctx }) {
+  const { sessionId, actions, use } = ctx
+  const bot = use.roster(value => value.byId?.[sessionId])
+  const hold = use.browserHolds(map => (bot ? map[bot.id] : undefined))
+  const drawn = ctx.useDrawn(hold?.callId)
+  const held = ctx.useHeld('handoff', hold?.callId)
+  if (!bot || hold?.callId === undefined || !actions.browserGiveBack || (drawn && !held)) return null
+  return h('div', { className: 'bt-q-inline' }, h(PendingHandoff, {
+    key: JSON.stringify([sessionId, hold.callId]),
+    sessionId,
+    bot,
+    hold,
+    hooks: { useBrowserTabs: use.browserTabs, useBrowserPages: use.browserPages },
+    actions,
+    inline: false,
+  }))
+}
+
 // The answered card the transcript keeps: the title and how it ended, read-only.
 export function SettledHandoff({ handoff }) {
   const skipped = handoff.outcome === 'skipped'

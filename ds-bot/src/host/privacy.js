@@ -11,6 +11,7 @@ import { within } from './folders.js'
 import { unquote } from './text.js'
 import { openSessions, retiredTaskSessionIds } from './threads.js'
 import { derivePrivacyLists } from './storage-manifest.js'
+import { clusterBotDirName } from './memory.js'
 
 const PRIVACY_LISTS = derivePrivacyLists()
 const joinManifestPath = (base, rel) => join(base, ...rel.split('/'))
@@ -4693,6 +4694,7 @@ export function install(rt) {
   const regionsOf = (bot, memo) => Promise.all([
     bot.workDir,
     join(rt.home, 'memory', 'bots', bot.id),
+    bot.clusterBotId ? join(rt.home, 'memory', 'bots', clusterBotDirName(bot.clusterBotId)) : undefined,
     join(rt.home, 'browser-profiles', bot.id),
     join(rt.home, 'browser-downloads', bot.id),
     join(rt.home, 'side', `${bot.id}.json`),

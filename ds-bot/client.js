@@ -49846,6 +49846,23 @@ function HandoffDock({ sessionId, useRoster, useCards, useHeldCards, useBrowserH
     inline: false
   });
 }
+function HandoffTail({ ctx }) {
+  const { sessionId, actions, use } = ctx;
+  const bot = use.roster((value) => value.byId?.[sessionId]);
+  const hold = use.browserHolds((map) => bot ? map[bot.id] : void 0);
+  const drawn = ctx.useDrawn(hold?.callId);
+  const held = ctx.useHeld("handoff", hold?.callId);
+  if (!bot || hold?.callId === void 0 || !actions.browserGiveBack || drawn && !held) return null;
+  return (0, import_react28.createElement)("div", { className: "bt-q-inline" }, (0, import_react28.createElement)(PendingHandoff, {
+    key: JSON.stringify([sessionId, hold.callId]),
+    sessionId,
+    bot,
+    hold,
+    hooks: { useBrowserTabs: use.browserTabs, useBrowserPages: use.browserPages },
+    actions,
+    inline: false
+  }));
+}
 function SettledHandoff({ handoff }) {
   const skipped = handoff.outcome === "skipped";
   const returned = handoff.outcome === "returned";
@@ -50014,6 +50031,16 @@ function useAnswer(send, readOnly) {
   return { busy, error, answer };
 }
 var textOf = (value) => typeof value === "string" && value.trim() !== "" ? value : "";
+var SHELL_TOOLS = /* @__PURE__ */ new Set(["bash", "pwsh", "vault_shell", "shell"]);
+var FILE_EDIT_TOOLS = /* @__PURE__ */ new Set(["write", "edit", "apply_patch"]);
+function approvalQuestionTitle(approval, botName = "") {
+  const tool = textOf(approval?.tool) || textOf(approval?.toolName);
+  const name = textOf(botName);
+  if (SHELL_TOOLS.has(tool)) return name ? t("Allow {name} to run this command?", { name }) : t("Allow running this command?");
+  if (FILE_EDIT_TOOLS.has(tool)) return name ? t("Allow {name} to edit this file?", { name }) : t("Allow editing this file?");
+  if (tool) return name ? t("Allow {name} to use {tool}?", { name, tool }) : t("Allow using {tool}?", { tool });
+  return name ? t("Allow {name} to continue?", { name }) : t("Waiting for approval");
+}
 var planClassicApproval = (approval, sessionId, choice) => {
   const binding = typeof approval.sessionId === "string" && approval.sessionId && typeof approval.fingerprint === "string" && approval.fingerprint ? { sessionId: approval.sessionId, fingerprint: approval.fingerprint } : null;
   if (!binding || approval.sessionId !== sessionId && approval.ownerSessionId !== sessionId || approval.botId || approval.roomId || approval.taskId) return { kind: "block" };
@@ -50443,6 +50470,16 @@ function AppAccessDock({ sessionId, useRoster, useCards, useHeldCards, useComput
   if (!bot || ask === void 0 || !actions.computerAppAnswer || drawn && !held) return null;
   return (0, import_react30.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false, readOnly });
 }
+function AppAccessTail({ ctx }) {
+  const { sessionId, actions, use } = ctx;
+  const bot = use.roster((value) => value.byId?.[sessionId]);
+  const readOnly = use.roster((value) => Boolean(value?.readOnly));
+  const ask = use.computer((map) => bot ? Object.values(map.asks ?? {}).find((item) => item.botId === bot.id && item.roomId === void 0) : void 0);
+  const drawn = ctx.useDrawn(ask?.callId);
+  const held = ctx.useHeld("computer-app", ask?.id);
+  if (!bot || ask === void 0 || !actions.computerAppAnswer || drawn && !held) return null;
+  return (0, import_react30.createElement)("div", { className: "bt-q-inline" }, (0, import_react30.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false, readOnly }));
+}
 var HANDOFF_TITLES = {
   login: "Sign-in needed",
   payment: "Payment needed",
@@ -50512,6 +50549,16 @@ function ComputerHandoffDock({ sessionId, useRoster, useCards, useHeldCards, use
   if (!bot || holdKey === void 0 || !actions.computerHoldAnswer || drawn && !held) return null;
   return (0, import_react30.createElement)(PendingComputerHandoff, { key: JSON.stringify([sessionId, holdKey]), sessionId, bot, hold, actions, inline: false });
 }
+function ComputerHandoffTail({ ctx }) {
+  const { sessionId, actions, use } = ctx;
+  const bot = use.roster((value) => value.byId?.[sessionId]);
+  const hold = use.computer((map) => bot ? map.holds?.[bot.id] : void 0);
+  const holdKey = hold?.callId ?? hold?.id;
+  const drawn = ctx.useDrawn(holdKey);
+  const held = ctx.useHeld("handoff", holdKey);
+  if (!bot || holdKey === void 0 || !actions.computerHoldAnswer || drawn && !held) return null;
+  return (0, import_react30.createElement)("div", { className: "bt-q-inline" }, (0, import_react30.createElement)(PendingComputerHandoff, { key: JSON.stringify([sessionId, holdKey]), sessionId, bot, hold, actions, inline: false }));
+}
 function SettledComputerHandoff({ handoff }) {
   const skipped = handoff.outcome === "skipped";
   const returned = handoff.outcome === "returned";
@@ -50567,6 +50614,9 @@ function ComputerIndicator({ useComputer, useRoster, actions }) {
     ]),
     leases.length > 1 ? (0, import_react30.createElement)("button", { type: "button", className: "bt-cbar-all", onClick: () => void actions.computerStop(null, true) }, t("Stop all")) : null
   );
+}
+function ComputerIslandPod(props) {
+  return (0, import_react30.createElement)(ComputerIndicator, props);
 }
 var COMPUTER_CSS = `
 .bt-comp-bot{display:inline-flex;align-items:center;gap:8px;min-width:0}
@@ -50987,6 +51037,43 @@ function WidgetDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
     (0, import_react31.createElement)(PendingView, { key, sessionId, view, actions, inline: false }),
     { name: "show_view", resetKey: key, raised: true, actions }
   );
+}
+function ViewTail({ ctx }) {
+  const { sessionId, actions, use } = ctx;
+  const view = use.roster((value) => value.views?.[sessionId]);
+  const drawn = ctx.useDrawn(view?.callId);
+  const held = ctx.useHeld("view", view?.id);
+  const inPart = (view?.callSessionId ?? sessionId) === sessionId;
+  const handedOff = inPart && Boolean(view?.callId) && drawn && !held;
+  const visible = view !== void 0 && !handedOff;
+  const [exiting, setExiting] = (0, import_react31.useState)(null);
+  const prevRef = (0, import_react31.useRef)({ sessionId, view: void 0, handedOff: false });
+  (0, import_react31.useEffect)(() => {
+    const prev = prevRef.current;
+    prevRef.current = { sessionId, view, handedOff };
+    if (visible) {
+      if (exiting) setExiting(null);
+      return void 0;
+    }
+    if (prev.sessionId === sessionId && prev.view !== void 0 && !prev.handedOff && view === void 0 && !reducedMotion() && typeof setTimeout === "function") {
+      setExiting(prev.view);
+      const timer3 = setTimeout(() => setExiting(null), 150);
+      return () => clearTimeout(timer3);
+    }
+    if (exiting) setExiting(null);
+    return void 0;
+  }, [sessionId, view?.id, visible]);
+  if (!visible) {
+    if (view === void 0 && exiting) {
+      return wrapCellBoundary(
+        (0, import_react31.createElement)("div", { className: "bt-q-inline", "data-leaving": "" }, (0, import_react31.createElement)(ViewCard, { key: exiting.id, title: exiting.title ?? "", view: exiting.view, busy: true })),
+        { name: "show_view", resetKey: `${sessionId}:${exiting.id}:leaving`, actions }
+      );
+    }
+    return null;
+  }
+  const key = JSON.stringify([sessionId, view.id]);
+  return wrapCellBoundary((0, import_react31.createElement)(PendingView, { key, sessionId, view, actions, inline: false }), { name: "show_view", resetKey: key, actions });
 }
 function AnsweredView2({ node }) {
   const data = node.data ?? {};
@@ -60968,6 +61055,15 @@ function BtwDock({ sessionId, useRoster, actions }) {
   const cards = partCards.length > 0 ? dockCards(partCards, facts2) : EMPTY_CARDS;
   if (cards.length === 0) return null;
   return (0, import_react53.createElement)("div", { className: "bt-btw-dock" }, cards.map((card) => (0, import_react53.createElement)(BtwCardView, { key: card.id, card, compact: true, sessionId, actions })));
+}
+function BtwTail({ ctx }) {
+  const { sessionId, actions, use } = ctx;
+  const partCards = useSessionBtwCards(use.roster, sessionId);
+  const canWatch = typeof actions.turnFacts === "function" && typeof actions.watchTurns === "function";
+  const facts2 = useTurnFacts(sessionId, actions, canWatch && partCards.length > 0);
+  const cards = canWatch && partCards.length > 0 ? dockCards(partCards, facts2) : EMPTY_CARDS;
+  if (cards.length === 0) return null;
+  return cards.map((card) => (0, import_react53.createElement)("div", { key: card.id, className: "bt-q-inline" }, (0, import_react53.createElement)(BtwCardView, { card, compact: true, sessionId, actions })));
 }
 function BtwTurnTail({ turn, sessionId, useRoster, actions }) {
   const partCards = useSessionBtwCards(useRoster, sessionId);
