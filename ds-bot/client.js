@@ -59386,6 +59386,7 @@ var SIGNED_OUT = /* @__PURE__ */ new Set(["ACCOUNT_SIGN_IN_REQUIRED", "ACCOUNT_S
 var KEY_CODES = /* @__PURE__ */ new Set(["MISSING_CREDENTIAL", "INVALID_CREDENTIAL", "AUTH"]);
 var CREDENTIAL_CODES = /* @__PURE__ */ new Set([...KEY_CODES, ...SIGNED_OUT]);
 var PAUSED_CODES = /* @__PURE__ */ new Set(["TURN_PAUSED_LOOP", "TURN_PAUSED_SWITCH_LIMIT"]);
+var MANAGED_FAILURE_CODES = /* @__PURE__ */ new Set(["E_BOT_MODEL_UNAVAILABLE", "E_BOT_MODEL_NO_KEY", "E_BOT_EFFORT_UNAVAILABLE"]);
 var INPUT_CONTENT_BLOCKED = "INPUT_CONTENT_BLOCKED";
 var REQUEST_TOO_LARGE = "REQUEST_TOO_LARGE";
 var TOOL_HISTORY_INVALID = "TOOL_HISTORY_INVALID";
@@ -59454,6 +59455,8 @@ function failureText(code, { name, provider, status, ref }) {
     case "STREAM_CLOSED":
       return t("The connection closed before the model finished. Try again.");
     case "MALFORMED_RESPONSE":
+      return t("The model returned an unreadable reply. Try again.");
+    case "INVALID_TOOL_ARGUMENTS":
       return t("The model returned an unreadable reply. Try again.");
     case "INVALID_CONFIG":
       return t("The model configuration is invalid. Check model settings or pick another model.");
@@ -59600,7 +59603,9 @@ function TechnicalDetails({ facts: facts2 }) {
 var FAILURE_ROSTER_FIELDS = ["byId", "rooms", "models", "defaultModel", "exchangeTurns"];
 function blockedForFailure(bot, code, sessionId) {
   const blocked = bot?.blocked;
-  return blocked != null && blocked.code === code && (blocked.sessionId === void 0 || blocked.sessionId === sessionId) ? blocked : void 0;
+  if (blocked == null || blocked.sessionId !== void 0 && blocked.sessionId !== sessionId) return void 0;
+  if (blocked.code === code) return blocked;
+  return MANAGED_FAILURE_CODES.has(blocked.code) && !MANAGED_FAILURE_CODES.has(code) ? blocked : void 0;
 }
 function retryShownForFailure(bot, code, sessionId) {
   const blocked = CREDENTIAL_CODES.has(code) && bot?.blocked?.code === code ? bot.blocked : blockedForFailure(bot, code, sessionId);

@@ -28,6 +28,7 @@ const KEY_CODES = new Set(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH'])
 // the same way, so Retry waits for the fix.
 const CREDENTIAL_CODES = new Set([...KEY_CODES, ...SIGNED_OUT])
 const PAUSED_CODES = new Set(['TURN_PAUSED_LOOP', 'TURN_PAUSED_SWITCH_LIMIT'])
+const MANAGED_FAILURE_CODES = new Set(['E_BOT_MODEL_UNAVAILABLE', 'E_BOT_MODEL_NO_KEY', 'E_BOT_EFFORT_UNAVAILABLE'])
 const INPUT_CONTENT_BLOCKED = 'INPUT_CONTENT_BLOCKED'
 const REQUEST_TOO_LARGE = 'REQUEST_TOO_LARGE'
 const TOOL_HISTORY_INVALID = 'TOOL_HISTORY_INVALID'
@@ -86,6 +87,7 @@ export function failureText(code, { name, provider, status, ref }) {
     case 'EMPTY_RESPONSE': return t('The model returned an empty reply. Try again.')
     case 'STREAM_CLOSED': return t('The connection closed before the model finished. Try again.')
     case 'MALFORMED_RESPONSE': return t('The model returned an unreadable reply. Try again.')
+    case 'INVALID_TOOL_ARGUMENTS': return t('The model returned an unreadable reply. Try again.')
     case 'INVALID_CONFIG': return t('The model configuration is invalid. Check model settings or pick another model.')
     case 'CLIENT_UPGRADE_REQUIRED': return t('DS Bot needs to be updated to use this model service.')
     case 'LOCAL_AGENT_MISSING': return t('The local agent is not available. Check its installation or pick another model.')
@@ -224,8 +226,9 @@ const FAILURE_ROSTER_FIELDS = ['byId', 'rooms', 'models', 'defaultModel', 'excha
 
 export function blockedForFailure(bot, code, sessionId) {
   const blocked = bot?.blocked
-  return blocked != null && blocked.code === code && (blocked.sessionId === undefined || blocked.sessionId === sessionId)
-    ? blocked : undefined
+  if (blocked == null || (blocked.sessionId !== undefined && blocked.sessionId !== sessionId)) return undefined
+  if (blocked.code === code) return blocked
+  return MANAGED_FAILURE_CODES.has(blocked.code) && !MANAGED_FAILURE_CODES.has(code) ? blocked : undefined
 }
 
 export function retryShownForFailure(bot, code, sessionId) {
