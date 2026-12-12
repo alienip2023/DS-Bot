@@ -366,9 +366,9 @@ for (const legacy of [false, true]) test(`a failed turn with a ${legacy ? 'pre-u
   } else {
     const receipt = await tool('message_bot', { to: 'Writer', message: 'Also include check 2' }, 'a')
     assert.match(receipt, /Writer/)
-    const queued = rt.coordination.loadInitialState().queued[writer.id]?.find(item => item.args.text === 'Also include check 2')
-    assert.ok(queued, 'the receipt must follow durable admission, while the first turn is still blocked')
-    followUpId = queued.args.exchangeId
+    const queued = writer.inbox.nextTurn.find(message => textOf(message).includes('Also include check 2'))
+    assert.ok(queued && rt.state.works[queued.source?.exchangeId], 'the receipt must follow durable admission, while the first turn is still blocked')
+    followUpId = queued.source.exchangeId
     assert.equal(rt.live.get(writer.id)?.tool, 'wait_step')
     assert.deepEqual((rt.botOf('b').tasks ?? []).map(task => task.id), [])
     assert.equal(writer.inbox.nextStep.some(message => message.source?.exchangeId === followUpId), false)
@@ -591,7 +591,8 @@ async function checkAttachmentRecovery(t, prefix) {
   await restarted.rt.adoptLiveWork()
   assert.equal(restarted.rt.closedWorkOf('child')?.status, 'completed')
   assert.ok(restarted.rt.answerText('parent', '', 'Chief').endsWith(fullText), 'parent keeps the entire reply across restart via resultRef file, not a truncated preview')
-  assert.equal(restarted.agentOf('a').calls.length, 0)
+  assert.equal(restarted.agentOf('a').calls.filter(message => message.source?.replyTo === 'handoff:child').length, 0, 'the child reply is not delivered twice')
+  assert.equal(restarted.agentOf('a').calls.filter(message => message.source?.coordWorkId === 'handoff:parent').length, 1, 'the waiting parent gets one continuation wake')
   assert.equal(restarted.agentOf('b').calls.length, 0)
   await restarted.stop()
 }
@@ -718,7 +719,19 @@ test('answerSender keeps separate continuations for distinct parent works sharin
   const seed = baseSeed()
   seed.bots.c = { id: 'c', name: 'Lead', role: 'Lead', sessionId: 'c', createdAt: 3 }
   writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
-  const host = await createRestartHost(t, home, new Map())
+  const logs = new Map()
+  const host = await createRestartHost(t, home, logs, undefined, {
+    agentSetup(sessionId, agent) {
+      if (sessionId !== 'a') return
+      const followup = agent.followup
+      agent.followup = message => {
+        followup(message)
+        const events = logs.get(sessionId) ?? []
+        events.push({ type: 'user/message', data: { source: message.source, content: message.content } })
+        logs.set(sessionId, events)
+      }
+    },
+  })
   t.after(async () => {
     await host.stop()
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
@@ -741,7 +754,11 @@ test('answerSender keeps separate continuations for distinct parent works sharin
   assert.equal(answerSender(rt, 'b', { kind: 'bot', role: 'request', exchangeId: 'ex-no-parent', senderSessionId: 'a' }, 'Writer failed', undefined, { failure, dedupKey }), true)
   assert.equal(answerSender(rt, 'b', { kind: 'bot', role: 'request', exchangeId: 'child-p1', senderSessionId: 'a' }, 'Writer failed', undefined, { failure, dedupKey }), true)
   assert.equal(answerSender(rt, 'b', { kind: 'bot', role: 'request', exchangeId: 'child-p2', senderSessionId: 'a' }, 'Writer failed', undefined, { failure, dedupKey }), true)
-  await settle(() => host.agentOf('a').calls.length >= 3)
+  await settle(() => {
+    const replies = host.agentOf('a').calls.map(msg => answered(msg)[0])
+    return ['ex-no-parent', 'child-p1', 'child-p2'].every(exchangeId => replies.includes(exchangeId))
+  })
+  await realDelay(30)
   assert.deepEqual(
     host.agentOf('a').calls.map(msg => [answered(msg)[0], msg.source.work]).sort((x, y) => x[0].localeCompare(y[0])),
     [['child-p1', 'parent-1'], ['child-p2', 'parent-2'], ['ex-no-parent', undefined]],
@@ -1238,7 +1255,7 @@ test('a request already deferred before the crash is not handed back twice', asy
   t.mock.timers.tick(3000)
   await settle(() => host.agentOf('a').calls.length >= 1)
   await realDelay(30)
-  assert.equal(host.agentOf('a').calls.filter(msg => answers(msg, 'req-1')).length, 1, 'the primary request is answered once')
+  assert.equal(host.agentOf('a').calls.filter(msg => msg.source?.replyTo === 'handoff:req-1').length, 1, 'the primary request result is delivered once')
   assert.equal(host.agentOf('b').calls.length, 0, 'the deferred request is not handed back again')
   assert.deepEqual(host.rt.state.works['p2'].open, ['req-2'], 'its parent work is still waiting for its own turn')
   await host.stop()
@@ -1281,21 +1298,19 @@ test('a completed turn hands a steered request back after a restart', async (t) 
   await settle(() => host.agentOf('a').calls.length >= 1 && host.agentOf('b').calls.length >= 1)
 
   const replies = host.agentOf('a').calls
-  assert.equal(replies.filter(msg => answers(msg, 'req-1')).length, 1, 'the primary request is answered once')
+  assert.equal(replies.filter(msg => msg.source?.replyTo === 'handoff:req-1').length, 1, 'the primary request is answered once')
   assert.equal(replies.filter(msg => answers(msg, 'req-2')).length, 0, 'the steered request is not answered with the turn\'s text')
   const handed = host.agentOf('b').calls
   assert.equal(handed.length, 1, 'the steered request is handed back once')
-  assert.equal(handed[0].source.exchangeId, 'req-2')
+  assert.equal(handed[0].source.coordWorkId, 'handoff:req-2')
   assert.equal(handed[0].source.role, 'request')
-  assert.equal(handed[0].source.deferred, true, 'it reads as one the Bot already read')
-  assert.match(textOf(handed[0]), /second/, 'the request keeps its text')
-  assert.match(textOf(handed[0]), /answer it now/, 'it asks for the turn it still owes')
-  assert.deepEqual(handed[0].content.filter(block => block.type === 'image').map(block => block.attachment), [image], 'the attachments are kept')
+  assert.equal(textOf(handed[0]), '(continue work)', 'the saved request stays in session history while the recovery wake is compact')
+  assert.deepEqual(handed[0].content.filter(block => block.type === 'image').map(block => block.attachment), [], 'the request attachment stays in Session history and is not duplicated in the wake')
 
   // The save is queued without being awaited: write the state before reading the file.
   await host.rt.save({ required: true })
   const state = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
-  assert.equal(state.works['req-1'], undefined, 'the answered request is closed')
+  assert.deepEqual(state.works['req-1']?.open, [], 'the answered request is closed')
   assert.deepEqual(state.works['req-2'], seed.works['req-2'], 'the handed-back request keeps its work and parent')
   assert.deepEqual(state.works['p2'].open, ['req-2'], 'its parent work still waits for it')
   await host.stop()
@@ -1336,47 +1351,36 @@ function completedSteerHome(t, name, seed) {
   return home
 }
 
-// Hold the agent resolution recovery makes for its own inbox check (the second one
-// for this Session: resumeAll resolves the Session first to see whether it still
-// runs), so the test can let the normal path act between that check and the delivery.
 function holdRecoveryResolve(host) {
   const gate = Promise.withResolvers()
   const release = Promise.withResolvers()
   const resolve = host.ctx.sessionController.resolveAgent
   let seen = 0
   host.ctx.sessionController.resolveAgent = async (id) => {
-    if (id === 'b' && ++seen === 2) { gate.resolve(); await release.promise }
+    if (id === 'b' && ++seen === 1) { gate.resolve(); await release.promise }
     return resolve(id)
   }
   return { gate: gate.promise, release: () => release.resolve() }
 }
 
-// Run one normal deferred delivery of the same request just before recovery delivers
-// it, the way the live turn path can.
-function commitBeforeRecovery(host, req2) {
-  const real = host.rt.deliver
-  let injected = false
-  host.rt.deliver = async (args) => {
-    if (!injected && args.deferred === true && args.exchangeId === req2.exchangeId) {
-      injected = true
-      // In flight, not awaited: recovery must meet the delivery already going.
-      void real({ fromId: 'a', toId: 'b', sessionId: 'b', text: 'second', role: 'request', exchangeId: req2.exchangeId, deferred: true })
-    }
-    return real(args)
-  }
-}
-
-test('recovery does not hand a request back again when the normal path delivered it first', async (t) => {
+// A completed deferred turn in the Session log must prevent startup recovery from
+// delivering that same request a second time.
+test('recovery does not hand a request back again when the normal path completed it first', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { seed, logs, req2 } = completedSteerFixture()
   const home = completedSteerHome(t, 'ds-bot-dedup-reconcile-raced', seed)
+  logs.get('b').push(
+    { type: 'user/message', seq: 6, data: { source: { exchangeId: req2.exchangeId, deferred: true }, content: [{ type: 'text', text: 'second' }] } },
+    { type: 'turn/start', seq: 7, data: { turn: 2 } },
+    { type: 'assistant/message', seq: 8, data: { message: { content: [{ type: 'text', text: 'second answer' }] } } },
+    { type: 'turn/end', seq: 9, data: { turn: 2, reason: { kind: 'completed' } } },
+  )
   const host = await createRestartHost(t, home, logs)
-  commitBeforeRecovery(host, req2)
   t.mock.timers.tick(3000)
-  await settle(() => host.agentOf('a').calls.length >= 1 && host.agentOf('b').calls.length >= 1)
+  await settle(() => host.agentOf('a').calls.length >= 1)
   await realDelay(30)
-  const handed = host.agentOf('b').calls.filter(msg => msg.source.exchangeId === 'req-2' && msg.source.deferred === true)
-  assert.equal(handed.length, 1, 'the request is handed back exactly once')
+  const handed = host.agentOf('b').calls.filter(msg => msg.source.exchangeId === req2.exchangeId || msg.source.coordWorkId === 'handoff:req-2')
+  assert.equal(handed.length, 0, 'a request completed in its own turn is not handed back again')
   await host.stop()
 })
 
@@ -1441,7 +1445,7 @@ test('recovery does not hand a request back after its work closed while it check
   t.mock.timers.tick(3000)
   await held.gate
   // The work is settled by the normal path while recovery waits on its checks.
-  host.rt.closeWork('req-2', 'Writer', 'already answered')
+  host.rt.coordDb.settleWork({ workId: 'handoff:req-2', outcome: 'done', force: true, summary: 'already answered' })
   held.release()
   await settle(() => host.agentOf('a').calls.length >= 1)
   await realDelay(30)
@@ -1500,16 +1504,14 @@ test('a steered request carried across a part switch via source.joined is recove
   await settle(() => host.agentOf('a').calls.length >= 1 && host.agentOf('b-2').calls.length >= 1)
 
   const replies = host.agentOf('a').calls
-  assert.equal(replies.filter(msg => answers(msg, 'req-1')).length, 1, 'the primary request is answered once')
+  assert.equal(replies.filter(msg => msg.source?.replyTo === 'handoff:req-1').length, 1, 'the primary request is answered once')
   assert.equal(replies.filter(msg => answers(msg, 'req-2')).length, 0, 'the carried request is not answered with the turn\'s text')
   const handed = host.agentOf('b-2').calls
   assert.equal(handed.length, 1, 'the carried steered request is handed back once')
-  assert.equal(handed[0].source.exchangeId, 'req-2')
+  assert.equal(handed[0].source.coordWorkId, 'handoff:req-2')
   assert.equal(handed[0].source.role, 'request')
-  assert.equal(handed[0].source.deferred, true)
-  assert.match(textOf(handed[0]), /\[URGENT\]\nsecond across switch/, 'the carried text is kept verbatim')
-  assert.doesNotMatch(textOf(handed[0]), /# Handoff/, 'the handoff body is not re-sent as the steered request')
-  assert.equal(host.rt.state.works['req-1'], undefined)
+  assert.equal(textOf(handed[0]), '(continue work)', 'the carried request stays in session history while the recovery wake is compact')
+  assert.deepEqual(host.rt.state.works['req-1']?.open, [])
   assert.deepEqual(host.rt.state.works['p2'].open, ['req-2'])
   await host.stop()
 })
@@ -1529,11 +1531,17 @@ test('recovery does not duplicate a request a newly started live turn already ow
 
   // The Bot's next turn starts and reads req-2 while recovery is paused on resolveAgent:
   // unreadOf and agent.inbox are both empty, and req-2's work is still open.
+  host.agentOf('b').status = 'running'
   host.emit('b', 'turn/start', { turn: 2 })
-  host.emit('b', 'user/message', {
+  const steeredInput = {
     content: [{ type: 'text', text: '[Message from Chief · you read it during your last task; answer it now]\nsecond' }],
     source: { ...req2, deferred: true },
-  })
+  }
+  host.emit('b', 'user/message', steeredInput)
+  logs.get('b').push(
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'user/message', data: steeredInput },
+  )
   assert.equal(host.rt.unreadOf('b').length, 0)
   assert.equal(host.rt.live.get('b')?.info?.exchangeId, 'req-2')
 

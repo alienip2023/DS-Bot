@@ -17,6 +17,7 @@ import * as dshAdapter from './src/host/dsh-adapter.js'
 import * as models from './src/host/models.js'
 import * as providers from './src/host/providers.js'
 import * as chatgpt from './src/host/chatgpt.js'
+import * as xaiPlan from './src/host/xai-plan.js'
 import * as permissions from './src/host/permissions.js'
 import * as turns from './src/host/turns.js'
 import * as steer from './src/host/steer.js'
@@ -89,6 +90,7 @@ import * as mobile from './src/host/mobile.js'
 import * as federation from './src/host/federation.js'
 import * as feed from './src/host/feed.js'
 import * as fonts from './src/host/fonts.js'
+import * as deepViewAssets from './src/host/deep-view-assets.js'
 import * as sessionFollow from './src/host/session-follow.js'
 import * as sessionControls from './src/host/session-controls.js'
 import * as jobs from './src/host/jobs.js'
@@ -141,12 +143,12 @@ export const MODULES = [
   diagnostics, branding, store, sessionRecovery, sessionLifecycle, contextRuntime, coordinationStores, ledger, mentions, dshAdapter, models, providers,
   permissions, turns, steer, steerLatency, handoffs, requests, sessionPool, delivery, remoteTasks,
   workerBridge, rosterJoin, roster, federation, folders, privacy, agents, prompt, timeContext,
-  hostContext, tools, issueReport, deepseekServices, sideApp, chatIndex, groups, goals, agentCommands,
+  hostContext, tools, issueReport, deepseekServices, sideApp, chatIndex, groups, goals, agentCommands, xaiPlan,
   tasks, approvals, extraFolders, resume, memory, memoryFederation, parts, botTasks, changes,
   images, avatarLibrary, appearance, secrets, connectors, capabilities, plugins, learning,
   schedules, browser, browserPlugins, computer, inbox, chatgpt, providerGate, usage, update, releaseNotes, dshUpdate,
   telemetry, thinking, threadQueue, mobile, sessionControls, feed, fonts, sessionFollow, jobs,
-  workspacePanel, engineSettings, messageFeedback, cloudAuth, phone, im, externalApi, channel, remote,
+  workspacePanel, engineSettings, messageFeedback, cloudAuth, phone, im, externalApi, channel, remote, deepViewAssets,
   joinedTurn, nodeCards, joinedAttachments, nodeTeam, steerAsk, joinedPrompt, threadPrompt,
   mirrorGuard, joinedCreate, configSource, nodeConfig, joinedPage, officeSkills, goalSkills,
   maintenanceSkills, manualSkills, localAgents, botNetwork, botLink, convReplica, teamAct,

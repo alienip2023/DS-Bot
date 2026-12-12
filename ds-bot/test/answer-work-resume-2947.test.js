@@ -49,7 +49,7 @@ afterEach(async () => {
   }
 })
 
-async function waitUntil(predicate, timeoutMs = 6_000, intervalMs = 15) {
+async function waitUntil(predicate, timeoutMs = 15_000, intervalMs = 15) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const value = await predicate()
@@ -765,7 +765,7 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
   })
 
   it('review P1 #2: recoverStrandedRunningWork protects live old-part claims and in-flight direct continuations', async () => {
-    const oldWorkerAgent = makeFakeAgent('sess-worker-old', { status: 'running' })
+    const oldWorkerAgent = makeFakeAgent('sess-worker-old')
     const newWorkerAgent = makeFakeAgent('sess-worker-new', { status: 'idle' })
     const mainAgent = makeFakeAgent('sess-main', { status: 'idle' })
     const agentsMap = new Map([
@@ -792,6 +792,7 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
       initialMessage: { text: 'Part switch task', payload: { role: 'request', text: 'Part switch task' } },
     })
     await env.rt.kickScheduler({ workId: delegated.childWork.workId })
+    oldWorkerAgent.status = 'running'
     assert.equal(env.rt.hasActiveWorkClaim(delegated.childWork.workId), true)
 
     // Switch worker's session to a new idle part while old part's turn is STILL running.

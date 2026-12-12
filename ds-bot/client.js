@@ -27740,14 +27740,15 @@ var init_mentions = __esm({
 });
 
 // src/shared/assistant-text.js
-var DSML_CLOSING_TAG, DSML_EDGE_TOP, DSML_EDGE_END, DSML_TAG_LINE, DSML_TAG_INLINE, stripLongNote, stripToolCallTags;
+var DSML_NAME, DSML_CLOSING_TAG, DSML_EDGE_TOP, DSML_EDGE_END, DSML_TAG_LINE, DSML_TAG_INLINE, stripLongNote, stripToolCallTags;
 var init_assistant_text = __esm({
   "src/shared/assistant-text.js"() {
-    DSML_CLOSING_TAG = /<\/DSML\s+(?:invoke|calls)\s*>/i;
-    DSML_EDGE_TOP = /^(?:[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?:\r?\n|$))+/i;
-    DSML_EDGE_END = /(?:\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*)+$/i;
-    DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/gi;
-    DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi;
+    DSML_NAME = "(?:\\uFF5C\\uFF5C)?DSML(?:\\uFF5C\\uFF5C)?";
+    DSML_CLOSING_TAG = new RegExp(`<\\/\\s*${DSML_NAME}\\s+(?:invoke|calls)\\s*>`, "i");
+    DSML_EDGE_TOP = new RegExp(`^(?:[ \\t]*<\\/\\s*${DSML_NAME}\\s+(?:invoke|calls)\\s*>[ \\t]*(?:\\r?\\n|$))+`, "i");
+    DSML_EDGE_END = new RegExp(`(?:\\r?\\n[ \\t]*<\\/\\s*${DSML_NAME}\\s+(?:invoke|calls)\\s*>[ \\t]*)+$`, "i");
+    DSML_TAG_LINE = new RegExp(`\\r?\\n[ \\t]*<\\/\\s*${DSML_NAME}\\s+(?:invoke|calls)\\s*>[ \\t]*(?=\\r?\\n)`, "gi");
+    DSML_TAG_INLINE = new RegExp(`[ \\t]*<\\/\\s*${DSML_NAME}\\s+(?:invoke|calls)\\s*>[ \\t]*`, "gi");
     stripLongNote = (text2) => typeof text2 === "string" ? text2.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, "") : "";
     stripToolCallTags = (text2) => {
       const value = String(text2 ?? "");
@@ -28215,6 +28216,352 @@ var init_text = __esm({
     stepHasReasoning = (step) => (step?.blocks ?? []).some((block) => block?.kind === "reasoning" && String(block.text ?? "").trim() !== "");
     relayPart = (data, groupPart) => groupPart === void 0 || (stepHasReasoning(data) ? groupPart === "reasoning" : groupPart === "response");
     formatTokens = (count) => count >= 1e6 ? `${(count / 1e6).toFixed(1)}M` : count >= 1e3 ? `${(count / 1e3).toFixed(1)}K` : String(count);
+  }
+});
+
+// src/client/read-page.js
+var read_page_exports = {};
+__export(read_page_exports, {
+  READ_LIMITS: () => READ_LIMITS,
+  READ_PAGE_SCRIPT: () => READ_PAGE_SCRIPT,
+  readPage: () => readPage,
+  readPageScript: () => readPageScript
+});
+function readPage(limits) {
+  const started = performance.now();
+  const SKIP = /* @__PURE__ */ new Set(["script", "style", "noscript", "template", "head", "title", "meta", "link", "svg", "object", "embed", "audio", "video", "source", "track", "map", "datalist", "option", "optgroup"]);
+  const ITEM = 'a[href], button, input:not([type=hidden]), textarea, select, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=switch], [role=radio], [contenteditable=""], [contenteditable=true]';
+  const ROLES = { a: "link", button: "button", select: "select", textarea: "textbox", summary: "button" };
+  const INPUT_ROLES = { checkbox: "checkbox", radio: "radio", submit: "button", button: "button", reset: "button", image: "button", search: "searchbox", range: "slider", file: "button", color: "button" };
+  const NO_VALUE_TYPES = /* @__PURE__ */ new Set(["checkbox", "radio", "submit", "button", "reset", "image", "file", "color"]);
+  const SECRET_HINT = /(^|[-_\s])(cvv|cvc|csc|cc-?(num|number|csc|exp)|card-?(num|number)|otp|one-?time-?code|pin)([-_\s]|$)/i;
+  const BLOCK_DISPLAY = /^(block|flex|grid|list-item|table|flow-root|table-caption|table-row-group|table-header-group|table-footer-group|table-row|-webkit-box)$/;
+  const INLINE_BLOCK = /^(inline-block|inline-flex|inline-grid|inline-table|table-cell|-webkit-inline-box)$/;
+  const SEMANTIC = /^(ul|ol|table|pre|blockquote|h[1-6]|code|details)$/;
+  const items = [];
+  const stash = [];
+  const stats = { nodes: 0, frames: 0 };
+  let chars = 0;
+  let stop = "";
+  const collapse = (value) => String(value || "").replace(/\s+/g, " ").trim();
+  const isSecret = (el) => {
+    if (el.localName !== "input" && el.localName !== "textarea") return false;
+    const auto = String(el.getAttribute("autocomplete") || "").toLowerCase();
+    return el.type === "password" || /(^|\s)(cc-|one-time-code)/.test(auto) || SECRET_HINT.test(`${el.getAttribute("name") || ""} ${el.id || ""}`);
+  };
+  const keep = (text3, end = "") => {
+    if (text3 === "") return "";
+    stash.push(text3);
+    return `
+
+${stash.length - 1}${end}
+
+`;
+  };
+  const expand = (text3) => text3.replace(/\u0001(\d+)[\u0002\u0003]/g, (_, index) => expand(stash[Number(index)]));
+  const flow = (text3) => text3.split("\n").map((line) => line.replace(/[ \t\f\v\u00a0\u2028\u2029]+/g, " ").trim().replace(/^· /, "")).join("\n").replace(/\n{3,}/g, "\n\n").replace(/\u0003\n\n(?=\u0001\d+\u0003)/g, "\n").trim();
+  const block = (text3) => expand(flow(text3));
+  const oneLine = (text3) => block(text3).replace(/\s*\n+\s*/g, " ").trim();
+  const styleOf = (el) => (el.ownerDocument.defaultView || window).getComputedStyle(el);
+  const childrenOf = (el) => {
+    if (el.shadowRoot) return el.shadowRoot.childNodes;
+    if (el.localName === "slot" && typeof el.assignedNodes === "function") {
+      const assigned = el.assignedNodes();
+      if (assigned.length > 0) return assigned;
+    }
+    return el.childNodes;
+  };
+  const over2 = () => {
+    if (stop) return true;
+    if (chars > limits.chars) stop = `the text passed ${limits.chars} characters`;
+    else if (stats.nodes > limits.nodes) stop = `the page has more than ${limits.nodes} nodes`;
+    else if (stats.nodes % 512 === 0 && performance.now() - started > limits.ms) stop = `reading took longer than ${limits.ms} ms`;
+    return stop !== "";
+  };
+  const roleOf = (el) => el.getAttribute("role") || ROLES[el.localName] || (el.localName === "input" ? INPUT_ROLES[el.type] || "textbox" : el.isContentEditable ? "textbox" : el.localName);
+  const sized2 = (el) => {
+    const box = el.getBoundingClientRect();
+    return box.width > 0 && box.height > 0;
+  };
+  const itemFor = (el, style) => {
+    if (items.length >= limits.items || style.visibility !== "visible" || !el.matches(ITEM) || !sized2(el)) return null;
+    const item = { role: roleOf(el) };
+    const secret = isSecret(el);
+    if (el.href) item.href = String(el.href);
+    if ((el.localName === "input" || el.localName === "textarea") && !secret && !NO_VALUE_TYPES.has(el.type) && el.value) item.value = String(el.value).slice(0, 120);
+    if (el.localName === "select" && el.selectedOptions?.length) item.value = collapse([...el.selectedOptions].map((option) => option.label || option.text).join(", ")).slice(0, 120);
+    if (el.checked) item.checked = true;
+    if (el.disabled) item.disabled = true;
+    items.push(item);
+    return { item, number: items.length, secret };
+  };
+  const nameOf2 = (el, text3, secret) => collapse(
+    el.getAttribute("aria-label") || text3 || (el.localName === "input" && !secret && NO_VALUE_TYPES.has(el.type) ? el.value : "") || el.getAttribute("placeholder") || el.title || el.getAttribute("alt") || el.querySelector?.("img[alt]")?.alt || el.getAttribute("name") || ""
+  ).slice(0, 80);
+  const fenced = (code, lang) => {
+    const longest = Math.max(2, ...(code.match(/`{3,}/g) || []).map((run2) => run2.length));
+    const fence = "`".repeat(longest + 1);
+    return `${fence}${lang}
+${code.replace(/\n+$/, "")}
+${fence}`;
+  };
+  const langOf = (el) => {
+    const names = `${el.className || ""} ${el.querySelector?.("code")?.className || ""}`;
+    return /(?:^|\s)(?:lang|language)-([\w+#.-]+)/.exec(names)?.[1] || "";
+  };
+  const list = (el, ctx) => {
+    const ordered = el.localName === "ol";
+    let number = ordered ? Number(el.getAttribute("start") || 1) || 1 : 1;
+    const lines = [];
+    for (const child of childrenOf(el)) {
+      if (over2()) break;
+      if (child.nodeType !== 1 || child.localName !== "li") {
+        const loose = block(render(child, ctx));
+        if (loose) lines.push(loose);
+        continue;
+      }
+      const style = styleOf(child);
+      if (style.display === "none") continue;
+      let body2 = block(children(child, { ...ctx, depth: ctx.depth + 1, shown: style.visibility === "visible" }));
+      if (!body2.includes("```")) body2 = body2.replace(/\n{2,}/g, "\n");
+      const marker = ordered ? `${number++}. ` : "- ";
+      if (body2 === "") continue;
+      const pad2 = " ".repeat(marker.length);
+      lines.push(body2.split("\n").map((line, index) => (index === 0 ? marker : line ? pad2 : "") + line).join("\n"));
+    }
+    return keep(lines.join("\n"));
+  };
+  const cellText3 = (cell, ctx) => block(children(cell, ctx)).replace(/\n+/g, " <br> ").replace(/\|/g, "\\|");
+  const layoutTable = (table, rows2) => {
+    const role = table.getAttribute("role");
+    if (role === "presentation" || role === "none") return true;
+    if (table.querySelector("table")) return true;
+    return !rows2.some((row) => row.cells.length > 1);
+  };
+  const tableMarkdown = (table, ctx) => {
+    const rows2 = [...table.rows].filter((row) => styleOf(row).display !== "none");
+    const caption = table.caption ? oneLine(children(table.caption, ctx)) : "";
+    if (layoutTable(table, rows2)) {
+      return rows2.map((row) => [...row.cells].map((cell) => `
+
+${children(cell, ctx)}
+
+`).join("")).join("");
+    }
+    const grid = [];
+    const carry = [];
+    let width = 0;
+    for (const row of rows2.slice(0, limits.tableRows + 1)) {
+      if (over2()) break;
+      const line = [];
+      let column = 0;
+      const place = () => {
+        while (carry[column]?.left > 0) {
+          line[column] = carry[column].text;
+          carry[column].left -= 1;
+          column += 1;
+        }
+      };
+      for (const cell of row.cells) {
+        place();
+        if (styleOf(cell).display === "none") continue;
+        const text3 = cellText3(cell, ctx);
+        const span = Math.max(1, Math.min(limits.tableCols, Number(cell.colSpan) || 1));
+        const down = Math.max(1, Math.min(limits.tableRows, Number(cell.rowSpan) || 1));
+        for (let offset = 0; offset < span; offset += 1) {
+          line[column] = offset === 0 ? text3 : "";
+          if (down > 1) carry[column] = { text: offset === 0 ? text3 : "", left: down - 1 };
+          column += 1;
+        }
+      }
+      place();
+      width = Math.max(width, line.length);
+      grid.push(line);
+    }
+    width = Math.min(width, limits.tableCols);
+    if (grid.length === 0 || width === 0) return caption ? `
+
+${caption}
+
+` : "";
+    const format = (cells) => `| ${Array.from({ length: width }, (_, index) => cells[index] ?? "").join(" | ")} |`;
+    const out = [format(grid[0]), `|${" --- |".repeat(width)}`, ...grid.slice(1).map(format)];
+    if (rows2.length > limits.tableRows + 1) out.push(`… (table cut: ${rows2.length - limits.tableRows - 1} more rows)`);
+    return `${caption ? `
+
+Table: ${caption}` : ""}${keep(out.join("\n"))}`;
+  };
+  const frame3 = (el, ctx) => {
+    let doc = null;
+    try {
+      doc = el.contentDocument;
+    } catch {
+      doc = null;
+    }
+    const address = (() => {
+      try {
+        return doc?.location?.href || el.src || el.getAttribute("src") || "about:blank";
+      } catch {
+        return el.src || "about:blank";
+      }
+    })();
+    if (!doc) return `
+
+[iframe (cross-origin, not readable): ${address}]
+
+`;
+    if (ctx.frames >= limits.frameDepth) return `
+
+[iframe (nested too deep, not read): ${address}]
+
+`;
+    stats.frames += 1;
+    const title = collapse(el.title || doc.title);
+    const body2 = doc.body ? block(children(doc.body, { ...ctx, frames: ctx.frames + 1, depth: ctx.depth + 1, shown: true, pre: false })) : "";
+    return keep(`[iframe: ${title ? `${title} (${address})` : address}]
+${body2 || "(no text)"}
+[iframe end]`);
+  };
+  function children(el, ctx) {
+    let out = "";
+    for (const child of childrenOf(el)) {
+      if (over2()) break;
+      out += render(child, ctx);
+    }
+    return out;
+  }
+  function render(node, ctx) {
+    stats.nodes += 1;
+    if (node.nodeType === 3) {
+      if (!ctx.shown) return "";
+      const data = node.data.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
+      const text3 = ctx.pre ? data : data.replace(/[\t\n\r ]+/g, " ");
+      chars += text3.length;
+      return text3;
+    }
+    if (node.nodeType !== 1) return "";
+    const el = node;
+    const tag = el.localName;
+    if (SKIP.has(tag) || ctx.depth > limits.depth || over2()) return "";
+    const style = styleOf(el);
+    const display = style.display;
+    if (display === "none" || style.contentVisibility === "hidden") return "";
+    const shown = style.visibility === "visible";
+    const keepsSpace = String(style.whiteSpace || "").startsWith("pre") || style.whiteSpace === "break-spaces";
+    const next = { ...ctx, depth: ctx.depth + 1, shown };
+    if (display === "contents" && !SEMANTIC.test(tag) && !el.matches(ITEM)) return children(el, next);
+    if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+      const box = el.getBoundingClientRect();
+      if (box.width === 0 || box.height === 0) return "";
+    }
+    if (tag === "br") return "\n";
+    if (tag === "hr") return "\n\n---\n\n";
+    if (tag === "img") {
+      const alt = collapse(el.getAttribute("alt"));
+      return shown && alt ? `[image: ${alt}]` : "";
+    }
+    if (tag === "canvas") {
+      const box = el.getBoundingClientRect();
+      return box.width >= 200 && box.height >= 100 ? "\n\n[canvas: drawn content, not readable]\n\n" : "";
+    }
+    if (tag === "iframe" || tag === "frame") {
+      const box = el.getBoundingClientRect();
+      return tag === "iframe" && (box.width < 2 || box.height < 2) ? "" : frame3(el, next);
+    }
+    const found = itemFor(el, style);
+    const mark2 = found ? `[#${found.number}]` : "";
+    if (tag === "input" || tag === "textarea" || tag === "select") {
+      if (found) found.item.name = nameOf2(el, tag === "select" ? "" : el.labels?.[0] ? collapse(el.labels[0].textContent) : "", found.secret);
+      return mark2 ? ` ${mark2} ` : "";
+    }
+    let body2;
+    if (tag === "pre") {
+      const code = shown ? String(el.innerText || el.textContent || "") : "";
+      chars += code.length;
+      body2 = code.trim() ? keep(fenced(code, langOf(el))) : "";
+    } else if (tag === "table") {
+      body2 = tableMarkdown(el, next);
+    } else if (tag === "ul" || tag === "ol") {
+      body2 = list(el, next);
+    } else if (tag === "details" && !el.open) {
+      const summary = [...el.children].find((child) => child.localName === "summary");
+      body2 = summary ? render(summary, next) : "";
+    } else {
+      body2 = children(el, { ...next, pre: keepsSpace });
+    }
+    if (found) found.item.name = nameOf2(el, oneLine(body2), found.secret);
+    const level = /^h([1-6])$/.exec(tag)?.[1] || (el.getAttribute("role") === "heading" ? el.getAttribute("aria-level") || "2" : "");
+    if (level) {
+      const title = oneLine(body2);
+      return title ? `
+
+${"#".repeat(Math.min(6, Number(level) || 2))} ${title}${mark2}
+
+` : mark2;
+    }
+    if (tag === "code" && !ctx.pre) {
+      const code = oneLine(body2);
+      if (!code) return mark2;
+      const ticks = code.includes("`") ? "``" : "`";
+      return `${ticks}${code}${ticks}${mark2}`;
+    }
+    if (tag === "blockquote") {
+      const quoted2 = block(body2);
+      return quoted2 ? keep(quoted2.split("\n").map((line) => line ? `> ${line}` : ">").join("\n")) : "";
+    }
+    const end = body2.trimEnd().length;
+    const marked2 = mark2 ? `${body2.slice(0, end)}${mark2}${body2.slice(end)}` : body2;
+    if (ctx.pre && !BLOCK_DISPLAY.test(display)) return marked2;
+    if (keepsSpace && BLOCK_DISPLAY.test(display) && tag !== "pre") {
+      return keep(expand(marked2).replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").replace(/^\n+|\s+$/g, ""), "");
+    }
+    if (BLOCK_DISPLAY.test(display)) return `
+
+${marked2}
+
+`;
+    if (INLINE_BLOCK.test(display)) return ` ${marked2} `;
+    if (tag === "li") return ` · ${marked2}`;
+    return marked2;
+  }
+  const body = document.body;
+  let text2 = "";
+  if (body) {
+    text2 = block(render(body, { depth: 0, frames: 0, shown: true, pre: false })).replace(/\u00a0/g, " ");
+  }
+  if (text2.length > limits.chars) {
+    text2 = text2.slice(0, limits.chars);
+    stop ||= `the text passed ${limits.chars} characters`;
+  }
+  const page = {
+    url: location.href,
+    title: document.title,
+    lang: document.documentElement.lang || "",
+    description: document.querySelector('meta[name="description"]')?.content || "",
+    selection: String(getSelection() || "").slice(0, 4e3),
+    format: "markdown",
+    text: text2,
+    items,
+    stats: { ...stats, ms: Math.round(performance.now() - started) }
+  };
+  if (stop) page.truncated = stop;
+  return page;
+}
+var READ_LIMITS, readPageScript, READ_PAGE_SCRIPT;
+var init_read_page = __esm({
+  "src/client/read-page.js"() {
+    READ_LIMITS = {
+      chars: 4e5,
+      nodes: 15e4,
+      depth: 400,
+      ms: 1500,
+      items: 3e3,
+      tableRows: 5e3,
+      tableCols: 30,
+      frameDepth: 3
+    };
+    readPageScript = (limits = READ_LIMITS) => `(${readPage})(${JSON.stringify(limits)})`;
+    READ_PAGE_SCRIPT = readPageScript();
   }
 });
 
@@ -28821,6 +29168,20 @@ ${REST_NOTE}`);
 init_i18n();
 var ROUTE = "api/bot";
 var REFUSALS = /* @__PURE__ */ new Set(["bot/refused", "bot/invalid", "bot/read-only", "bot/not-found", "bot/browser-off"]);
+function callKeepalive(endpoint, payload) {
+  try {
+    const pending = fetch(ROUTE, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ endpoint, payload: payload ?? null }),
+      keepalive: true
+    });
+    void Promise.resolve(pending).catch(() => {
+    });
+  } catch {
+  }
+}
 var call = async (endpoint, payload, signal) => {
   let response;
   try {
@@ -33924,6 +34285,7 @@ function pathsOf(shapes) {
 }
 
 // src/client/effects.js
+var PAGE_LOADING = "data-page-loading";
 var effectsTier = () => {
   const tier = typeof document === "undefined" ? void 0 : document.body?.dataset?.btEffects || document.documentElement?.dataset?.btEffects;
   return tier === "reduced" || tier === "off" ? tier : "full";
@@ -35502,8 +35864,45 @@ function activityTime(value) {
 function mergeActivityTime(previous, incoming) {
   return Math.max(activityTime(previous), activityTime(incoming)) || previous;
 }
-function orderConversations(entries2, activityOf) {
-  return entries2.map((entry) => ({ entry, at: activityTime(activityOf(entry)) || activityTime(entry.item.createdAt) })).sort((a, b2) => Number(Boolean(b2.entry.item.pinned)) - Number(Boolean(a.entry.item.pinned)) || b2.at - a.at).map(({ entry }) => entry);
+function comparePinOrder(a, b2) {
+  const aHas = typeof a === "number" && Number.isFinite(a);
+  const bHas = typeof b2 === "number" && Number.isFinite(b2);
+  if (aHas && bHas) return a - b2;
+  if (aHas) return -1;
+  if (bHas) return 1;
+  return 0;
+}
+function orderConversations(entries2, activityOf, options) {
+  const sections = options?.sections;
+  const sectionIndex = Array.isArray(sections) && sections.length > 0 ? new Map(sections.map((section, index) => [section.id, index])) : null;
+  const bucketOf = (item) => {
+    if (!sectionIndex) return 0;
+    const secId = item.sectionId;
+    return typeof secId === "string" && sectionIndex.has(secId) ? sectionIndex.get(secId) : -1;
+  };
+  return entries2.map((entry) => ({ entry, at: activityTime(activityOf(entry)) || activityTime(entry.item.createdAt) })).sort((a, b2) => {
+    const pinnedDiff = Number(Boolean(b2.entry.item.pinned)) - Number(Boolean(a.entry.item.pinned));
+    if (pinnedDiff !== 0) return pinnedDiff;
+    if (a.entry.item.pinned && b2.entry.item.pinned) {
+      const bucketDiff = bucketOf(a.entry.item) - bucketOf(b2.entry.item);
+      if (bucketDiff !== 0) return bucketDiff;
+      const orderDiff = comparePinOrder(a.entry.item.pinOrder, b2.entry.item.pinOrder);
+      if (orderDiff !== 0) return orderDiff;
+    }
+    return b2.at - a.at;
+  }).map(({ entry }) => entry);
+}
+function reorderIdList(ids, dragId, targetId, pos) {
+  if (!dragId || !targetId || dragId === targetId) return null;
+  if (pos !== "before" && pos !== "after") return null;
+  if (!ids.includes(targetId)) return null;
+  const without = ids.filter((id) => id !== dragId);
+  const insertBase = without.indexOf(targetId);
+  if (insertBase < 0) return null;
+  const insertAt = pos === "after" ? insertBase + 1 : insertBase;
+  const next = [...without.slice(0, insertAt), dragId, ...without.slice(insertAt)];
+  if (next.length === ids.length && next.every((id, index) => id === ids[index])) return null;
+  return next;
 }
 
 // src/client/team-core/feed.js
@@ -35885,341 +36284,15 @@ function pruneRemovedChatDrafts(gone, questionDrafts, { storage = globalThis.loc
   pruneFailedSends(gone);
 }
 
-// src/client/read-page.js
-var READ_LIMITS = {
-  chars: 4e5,
-  nodes: 15e4,
-  depth: 400,
-  ms: 1500,
-  items: 3e3,
-  tableRows: 5e3,
-  tableCols: 30,
-  frameDepth: 3
-};
-function readPage(limits) {
-  const started = performance.now();
-  const SKIP = /* @__PURE__ */ new Set(["script", "style", "noscript", "template", "head", "title", "meta", "link", "svg", "object", "embed", "audio", "video", "source", "track", "map", "datalist", "option", "optgroup"]);
-  const ITEM = 'a[href], button, input:not([type=hidden]), textarea, select, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=switch], [role=radio], [contenteditable=""], [contenteditable=true]';
-  const ROLES = { a: "link", button: "button", select: "select", textarea: "textbox", summary: "button" };
-  const INPUT_ROLES = { checkbox: "checkbox", radio: "radio", submit: "button", button: "button", reset: "button", image: "button", search: "searchbox", range: "slider", file: "button", color: "button" };
-  const NO_VALUE_TYPES = /* @__PURE__ */ new Set(["checkbox", "radio", "submit", "button", "reset", "image", "file", "color"]);
-  const SECRET_HINT = /(^|[-_\s])(cvv|cvc|csc|cc-?(num|number|csc|exp)|card-?(num|number)|otp|one-?time-?code|pin)([-_\s]|$)/i;
-  const BLOCK_DISPLAY = /^(block|flex|grid|list-item|table|flow-root|table-caption|table-row-group|table-header-group|table-footer-group|table-row|-webkit-box)$/;
-  const INLINE_BLOCK = /^(inline-block|inline-flex|inline-grid|inline-table|table-cell|-webkit-inline-box)$/;
-  const SEMANTIC = /^(ul|ol|table|pre|blockquote|h[1-6]|code|details)$/;
-  const items = [];
-  const stash = [];
-  const stats = { nodes: 0, frames: 0 };
-  let chars = 0;
-  let stop = "";
-  const collapse = (value) => String(value || "").replace(/\s+/g, " ").trim();
-  const isSecret = (el) => {
-    if (el.localName !== "input" && el.localName !== "textarea") return false;
-    const auto = String(el.getAttribute("autocomplete") || "").toLowerCase();
-    return el.type === "password" || /(^|\s)(cc-|one-time-code)/.test(auto) || SECRET_HINT.test(`${el.getAttribute("name") || ""} ${el.id || ""}`);
-  };
-  const keep = (text3, end = "") => {
-    if (text3 === "") return "";
-    stash.push(text3);
-    return `
-
-${stash.length - 1}${end}
-
-`;
-  };
-  const expand = (text3) => text3.replace(/\u0001(\d+)[\u0002\u0003]/g, (_, index) => expand(stash[Number(index)]));
-  const flow = (text3) => text3.split("\n").map((line) => line.replace(/[ \t\f\v\u00a0\u2028\u2029]+/g, " ").trim().replace(/^· /, "")).join("\n").replace(/\n{3,}/g, "\n\n").replace(/\u0003\n\n(?=\u0001\d+\u0003)/g, "\n").trim();
-  const block = (text3) => expand(flow(text3));
-  const oneLine = (text3) => block(text3).replace(/\s*\n+\s*/g, " ").trim();
-  const styleOf = (el) => (el.ownerDocument.defaultView || window).getComputedStyle(el);
-  const childrenOf = (el) => {
-    if (el.shadowRoot) return el.shadowRoot.childNodes;
-    if (el.localName === "slot" && typeof el.assignedNodes === "function") {
-      const assigned = el.assignedNodes();
-      if (assigned.length > 0) return assigned;
-    }
-    return el.childNodes;
-  };
-  const over2 = () => {
-    if (stop) return true;
-    if (chars > limits.chars) stop = `the text passed ${limits.chars} characters`;
-    else if (stats.nodes > limits.nodes) stop = `the page has more than ${limits.nodes} nodes`;
-    else if (stats.nodes % 512 === 0 && performance.now() - started > limits.ms) stop = `reading took longer than ${limits.ms} ms`;
-    return stop !== "";
-  };
-  const roleOf = (el) => el.getAttribute("role") || ROLES[el.localName] || (el.localName === "input" ? INPUT_ROLES[el.type] || "textbox" : el.isContentEditable ? "textbox" : el.localName);
-  const sized2 = (el) => {
-    const box = el.getBoundingClientRect();
-    return box.width > 0 && box.height > 0;
-  };
-  const itemFor = (el, style) => {
-    if (items.length >= limits.items || style.visibility !== "visible" || !el.matches(ITEM) || !sized2(el)) return null;
-    const item = { role: roleOf(el) };
-    const secret = isSecret(el);
-    if (el.href) item.href = String(el.href);
-    if ((el.localName === "input" || el.localName === "textarea") && !secret && !NO_VALUE_TYPES.has(el.type) && el.value) item.value = String(el.value).slice(0, 120);
-    if (el.localName === "select" && el.selectedOptions?.length) item.value = collapse([...el.selectedOptions].map((option) => option.label || option.text).join(", ")).slice(0, 120);
-    if (el.checked) item.checked = true;
-    if (el.disabled) item.disabled = true;
-    items.push(item);
-    return { item, number: items.length, secret };
-  };
-  const nameOf2 = (el, text3, secret) => collapse(
-    el.getAttribute("aria-label") || text3 || (el.localName === "input" && !secret && NO_VALUE_TYPES.has(el.type) ? el.value : "") || el.getAttribute("placeholder") || el.title || el.getAttribute("alt") || el.querySelector?.("img[alt]")?.alt || el.getAttribute("name") || ""
-  ).slice(0, 80);
-  const fenced = (code, lang) => {
-    const longest = Math.max(2, ...(code.match(/`{3,}/g) || []).map((run2) => run2.length));
-    const fence = "`".repeat(longest + 1);
-    return `${fence}${lang}
-${code.replace(/\n+$/, "")}
-${fence}`;
-  };
-  const langOf = (el) => {
-    const names = `${el.className || ""} ${el.querySelector?.("code")?.className || ""}`;
-    return /(?:^|\s)(?:lang|language)-([\w+#.-]+)/.exec(names)?.[1] || "";
-  };
-  const list = (el, ctx) => {
-    const ordered = el.localName === "ol";
-    let number = ordered ? Number(el.getAttribute("start") || 1) || 1 : 1;
-    const lines = [];
-    for (const child of childrenOf(el)) {
-      if (over2()) break;
-      if (child.nodeType !== 1 || child.localName !== "li") {
-        const loose = block(render(child, ctx));
-        if (loose) lines.push(loose);
-        continue;
-      }
-      const style = styleOf(child);
-      if (style.display === "none") continue;
-      let body2 = block(children(child, { ...ctx, depth: ctx.depth + 1, shown: style.visibility === "visible" }));
-      if (!body2.includes("```")) body2 = body2.replace(/\n{2,}/g, "\n");
-      const marker = ordered ? `${number++}. ` : "- ";
-      if (body2 === "") continue;
-      const pad2 = " ".repeat(marker.length);
-      lines.push(body2.split("\n").map((line, index) => (index === 0 ? marker : line ? pad2 : "") + line).join("\n"));
-    }
-    return keep(lines.join("\n"));
-  };
-  const cellText3 = (cell, ctx) => block(children(cell, ctx)).replace(/\n+/g, " <br> ").replace(/\|/g, "\\|");
-  const layoutTable = (table, rows2) => {
-    const role = table.getAttribute("role");
-    if (role === "presentation" || role === "none") return true;
-    if (table.querySelector("table")) return true;
-    return !rows2.some((row) => row.cells.length > 1);
-  };
-  const tableMarkdown = (table, ctx) => {
-    const rows2 = [...table.rows].filter((row) => styleOf(row).display !== "none");
-    const caption = table.caption ? oneLine(children(table.caption, ctx)) : "";
-    if (layoutTable(table, rows2)) {
-      return rows2.map((row) => [...row.cells].map((cell) => `
-
-${children(cell, ctx)}
-
-`).join("")).join("");
-    }
-    const grid = [];
-    const carry = [];
-    let width = 0;
-    for (const row of rows2.slice(0, limits.tableRows + 1)) {
-      if (over2()) break;
-      const line = [];
-      let column = 0;
-      const place = () => {
-        while (carry[column]?.left > 0) {
-          line[column] = carry[column].text;
-          carry[column].left -= 1;
-          column += 1;
-        }
-      };
-      for (const cell of row.cells) {
-        place();
-        if (styleOf(cell).display === "none") continue;
-        const text3 = cellText3(cell, ctx);
-        const span = Math.max(1, Math.min(limits.tableCols, Number(cell.colSpan) || 1));
-        const down = Math.max(1, Math.min(limits.tableRows, Number(cell.rowSpan) || 1));
-        for (let offset = 0; offset < span; offset += 1) {
-          line[column] = offset === 0 ? text3 : "";
-          if (down > 1) carry[column] = { text: offset === 0 ? text3 : "", left: down - 1 };
-          column += 1;
-        }
-      }
-      place();
-      width = Math.max(width, line.length);
-      grid.push(line);
-    }
-    width = Math.min(width, limits.tableCols);
-    if (grid.length === 0 || width === 0) return caption ? `
-
-${caption}
-
-` : "";
-    const format = (cells) => `| ${Array.from({ length: width }, (_, index) => cells[index] ?? "").join(" | ")} |`;
-    const out = [format(grid[0]), `|${" --- |".repeat(width)}`, ...grid.slice(1).map(format)];
-    if (rows2.length > limits.tableRows + 1) out.push(`… (table cut: ${rows2.length - limits.tableRows - 1} more rows)`);
-    return `${caption ? `
-
-Table: ${caption}` : ""}${keep(out.join("\n"))}`;
-  };
-  const frame3 = (el, ctx) => {
-    let doc = null;
-    try {
-      doc = el.contentDocument;
-    } catch {
-      doc = null;
-    }
-    const address = (() => {
-      try {
-        return doc?.location?.href || el.src || el.getAttribute("src") || "about:blank";
-      } catch {
-        return el.src || "about:blank";
-      }
-    })();
-    if (!doc) return `
-
-[iframe (cross-origin, not readable): ${address}]
-
-`;
-    if (ctx.frames >= limits.frameDepth) return `
-
-[iframe (nested too deep, not read): ${address}]
-
-`;
-    stats.frames += 1;
-    const title = collapse(el.title || doc.title);
-    const body2 = doc.body ? block(children(doc.body, { ...ctx, frames: ctx.frames + 1, depth: ctx.depth + 1, shown: true, pre: false })) : "";
-    return keep(`[iframe: ${title ? `${title} (${address})` : address}]
-${body2 || "(no text)"}
-[iframe end]`);
-  };
-  function children(el, ctx) {
-    let out = "";
-    for (const child of childrenOf(el)) {
-      if (over2()) break;
-      out += render(child, ctx);
-    }
-    return out;
-  }
-  function render(node, ctx) {
-    stats.nodes += 1;
-    if (node.nodeType === 3) {
-      if (!ctx.shown) return "";
-      const data = node.data.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
-      const text3 = ctx.pre ? data : data.replace(/[\t\n\r ]+/g, " ");
-      chars += text3.length;
-      return text3;
-    }
-    if (node.nodeType !== 1) return "";
-    const el = node;
-    const tag = el.localName;
-    if (SKIP.has(tag) || ctx.depth > limits.depth || over2()) return "";
-    const style = styleOf(el);
-    const display = style.display;
-    if (display === "none" || style.contentVisibility === "hidden") return "";
-    const shown = style.visibility === "visible";
-    const keepsSpace = String(style.whiteSpace || "").startsWith("pre") || style.whiteSpace === "break-spaces";
-    const next = { ...ctx, depth: ctx.depth + 1, shown };
-    if (display === "contents" && !SEMANTIC.test(tag) && !el.matches(ITEM)) return children(el, next);
-    if (style.overflowX !== "visible" || style.overflowY !== "visible") {
-      const box = el.getBoundingClientRect();
-      if (box.width === 0 || box.height === 0) return "";
-    }
-    if (tag === "br") return "\n";
-    if (tag === "hr") return "\n\n---\n\n";
-    if (tag === "img") {
-      const alt = collapse(el.getAttribute("alt"));
-      return shown && alt ? `[image: ${alt}]` : "";
-    }
-    if (tag === "canvas") {
-      const box = el.getBoundingClientRect();
-      return box.width >= 200 && box.height >= 100 ? "\n\n[canvas: drawn content, not readable]\n\n" : "";
-    }
-    if (tag === "iframe" || tag === "frame") {
-      const box = el.getBoundingClientRect();
-      return tag === "iframe" && (box.width < 2 || box.height < 2) ? "" : frame3(el, next);
-    }
-    const found = itemFor(el, style);
-    const mark2 = found ? `[#${found.number}]` : "";
-    if (tag === "input" || tag === "textarea" || tag === "select") {
-      if (found) found.item.name = nameOf2(el, tag === "select" ? "" : el.labels?.[0] ? collapse(el.labels[0].textContent) : "", found.secret);
-      return mark2 ? ` ${mark2} ` : "";
-    }
-    let body2;
-    if (tag === "pre") {
-      const code = shown ? String(el.innerText || el.textContent || "") : "";
-      chars += code.length;
-      body2 = code.trim() ? keep(fenced(code, langOf(el))) : "";
-    } else if (tag === "table") {
-      body2 = tableMarkdown(el, next);
-    } else if (tag === "ul" || tag === "ol") {
-      body2 = list(el, next);
-    } else if (tag === "details" && !el.open) {
-      const summary = [...el.children].find((child) => child.localName === "summary");
-      body2 = summary ? render(summary, next) : "";
-    } else {
-      body2 = children(el, { ...next, pre: keepsSpace });
-    }
-    if (found) found.item.name = nameOf2(el, oneLine(body2), found.secret);
-    const level = /^h([1-6])$/.exec(tag)?.[1] || (el.getAttribute("role") === "heading" ? el.getAttribute("aria-level") || "2" : "");
-    if (level) {
-      const title = oneLine(body2);
-      return title ? `
-
-${"#".repeat(Math.min(6, Number(level) || 2))} ${title}${mark2}
-
-` : mark2;
-    }
-    if (tag === "code" && !ctx.pre) {
-      const code = oneLine(body2);
-      if (!code) return mark2;
-      const ticks = code.includes("`") ? "``" : "`";
-      return `${ticks}${code}${ticks}${mark2}`;
-    }
-    if (tag === "blockquote") {
-      const quoted2 = block(body2);
-      return quoted2 ? keep(quoted2.split("\n").map((line) => line ? `> ${line}` : ">").join("\n")) : "";
-    }
-    const end = body2.trimEnd().length;
-    const marked2 = mark2 ? `${body2.slice(0, end)}${mark2}${body2.slice(end)}` : body2;
-    if (ctx.pre && !BLOCK_DISPLAY.test(display)) return marked2;
-    if (keepsSpace && BLOCK_DISPLAY.test(display) && tag !== "pre") {
-      return keep(expand(marked2).replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").replace(/^\n+|\s+$/g, ""), "");
-    }
-    if (BLOCK_DISPLAY.test(display)) return `
-
-${marked2}
-
-`;
-    if (INLINE_BLOCK.test(display)) return ` ${marked2} `;
-    if (tag === "li") return ` · ${marked2}`;
-    return marked2;
-  }
-  const body = document.body;
-  let text2 = "";
-  if (body) {
-    text2 = block(render(body, { depth: 0, frames: 0, shown: true, pre: false })).replace(/\u00a0/g, " ");
-  }
-  if (text2.length > limits.chars) {
-    text2 = text2.slice(0, limits.chars);
-    stop ||= `the text passed ${limits.chars} characters`;
-  }
-  const page = {
-    url: location.href,
-    title: document.title,
-    lang: document.documentElement.lang || "",
-    description: document.querySelector('meta[name="description"]')?.content || "",
-    selection: String(getSelection() || "").slice(0, 4e3),
-    format: "markdown",
-    text: text2,
-    items,
-    stats: { ...stats, ms: Math.round(performance.now() - started) }
-  };
-  if (stop) page.truncated = stop;
-  return page;
-}
-var readPageScript = (limits = READ_LIMITS) => `(${readPage})(${JSON.stringify(limits)})`;
-var READ_PAGE_SCRIPT = readPageScript();
-
 // src/client/bot-browsers.js
+var readPageScriptPromise;
+var loadReadPageScript = () => readPageScriptPromise ??= Promise.resolve().then(() => (init_read_page(), read_page_exports)).then(
+  (mod) => mod.READ_PAGE_SCRIPT,
+  (err) => {
+    readPageScriptPromise = void 0;
+    throw err;
+  }
+);
 var STORE_KEY = STORAGE.browsers;
 var MAX_LIVE = 6;
 var READ_TIMEOUT_MS = 1e4;
@@ -36794,7 +36867,8 @@ function createBotBrowsers({ bridge: bridge3, createSource: createSource2, stora
         timer3 = setTimeout(() => reject(new Error("The page took too long to read.")), READ_TIMEOUT_MS);
       });
       try {
-        return await Promise.race([entry.element.executeJavaScript(READ_PAGE_SCRIPT), timeout]);
+        const script = await Promise.race([loadReadPageScript(), timeout]);
+        return await Promise.race([entry.element.executeJavaScript(script), timeout]);
       } finally {
         clearTimeout(timer3);
       }
@@ -41112,15 +41186,27 @@ body[data-ds-dark-theme] .jcd-scrim{background:rgba(0,0,0,.5)}
 .bt-settings-usage[data-off]{position:absolute;top:0;left:var(--bt-set-nav-w);width:calc(var(--bt-set-w) - var(--bt-set-nav-w));height:100%;box-sizing:border-box;content-visibility:hidden;visibility:hidden;opacity:0;overflow:hidden;pointer-events:none}
 .bt-settings-main{flex:none;display:flex;flex-direction:column;min-width:0;min-height:0;width:calc(var(--bt-set-w) - var(--bt-set-nav-w));height:var(--bt-set-h)}
 .bt-settings-head{display:flex;align-items:center;gap:10px;min-height:32px;padding:20px 60px 12px 28px}
-.bt-settings-head h2{margin:0;font-size:22px;line-height:30px;font-weight:600;letter-spacing:-.015em}
+.bt-settings-head h2{view-transition-name:bt-set-title;margin:0;font-size:22px;line-height:30px;font-weight:600;letter-spacing:-.015em}
 .bt-settings-head[data-parts]{padding-bottom:4px}
-.bt-settings-head>.bt-icon-btn{animation:bt-back-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-fade .12s ease-out}
+.bt-settings-head>.bt-icon-btn{view-transition-name:bt-set-back;animation:bt-back-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-fade .12s ease-out}
 @keyframes bt-back-in{from{translate:6px 0;scale:.8}}
 .bt-settings-scroll{flex:1;min-height:0;overflow-x:clip;overflow-y:auto;box-sizing:border-box;padding:4px 28px 28px;display:flex;flex-direction:column;gap:24px;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--bt-ink) 18%,transparent) transparent}
+.bt-settings-page{view-transition-name:bt-set-page}
 @media (prefers-reduced-motion:no-preference){
   .bt-settings-page[data-move=in]>:not(.bt-us){animation:bt-page-in .16s ease-out backwards}
   .bt-settings-page[data-move=out]>:not(.bt-us){animation:bt-page-out .16s ease-out backwards}
+  :root:has(.bt-settings)[data-bt-page-move=in]::view-transition-new(bt-set-page){animation:bt-vt-from .18s ease-out both}
+  :root:has(.bt-settings)[data-bt-page-move=in]::view-transition-old(bt-set-page){animation:bt-vt-to .18s ease-out both}
+  :root:has(.bt-settings)[data-bt-page-move=in]::view-transition-old(bt-set-tabs),:root:has(.bt-settings)[data-bt-page-move=in]::view-transition-old(bt-set-title){animation:bt-vt-out .18s ease-out both}
+  :root:has(.bt-settings)[data-bt-page-move=in]::view-transition-new(bt-set-back),:root:has(.bt-settings)[data-bt-page-move=in]::view-transition-new(bt-set-title){animation:bt-fade .18s ease-out both}
+  :root:has(.bt-settings)[data-bt-page-move=out]::view-transition-old(bt-set-page){animation:bt-vt-from .18s ease-out both}
+  :root:has(.bt-settings)[data-bt-page-move=out]::view-transition-new(bt-set-page){animation:bt-vt-to .18s ease-out both}
+  :root:has(.bt-settings)[data-bt-page-move=out]::view-transition-old(bt-set-back),:root:has(.bt-settings)[data-bt-page-move=out]::view-transition-old(bt-set-title){animation:bt-vt-out .18s ease-out both}
+  :root:has(.bt-settings)[data-bt-page-move=out]::view-transition-new(bt-set-tabs),:root:has(.bt-settings)[data-bt-page-move=out]::view-transition-new(bt-set-title){animation:bt-fade .18s ease-out both}
 }
+@keyframes bt-vt-from{from{opacity:0;transform:translateX(12px)}}
+@keyframes bt-vt-to{to{opacity:0;transform:translateX(-12px)}}
+@keyframes bt-vt-out{to{opacity:0}}
 @keyframes bt-page-in{from{transform:translateX(12px)}}
 @keyframes bt-page-out{from{transform:translateX(-12px)}}
 .bt-settings-close{position:absolute;top:20px;right:20px;width:32px;height:32px;border-radius:50%;border:0;background:var(--bt-hover);color:var(--bt-ink-2);display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
@@ -41140,6 +41226,7 @@ body[data-ds-dark-theme] .jcd-scrim{background:rgba(0,0,0,.5)}
 .bt-settings-chip{flex:none;font-size:11px;line-height:18px;padding:0 7px;border-radius:999px;background:var(--bt-accent-soft);color:var(--bt-ink)}
 /* Scroll-spy anchors under the title for multi-part domains. */
 .bt-settings-anchors{position:relative;flex:none;display:flex;align-items:center;gap:2px;padding:0 22px;border-bottom:.5px solid var(--bt-line);overflow-x:auto;scrollbar-width:none}
+.bt-settings-anchors{view-transition-name:bt-set-tabs}
 .bt-settings-anchors::-webkit-scrollbar{display:none}
 .bt-settings-anchors>.bt-thumb{top:auto;bottom:-.5px;height:2px;border-radius:999px;background:var(--bt-ink)}
 .bt-anchor{position:relative;z-index:1;flex:none;display:inline-flex;align-items:center;gap:6px;height:38px;padding:0 6px;margin:0 4px;border:0;background:none;color:var(--bt-ink-2);font:inherit;font-size:13px;line-height:18px;cursor:pointer;white-space:nowrap;transition:color .14s ease}
@@ -42265,7 +42352,8 @@ body :is([data-bt-composer],.bt-to-bottom){-webkit-backdrop-filter:none!importan
 body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-bcard-x{background:var(--bt-main)}
 body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-us-tip,body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-menu.bt-sel-menu{background:var(--bt-card)}
 body:is([data-bt-effects=reduced],[data-bt-effects=off]) :is(.bt-pill-mem-in,.bt-pill-go,.bt-pill-swap>*,.bt-typing-bg,.bt-toast[data-leaving]){filter:none!important}
-body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-shimmer{animation:none!important;background:none;color:var(--bt-ink-2)}
+body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-shimmer{animation:none!important;background:none;color:var(--bt-ink-2);will-change:auto}
+body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-typing .bt-mark-live{will-change:auto}
 body:is([data-bt-effects=reduced],[data-bt-effects=off]) :is(.bt-mem-skel-block span,.bt-us-skel,.bt-im-qr-blank){animation:none!important;background:var(--bt-hover)}
 body[data-bt-effects=reduced] :is(.bt-badge-alert,.bt-voice-ring,.bt-us-note::before,.bt-im-dot[data-state=connecting],.bt-agent-ava.bt-run,.bt-mic[aria-pressed=true]){animation:none!important}
 body[data-bt-effects=off] [data-bt-center]{transition:none!important}
@@ -42337,12 +42425,12 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 [data-bt-running]{display:block!important;width:100%;min-height:0!important;margin:0!important;padding:0!important}
 [data-bt-running]>span:not([role=status]){display:none!important}
 [data-bt-flow]>.bt-typing{margin-top:var(--bt-flow-gap,12px)!important}
-.bt-typing{display:flex;align-items:center;gap:12px;width:fit-content;max-width:100%;height:36px;min-width:0;box-sizing:border-box;padding-inline:8px 4px;transform-origin:0 50%;animation:bt-typing-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing} backwards}
+.bt-typing{display:flex;align-items:center;gap:12px;width:fit-content;max-width:100%;height:36px;min-width:0;box-sizing:border-box;padding-inline:8px 4px;contain:layout style;transform-origin:0 50%;animation:bt-typing-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing} backwards}
+.bt-typing .bt-mark-live{will-change:transform}
 .bt-typing[data-exiting]{animation:bt-typing-out .14s cubic-bezier(.22,1,.36,1) forwards}
 .bt-typing>.bt-typing-mark{display:inline-flex;flex-shrink:0}
 .bt-typing>.bt-mark,.bt-typing>.bt-cluster,.bt-typing>.bt-typing-mark>.bt-mark,.bt-typing>.bt-typing-mark>.bt-cluster{flex-shrink:0}
-.bt-typing .bt-mark{cursor:pointer;transition:filter .16s ease-out}
-.bt-typing .bt-mark:hover{filter:drop-shadow(0 2px 4px rgba(0,0,0,.18))}
+.bt-typing .bt-mark{cursor:pointer}
 .bt-typing-text{display:flex;align-items:center;flex:0 1 auto;min-width:0;animation:bt-typing-label .22s ease-out .2s backwards}
 .bt-typing-label{display:inline-flex;align-items:center;gap:6px;min-width:0;animation:bt-typing-label .22s ease-out backwards}
 .bt-typing-label>.bt-shimmer{font-size:14px;line-height:22px;font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -42377,7 +42465,7 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 @keyframes bt-typing-out{from{opacity:1;transform:scale(1)}to{opacity:0;transform:scale(.92);filter:var(--bt-fx-blur-3,blur(3px))}}
 @keyframes bt-typing-label{from{opacity:0;filter:var(--bt-fx-blur-5,blur(5px));transform:translateY(3px)}}
 /* Shimmer: a stepped sweep clipped to the text. */
-.bt-shimmer{color:transparent;background:linear-gradient(90deg,var(--bt-shimmer-base) 0%,var(--bt-shimmer-base) 25%,var(--bt-ink) 60%,var(--bt-shimmer-base) 75%,var(--bt-shimmer-base) 100%);background-size:200% 100%;-webkit-background-clip:text;background-clip:text;animation:bt-shimmer 2.2s steps(60) infinite;--bt-shimmer-base:color-mix(in srgb,var(--bt-ink) 40%,transparent)}
+.bt-shimmer{display:inline-block;contain:paint;will-change:transform;color:transparent;background:linear-gradient(90deg,var(--bt-shimmer-base) 0%,var(--bt-shimmer-base) 25%,var(--bt-ink) 60%,var(--bt-shimmer-base) 75%,var(--bt-shimmer-base) 100%);background-size:200% 100%;-webkit-background-clip:text;background-clip:text;animation:bt-shimmer 2.2s steps(60) infinite;--bt-shimmer-base:color-mix(in srgb,var(--bt-ink) 40%,transparent)}
 @keyframes bt-shimmer{from{background-position:200% 0}to{background-position:-200% 0}}
 /* New rows slide up; a reply that replaces the activity row grows out of its corner. */
 [data-bt-enter="new"]{animation:bt-row-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
@@ -42392,13 +42480,14 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-typing-bg,.bt-typing-bg-ico,.bt-typing-bg:hover:not(:disabled) .bt-typing-bg-ico{filter:none;transform:none}
 .bt-typing-bg:active:not(:disabled){scale:none}
 .bt-typing-task:active:not(:disabled){scale:none}
-.bt-shimmer{animation:none;background:none;color:var(--bt-ink-2)}
+.bt-shimmer{animation:none;background:none;color:var(--bt-ink-2);will-change:auto}
+.bt-typing .bt-mark-live{will-change:auto}
 [data-bt-enter="new"]{animation:none}
 [data-bt-enter="after-collapse"]{animation:bt-fade-in .12s ease-out}
 }
 @keyframes bt-fade-in{from{opacity:0}to{opacity:1}}
 @keyframes bt-fade-out{from{opacity:1}to{opacity:0}}
-[data-bt-composer]{display:flex!important;flex-direction:row!important;flex-wrap:wrap!important;align-items:center!important;gap:0!important;min-height:44px!important;border-radius:22px!important;padding:7.5px!important;box-sizing:border-box;background:var(--bt-glass-bg)!important;-webkit-backdrop-filter:blur(20px) saturate(180%)!important;backdrop-filter:blur(20px) saturate(180%)!important;border:.5px solid var(--bt-glass-rim)!important;box-shadow:var(--bt-glass-shadow),0 0 0 1px rgba(228,228,228,.04)!important;transition:border-color .15s ease,background-color .15s ease,${spring(SPRING_SHAPE, "border-radius")}!important}
+[data-bt-composer]{display:flex!important;flex-direction:row!important;flex-wrap:wrap!important;align-items:center!important;gap:0!important;min-height:44px!important;border-radius:22px!important;padding:7.5px!important;box-sizing:border-box;background:var(--bt-glass-bg)!important;border:.5px solid var(--bt-glass-rim)!important;box-shadow:var(--bt-glass-shadow),0 0 0 1px rgba(228,228,228,.04)!important;transition:border-color .15s ease,background-color .15s ease,${spring(SPRING_SHAPE, "border-radius")}!important}
 [data-bt-composer]:hover,[data-bt-composer]:focus-within{border-color:var(--bt-line-2)!important}
 /* Embedded phone browsers may report zero safe-area insets even when the screen
    corners clip content. Keep a minimum gutter as well as honoring larger insets. */
@@ -45162,6 +45251,7 @@ var MIRROR_ATTRS = [
 ];
 var MIRROR_BY_SOURCE = new Map(MIRROR_ATTRS);
 var CENTER_SELECTORS = ['[class*="_centerCol"]', ".dshDesktopConversationSurface"];
+var COLUMN_SELECTORS = ['[class*="_column"]', '[class*="_scrollBody"]'];
 var FLAG_RULES = [
   ["data-bt-center", CENTER_SELECTORS],
   ["data-bt-scroll", ["[data-conversation-scroll]"]],
@@ -45174,6 +45264,7 @@ var FLAG_RULES = [
 ];
 var ALL_SOURCE_SELECTOR = [
   ...FLAG_RULES.flatMap(([, sels]) => sels),
+  ...COLUMN_SELECTORS,
   ...MIRROR_ATTRS.map(([from]) => `[${from}]`)
 ].join(",");
 var TAIL_NODE_SELECTOR = '[data-chat-following-tail],[class*="_toBottomSlot"],[class*="_toBottomSlot"] > button';
@@ -45212,6 +45303,9 @@ function stampOne(el) {
     if (el.hasAttribute(from)) setAttrIfChanged(el, to, el.getAttribute(from) ?? "");
     else removeAttrIfPresent(el, to);
   }
+  const inConversationScroll = el.closest?.("[data-conversation-scroll]") !== null;
+  if (inConversationScroll && COLUMN_SELECTORS.some((sel) => el.matches?.(sel))) setAttrIfChanged(el, "data-bt-column", "");
+  else removeAttrIfPresent(el, "data-bt-column");
   syncTailState(el);
 }
 function syncDshAncestors(node) {
@@ -45299,6 +45393,9 @@ function installDshAdapter(doc = document, subscribeCovered) {
             const scroller = target2.closest?.("[data-conversation-scroll]");
             if (scroller) dirtyScrollers.add(scroller);
           }
+          const inConversationScroll = target2.closest?.("[data-conversation-scroll]") !== null;
+          if (inConversationScroll && COLUMN_SELECTORS.some((sel) => target2.matches?.(sel))) setAttrIfChanged(target2, "data-bt-column", "");
+          else removeAttrIfPresent(target2, "data-bt-column");
           continue;
         }
         if (name === "data-chat-following-tail") {
@@ -45317,6 +45414,7 @@ function installDshAdapter(doc = document, subscribeCovered) {
           if (target2.hasAttribute(name)) setAttrIfChanged(target2, flag, "");
           else removeAttrIfPresent(target2, flag);
           if (name === "data-conversation-scroll") syncTailState(target2);
+          if (name === "data-conversation-scroll") syncDshNode(target2);
           if (name === "data-composer-card") {
             for (const tb of target2.querySelectorAll?.('[role="textbox"][contenteditable="true"], [data-bt-composer-input]') ?? []) {
               syncFlag(tb, "data-bt-composer-input", COMPOSER_INPUT_SELS);
@@ -60875,21 +60973,122 @@ function BtwTurnTail({ turn, sessionId, useRoster, actions }) {
 }
 
 // src/shared/file-chunks.js
-async function* fileChunks(call2, target) {
-  let offset = 0;
-  let version2;
-  for (; ; ) {
+function decodeBase64Bytes(b64) {
+  if (typeof Buffer !== "undefined") {
+    const buf = Buffer.from(b64, "base64");
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  const raw = atob(b64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) out[i] = raw.charCodeAt(i);
+  return out;
+}
+async function* fileChunks(call2, target, options = {}) {
+  const { callBinary, signal, onProgress } = options;
+  const pipeline = Math.max(1, Math.min(2, Number.isInteger(options.pipeline) ? options.pipeline : callBinary ? 2 : 1));
+  const internalAbort = new AbortController();
+  const onCallerAbort = () => internalAbort.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) internalAbort.abort(signal.reason);
+    else signal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+  const effectiveSignal = internalAbort.signal;
+  const fetchChunk = async (offset, version2, chunkSignal = effectiveSignal) => {
+    chunkSignal.throwIfAborted?.();
+    if (callBinary) {
+      const { value, binary: binary2 } = await callBinary(
+        "file-download",
+        { ...target, offset, binary: true, ...version2 === void 0 ? {} : { version: version2 } },
+        void 0,
+        { signal: chunkSignal }
+      );
+      const bytes = binary2 instanceof Uint8Array ? binary2 : decodeBase64Bytes(value.bytes ?? "");
+      return { part: value, bytes };
+    }
     const part = await call2("file-download", { ...target, offset, ...version2 === void 0 ? {} : { version: version2 } });
-    const bytes = Uint8Array.from(atob(part.bytes), (char) => char.charCodeAt(0));
-    if (part.nextOffset === void 0) {
-      yield { ...part, data: bytes };
+    return { part, bytes: decodeBase64Bytes(part.bytes ?? "") };
+  };
+  try {
+    const first = await fetchChunk(0, void 0);
+    if (first.part.nextOffset === void 0) {
+      onProgress?.(first.bytes.length, first.part.size ?? first.bytes.length);
+      yield { ...first.part, data: first.bytes };
       return;
     }
-    if (part.nextOffset !== offset + bytes.length || part.done !== true && bytes.length === 0 || version2 !== void 0 && version2 !== part.version) throw new Error("This file is no longer available");
-    yield { ...part, data: bytes };
-    if (part.done === true) return;
-    offset = part.nextOffset;
-    version2 = part.version;
+    if (first.part.nextOffset !== first.bytes.length || first.part.done !== true && first.bytes.length === 0) {
+      throw new Error("This file is no longer available");
+    }
+    const totalSize = first.part.size;
+    const version2 = first.part.version;
+    const chunkStep = first.bytes.length;
+    onProgress?.(first.part.nextOffset, totalSize ?? first.part.nextOffset);
+    yield { ...first.part, data: first.bytes };
+    if (first.part.done === true) return;
+    let expectedOffset = first.part.nextOffset;
+    const canPipeline = pipeline > 1 && Number.isSafeInteger(totalSize) && totalSize > expectedOffset && chunkStep > 0;
+    if (canPipeline) {
+      const queue2 = [];
+      let nextReqOffset = expectedOffset;
+      let fellBackToSequential = false;
+      const enqueue = () => {
+        while (queue2.length < pipeline && nextReqOffset < totalSize) {
+          const reqOffset = nextReqOffset;
+          nextReqOffset += chunkStep;
+          const itemAbort = new AbortController();
+          const onParentAbort = () => itemAbort.abort(effectiveSignal.reason);
+          if (effectiveSignal.aborted) itemAbort.abort(effectiveSignal.reason);
+          else effectiveSignal.addEventListener("abort", onParentAbort, { once: true });
+          const promise = fetchChunk(reqOffset, version2, itemAbort.signal).finally(() => {
+            effectiveSignal.removeEventListener("abort", onParentAbort);
+          });
+          promise.catch(() => {
+          });
+          queue2.push({ reqOffset, promise, abort: () => itemAbort.abort() });
+        }
+      };
+      enqueue();
+      try {
+        while (queue2.length > 0) {
+          const head = queue2.shift();
+          const { part, bytes } = await head.promise;
+          if (part.nextOffset !== expectedOffset + bytes.length || part.done !== true && bytes.length === 0 || version2 !== void 0 && version2 !== part.version) {
+            throw new Error("This file is no longer available");
+          }
+          expectedOffset = part.nextOffset;
+          onProgress?.(expectedOffset, part.size ?? expectedOffset);
+          if (part.done === true) {
+            yield { ...part, data: bytes };
+            return;
+          }
+          if (bytes.length !== chunkStep) {
+            while (queue2.length > 0) queue2.shift().abort();
+            yield { ...part, data: bytes };
+            fellBackToSequential = true;
+            break;
+          }
+          enqueue();
+          yield { ...part, data: bytes };
+        }
+      } finally {
+        while (queue2.length > 0) queue2.shift().abort();
+      }
+      if (!fellBackToSequential) {
+        throw new Error("This file is no longer available");
+      }
+    }
+    for (; ; ) {
+      const { part, bytes } = await fetchChunk(expectedOffset, version2);
+      if (part.nextOffset !== expectedOffset + bytes.length || part.done !== true && bytes.length === 0 || version2 !== void 0 && version2 !== part.version) {
+        throw new Error("This file is no longer available");
+      }
+      expectedOffset = part.nextOffset;
+      onProgress?.(expectedOffset, part.size ?? expectedOffset);
+      yield { ...part, data: bytes };
+      if (part.done === true) return;
+    }
+  } finally {
+    internalAbort.abort();
+    signal?.removeEventListener?.("abort", onCallerAbort);
   }
 }
 
@@ -63855,6 +64054,7 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
 var import_react56 = require("react");
 var import_react_dom11 = require("react-dom");
 init_i18n();
+init_text();
 var PHRASE_HOLD_MS = 800;
 var STREAM_PAUSE_MS = 3e3;
 var drawPhrase = (pool) => t(pool[Math.min(pool.length - 1, Math.floor(Math.random() * pool.length))]);
@@ -63868,11 +64068,26 @@ function pickActivity({ tools, localNote, localAt = 0, streaming = false, stream
 function backgroundActivity() {
   return null;
 }
-var freshInputAt = (submissions, steeredAt) => Math.max(
-  0,
-  steeredAt ?? 0,
-  ...(submissions ?? []).filter((sub2) => sub2.placement !== "queued").map((sub2) => sub2.time)
-);
+var freshInputAt = (_submissions, steeredAt) => Math.max(0, steeredAt ?? 0);
+function serverSteeredAt({ sessionId, bot, work }) {
+  return work?.steered?.[currentPart(bot ?? { id: sessionId })];
+}
+function serverTurnStart({ sessionId, bot, room: room2, agentId, work }) {
+  const direct = work?.turns?.[sessionId];
+  if (direct !== void 0) return direct;
+  if (room2 !== void 0) {
+    const part = currentPart(room2);
+    if (sessionId === room2.id && part !== room2.id && work?.turns?.[part] !== void 0) return work.turns[part];
+    const memberStarts = (work?.rooms?.[room2.id] ?? []).filter((entry) => room2.members?.includes(entry.botId) && entry.tool !== "task" && entry.switching !== true && Number.isFinite(entry.since)).map((entry) => entry.since);
+    if (memberStarts.length > 0) return Math.min(...memberStarts);
+  }
+  if (bot !== void 0 && currentPart(bot) === sessionId) {
+    const entry = work?.bots?.[bot.id];
+    if (entry?.roomId === void 0 && Number.isFinite(entry?.since)) return entry.since;
+  }
+  if (agentId !== void 0 && Number.isFinite(work?.agents?.[agentId]?.since)) return work.agents[agentId].since;
+  return void 0;
+}
 var mountMissed = false;
 var runningSlot = null;
 function findHost() {
@@ -63997,15 +64212,15 @@ function useRowEntrances(replacing) {
 function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatus, useLive: useLive2, useSession, useWork, actions }) {
   const roster = useRoster((value) => value);
   const running = useSessionStatus((map) => map.get(sessionId)?.running === true);
-  const turnAt = useWork?.((work) => work.turns?.[sessionId]);
+  const bot = roster.byId[sessionId];
+  const room2 = roster.roomsById[sessionId];
+  const turnAt = useWork?.((work) => serverTurnStart({ sessionId, bot, room: room2, work }));
   const runAt = (0, import_react56.useRef)(0);
   if (!running) runAt.current = 0;
   else if (runAt.current === 0) runAt.current = Date.now();
   const liveKey = useLive2((state) => JSON.stringify(state[sessionId] ?? {}));
-  const steeredAt = useWork?.((work) => work.steered?.[sessionId]);
+  const steeredAt = useWork?.((work) => serverSteeredAt({ sessionId, bot, work }));
   const pendingInput = useSession((snapshot) => freshInputAt(snapshot?.pendingSubmissions, steeredAt));
-  const bot = roster.byId[sessionId];
-  const room2 = roster.roomsById[sessionId];
   const moveAt = useWork?.((work) => {
     const entry = bot !== void 0 ? work.bots?.[bot.id] : room2 !== void 0 ? work.rooms?.[room2.id]?.find((item) => item.self === true) : void 0;
     return entry?.switching === true && entry.folder === true && entry.roomId === void 0 ? entry.since : 0;
@@ -64045,6 +64260,7 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
   const fgVisible = rowVisible({ running, streaming, tools: selected ? [selected] : [], relaying, bot, room: room2 });
   const visible = moveAt !== 0 || fgVisible;
   const inputRef = (0, import_react56.useRef)(0);
+  if (!running) inputRef.current = 0;
   const inputAt = Math.max(inputRef.current, pendingInput);
   inputRef.current = inputAt;
   const want = !visible ? null : moveAt !== 0 ? { mode: "move", key: "move", label: t("Switching working folder"), state: "thinking" } : inputAt > (selected?.at ?? 0) ? { mode: "fg", key: `input:${inputAt}`, pool: PHRASES2.thinking, state: "thinking" } : selected ? { mode: "fg", key: selected.label ? `${selected.source}:${selected.label}` : `${selected.source}:working`, label: selected.label, pool: PHRASES2.working, state: selected.state ?? "working" } : { mode: "fg", key: "thinking", pool: PHRASES2.thinking, state: "thinking" };
@@ -79465,7 +79681,7 @@ var MODEL_MATCHERS = [
   ["anthropic", /(?<![a-z0-9])(?:anthropic|claude|(?:sonnet|opus|haiku)[-_.\s]?\d)/i],
   ["openai", /(?<![a-z0-9])(?:openai|chatgpt|codex)(?![a-z0-9])|(^|[/:\s_-])(gpt|o1|o3|o4)([-\d.\s/:]|$)/i],
   ["google", /(?<![a-z0-9])(?:google|gemini|vertex|gemma)/i],
-  ["xai", /(?<![a-z0-9])(?:xai|x[.-]ai|grok(?:\d|(?![a-z]))|spacexai)/i],
+  ["xai", /(?<![a-z0-9])(?:xai|x[.-]ai|grok(?:\d|(?![a-z]))|spacex[as]i)/i],
   ["qwen", /(^|[/:\s_-])(?:qwen|qwq|qvq)|(?<![a-z0-9])(?:dashscope|alibaba|aliyun|bailian|tongyi)(?![a-z0-9])|阿里云|百炼|通义/i],
   ["kimi", /(?<![a-z0-9])(?:moonshot(?:ai)?|kimi(?:\d|(?![a-z])))|月之暗面/i],
   ["zhipu", /(?<![a-z0-9])(?:zhipu|bigmodel|chatglm|z\.ai|zai(?![a-z0-9]))|(^|[/:\s_-])glm([-\d.\s/:]|$)|智谱/i],
@@ -79485,10 +79701,11 @@ var MODEL_MATCHERS = [
 var PLATFORM_MATCHERS = [
   ["azure", /\bazure\b/i],
   ["github", /\bgithub\b|\bcopilot\b/i],
-  ["volcengine", /\bvolcengine\b|\bvolcano\b|\bark\b|火山|方舟/i],
+  ["volcengine", /\bvolcengine\b|\bvolcano\b|\bbyteplus\b|\bmodelark\b|\bark\b|火山|方舟/i],
   ["tencent", /\btencent\b|腾讯云/i],
   ["siliconflow", /\bsiliconflow\b|\bsiliconcloud\b|硅基流动/i],
   ["openrouter", /\bopenrouter\b/i],
+  ["modelgo", /\bmodelgo\b|\bmodel-go\b/i],
   ["ollama", /\bollama\b/i],
   ["lmstudio", /\blm[\s_-]?studio\b/i],
   ["groq", /\bgroq\b/i],
@@ -79819,6 +80036,136 @@ var RAW_MARKS = {
         {
           "d": "M795.893 0C915.776 0 1012.95 97.9963 1012.95 218.88C1012.95 339.764 915.776 437.76 795.893 437.76L1011.2 654.869C1038.55 682.447 1019.18 729.6 980.504 729.6H361.77C161.97 729.6 0 566.273 0 364.8C0 163.327 161.97 0 361.77 0L795.893 0ZM361.77 145.92C241.89 145.92 144.708 243.916 144.708 364.8C144.708 485.684 241.89 583.68 361.77 583.68C481.649 583.68 578.831 485.684 578.831 364.8C578.831 243.916 481.649 145.92 361.77 145.92Z",
           "fill": "currentColor"
+        }
+      ]
+    ]
+  },
+  "modelgo": {
+    "kind": "svg",
+    "viewBox": "-3.75 -9.2 60 60",
+    "nodes": [
+      [
+        "defs",
+        null,
+        [
+          "linearGradient",
+          {
+            "id": "mg_p0",
+            "x1": "21.7998",
+            "y1": "5.7482",
+            "x2": "2.47965",
+            "y2": "34.308",
+            "gradientUnits": "userSpaceOnUse"
+          },
+          ["stop", { "stopColor": "#385AFF" }],
+          ["stop", { "offset": "0.2", "stopColor": "#577BFF" }],
+          ["stop", { "offset": "0.6", "stopColor": "#0410FF" }]
+        ],
+        [
+          "linearGradient",
+          {
+            "id": "mg_p1",
+            "x1": "25.5047",
+            "y1": "13.3531",
+            "x2": "43.8717",
+            "y2": "36.9938",
+            "gradientUnits": "userSpaceOnUse"
+          },
+          ["stop", { "offset": "0.025898", "stopColor": "#004ACB" }],
+          ["stop", { "offset": "0.331731", "stopColor": "#21C497" }],
+          ["stop", { "offset": "1", "stopColor": "#7322A5" }]
+        ],
+        [
+          "linearGradient",
+          {
+            "id": "mg_p2",
+            "x1": "39.8159",
+            "y1": "16.7124",
+            "x2": "45.936",
+            "y2": "36.9926",
+            "gradientUnits": "userSpaceOnUse"
+          },
+          ["stop", { "stopColor": "#24D880" }],
+          ["stop", { "offset": "0.286647", "stopColor": "#24D681" }],
+          ["stop", { "offset": "0.758498", "stopColor": "#0EC969" }],
+          ["stop", { "offset": "1", "stopColor": "#0CC265" }]
+        ],
+        [
+          "linearGradient",
+          {
+            "id": "mg_p3",
+            "x1": "38.7833",
+            "y1": "20.6591",
+            "x2": "19.9351",
+            "y2": "36.1293",
+            "gradientUnits": "userSpaceOnUse"
+          },
+          ["stop", { "stopColor": "#24D97E" }],
+          ["stop", { "offset": "0.757282", "stopColor": "#188DDA" }],
+          ["stop", { "offset": "1", "stopColor": "#247DC6" }]
+        ],
+        [
+          "linearGradient",
+          {
+            "id": "mg_p4",
+            "x1": "28.1043",
+            "y1": "6.51327",
+            "x2": "44.1096",
+            "y2": "36.7542",
+            "gradientUnits": "userSpaceOnUse"
+          },
+          ["stop", { "offset": "0.025898", "stopColor": "#13DA74" }],
+          ["stop", { "offset": "0.612591", "stopColor": "#13DA74" }],
+          ["stop", { "offset": "1", "stopColor": "#0BC264" }]
+        ]
+      ],
+      [
+        "path",
+        {
+          "d": "M10.7927 8.61695C13.5902 4.60534 19.1102 3.62125 23.1218 6.41871C27.1331 9.21619 28.1173 14.7353 25.3201 18.7468L16.1199 31.9412C13.3224 35.9525 7.8023 36.9367 3.79078 34.1394C-0.220836 31.342 -1.20492 25.8219 1.59254 21.8103L10.7927 8.61695ZM22.238 12.4587C20.6573 9.15782 16.0948 8.80762 14.0291 11.8289L4.77906 25.3582C3.624 27.0479 4.04641 29.3534 5.72535 30.5242L6.00464 30.7185C7.68324 31.889 9.99186 31.4893 11.1785 29.822L22.5789 13.8015C22.6902 13.6451 22.7076 13.4405 22.6248 13.2673L22.238 12.4587Z",
+          "fill": "url(#mg_p0)"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M40.6717 8.62475C37.8742 4.61318 32.3542 3.62906 28.3426 6.42651C24.3312 9.22404 23.347 14.7441 26.1443 18.7556L36.2254 33.2107C39.0228 37.2222 44.5419 38.2063 48.5535 35.4089C52.565 32.6116 53.5498 27.0924 50.7527 23.0808L40.6717 8.62475ZM29.4656 12.948C31.0463 9.64691 35.6089 9.29679 37.6746 12.3181L46.9246 25.8474C48.0796 27.537 47.6579 29.8416 45.9793 31.0124L45.7 31.2078C44.0214 32.3784 41.7128 31.9777 40.5262 30.3103L29.1248 14.2898C29.0137 14.1334 28.996 13.9287 29.0789 13.7556L29.4656 12.948Z",
+          "fill": "url(#mg_p1)"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M36.0445 17.4938C40.0713 14.6642 45.63 15.635 48.4596 19.6617L50.7838 22.9703C53.6131 26.9971 52.6425 32.5549 48.6158 35.3844C44.5891 38.2138 39.0313 37.2431 36.2018 33.2164L33.8766 29.9088C31.0471 25.8821 32.0178 20.3233 36.0445 17.4938ZM44.567 23.6334C43.2026 21.6918 40.5224 21.2234 38.5807 22.5875L36.8658 23.7926C36.5405 24.0212 36.4616 24.4702 36.69 24.7955L40.6021 30.3619C41.7314 31.969 43.9492 32.3564 45.5562 31.2272C47.1633 30.0979 47.5506 27.8801 46.4215 26.2731L44.567 23.6334Z",
+          "fill": "url(#mg_p2)"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M26.3091 8.38397C29.1212 4.38259 34.6447 3.41857 38.6461 6.23058C40.5996 7.60355 41.8284 9.62267 42.248 11.7955L33.8996 10.3774L33.8367 10.7463C32.3558 10.6871 30.8415 11.3282 29.8734 12.73L20.54 26.2479C19.4499 27.8269 19.8364 29.9895 21.4062 31.0928C22.9759 32.1959 25.1422 31.8279 26.2588 30.2677L33.3746 20.4674C34.0033 19.3825 34.8684 18.4161 35.9503 17.6515L38.9749 20.2866L39.3116 20.3434L39.2095 20.4915L39.264 20.5386L38.5242 21.4929L30.6669 32.9859C27.8549 36.9872 22.3313 37.9512 18.3299 35.1393C14.3286 32.3273 13.3645 26.8037 16.1765 22.8023L26.3091 8.38397Z",
+          "fill": "url(#mg_p3)"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M26.736 19.5942L25.9199 18.4422L28.9681 14.0742L29.7361 15.1542L26.736 19.5942Z",
+          "fill": "#016084"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M34.1038 30.1517L33.3838 29.0715L36.5038 24.5117L37.2238 25.4715L34.1038 30.1517Z",
+          "fill": "#0DAA5C"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M28.9443 5.94528C32.9198 3.45025 38.1963 4.49324 40.9102 8.38473L50.9902 22.8398C53.7131 26.7444 52.8523 32.0771 49.1055 34.9384L46.3418 30.9648C47.4995 29.7149 47.6832 27.7907 46.6826 26.3271L37.4326 12.7978C36.2298 11.0391 34.181 10.4245 32.3672 10.8681L28.9443 5.94528Z",
+          "fill": "url(#mg_p4)"
         }
       ]
     ]
@@ -87443,6 +87790,136 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
 // src/shared/release-notes-generated.js
 var RELEASE_NOTES = [
   {
+    "version": "0.4.12",
+    "date": "2026-12-12",
+    "notes": {
+      "zh": {
+        "items": [
+          "修复从 0.4.9 及更早版本升级后群聊历史消息重复重放的问题",
+          "清理升级残留的重复记录，恢复群聊搜索与记忆整理正常读取",
+          "修复崩溃恢复时偶发丢失群聊图片与文件附件的问题"
+        ],
+        "intro": "紧急修复升级后群聊历史消息重复刷屏与恢复丢图的问题。",
+        "sponsor": {
+          "title": "ModelGo 已内置",
+          "body": "一个 API Key 畅用主流顶尖模型，首充最高赠 $25。",
+          "provider": "modelgo",
+          "url": "https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=release_notes&campaign_id=dsbot&ad_group_id=release_notes"
+        }
+      },
+      "en": {
+        "items": [
+          "Fixed old group chat messages replaying after upgrading from v0.4.9 or earlier",
+          "Cleaned up duplicate upgrade records so group search and memory stay clean",
+          "Preserved images and file attachments during group chat crash recovery"
+        ],
+        "intro": "Hotfix stopping old group chat messages from replaying after upgrading and preserving recovery media.",
+        "sponsor": {
+          "title": "ModelGo built in",
+          "body": "One API key for leading models. Up to $25 bonus on first top-up.",
+          "provider": "modelgo",
+          "url": "https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=release_notes&campaign_id=dsbot&ad_group_id=release_notes"
+        }
+      }
+    }
+  },
+  {
+    "version": "0.4.11",
+    "date": "2026-12-11",
+    "notes": {
+      "zh": {
+        "items": [
+          "新增 ModelGo、Step 等多家模型提供商，支持使用 SpaceXSI 订阅模型",
+          "优化了插话，本地 Agent 也能立即生效",
+          "聊天里的本地预览链接，点一下就能在右侧内置浏览器直接打开",
+          "Alpha 测试版支持直接在线升级到正式版",
+          "设置里新增自动技能与规则建议开关，不想用时可以随时关闭",
+          "自动记忆和学习更精准克制，减少无用打扰",
+          "修复长对话滚动闪烁、发图缩略图加载、插话耗时显示及偶现 [PASS] 气泡的问题"
+        ],
+        "intro": "优化插话响应、本地预览与聊天体验，支持更多模型提供商。",
+        "sponsor": {
+          "title": "ModelGo 已内置",
+          "body": "一个 API Key 畅用主流顶尖模型，首充最高赠 $25。",
+          "provider": "modelgo",
+          "url": "https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=release_notes&campaign_id=dsbot&ad_group_id=release_notes"
+        }
+      },
+      "en": {
+        "items": [
+          "Added ModelGo, Step, and other model providers, plus SpaceXSI subscription models",
+          "Improved mid-turn follow-ups so local Agents respond right away too",
+          "Click local preview links in chat to open them directly in the right-side browser",
+          "Alpha builds can now update directly to the matching stable release",
+          "Added a Settings toggle to turn automatic skill and rule suggestions on or off",
+          "Automatic memory and learning are now more accurate and less noisy",
+          "Fixed long-chat scroll flicker, missing sent image thumbnails, elapsed-time resets, and stray [PASS] bubbles"
+        ],
+        "intro": "More model providers, faster mid-turn follow-ups, built-in local previews, and chat fixes.",
+        "sponsor": {
+          "title": "ModelGo built in",
+          "body": "One API key for leading models. Up to $25 bonus on first top-up.",
+          "provider": "modelgo",
+          "url": "https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=release_notes&campaign_id=dsbot&ad_group_id=release_notes"
+        }
+      }
+    }
+  },
+  {
+    "version": "0.4.10",
+    "date": "2026-12-11",
+    "notes": {
+      "zh": {
+        "items": [
+          "新增 ModelGo、Step 等多家模型提供商，支持使用 SpaceXSI 订阅模型",
+          "新增 X 连接器，登录 SpaceXSI 账号即可拉取 X 数据",
+          "模型设置支持拉取模型列表与测试连接",
+          "本地工具支持多账号，额度用完可自动切换",
+          "新增代码模式，Bot 可通过写代码一次完成多步任务",
+          "定时任务支持按计划跑脚本，有结果再通知 Bot",
+          "右侧内置浏览器可直接预览本地网页，支持点选页面元素",
+          "桌面端支持在右侧边栏安装第三方插件",
+          "手机端支持发送文档和直接保存聊天图片",
+          "置顶聊天支持拖拽排序",
+          "交互卡片全新升级，审批与操作确认更统一",
+          "发消息立即清空输入框，发送失败可一键重发",
+          "修复偶发吞消息、切换引擎误显「例行任务开始」等多项问题"
+        ],
+        "intro": "新增代码模式、多家模型提供商和本地网页预览，多项体验升级。",
+        "sponsor": {
+          "title": "ModelGo 已内置",
+          "body": "一个 API Key 畅用主流顶尖模型，首充最高赠 $25。",
+          "provider": "modelgo",
+          "url": "https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=release_notes&campaign_id=dsbot&ad_group_id=release_notes"
+        }
+      },
+      "en": {
+        "items": [
+          "Added ModelGo, Step, and other model providers, plus SpaceXSI subscription models",
+          "Added the X connector — sign in with your SpaceXSI account to fetch X data",
+          "Fetch model lists and test connections right in Model settings",
+          "Manage multiple accounts for local CLI tools with automatic quota failover",
+          "Added Code Mode so Bots can write and run code for multi-step tasks",
+          "Added scheduled check scripts that only wake a Bot when something changes",
+          "Preview localhost pages and pick page elements right inside the sidebar browser",
+          "Install third-party sidebar plugins in the desktop app",
+          "Send documents and save chat images directly on mobile",
+          "Drag to reorder pinned chats",
+          "Upgraded interactive cards for cleaner, more consistent approvals and confirmations",
+          "Instant input clear on send with one-tap retry if sending fails",
+          "Fixed occasional dropped messages, spurious routine notices on engine switches, and more"
+        ],
+        "intro": "Code Mode, new model providers, built-in web previews, and everyday polish.",
+        "sponsor": {
+          "title": "ModelGo built in",
+          "body": "One API key for leading models. Up to $25 bonus on first top-up.",
+          "provider": "modelgo",
+          "url": "https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=release_notes&campaign_id=dsbot&ad_group_id=release_notes"
+        }
+      }
+    }
+  },
+  {
     "version": "0.4.9",
     "date": "2026-12-09",
     "notes": {
@@ -88239,18 +88716,163 @@ function isNewerRelease(candidate, current2) {
 }
 
 // src/shared/release-notes.js
+var SPONSOR_PROVIDER_ID = /^(?=.{1,64}$)[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u;
+function hasControlChar(text2) {
+  for (let i = 0; i < text2.length; i += 1) {
+    const code = text2.charCodeAt(i);
+    if (code <= 31 || code === 127) return true;
+  }
+  return false;
+}
+function isValidIpv4(host) {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/u.test(part)) return false;
+    if (Number(part) > 255) return false;
+  }
+  return true;
+}
+function isValidIpv6(inner) {
+  if (!inner) return false;
+  const halves = inner.split("::");
+  if (halves.length > 2) return false;
+  const parseSide = (side2, allowIpv4Tail) => {
+    if (side2 === "") return [];
+    const segs = side2.split(":");
+    const out = [];
+    for (let i = 0; i < segs.length; i += 1) {
+      const seg = segs[i];
+      if (allowIpv4Tail && i === segs.length - 1 && seg.includes(".")) {
+        if (!isValidIpv4(seg)) return null;
+        out.push("0", "0");
+      } else {
+        if (!/^[0-9A-Fa-f]{1,4}$/.test(seg)) return null;
+        out.push(seg);
+      }
+    }
+    return out;
+  };
+  const left = parseSide(halves[0], halves.length === 1);
+  if (left === null) return false;
+  const right = halves.length === 2 ? parseSide(halves[1], true) : [];
+  if (right === null) return false;
+  const total = left.length + right.length;
+  return halves.length === 2 ? total < 8 : total === 8;
+}
+function isValidHostname(host) {
+  if (!host || host.startsWith(".") || host.includes("..")) return false;
+  const raw = host.endsWith(".") ? host.slice(0, -1) : host;
+  if (raw === "" || raw.length > 253) return false;
+  const labels2 = raw.split(".");
+  const last = labels2[labels2.length - 1];
+  if (/^(?:0[Xx][0-9A-Fa-f]+|[0-9]+)$/.test(last)) return isValidIpv4(raw);
+  for (const label of labels2) {
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label)) return false;
+  }
+  return true;
+}
+function parseAuthority(authority) {
+  if (!authority || authority.includes("@")) return null;
+  if (authority.startsWith("[")) {
+    const match = /^\[([^\]]+)\](?::(\d{1,5}))?$/u.exec(authority);
+    if (!match || !isValidIpv6(match[1])) return null;
+    if (match[2] !== void 0) {
+      const port = Number(match[2]);
+      if (port < 1 || port > 65535) return null;
+    }
+    return authority;
+  }
+  if (authority.includes("[") || authority.includes("]")) return null;
+  const colonIdx = authority.indexOf(":");
+  const host = colonIdx < 0 ? authority : authority.slice(0, colonIdx);
+  if (!isValidHostname(host)) return null;
+  if (colonIdx >= 0) {
+    const portStr = authority.slice(colonIdx + 1);
+    if (!/^\d{1,5}$/u.test(portStr)) return null;
+    const port = Number(portStr);
+    if (port < 1 || port > 65535) return null;
+  }
+  return authority;
+}
+function safeHttpsUrl(value) {
+  if (typeof value !== "string" || hasControlChar(value)) return void 0;
+  const trimmed2 = value.trim();
+  if (trimmed2.includes("\\") || /\s/u.test(trimmed2)) return void 0;
+  const match = /^[Hh][Tt][Tt][Pp][Ss]:\/\/([^/?#]+)([/?#].*)?$/.exec(trimmed2);
+  if (!match) return void 0;
+  const authority = parseAuthority(match[1]);
+  if (authority === null) return void 0;
+  const rest = match[2] ?? "";
+  const suffix = rest === "" ? "/" : rest.startsWith("/") ? rest : `/${rest}`;
+  const hashIdx = suffix.indexOf("#");
+  const beforeHash = hashIdx >= 0 ? suffix.slice(0, hashIdx) : suffix;
+  const expectedHash = hashIdx >= 0 ? suffix.slice(hashIdx) : "";
+  const queryIdx = beforeHash.indexOf("?");
+  const expectedSearch = queryIdx >= 0 ? beforeHash.slice(queryIdx) : "";
+  let originUrl;
+  try {
+    originUrl = new URL(`https://${authority}/`);
+  } catch {
+    return void 0;
+  }
+  if (originUrl.protocol !== "https:" || originUrl.hostname === "") return void 0;
+  if ((originUrl.username ?? "") !== "" || (originUrl.password ?? "") !== "") return void 0;
+  const base = originUrl.href.endsWith("/") ? originUrl.href.slice(0, -1) : originUrl.href;
+  const canonical = `${base}${suffix}`;
+  try {
+    const parsed = new URL(canonical);
+    if (parsed.protocol === "https:" && parsed.hostname === originUrl.hostname && (parsed.username ?? "") === "" && (parsed.password ?? "") === "" && (parsed.search ?? "") === expectedSearch && (parsed.hash ?? "") === expectedHash && !(queryIdx >= 0 && !beforeHash.endsWith("/") && parsed.href.includes("/#"))) {
+      return parsed.href;
+    }
+  } catch {
+  }
+  return canonical;
+}
+function normalizeSponsorValue(raw) {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const title = typeof raw.title === "string" && raw.title.trim() !== "" ? raw.title.trim() : void 0;
+  const body = typeof raw.body === "string" && raw.body.trim() !== "" ? raw.body.trim() : void 0;
+  if (!title || !body) return void 0;
+  const provider = typeof raw.provider === "string" && SPONSOR_PROVIDER_ID.test(raw.provider.trim()) ? raw.provider.trim() : void 0;
+  const url = safeHttpsUrl(raw.url);
+  const ctaLabel = typeof raw.ctaLabel === "string" && raw.ctaLabel.trim() !== "" ? raw.ctaLabel.trim() : void 0;
+  const setupLabel = typeof raw.setupLabel === "string" && raw.setupLabel.trim() !== "" ? raw.setupLabel.trim() : void 0;
+  return {
+    title,
+    body,
+    ...provider ? { provider } : {},
+    ...url ? { url } : {},
+    ...ctaLabel ? { ctaLabel } : {},
+    ...setupLabel ? { setupLabel } : {}
+  };
+}
 function getReleaseEntry(version2, releases = RELEASE_NOTES) {
-  const clean = cleanSemver(version2);
-  if (clean === null || !Array.isArray(releases)) return null;
-  return releases.find((entry) => cleanSemver(entry?.version) === clean) ?? null;
+  const parsed = parseSemver(version2);
+  if (parsed === null || !Array.isArray(releases)) return null;
+  const exact = releases.find((entry) => cleanSemver(entry?.version) === parsed.clean);
+  if (exact) return exact;
+  if (parsed.pre !== null) {
+    const base = `${parsed.major}.${parsed.minor}.${parsed.patch}`;
+    return releases.find((entry) => cleanSemver(entry?.version) === base) ?? null;
+  }
+  return null;
 }
 function pendingReleaseVersions({ current: current2, lastSeenVersion = null, releases = RELEASE_NOTES } = {}) {
-  const cur = cleanSemver(current2);
-  if (cur === null || !Array.isArray(releases) || releases.length === 0) return [];
+  const curParsed = parseSemver(current2);
+  if (curParsed === null || !Array.isArray(releases) || releases.length === 0) return [];
+  const cur = curParsed.clean;
   const seen = lastSeenVersion === null || lastSeenVersion === void 0 || lastSeenVersion === "" ? null : cleanSemver(lastSeenVersion);
   if (seen !== null && compareSemver(cur, seen) <= 0) return [];
   const match = getReleaseEntry(cur, releases);
-  return match ? [match.version] : [];
+  if (!match) return [];
+  if (seen !== null && curParsed.pre !== null && cleanSemver(match.version) !== cur) {
+    const seenMatch = getReleaseEntry(seen, releases);
+    if (seenMatch !== null && cleanSemver(seenMatch.version) === cleanSemver(match.version)) {
+      return [];
+    }
+  }
+  return [cur];
 }
 function normalizeNoteValue(value) {
   if (Array.isArray(value)) {
@@ -88262,7 +88884,13 @@ function normalizeNoteValue(value) {
     if (items.length === 0) return null;
     const intro = typeof value.intro === "string" && value.intro.trim() !== "" ? value.intro.trim() : void 0;
     const outro = typeof value.outro === "string" && value.outro.trim() !== "" ? value.outro.trim() : void 0;
-    return { ...intro ? { intro } : {}, items, ...outro ? { outro } : {} };
+    const sponsor = normalizeSponsorValue(value.sponsor);
+    return {
+      ...intro ? { intro } : {},
+      items,
+      ...outro ? { outro } : {},
+      ...sponsor ? { sponsor } : {}
+    };
   }
   return null;
 }

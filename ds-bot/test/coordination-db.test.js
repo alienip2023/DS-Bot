@@ -1459,7 +1459,8 @@ test('crash/restart persistence and idempotent replay across reopened database h
 })
 
 test('idempotent migration from legacy state.json, inflight.json, and api-runs.json', (t) => {
-  const { db } = makeDb(t)
+  const { db } = makeDb(t, { now: () => Date.now() })
+  const queuedAt = Date.now()
   const legacyState = {
     version: 1,
     bots: {
@@ -1507,12 +1508,12 @@ test('idempotent migration from legacy state.json, inflight.json, and api-runs.j
     },
     queued: {
       'sess-a': [
-        { at: 1002, args: { exchangeId: 'ex-1', toId: 'botA', fromId: 'botB', role: 'request', text: 'please review' } },
-        { at: 1003, args: { exchangeId: 'ex-note', toId: 'botA', fromId: 'botB', role: 'note', wake: false, text: 'fyi' } },
+        { at: queuedAt, args: { exchangeId: 'ex-1', toId: 'botA', fromId: 'botB', role: 'request', text: 'please review' } },
+        { at: queuedAt, args: { exchangeId: 'ex-note', toId: 'botA', fromId: 'botB', role: 'note', wake: false, text: 'fyi' } },
       ],
       // Stale queued delivery for an already-settled task MUST NOT leak into fg:botA.
       'sess-task-old': [
-        { at: 1004, args: { exchangeId: 'ex-stale-task', toId: 'botA', role: 'task', text: 'ghost task prompt' } },
+        { at: queuedAt, args: { exchangeId: 'ex-stale-task', toId: 'botA', role: 'task', text: 'ghost task prompt' } },
       ],
     },
     silent: {
@@ -1569,6 +1570,32 @@ test('idempotent migration from legacy state.json, inflight.json, and api-runs.j
   assert.equal(snapAfter.calls.length, snapBefore.calls.length)
   assert.equal(snapAfter.waits.length, snapBefore.waits.length)
   assert.equal(snapAfter.ready.length, snapBefore.ready.length)
+})
+
+test('legacy inflight migration drops queued entries past the TTL and keeps the boundary', (t) => {
+  const now = Date.now()
+  const { db } = makeDb(t, { now: () => now })
+  const result = db.importLegacyState({
+    state: { version: 1, bots: { botA: { id: 'botA', sessionId: 'sess-a' } } },
+    inflight: {
+      turns: {},
+      queued: {
+        'sess-a': [
+          { at: now - 30 * 60_000 - 1, args: { exchangeId: 'expired', toId: 'botA', role: 'request', text: 'expired' } },
+          { at: now - 30 * 60_000, args: { exchangeId: 'boundary', toId: 'botA', role: 'request', text: 'boundary' } },
+          { at: 'legacy', args: { exchangeId: 'unknown-time', toId: 'botA', role: 'request', text: 'unknown-time' } },
+          { at: now, args: { exchangeId: 'recent', toId: 'botA', role: 'request', text: 'recent' } },
+        ],
+      },
+    },
+  })
+
+  assert.equal(result.imported.inbox, 3)
+  assert.equal(result.skipped.inbox, 1)
+  assert.deepEqual(
+    db.listInbox('fg:botA').map(message => message.dshIdempotencyKey),
+    ['boundary', 'unknown-time', 'recent'],
+  )
 })
 
 test('verifier regressions: foreground chain isolation, reconcileDeliveryStatus edge cases, ask unblock on terminal target, chain revision stagnation, busy-session scan vs foreground, and readonly schema check', (t) => {

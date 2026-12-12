@@ -464,7 +464,7 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
       await waitUntil(() => rt.coordDb.getWork(pre.workId).status === 'done')
       const preCalls = llmCalls.filter(call => call.sessionId === 'sess-transient-pre')
       assert.equal(preCalls.length, 2)
-      assert.match(preCalls[1].userTexts.at(-1) ?? '', /\(continue work\)/)
+      assert.match(preCalls[1].userTexts.at(-1) ?? '', /continue from the last completed step/)
       assert.equal(sideEffects, 0)
 
       const after = rt.coordDb.createWork({

@@ -5,6 +5,7 @@ import { Elapsed, Shimmer, PHRASES, localActivityNote } from './cells.js'
 import { noteClientError } from './diagnostics.js'
 import { reducedEffects, reducedMotion } from './motion.js'
 import { t } from './i18n.js'
+import { currentPart } from './text.js'
 
 // -------------------------------------------------------------------------
 // The activity row: the Bot's mark and a shimmering phrase at the transcript
@@ -45,8 +46,33 @@ export function backgroundActivity() {
 
 // A queued message waits for the next turn, so only a transcript or steering
 // send counts as fresh input; a steer the host saw counts from when it landed.
-export const freshInputAt = (submissions, steeredAt) => Math.max(0, steeredAt ?? 0,
-  ...(submissions ?? []).filter(sub => sub.placement !== 'queued').map(sub => sub.time))
+export const freshInputAt = (_submissions, steeredAt) => Math.max(0, steeredAt ?? 0)
+
+export function serverSteeredAt({ sessionId, bot, work }) {
+  return work?.steered?.[currentPart(bot ?? { id: sessionId })]
+}
+
+export function serverTurnStart({ sessionId, bot, room, agentId, work }) {
+  const direct = work?.turns?.[sessionId]
+  if (direct !== undefined) return direct
+
+  if (room !== undefined) {
+    const part = currentPart(room)
+    if (sessionId === room.id && part !== room.id && work?.turns?.[part] !== undefined) return work.turns[part]
+    const memberStarts = (work?.rooms?.[room.id] ?? [])
+      .filter(entry => room.members?.includes(entry.botId) && entry.tool !== 'task' && entry.switching !== true && Number.isFinite(entry.since))
+      .map(entry => entry.since)
+    if (memberStarts.length > 0) return Math.min(...memberStarts)
+  }
+
+  if (bot !== undefined && currentPart(bot) === sessionId) {
+    const entry = work?.bots?.[bot.id]
+    if (entry?.roomId === undefined && Number.isFinite(entry?.since)) return entry.since
+  }
+
+  if (agentId !== undefined && Number.isFinite(work?.agents?.[agentId]?.since)) return work.agents[agentId].since
+  return undefined
+}
 
 // The shell's running status renders inside the flow, before its pending steering
 // rows, so hosting the row there puts it above an interjection's echo and it jumps
@@ -177,17 +203,17 @@ function useRowEntrances(replacing) {
 export function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatus, useLive, useSession, useWork, actions }) {
   const roster = useRoster(value => value)
   const running = useSessionStatus(map => map.get(sessionId)?.running === true)
-  const turnAt = useWork?.(work => work.turns?.[sessionId])
+  const bot = roster.byId[sessionId]
+  const room = roster.roomsById[sessionId]
+  const turnAt = useWork?.(work => serverTurnStart({ sessionId, bot, room, work }))
   // Until the host reports the turn's start, the clock counts from when this window
   // saw the run begin.
   const runAt = useRef(0)
   if (!running) runAt.current = 0
   else if (runAt.current === 0) runAt.current = Date.now()
   const liveKey = useLive(state => JSON.stringify(state[sessionId] ?? {}))
-  const steeredAt = useWork?.(work => work.steered?.[sessionId])
+  const steeredAt = useWork?.(work => serverSteeredAt({ sessionId, bot, work }))
   const pendingInput = useSession(snapshot => freshInputAt(snapshot?.pendingSubmissions, steeredAt))
-  const bot = roster.byId[sessionId]
-  const room = roster.roomsById[sessionId]
   // The one switch the row names: a working-folder move jumps the chat to a fresh
   // part while a turn is not running, so without it the conversation just empties.
   const moveAt = useWork?.((work) => {
@@ -233,6 +259,7 @@ export function ActivityIndicator({ sessionId, away = false, useRoster, useSessi
   const inputRef = useRef(0)
   // A steer keeps the run going, so nothing else resets the row: fresh input is
   // the newest activity, and the phrase and the clock restart from the send.
+  if (!running) inputRef.current = 0
   const inputAt = Math.max(inputRef.current, pendingInput)
   inputRef.current = inputAt
   const want = !visible ? null

@@ -12,6 +12,7 @@ const MIRROR_ATTRS = [
 ]
 const MIRROR_BY_SOURCE = new Map(MIRROR_ATTRS)
 const CENTER_SELECTORS = ['[class*="_centerCol"]', '.dshDesktopConversationSurface']
+const COLUMN_SELECTORS = ['[class*="_column"]', '[class*="_scrollBody"]']
 
 // Grouped by target `data-bt-*` attribute so `stampOne` both sets AND removes flags
 // when DSH removes its source attribute/class (e.g. `data-chat-running`).
@@ -29,6 +30,7 @@ const FLAG_RULES = [
 // Single compound selector for fast subtree scanning on childList mutations.
 const ALL_SOURCE_SELECTOR = [
   ...FLAG_RULES.flatMap(([, sels]) => sels),
+  ...COLUMN_SELECTORS,
   ...MIRROR_ATTRS.map(([from]) => `[${from}]`),
 ].join(',')
 
@@ -73,6 +75,9 @@ function stampOne(el) {
     if (el.hasAttribute(from)) setAttrIfChanged(el, to, el.getAttribute(from) ?? '')
     else removeAttrIfPresent(el, to)
   }
+  const inConversationScroll = el.closest?.('[data-conversation-scroll]') !== null
+  if (inConversationScroll && COLUMN_SELECTORS.some(sel => el.matches?.(sel))) setAttrIfChanged(el, 'data-bt-column', '')
+  else removeAttrIfPresent(el, 'data-bt-column')
   syncTailState(el)
 }
 
@@ -167,6 +172,9 @@ export function installDshAdapter(doc = document, subscribeCovered) {
             const scroller = target.closest?.('[data-conversation-scroll]')
             if (scroller) dirtyScrollers.add(scroller)
           }
+          const inConversationScroll = target.closest?.('[data-conversation-scroll]') !== null
+          if (inConversationScroll && COLUMN_SELECTORS.some(sel => target.matches?.(sel))) setAttrIfChanged(target, 'data-bt-column', '')
+          else removeAttrIfPresent(target, 'data-bt-column')
           continue
         }
 
@@ -188,6 +196,7 @@ export function installDshAdapter(doc = document, subscribeCovered) {
           if (target.hasAttribute(name)) setAttrIfChanged(target, flag, '')
           else removeAttrIfPresent(target, flag)
           if (name === 'data-conversation-scroll') syncTailState(target)
+          if (name === 'data-conversation-scroll') syncDshNode(target)
           if (name === 'data-composer-card') {
             for (const tb of target.querySelectorAll?.('[role="textbox"][contenteditable="true"], [data-bt-composer-input]') ?? []) {
               syncFlag(tb, 'data-bt-composer-input', COMPOSER_INPUT_SELS)

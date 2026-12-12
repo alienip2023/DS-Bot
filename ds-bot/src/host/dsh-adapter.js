@@ -42,7 +42,11 @@ const WRITE_LEASE_LOSS_CODES = new Set([
 const isWriteLeaseLossError = error => WRITE_LEASE_LOSS_CODES.has(error?.code)
 
 const INTERRUPTED_TOOL_ERROR_CODES = new Set(['TOOL_OUTCOME_UNKNOWN', 'TOOL_NOT_STARTED'])
-const TRANSIENT_FAILURE_CODES = new Set(['RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED', 'EMPTY_RESPONSE', 'MALFORMED_RESPONSE', 'LOCAL_AGENT_BUSY'])
+const TRANSIENT_FAILURE_CODES = new Set(['RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED', 'EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'MALFORMED_RESPONSE', 'LOCAL_AGENT_BUSY'])
+const completedToolCallsOf = event => Number.isFinite(event?.toolCount)
+  && event.toolCount > 0
+  && event.toolCallsTracked === true
+  && event.pendingToolCalls === 0
 const TRANSIENT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504, 529])
 const TRANSIENT_RETRY_MAX_ATTEMPTS = 3
 const TRANSIENT_RETRY_INITIAL_DELAY_MS = 500
@@ -104,6 +108,10 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
   const wantedKey = typeof query?.idempotencyKey === 'string' && query.idempotencyKey !== '' ? query.idempotencyKey : undefined
   const wantedTurn = Number.isInteger(query?.turn) ? query.turn : undefined
   const allEvents = Array.isArray(events) ? events : []
+  const hasDeferredRetry = wantedKey !== undefined && allEvents.some(event =>
+    event?.type === 'user/message'
+    && event.data?.source?.deferred === true
+    && matchesIdempotency(event.data.source, wantedKey))
 
   const findInLiveInbox = () => {
     if (!wantedKey || !liveInbox) return undefined
@@ -127,6 +135,8 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
   let consumed = false
   let targetTurn = wantedTurn
   let currentTurn
+  let turnInputKey
+  let deferredAwaitingTurn = false
   let currentTurnStartSeq
   let currentAssistantTexts = []
   let currentToolCalls = 0
@@ -240,6 +250,7 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
     if (event.type === 'turn/start') {
       currentTurn = event.data?.turn
       currentTurnStartSeq = event.seq
+      turnInputKey = undefined
       currentAssistantTexts = []
       currentToolCalls = 0
       openTools = new Map()
@@ -248,15 +259,46 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
         state = 'running'
         consumed = true
       }
+      if (deferredAwaitingTurn) {
+        targetTurn = currentTurn
+        state = 'running'
+        consumed = true
+        deferredAwaitingTurn = false
+      }
       continue
     }
 
     if (event.type === 'user/message') {
       const src = event.data?.source
+      const sourceKey = typeof src?.idempotencyKey === 'string' && src.idempotencyKey !== ''
+        ? src.idempotencyKey
+        : (typeof src?.rpcId === 'string' && src.rpcId !== '' ? src.rpcId : src?.exchangeId)
+      if (currentTurn !== undefined && turnInputKey === undefined && typeof sourceKey === 'string' && sourceKey !== '') {
+        turnInputKey = sourceKey
+      }
+      const joinedMatch = wantedKey !== undefined && Array.isArray(src?.joined)
+        && src.joined.some(item => matchesIdempotency(item?.info, wantedKey))
       if (wantedKey !== undefined && matchesIdempotency(src, wantedKey)) {
+        // A later deferred marker records that this input was parked behind another
+        // turn. Do not attribute its earlier in-turn appearance to that turn's answer.
+        if (hasDeferredRetry && src?.deferred !== true) continue
+        // Messages committed after the turn's opening input were steered into that
+        // turn. Its answer belongs to the opening input, so recovery must replay them.
+        if (currentTurn !== undefined && turnInputKey !== wantedKey) continue
+        if (src?.deferred === true && currentTurn === undefined) {
+          matchedMessageId = event.data?.message?.id ?? matchedMessageId
+          state = 'queued'
+          consumed = false
+          deferredAwaitingTurn = true
+          continue
+        }
         consumed = true
         state = 'running'
         if (currentTurn !== undefined) targetTurn = currentTurn
+      } else if (joinedMatch) {
+        // `source.joined` carries requests parked by a part-switch handoff. They
+        // remain owed even though their body is nested under the opening message.
+        state = 'not_found'
       }
       continue
     }
@@ -495,6 +537,10 @@ export function install(rt) {
   const wasFallbackYielded = (sessionId, turn) => {
     if (fallbackYieldedSessions.has(sessionId)) return true
     return Number.isInteger(turn) && recentFallbackYieldTurns.get(sessionId) === turn
+  }
+  const clearFallbackYield = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    return fallbackYieldedSessions.delete(sessionId)
   }
   /** @type {Map<string, {workId:string, seqs:number[]}>} fallback D1 notes attached in pre-step awaiting user/message confirmation */
   const pendingFallbackNoteAcks = new Map()
@@ -1155,7 +1201,7 @@ export function install(rt) {
   }
 
   // D2: Cold-read-safe delivery status query (never hydrates cold agents; propagates real I/O & corrupt-log errors).
-  async function queryDeliveryStatus(sessionId, query, { liveStatus, signal } = {}) {
+  async function queryDeliveryStatusExact(sessionId, query, { liveStatus, signal } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '') {
       return { status: 'not_found', consumed: false, toolCalls: 0, interruptedTools: [] }
     }
@@ -1241,6 +1287,19 @@ export function install(rt) {
       return truncated ? { ...inspected, truncated: true } : inspected
     }
     return { status: 'not_found', consumed: false, toolCalls: 0, interruptedTools: [] }
+  }
+
+  async function queryDeliveryStatus(sessionId, query, options = {}) {
+    const { legacyExchangeId, ...exactQuery } = query ?? {}
+    const status = await queryDeliveryStatusExact(sessionId, exactQuery, options)
+    if (typeof legacyExchangeId !== 'string' || legacyExchangeId === ''
+      || !['queued', 'not_found'].includes(status.status)) return status
+
+    const legacyStatus = await queryDeliveryStatusExact(sessionId, { idempotencyKey: legacyExchangeId }, options)
+    if (legacyStatus.consumed === true || ['queued', 'running', 'completed', 'failed'].includes(legacyStatus.status)) {
+      return legacyStatus
+    }
+    return status
   }
 
   function formatInboxBatch(work, unreadMessages) {
@@ -1593,6 +1652,20 @@ export function install(rt) {
     let yielded
     const ackThroughSeq = deliveryAckThroughSeq(active)
     coordDb.transaction(() => {
+      if (hadUserMessage === true) {
+        coordDb.receiveMessage({
+          workId: work.workId,
+          kind: 'request',
+          dedupKey: `transient-retry:${retryId}`,
+          senderAddress: 'system:transient_retry',
+          bodyPreview: 'Continue after the transient model failure',
+          payload: {
+            role: 'resume',
+            text: 'The last model response failed after its input was committed. Check the existing session history and continue from the last completed step without repeating completed actions.',
+            source: { resumed: true },
+          },
+        })
+      }
       yielded = coordDb.yieldWork({
         workId: work.workId,
         ...auth,
@@ -1661,7 +1734,7 @@ export function install(rt) {
 
   const clearReconcileTimer = () => {
     if (reconcileTimer !== null) {
-      clearInterval(reconcileTimer)
+      clearTimeout(reconcileTimer)
       reconcileTimer = null
     }
   }
@@ -2762,23 +2835,66 @@ export function install(rt) {
     if (shouldKick) {
       void kickScheduler()
     }
-    return { ...healed, hasReady, kicked: shouldKick }
+    return { ...healed, hasReady, kicked: shouldKick, busyCount: busySessionIds.size }
   }
 
+  const MAX_IDLE_RECONCILE_INTERVAL_MS = 60_000
+  let quietReconcileTicks = 0
+  let currentReconcileIntervalMs = SCHEDULER_RECONCILE_INTERVAL_MS
+  const scheduleReconcileTick = (baseMs, adaptive) => {
+    if (disposed || rt.readOnly?.() !== undefined) return
+    clearReconcileTimer()
+    const delayMs = adaptive ? currentReconcileIntervalMs : baseMs
+    reconcileTimer = setTimeout(() => {
+      reconcileTimer = null
+      if (disposed) return
+      if (pumping !== null || rt.isAdoptingLiveWork?.() === true) {
+        if (adaptive) {
+          quietReconcileTicks = 0
+          currentReconcileIntervalMs = baseMs
+        }
+      } else {
+        const res = reconcileScheduler({ reason: 'periodic_reconcile' })
+        if (adaptive) {
+          const quiet = (res?.swept ?? 0) === 0
+            && (res?.cancelledWaits ?? 0) === 0
+            && (res?.archivedCalls ?? 0) === 0
+            && (res?.busyCount ?? 0) === 0
+            && res?.hasReady !== true
+            && activeWorkClaims.size === 0
+            && heldAdoptions.size === 0
+            && adoptionRecoveryClaims.size === 0
+          if (quiet) {
+            quietReconcileTicks += 1
+            if (quietReconcileTicks >= 3) {
+              currentReconcileIntervalMs = Math.min(MAX_IDLE_RECONCILE_INTERVAL_MS, currentReconcileIntervalMs * 2)
+            }
+          } else {
+            quietReconcileTicks = 0
+            currentReconcileIntervalMs = baseMs
+          }
+        }
+      }
+      scheduleReconcileTick(baseMs, adaptive)
+    }, delayMs)
+    reconcileTimer.unref?.()
+  }
+  const resetReconcileBackoff = () => {
+    quietReconcileTicks = 0
+    if (rt.schedulerReconcileIntervalMs === undefined && currentReconcileIntervalMs > SCHEDULER_RECONCILE_INTERVAL_MS) {
+      currentReconcileIntervalMs = SCHEDULER_RECONCILE_INTERVAL_MS
+      if (reconcileTimer !== null) scheduleReconcileTick(SCHEDULER_RECONCILE_INTERVAL_MS, true)
+    }
+  }
   const ensureReconcileTimer = () => {
     if (disposed || reconcileTimer !== null || rt.readOnly?.() !== undefined) return
     const configured = rt.schedulerReconcileIntervalMs
     if (configured === 0) return
-    const intervalMs = Math.max(50, Number(configured) || SCHEDULER_RECONCILE_INTERVAL_MS)
-    reconcileTimer = setInterval(() => {
-      if (disposed) {
-        clearReconcileTimer()
-        return
-      }
-      if (pumping !== null || rt.isAdoptingLiveWork?.() === true) return
-      reconcileScheduler({ reason: 'periodic_reconcile' })
-    }, intervalMs)
-    reconcileTimer.unref?.()
+    const adaptive = configured === undefined
+    const baseMs = Math.max(50, Number(configured) || SCHEDULER_RECONCILE_INTERVAL_MS)
+    currentReconcileIntervalMs = baseMs
+    quietReconcileTicks = 0
+    scheduleReconcileTick(baseMs, adaptive)
   }
 
   const markBatchPairExchangesDelivered = (work, unreadMessages, sessionId) => {
@@ -2967,6 +3083,30 @@ export function install(rt) {
         if (activeWorkClaims.get(work.workId) === sessionId) activeWorkClaims.delete(work.workId)
         return 'stopped'
       }
+      if (agent.status === 'running') {
+        let deliveryStatus
+        try {
+          deliveryStatus = await queryDeliveryStatusCancellable(sessionId, {
+            idempotencyKey: deliveryKey,
+            ...(work.meta?.migratedFrom === 'state.works' && typeof work.meta.legacyWorkId === 'string'
+              ? { legacyExchangeId: work.meta.legacyWorkId }
+              : {}),
+          }, activationTimeoutMs())
+        } catch (error) {
+          if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) return 'stopped'
+          rt.warn?.('ds-bot: checking live turn before dispatching %s failed: %s', work.workId, error?.message ?? error)
+        }
+        if (deliveryStatus?.status === 'running' || deliveryStatus?.status === 'queued') {
+          await adoptActiveDeliveryInner(coordDb.getWork(work.workId), sessionId, deliveryStatus)
+          return 'dispatched'
+        }
+        releaseClaimRecord(sessionId, claimRecord)
+        if (hasDispatchLease(coordDb, dispatchLease)
+          && coordDb.getWork(work.workId)?.claimToken === claimToken) {
+          coordDb.requeueInterruptedWork(work.workId, { reason: 'session_busy' })
+        }
+        return 'deferred'
+      }
       const caps = dshCapabilities(agent)
 
       if (notes.length > 0 && caps.zeroWakeNote && typeof agent.appendNote === 'function') {
@@ -3025,6 +3165,9 @@ export function install(rt) {
       const resolvedLength = typeof msgPayload.length === 'number'
         ? msgPayload.length
         : (typeof msgPayload.workMeta?.length === 'number' ? msgPayload.workMeta.length : undefined)
+      const resolvedDisplayLength = typeof msgPayload.displayLength === 'number'
+        ? msgPayload.displayLength
+        : (typeof msgPayload.workMeta?.displayLength === 'number' ? msgPayload.workMeta.displayLength : undefined)
       const resolvedWorkField = work.kind !== 'foreground'
         ? work.workId
         : (typeof msgPayload.work === 'string' && !msgPayload.work.startsWith('fg:') ? msgPayload.work : undefined)
@@ -3058,6 +3201,7 @@ export function install(rt) {
           ...(resolvedSenderName ? { senderName: resolvedSenderName } : {}),
           ...(resolvedImOrigin ? { imOrigin: resolvedImOrigin } : {}),
           ...(resolvedLength !== undefined ? { length: resolvedLength } : {}),
+          ...(resolvedDisplayLength !== undefined ? { displayLength: resolvedDisplayLength } : {}),
           ...(lastMsg?.senderBotId ? { senderSessionId: lastMsg.senderBotId } : {}),
         },
       })
@@ -3233,6 +3377,7 @@ export function install(rt) {
     }
     if (isStopped(coordDb)) return Promise.resolve()
     restoreTransientRetries()
+    resetReconcileBackoff()
     ensureReconcileTimer()
 
     if (typeof workId === 'string' && workId !== '') pendingWorkIds.add(workId)
@@ -3330,6 +3475,13 @@ export function install(rt) {
           pumping = null
           void scanPendingDirectContinuations()
           scheduleRetryIfReady({ madeProgress })
+          if (!disposed && (pendingPumpAll || pendingWorkIds.size > 0 || pendingBotIds.size > 0)) {
+            queueMicrotask(() => {
+              if (!disposed && pumping === null && (pendingPumpAll || pendingWorkIds.size > 0 || pendingBotIds.size > 0)) {
+                void kickScheduler()
+              }
+            })
+          }
         }
       })()
     }
@@ -3351,6 +3503,7 @@ export function install(rt) {
     hookCoordDbTimerCleanup(coordDb)
     const sessionId = event?.sessionId
     if (typeof sessionId !== 'string' || sessionId === '') return
+    resetReconcileBackoff()
     ensureReconcileTimer()
 
     if (event.type === 'turn/user-message') {
@@ -3715,12 +3868,12 @@ export function install(rt) {
           senderName,
           renderedText,
           ...(long?.files?.length ? { files: long.files } : {}),
-          ...(long?.length !== undefined ? { length: long.length } : {}),
+          ...(long?.length !== undefined ? { length: long.length, ...(Number.isFinite(long?.displayLength) ? { displayLength: long.displayLength } : {}) } : {}),
           source: {
             replyTo: targetWork.workId,
             ...(targetWork.workRef ? { workRef: targetWork.workRef } : {}),
             senderName,
-            ...(long?.length !== undefined ? { length: long.length } : {}),
+            ...(long?.length !== undefined ? { length: long.length, ...(Number.isFinite(long?.displayLength) ? { displayLength: long.displayLength } : {}) } : {}),
           },
         }
       }
@@ -3761,7 +3914,38 @@ export function install(rt) {
               },
             })
           }
-        } else if (activeAuth) {
+      } else if (work.kind === 'foreground' && event.type === 'turn/failed' && deliveryCommitted) {
+        const failure = event.failure ?? { code: 'turn/failed', message: 'Turn failed' }
+        const transient = isTransientTurnFailure(failure)
+        const retryCount = transientRetryCountOf(work) + 1
+        const toolCalls = Number.isFinite(event.toolCount) ? Math.max(0, Math.trunc(event.toolCount)) : undefined
+        let transientHandled = false
+        if (transient && retryCount < TRANSIENT_RETRY_MAX_ATTEMPTS
+          && (toolCalls === 0 || completedToolCallsOf(event))) {
+          transientHandled = pauseForTransientRetry(coordDb, work, active, failure, true, retryCount)
+        }
+        if (!transientHandled && activeAuth) {
+          coordDb.yieldWork({
+            workId: active.workId,
+            ...activeAuth,
+            nextStatus: 'needs_verification',
+            expectedRevision: active.claimedRevision,
+            expectedInboxSeq: active.claimedInboxSeq,
+            pauseReason: transient && toolCalls !== 0 && !completedToolCallsOf(event)
+              ? 'transient_failure_after_tool_execution'
+              : transient && retryCount >= TRANSIENT_RETRY_MAX_ATTEMPTS
+                ? 'transient_failure_exhausted'
+                : 'foreground_delivery_failed',
+            pauseDetail: {
+              failure,
+              toolCalls: toolCalls ?? null,
+              inputCommitted: true,
+              deliveryKey: active.deliveryKey,
+              message: 'The delivered input was preserved after the foreground turn failed',
+            },
+          })
+        }
+      } else if (activeAuth) {
           coordDb.yieldWork({
             workId: active.workId,
             ...activeAuth,
@@ -3782,9 +3966,11 @@ export function install(rt) {
         if (transient) {
           if (toolCalls !== 0) {
             // A transient failure after a tool call has an unknown side-effect boundary. Never
-            // blindly re-enter or fall through to conflict-requeuing failure settlement, even
-            // after earlier zero-tool retries: always pause for explicit verification instead.
-            if (activeAuth) {
+            // blindly re-enter unless DSH proves every tool result was committed before the
+            // model stream failed. Local-agent tool activity has no such per-call receipt.
+            if (completedToolCallsOf(event) && retryCount < TRANSIENT_RETRY_MAX_ATTEMPTS) {
+              transientHandled = pauseForTransientRetry(coordDb, work, active, failure, deliveryCommitted, retryCount)
+            } else if (activeAuth) {
               const yielded = coordDb.yieldWork({
                 workId: active.workId,
                 ...activeAuth,
@@ -3796,6 +3982,7 @@ export function install(rt) {
                 pauseDetail: {
                   failure,
                   toolCalls: toolCalls ?? null,
+                  toolNames: Array.isArray(event.toolNames) ? event.toolNames.slice(0, 20) : [],
                   evidence: toolCalls === undefined ? 'unavailable' : 'turn_tool_calls',
                   inputCommitted: deliveryCommitted,
                   deliveryKey: active.deliveryKey,
@@ -4820,6 +5007,7 @@ export function install(rt) {
     readSessionEvidence,
     registerPromptGate,
     yieldToolTurn,
+    clearFallbackYield,
     wasFallbackYielded,
     abortWorkExecution,
     withdrawStoppedDelivery,

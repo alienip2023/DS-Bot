@@ -254,6 +254,48 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(canceled.consumed, false)
   })
 
+  it('D2 keeps a deferred request queued instead of attributing an earlier turn answer to it', () => {
+    const events = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { source: { exchangeId: 'req-1' } } },
+      { seq: 3, type: 'user/message', data: { source: { exchangeId: 'req-2' } } },
+      { seq: 4, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'first answer' }] } } },
+      { seq: 5, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+      { seq: 6, type: 'user/message', data: { source: { exchangeId: 'req-2', deferred: true } } },
+    ]
+
+    const status = inspectDeliveryStatusFromEvents(events, { idempotencyKey: 'req-2' }, { liveStatus: 'idle' })
+    assert.equal(status.status, 'queued')
+    assert.equal(status.consumed, false)
+  })
+
+  it('D2 binds a completed turn to its opening request and leaves joined requests unresolved', () => {
+    const primary = { exchangeId: 'req-1', role: 'request' }
+    const steered = { exchangeId: 'req-2', role: 'request' }
+    const events = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { source: primary } },
+      { seq: 3, type: 'user/message', data: { source: steered } },
+      { seq: 4, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'first answer' }] } } },
+      { seq: 5, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+
+    const primaryStatus = inspectDeliveryStatusFromEvents(events, { idempotencyKey: 'req-1' }, { liveStatus: 'idle' })
+    const steeredStatus = inspectDeliveryStatusFromEvents(events, { idempotencyKey: 'req-2' }, { liveStatus: 'idle' })
+    assert.equal(primaryStatus.status, 'completed')
+    assert.equal(primaryStatus.assistantText, 'first answer')
+    assert.equal(steeredStatus.status, 'not_found')
+
+    const carriedEvents = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { source: { ...primary, handoff: true, joined: [{ info: steered, text: 'second request' }] } } },
+      { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'first answer' }] } } },
+      { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const carriedStatus = inspectDeliveryStatusFromEvents(carriedEvents, { idempotencyKey: 'req-2' }, { liveStatus: 'idle' })
+    assert.equal(carriedStatus.status, 'not_found')
+  })
+
   it('D2 native deliveryStatus uses flat { sessionId, ...query }, disposes observeSession, and propagates I/O errors', async () => {
     const home = makeHome()
     const seenReqs = []

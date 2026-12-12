@@ -6,6 +6,7 @@
 // in-memory `pendingSilent` buffers or `agent.inject()` while busy.
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { visibleCharCount } from '../shared/text-count.js'
 import { HISTORY_TIMEOUT_MS, LONG_HEAD, MESSAGE_INLINE_MAX, READ_LINE_MAX, SOURCE_KIND, TEXT_KEPT, TEXT_SHOW_MAX } from './constants.js'
 import { joinedShadow, refuseJoinedDispatch } from './roster-join.js'
 import { headOf, textOf } from './text.js'
@@ -27,6 +28,7 @@ export function install(rt) {
   const visibleTurns = new WeakMap()
   // A delivery waiting for its Bot's turn, by Bot and message: the same message sent again meanwhile is not queued twice (D6).
   const queuedDeliveries = new Map()
+  const activeDeliveries = new Map()
   let disposed = false
   ctx.effect?.(() => () => { disposed = true }, 'ds-bot: visible delivery turns')
 
@@ -428,7 +430,26 @@ export function install(rt) {
   // result that came back goes on with. `merged`: a request that takes in an earlier
   // one its recipient had not read, under that one's exchange. `fromPart`: the Session
   // of the sending Bot, which a reply comes back to when that is a background part.
-  async function deliver({
+  async function deliver(args) {
+    const toId = args?.toId
+    const exchangeId = args?.exchangeId
+    if (typeof toId !== 'string' || typeof exchangeId !== 'string' || exchangeId === '') {
+      return deliverOnce(args)
+    }
+    const key = `${toId}\u0000${exchangeId}`
+    const pending = activeDeliveries.get(key)
+    if (pending !== undefined) return pending
+
+    const delivery = deliverOnce(args)
+    activeDeliveries.set(key, delivery)
+    try {
+      return await delivery
+    } finally {
+      if (activeDeliveries.get(key) === delivery) activeDeliveries.delete(key)
+    }
+  }
+
+  async function deliverOnce({
     fromId,
     fromName: senderName,
     pairFrom,
@@ -467,6 +488,7 @@ export function install(rt) {
     images = [],
     files = [],
     length,
+    displayLength,
     work,
     workRef,
     askWork,
@@ -486,6 +508,8 @@ export function install(rt) {
     stillWanted,
     coordClaimToken,
     coordDeliveryKey,
+    ledgerDispatchSeqs,
+    roomMessageIdentities,
     shouldEnqueue,
   }) {
     const from = rt.botOf(fromId)
@@ -512,7 +536,7 @@ export function install(rt) {
     const writeBook = async () => {
       if (book === undefined) return
       if (!merged && pairRecords(bookPeer, toId).written.has(exchangeId)) return
-      rt.ledger.append(book, { id: exchangeId, from: fromId ?? 'user', to: toId, role, text, time: Date.now(), ...(resolvedWorkRef ? { workRef: resolvedWorkRef } : {}), ...(follows ? { follows } : {}), ...(length !== undefined ? { length, files } : {}), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}), ...(roomId ? { roomId } : {}) })
+      rt.ledger.append(book, { id: exchangeId, from: fromId ?? 'user', to: toId, role, text, time: Date.now(), ...(resolvedWorkRef ? { workRef: resolvedWorkRef } : {}), ...(follows ? { follows } : {}), ...(length !== undefined ? { length, files, ...(Number.isFinite(displayLength) ? { displayLength } : {}) } : {}), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}), ...(roomId ? { roomId } : {}) })
       await rt.ledger.written(book)
     }
     // A joined shadow is visible in the sidebar. Step 2 sends the turn to that
@@ -555,6 +579,12 @@ export function install(rt) {
       && state.works[work].open.some(id => !results?.includes(id))
     const idemKey = idempotencyKey ?? exchangeId
     const resolvedTransferId = transferId ?? (wake === false ? undefined : randomUUID())
+    const validLedgerDispatchSeqs = Array.isArray(ledgerDispatchSeqs)
+      ? ledgerDispatchSeqs.filter(Number.isInteger)
+      : []
+    const validRoomMessageIdentities = Array.isArray(roomMessageIdentities)
+      ? [...new Set(roomMessageIdentities.filter(key => typeof key === 'string' && key.trim() !== '').map(key => key.trim()))]
+      : []
     // Session events reject undefined members, so optional fields are omitted.
     const source = {
       kind: SOURCE_KIND,
@@ -597,6 +627,8 @@ export function install(rt) {
       ...(Number.isInteger(coordExactSeq) ? { coordExactSeq } : {}),
       ...(typeof coordClaimToken === 'string' && coordClaimToken !== '' ? { coordClaimToken } : {}),
       ...(typeof coordDeliveryKey === 'string' && coordDeliveryKey !== '' ? { coordDeliveryKey } : {}),
+      ...(validLedgerDispatchSeqs.length > 0 ? { ledgerDispatchSeqs: validLedgerDispatchSeqs } : {}),
+      ...(validRoomMessageIdentities.length > 0 ? { roomMessageIdentities: validRoomMessageIdentities } : {}),
     }
     const targetSessionId = address
       ? (addressedSession(rt, toId, address) ?? (['reply', 'report'].includes(role) ? rt.chatOf(toId) : undefined))
@@ -800,7 +832,7 @@ export function install(rt) {
       if (file === undefined) return undefined
       const wide = text.split('\n').some(line => line.length > READ_LINE_MAX)
       const note = `[A long message: ${text.length} characters. Its start is below; all of it is in the attached file. Read the file before you act on it.${wide ? ` Some lines are longer than the ${READ_LINE_MAX} characters the read tool shows of a line; read those with a shell command.` : ''}]`
-      return { text: `${note}\n${headOf(text, LONG_HEAD)}…`, files: [file], length: text.length }
+      return { text: `${note}\n${headOf(text, LONG_HEAD)}…`, files: [file], length: text.length, displayLength: visibleCharCount(text, { markdown: true }) }
     } catch (error) {
       rt.warn('ds-bot: long message not stored as a file: %s', error)
       return undefined
@@ -901,7 +933,13 @@ export function install(rt) {
   const exchangesOf = (a, b) => pairMessages(a, b).map((record) => {
     const kept = headOf(record.text ?? '', TEXT_KEPT)
     const { delivered: _delivered, ...rest } = record
-    return { ...rest, text: kept, ...(record.length === undefined && kept.length < (record.text ?? '').length ? { length: record.text.length } : {}) }
+    return {
+      ...rest,
+      text: kept,
+      ...(record.length === undefined && kept.length < (record.text ?? '').length
+        ? { length: record.text.length, displayLength: visibleCharCount(record.text, { markdown: true }) }
+        : {}),
+    }
   })
   const formatExchangeRecord = (record) => {
     if (record === undefined) return undefined

@@ -551,6 +551,11 @@ test('F1 (real ReactLoopAgent): a steer queues behind peer work and both turns r
   peerModelRelease.resolve()
   await settle(() => rig.rt.state.works[workId] === undefined, 4000, 'the assignment closes')
   await settle(() => (rig.repliesBySession.get('dm-b') ?? []).some(r => r.includes('Hi user')), 4000, 'the user receives a separate Main reply')
+  await settle(
+    () => (rig.rt.state.exchangeTurns['dm-b'] ?? []).length === 0,
+    4000,
+    `both Main turns have ended: ${JSON.stringify(rig.rt.state.exchangeTurns['dm-b'])}`,
+  )
   await settle(() => {
     const events = rig.agents.get('dm-a').session.snapshotEvents()
     return events.some(ev => ev.type === 'user/message' && ev.data?.source?.role === 'reply' && textOf(ev.data?.content).includes('Config audit complete.'))
@@ -635,13 +640,16 @@ test('F2: deleting the requester withdraws its queued work from the receiver Mai
   emit('dm-c', 'turn/start', { turn: 1 })
   emit('dm-c', 'user/message', { content: textBlock('Finish the current review'), source: { kind: 'user' } })
   await tool('delegate_work', { to: 'Reviewer', goal: 'review the patch for Writer' }, 'dm-b')
-  const request = reviewer.inbox.nextTurn.find(message => message.source?.role === 'request')
+  const requestWork = rt.coordDb.listWorks({ botId: 'c', activeOnly: true, limit: null })
+    .find(work => work.kind === 'task' && work.parentWorkId === 'fg:b' && work.title === 'review the patch for Writer')
+  assert.ok(requestWork, 'Reviewer Main accepted the assignment during its current turn')
+  const request = rt.coordDb.listInbox(requestWork.workId, { unreadOnly: true, limit: 1 })[0]
   assert.ok(request, 'Reviewer Main accepted the assignment during its current turn')
   assert.equal(rt.botOf('c').tasks?.length ?? 0, 0)
   await rt.deleteBot('b')
-  const { exchangeId } = request.source
-  assert.equal(rt.state.works[exchangeId], undefined)
-  assert.equal(reviewer.inbox.nextTurn.some(message => message.source?.exchangeId === exchangeId), false)
+  assert.equal(rt.coordDb.getWork(requestWork.workId).status, 'stopped')
+  assert.equal(rt.coordDb.peekReady({ workId: requestWork.workId }).length, 0)
+  assert.equal(reviewer.inbox.nextTurn.some(message => message.source?.coordWorkId === requestWork.workId), false)
   assert.equal(reviewer.calls.some(([kind]) => kind === 'cancel'), false, 'the active user turn continues')
 })
 
@@ -740,7 +748,7 @@ test('F3 (atomic delivery rollback): pre-enqueue deliver failure rolls back dele
   let orphanSweepRanMidDispatch = false
   rt.ensureCapabilities = async (sid) => {
     if (sid === 'dm-b') {
-      await rt.reconcileOrphanWorks()
+      rt.reconcileScheduler({ reason: 'test_resume_paused_work' })
       orphanSweepRanMidDispatch = true
       throw new Error('Main capability mount failed')
     }
@@ -748,7 +756,7 @@ test('F3 (atomic delivery rollback): pre-enqueue deliver failure rolls back dele
   }
   await assert.rejects(() => rt.resumePausedWork('w-paused-busy-main'), /Main capability mount failed/)
   rt.ensureCapabilities = origEnsure
-  assert.equal(orphanSweepRanMidDispatch, true, 'test must exercise concurrent reconcileOrphanWorks during dispatch')
+  assert.equal(orphanSweepRanMidDispatch, true, 'test must exercise scheduler reconciliation during dispatch')
   const pausedAgain = rt.state.works['w-paused-busy-main']
   assert.equal(pausedAgain.state, 'paused')
   assert.equal(pausedAgain.paused?.kind, 'delegate')

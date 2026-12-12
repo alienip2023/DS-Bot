@@ -681,7 +681,12 @@ export function install(rt) {
         }
 
         const query = work.activeDeliveryKey
-          ? { idempotencyKey: work.activeDeliveryKey }
+          ? {
+              idempotencyKey: work.activeDeliveryKey,
+              ...(work.meta?.migratedFrom === 'state.works' && typeof work.meta.legacyWorkId === 'string'
+                ? { legacyExchangeId: work.meta.legacyWorkId }
+                : {}),
+            }
           : (Number.isInteger(work.activeTurn) ? { turn: work.activeTurn } : undefined)
 
         if (!query) {

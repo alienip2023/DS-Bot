@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import { fileURLToPath } from 'node:url'
 import { panelHasStrip, stripMenuKeys } from '../src/client/side-model.js'
 import { teamActions } from '../src/client/team-actions.js'
 
 const bundle = await build({
-  entryPoints: [fileURLToPath(new URL('../src/client/bot-tasks.js', import.meta.url))],
+  stdin: {
+    contents: "export { DetailsTaskList, TaskIslandPanel, TaskIslandPod, taskDeckItems, taskCountsOf, tasksForChat, isActiveTask, SidebarTaskPill } from './src/client/bot-tasks.js'",
+    resolveDir: fileURLToPath(new URL('..', import.meta.url)),
+  },
   bundle: true,
   format: 'cjs',
   platform: 'node',
@@ -15,80 +18,54 @@ const bundle = await build({
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
 
-const module = { exports: {} }
-runInNewContext(bundle.outputFiles[0].text, {
-  module,
-  exports: module.exports,
-  URL,
-  URLSearchParams,
-  setTimeout,
-  clearTimeout,
-  setInterval,
-  clearInterval,
-  Date,
-  Map,
-  Set,
-  Math,
-  JSON,
-  Promise,
-  window: { addEventListener: () => {}, removeEventListener: () => {} },
-  document: {},
-  require: (name) => {
-    const platform = {
-      react: {
-        createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx },
-        useContext: ctx => ctx.value,
-        useId: () => 't-id',
-        useSyncExternalStore: (_sub, getSnapshot) => getSnapshot(),
-        createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false) }),
-        useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
-        useEffect: () => {},
-        useRef: current => ({ current }),
-        useLayoutEffect: () => {},
-        useMemo: make => make(),
-        useCallback: fn => fn,
-        Fragment: 'fragment',
-      },
-      'react-dom': { createPortal: node => node },
-      '@deepseek-ai/dsh-client-ui-primitives': { MarkdownText: ({ text }) => ({ type: 'md', props: { text }, children: [text] }) },
-    }
-    if (!(name in platform)) throw new Error(`no platform module ${name}`)
-    return platform[name]
+const react = {
+  createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
+  Fragment: 'fragment',
+  createContext: value => {
+    const context = { value }
+    context.Provider = ({ children, value: next }) => { context.value = next; return children }
+    return context
   },
+  useCallback: fn => fn,
+  useEffect: () => {},
+  useId: () => 'async-ui-id',
+  useLayoutEffect: () => {},
+  useMemo: create => create(),
+  useRef: current => ({ current }),
+  useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+  useContext: context => context.value,
+  useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+}
+const mod = { exports: {} }
+runInNewContext(bundle.outputFiles[0].text, {
+  module: mod,
+  exports: mod.exports,
+  require: name => name === 'react' ? react
+    : name === 'react-dom' ? { createPortal: tree => tree }
+      : name === '@deepseek-ai/dsh-client-ui-primitives' ? { MarkdownText: ({ children }) => children }
+        : {},
 })
 
-const {
-  DetailsTaskList,
-  SidebarTaskPill,
-  TaskIslandPanel,
-  TaskIslandPod,
-  isActiveTask,
-  taskCountsOf,
-  taskDeckItems,
-  tasksForChat,
-} = module.exports
+const { DetailsTaskList, TaskIslandPanel, TaskIslandPod, taskDeckItems, taskCountsOf, tasksForChat, isActiveTask, SidebarTaskPill } = mod.exports
 
-function renderTree(node) {
-  if (node == null || typeof node === 'boolean') return []
-  if (typeof node === 'string' || typeof node === 'number') return [String(node)]
-  if (Array.isArray(node)) return node.flatMap(renderTree)
-  if (typeof node.type === 'function') return renderTree(node.type({ ...node.props, children: node.children }))
-  return [{ ...node, children: (node.children ?? []).flatMap(renderTree) }]
+const renderTree = tree => {
+  if (Array.isArray(tree)) return tree.map(renderTree)
+  if (tree === null || typeof tree !== 'object') return tree
+  if (typeof tree.type === 'function') return renderTree(tree.type({ ...tree.props, children: tree.children }))
+  return { ...tree, children: (tree.children ?? []).map(renderTree) }
 }
 
-function collectText(nodes) {
-  return nodes.map(n => (typeof n === 'string' ? n : collectText(n.children ?? []))).join(' ')
+const findAll = (tree, match) => {
+  if (Array.isArray(tree)) return tree.flatMap(node => findAll(node, match))
+  if (tree === null || typeof tree !== 'object') return []
+  return [...(match(tree) ? [tree] : []), ...findAll(tree.children ?? [], match)]
 }
 
-function findAll(nodes, match) {
-  const out = []
-  for (const n of nodes) {
-    if (n && typeof n === 'object') {
-      if (match(n)) out.push(n)
-      out.push(...findAll(n.children ?? [], match))
-    }
-  }
-  return out
+const collectText = tree => {
+  if (Array.isArray(tree)) return tree.map(collectText).join('')
+  if (tree === null || tree === undefined || typeof tree === 'boolean') return ''
+  if (typeof tree !== 'object') return String(tree)
+  return collectText(tree.children ?? [])
 }
 
 function fakeSource(initial) {

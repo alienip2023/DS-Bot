@@ -70,6 +70,15 @@ export function fakeContext({ services = {} } = {}) {
   // Listeners by event name, in registration order.
   const listeners = new Map()
   const sections = new Map()
+  const fetchRoutes = new Set()
+  const dispatchFetch = async request => {
+    const pathname = new URL(request.url).pathname
+    const route = [...fetchRoutes].reverse().find(entry =>
+      entry.route.path === pathname && entry.route.methods?.includes(request.method))
+    return route === undefined
+      ? new Response('Not Found', { status: 404 })
+      : route.handler(request)
+  }
   const ctx = {
     calls,
     registeredTools,
@@ -152,7 +161,10 @@ export function fakeContext({ services = {} } = {}) {
       fetch: {
         register(route) {
           calls.push(`route ${route.methods.join(',')} ${route.path}`)
-          return () => {}
+          const entry = { route, handler: route.fetch }
+          fetchRoutes.add(entry)
+          route.fetch = dispatchFetch
+          return () => fetchRoutes.delete(entry)
         },
       },
     },

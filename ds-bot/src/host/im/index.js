@@ -10,7 +10,7 @@ import { replaceFile, syncDirRequired } from '../files.js'
 import { viewCardText } from '../parts.js'
 import { uploadSessionOf } from '../mirror.js'
 import { imPlatform, IM_PLATFORMS } from '../../shared/im-platforms.js'
-import { isSilentTurnText, REPLY_KIND, SOURCE_KIND } from '../constants.js'
+import { REPLY_KIND, shouldHideSilentText, SOURCE_KIND } from '../constants.js'
 import { isContextOnlySource } from '../context-messages.js'
 import { normalizeImOrigin, sameImChat, sameImOrigin } from './origin.js'
 import { extractLocalMarkdownFiles, extractLocalMarkdownImages, prepareOutboundReply } from './outbound-images.js'
@@ -4596,14 +4596,15 @@ export function install(rt) {
       return
     }
     const origin = originOf(session.id)
-    const liveInfo = rt.live?.get(session.id)?.info
+    const liveEntry = rt.live?.get(session.id)
+    const liveInfo = liveEntry?.info
     // The audience filter is a QQ-only quota adaptation: bots messaging each
     // other stay off the limited passive-reply budget. Other platforms keep
     // their exact source-kind classification and rendering behavior.
     const qqOrigin = origin?.conn?.platform === 'qq'
-    const silentBotTurn = qqOrigin
+    const silentBotTurn = liveEntry?.userInput !== true && (qqOrigin
       ? liveInfo?.kind === SOURCE_KIND && liveInfo.audience !== 'user'
-      : liveInfo?.kind === SOURCE_KIND
+      : liveInfo?.kind === SOURCE_KIND)
     const displayItems = rt.displayItems(session.id, [event])
     const outboundItems = qqOrigin ? [] : displayItems
     if (qqOrigin) {
@@ -4642,7 +4643,7 @@ export function install(rt) {
       }
       for (const item of displayItems) {
         if (item.kind === 'bot') {
-          if (!(botTriggered && isSilentTurnText(item.text))) appendText(item.text)
+          if (!shouldHideSilentText(item.text, botTriggered)) appendText(item.text)
         } else {
           flushText()
           outboundItems.push(item)
@@ -4657,7 +4658,7 @@ export function install(rt) {
         continue
       }
       const body = item.kind === 'bot' ? item.text : viewCardText({ title: item.title, view: item.view }) || (item.title ?? '')
-      if (item.kind === 'bot' && silentBotTurn && isSilentTurnText(body)) continue
+      if (item.kind === 'bot' && shouldHideSilentText(body, silentBotTurn)) continue
       sendReply(origin, body, { sessionId: session.id, botId })
     }
   })
@@ -4703,6 +4704,10 @@ export function install(rt) {
   const settleCards = () => diffCards().then(settleGone).catch(() => {})
   rt.onSaved(() => {
     if (stopped) return
+    const hasConns = Object.keys(connections()).length > 0
+    if (!hasConns && runners.size === 0 && launchOrigins.size === 0 && sentQuestions.size === 0 && withheldQuestions.size === 0) {
+      return
+    }
     // A notice can only ever arrive on the exact Session that launched the work,
     // so once no live Bot, task, group or member owns that Session any longer —
     // the Bot was deleted or the part was archived — the record is dead weight.

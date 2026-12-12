@@ -5,6 +5,19 @@ const ROUTE = 'api/bot'
 // Refusals carry a message meant for the user, who sees it where they acted.
 const REFUSALS = new Set(['bot/refused', 'bot/invalid', 'bot/read-only', 'bot/not-found', 'bot/browser-off'])
 
+export function callKeepalive(endpoint, payload) {
+  try {
+    const pending = fetch(ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ endpoint, payload: payload ?? null }),
+      keepalive: true,
+    })
+    void Promise.resolve(pending).catch(() => {})
+  } catch {}
+}
+
 export const call = async (endpoint, payload, signal) => {
   let response
   try {

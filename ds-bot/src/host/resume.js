@@ -192,7 +192,12 @@ export function install(rt) {
   const apiRunsPath = join(home, 'api-runs.json')
   /** @type {{ promise: Promise<void>, skipped: boolean } | null} */
   let adopting = null
-  let startupRecovery = null
+  let startupRecovery = {
+    legacyTaskWorkMatcher: undefined,
+    legacyTasksRecovered: false,
+    roomRelayRecovered: false,
+    pendingBindsRecovered: false,
+  }
   let migratedLegacy = false
   let disposed = false
   rt.ctx?.effect?.(() => () => { disposed = true }, 'ds-bot: resume lifecycle')
@@ -766,6 +771,7 @@ export function install(rt) {
         const liveApprovalIds = new Set(
           (rt.approvalsView?.() ?? [])
             .filter(item => item?.answerable !== false && typeof item?.id === 'string')
+            .filter(item => typeof rt.approvalById !== 'function' || rt.approvalById(item.id)?.answer !== undefined)
             .map(item => item.id),
         )
         const openApprovalWaits = coordDb.listWaits({ kind: 'approval', status: 'open', limit: null })
@@ -970,6 +976,7 @@ export function install(rt) {
             workId: work.workId,
             deliveryStatus,
             autoSettle: true,
+            holdQueuedLegacyExchange: work.meta?.migratedFrom === 'state.works',
             expectedClaimToken: work.claimToken,
             expectedDeliveryKey: work.activeDeliveryKey,
             ...(reconcileResultMeta !== undefined ? { resultMeta: reconcileResultMeta } : {}),
@@ -1002,6 +1009,8 @@ export function install(rt) {
           }
           return result
         })
+        if (work.meta?.migratedFrom === 'state.works' && deliveryStatus?.status === 'queued'
+          && reconciled.action === 'yielded') queuedLegacySessionWorkIds.add(work.workId)
         // `reconcileDeliveryStatus` requeues works whose delivery never started (or whose
         // turn aborted before consuming anything) — and clears `active_delivery_key` /
         // `active_turn` while doing so. Emptiness must therefore be judged on the work as
@@ -1048,6 +1057,14 @@ export function install(rt) {
       const interrupted = coordDb.listInterruptedWorks()
       const interruptedWorkIds = new Set(interrupted.map(work => work.workId))
       const queuedBeforeInterruptedRecovery = coordDb.listWorks({ statuses: ['queued'], limit: null })
+      const legacyExchangesForRecovery = coordDb.listWorks({ activeOnly: true, limit: null }).filter(work =>
+        work.meta?.migratedFrom === 'state.works'
+        && typeof work.meta.legacyWorkId === 'string'
+        && work.meta.legacyWorkId !== ''
+        && !interruptedWorkIds.has(work.workId)
+        && !(Array.isArray(work.meta.legacyOpenChildren) && work.meta.legacyOpenChildren.length > 0)
+        && !(Array.isArray(work.meta.legacyResults) && work.meta.legacyResults.length > 0))
+      const legacyExchangeIdsForRecovery = new Set(legacyExchangesForRecovery.map(work => work.workId))
       const isStartupLegacyTaskWork = rt.startupLegacyTaskWorkMatcher?.() ?? (work => rt.isStartupLegacyTaskWork?.(work) === true)
       recovery.legacyTaskWorkMatcher = isStartupLegacyTaskWork
       const startupLegacyWorkIds = new Set(
@@ -1057,6 +1074,7 @@ export function install(rt) {
       )
       const readyBeforeInterruptedRecovery = queuedBeforeInterruptedRecovery
         .filter(work => !interruptedWorkIds.has(work.workId)
+          && !legacyExchangeIdsForRecovery.has(work.workId)
           && startupLegacyWorkIds.has(work.workId) !== true
           && work.meta?.pendingSessionBind !== true
           && typeof work.sessionId === 'string'
@@ -1064,7 +1082,8 @@ export function install(rt) {
           && !(work.kind === 'room_work' && (work.originKind === 'group' || work.originKind === 'group_report')))
         .map(work => work.workId)
       const deliveryJobs = []
-      for (const work of interrupted) {
+      const queuedLegacySessionWorkIds = new Set()
+      for (const work of [...interrupted, ...legacyExchangesForRecovery]) {
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
         // Group-relay-managed room_call / room_caller works are reconciled via `groups.js` (`settleRoomBatches`),
         // never requeued into raw `dsh-adapter` dispatch bypassing `group_relay`.
@@ -1095,8 +1114,17 @@ export function install(rt) {
         }
 
         const query = work.activeDeliveryKey
-          ? { idempotencyKey: work.activeDeliveryKey }
-          : (Number.isInteger(work.activeTurn) ? { turn: work.activeTurn } : undefined)
+          ? {
+              idempotencyKey: work.activeDeliveryKey,
+              ...(work.meta?.migratedFrom === 'state.works' && typeof work.meta.legacyWorkId === 'string'
+                ? { legacyExchangeId: work.meta.legacyWorkId }
+                : {}),
+            }
+          : (Number.isInteger(work.activeTurn)
+              ? { turn: work.activeTurn }
+              : (work.meta?.migratedFrom === 'state.works' && typeof work.meta.legacyWorkId === 'string'
+                  ? { legacyExchangeId: work.meta.legacyWorkId }
+                  : undefined))
 
         if (!query) {
           // Direct-dispatched `task` works without a durable delivery key or unread inbox messages
@@ -1228,6 +1256,7 @@ export function install(rt) {
           }
           if (rt.workHasExternalActivity?.(work) === true) busyWorkIds.add(work.workId)
         }
+        for (const workId of queuedLegacySessionWorkIds) busyWorkIds.add(workId)
         coordDb.sweepStarvedWaitingWorks?.({ busySessionIds, busyWorkIds })
       } catch (error) {
         rt.warn?.('ds-bot: starved-waiter invariant sweep failed: %s', error?.message ?? error)
@@ -1341,6 +1370,7 @@ export function install(rt) {
       && (work.originKind === 'group' || work.originKind === 'group_report')
       && !recovery.roomRelayRecovered) return 'startup_group_relay_recovery'
     if (!recovery.legacyTasksRecovered) {
+      if (work.meta?.migratedFrom === 'state.works') return 'startup_legacy_exchange_recovery'
       if (recovery.legacyTaskWorkMatcher === undefined) return 'startup_recovery_classifier_pending'
       if (recovery.legacyTaskWorkMatcher(work) === true) return 'startup_legacy_task_recovery'
     }

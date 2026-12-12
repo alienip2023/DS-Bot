@@ -1,22 +1,12 @@
 {
-  "cards": {
-    "ds-bot/src/client/connectors.js": {
-      "bt-q-dock": 2
-    },
-    "ds-bot/src/client/questions.js": {
-      "bt-q-dock": 2
-    },
-    "ds-bot/src/client/secret-card.js": {
-      "bt-q-dock": 1
-    },
-    "ds-bot/src/client/widget-cell.js": {
-      "bt-q-dock": 2
-    }
-  },
+  "approvalCards": {},
+  "cardComponents": {},
+  "cardFrames": {},
+  "cards": {},
+  "composerStatusDocks": {},
   "curves": {
     "app/ui/src/app.css": {
-      "cubic-bezier(.2,0,0,1)": 2,
-      "cubic-bezier(.4,0,1,1)": 1
+      "cubic-bezier(.2,0,0,1)": 2
     },
     "app/ui/src/message-parity.css": {
       "cubic-bezier(.22,1,.36,1)": 1,
@@ -39,10 +29,6 @@
     "ds-bot/src/client/group-settings.js": {
       "cubic-bezier(.22,1,.36,1)": 1,
       "cubic-bezier(.34,1.56,.64,1)": 2
-    },
-    "ds-bot/src/client/member-status.js": {
-      "cubic-bezier(.34,1.56,.64,1)": 1,
-      "cubic-bezier(.4,0,1,1)": 1
     },
     "ds-bot/src/client/schedules.js": {
       "cubic-bezier(.22,1,.36,1)": 1

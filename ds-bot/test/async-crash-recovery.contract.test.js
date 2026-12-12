@@ -326,6 +326,7 @@ async function runWorker() {
       const { ctx, rt } = await bootRealWorkerRuntime(home, {
         llmHandler: () => textStream('should-not-run-in-crash-proc'),
       })
+      await rt.adoptLiveWork()
       const sid = 'sess-b2b-task'
       await createPersistedSession(ctx, sid)
       ctx.on('agent/pre-step', async ({ agent }) => {
@@ -382,6 +383,7 @@ async function runWorker() {
           })
         },
       })
+      await rt.adoptLiveWork()
       const sid = 'sess-b3-task'
       await createPersistedSession(ctx, sid)
       const { work } = rt.coordDb.createWork({
@@ -428,6 +430,7 @@ async function runWorker() {
           return undefined
         },
       })
+      await rt.adoptLiveWork()
       await createPersistedSession(ctx, 'sess-b4-parent')
       await createPersistedSession(ctx, 'sess-b4-child')
       const { work: parent } = rt.coordDb.ensureForegroundWork({ botId: 'botParent', sessionId: 'sess-b4-parent' })
@@ -474,6 +477,7 @@ async function runWorker() {
       const { ctx, rt } = await bootRealWorkerRuntime(home, {
         llmHandler: (options) => textStream(options.sessionId === 'sess-b5-child' ? 'child-b5-answer' : 'parent-unexpected'),
       })
+      await rt.adoptLiveWork()
       await createPersistedSession(ctx, 'sess-b5-parent')
       await createPersistedSession(ctx, 'sess-b5-child')
       const { work: parent } = rt.coordDb.ensureForegroundWork({ botId: 'botParent', sessionId: 'sess-b5-parent' })

@@ -1,3 +1,7 @@
+// Marker used while a lazy settings page is still mounting. Page transitions keep
+// the previous page visible until this attribute disappears.
+export const PAGE_LOADING = 'data-page-loading'
+
 // The interface motion level (Settings → Appearance), with the system's reduced-motion
 // request: `off` holds everything still, `reduced` keeps only short one-shot moves. No
 // React here, so the avatar's live layer (avatar/live.js) shares it.
