@@ -2,9 +2,13 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import z from '@deepseek-ai/schemastery'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/pipeline'
+
+const nativeExecutorModule = await import('@deepseek-ai/dsh-tool-executor-native').catch(() => undefined)
+const NativeToolExecutor = nativeExecutorModule?.NativeToolExecutor
+const modernToolsModule = await import('@deepseek-ai/dsh-tools/pipeline').catch(() => undefined)
+const NativeToolRegistry = modernToolsModule?.NativeToolRegistry
 
 import { parseScriptCall, ScriptCallError } from './code-mode/parser.js'
 import {
@@ -114,7 +118,51 @@ function shapeDispatchLog(ctx, payload) {
   }
 }
 
-function createProgramToolSet(ctx, input, { mode, filterTools }) {
+class CodeModeRegistry {
+  constructor(executor) {
+    this.executor = executor
+    this.own = new Map()
+    this.sources = new Set()
+  }
+
+  register(tool) {
+    if (this.own.has(tool.name)) throw new Error(`tool "${tool.name}" is already registered in ds-bot code-mode`)
+    this.own.set(tool.name, tool)
+    return () => this.own.delete(tool.name)
+  }
+
+  include(source) {
+    this.sources.add(source)
+    return () => this.sources.delete(source)
+  }
+
+  sourceDefinitions(scope) {
+    const definitions = []
+    for (const source of this.sources) {
+      for (const tool of source.getAll(scope)) {
+        if (tool.name === 'run_code' || tool.name === 'wait_for_script') continue
+        definitions.push(tool)
+      }
+    }
+    return definitions
+  }
+
+  definitions(scope) {
+    const source = this.sourceDefinitions(scope)
+    const filtered = this.executor.filterDirectTools(source)
+    return [...filtered, ...this.own.values()]
+  }
+
+  get(name, scope) {
+    return this.definitions(scope).find(tool => tool.name === name)
+  }
+
+  getAll(scope) {
+    return this.definitions(scope)
+  }
+}
+
+function createProgramToolSet(ctx, input, { mode, filterTools, sourceDefinitions }) {
   const tools = ctx.tools
   return {
     dispose() {},
@@ -122,15 +170,16 @@ function createProgramToolSet(ctx, input, { mode, filterTools }) {
       if (scope !== input.agent) return new Map()
       let admitted = input.toolSet?.view(scope)
       if (admitted === undefined) {
-        // DSH 0.2.2 fallback when `input.toolSet` is omitted. DSH 0.2.3 replaces
-        // `definitions`/`executable`/`toolSet` with composable roots and `toolStep`,
-        // where `tools.getAll(scope)` returns only the selected root's model-facing
-        // entries (e.g. `run_code`), not program bindings. Fail closed rather than
-        // approximating bindings from `getAll()` until code-mode migrates to 0.2.3 roots.
-        if (typeof tools?.definitions !== 'function' || typeof tools?.executable !== 'function') {
+        if (typeof sourceDefinitions === 'function') {
+          admitted = new Map(sourceDefinitions(scope).map(tool => [tool.name, tool]))
+        }
+        // DSH 0.2.2 fallback when `input.toolSet` is omitted. DSH 0.3 supplies
+        // the source definitions through the code-mode root above, because the
+        // selected root's public list contains only model-facing entries.
+        if (admitted === undefined && (typeof tools?.definitions !== 'function' || typeof tools?.executable !== 'function')) {
           return new Map()
         }
-        admitted = new Map(
+        if (admitted === undefined) admitted = new Map(
           tools.definitions(scope)
             .filter(tool => tools.executable(tool.name, scope) === tool)
             .map(tool => [tool.name, tool]),
@@ -176,7 +225,11 @@ export class CodeModeExecutor {
     this.redactSecrets = typeof options.redactSecrets === 'function' ? options.redactSecrets : (s => s)
     this.getUnloadedPacks = typeof options.getUnloadedPacks === 'function' ? options.getUnloadedPacks : (() => [])
     this.logDir = options.logDir ?? join(tmpdir(), 'ds-bot-script-logs')
-    this.native = new NativeToolExecutor(ctx)
+    this.modernTools = typeof ctx.tools?.setRoot === 'function' && typeof ctx.tools?.setExecutor !== 'function'
+    if (!this.modernTools && typeof NativeToolExecutor !== 'function') {
+      throw new Error('DS Bot code-mode requires DSH 0.2.2 executor support or DSH 0.3 tool registries')
+    }
+    this.native = this.modernTools ? undefined : new NativeToolExecutor(ctx)
     this.workerPool = options.workerPool ?? new ScriptWorkerPool({ idleTtlMs: 30_000 })
     this.ownsWorkerPool = options.workerPool === undefined
     this.manager = options.manager ?? new ScriptRunManager({
@@ -186,6 +239,8 @@ export class CodeModeExecutor {
     })
     this.ownsManager = options.manager === undefined
     this.activeApprovalHooks = new Map()
+    this.registry = undefined
+    this.disposeRoot = undefined
 
     this.runCodeTool = this.#createRunCodeTool()
     this.waitForScriptTool = this.#createWaitForScriptTool()
@@ -194,7 +249,9 @@ export class CodeModeExecutor {
       get: (toolName, scope, toolSet) => {
         if (toolName === 'run_code') return this.runCodeTool
         if (toolName === 'wait_for_script') return this.waitForScriptTool
-        return ctx.tools.executable(toolName, scope, toolSet)
+        if (toolSet?.view) return toolSet.view(scope)?.get(toolName)
+        if (typeof ctx.tools?.executable === 'function') return ctx.tools.executable(toolName, scope, toolSet)
+        return ctx.tools?.get?.(toolName, scope)
       },
       reject: (toolName, nested) => {
         if (nested) {
@@ -228,7 +285,13 @@ export class CodeModeExecutor {
     // Keep executor tool names known to systemPrompt tool-order sorting without leaking schemas to unselected scopes.
     if (typeof ctx.systemPrompt?.tools === 'function') {
       this._disposeToolOrder = ctx.systemPrompt.tools(({ scope }) => {
-        if (ctx.tools.selectExecutor(scope) !== this) return { schemas: [], knownNames: [] }
+        if (this.modernTools) {
+          try {
+            if (ctx.tools.get('run_code', scope) !== this.runCodeTool) return { schemas: [], knownNames: [] }
+          } catch {
+            return { schemas: [], knownNames: [] }
+          }
+        } else if (ctx.tools.selectExecutor(scope) !== this) return { schemas: [], knownNames: [] }
         return { schemas: [], knownNames: ['run_code', 'wait_for_script'] }
       })
     }
@@ -296,7 +359,24 @@ export class CodeModeExecutor {
     return createProgramToolSet(this.ctx, input, {
       mode: mode ?? (hybrid ? 'hybrid' : 'code-only'),
       filterTools: this.filterTools,
+      sourceDefinitions: this.registry === undefined ? undefined : scope => this.registry.sourceDefinitions(scope),
     })
+  }
+
+  filterDirectTools(tools) {
+    const filtered = tools.filter(tool => isDirectTool(tool, this.config.mode, {
+      foldMcpInHybrid: this.config.foldMcpInHybrid,
+    }))
+    const connectorFiltered = this.filterConnectorTools ? this.filterConnectorTools(filtered) : filtered
+    return this.filterTools ? this.filterTools(connectorFiltered) : connectorFiltered
+  }
+
+  mountRoot() {
+    if (!this.modernTools || this.registry !== undefined) return
+    this.registry = new CodeModeRegistry(this)
+    this.registry.register(this.runCodeTool)
+    this.registry.register(this.waitForScriptTool)
+    this.disposeRoot = this.ctx.tools.setHosts(this.registry)
   }
 
   #waitForScriptSchema() {
@@ -645,10 +725,10 @@ export class CodeModeExecutor {
     if (this.config.mode === 'code-only') {
       return { schemas: programSchemas }
     }
-    const directDefs = visible.filter(tool => isDirectTool(tool, this.config.mode, {
+    const directDefs = visible.filter(tool => tool.name !== 'run_code' && tool.name !== 'wait_for_script' && isDirectTool(tool, this.config.mode, {
       foldMcpInHybrid: this.config.foldMcpInHybrid,
     }))
-    const native = this.native.describe(directDefs)
+    const native = this.native?.describe(directDefs) ?? { schemas: directDefs.map(tool => ({ name: tool.name, description: tool.description, parameters: tool.parameters })) }
     const schemas = [...native.schemas, ...programSchemas]
     if (native.knownNames === undefined) {
       // Omit knownNames so dsh-tools fills all registered names (including restricted/inactive),
@@ -740,6 +820,9 @@ export class CodeModeExecutor {
   }
 
   dispose() {
+    this.disposeRoot?.()
+    this.disposeRoot = undefined
+    this.registry = undefined
     this._disposeToolOrder?.()
     this._disposeApproval?.()
     this.activeApprovalHooks.clear()
@@ -748,11 +831,16 @@ export class CodeModeExecutor {
   }
 }
 
-export const createFallbackExecutor = ctx => new NativeToolExecutor(ctx)
+export const createFallbackExecutor = ctx => {
+  if (typeof NativeToolExecutor !== 'function') throw new Error('DSH 0.2.2 native tool executor is unavailable')
+  return new NativeToolExecutor(ctx)
+}
+export const createFallbackRegistry = () => new NativeToolRegistry('ds-bot native fallback')
 
 export function apply(ctx, config, options) {
   const executor = new CodeModeExecutor(ctx, config, options)
-  const disposeExecutor = ctx.tools.setExecutor(executor)
+  if (executor.modernTools) executor.mountRoot()
+  const disposeExecutor = executor.modernTools ? undefined : ctx.tools.setExecutor(executor)
   let disposed = false
   const disposeAll = () => {
     if (disposed) return

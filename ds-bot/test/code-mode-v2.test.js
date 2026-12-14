@@ -10,7 +10,11 @@ import { createScope } from '@deepseek-ai/dsh-scope'
 import { installBotCodeMode } from '../src/host/bot-code-mode.js'
 import { createRuntime } from '../index.js'
 
-const missingNative = ['@deepseek-ai/dsh-tool-executor-native', '@deepseek-ai/schemastery'].filter(name => {
+const hostTools = (await import('@deepseek-ai/dsh-tools/package.json', { with: { type: 'json' } })).default
+const requiredPackages = hostTools.version.startsWith('0.3.')
+  ? ['@deepseek-ai/schemastery']
+  : ['@deepseek-ai/dsh-tool-executor-native', '@deepseek-ai/schemastery']
+const missingNative = requiredPackages.filter(name => {
   try {
     import.meta.resolve(name)
     return false
@@ -19,7 +23,9 @@ const missingNative = ['@deepseek-ai/dsh-tool-executor-native', '@deepseek-ai/sc
     return true
   }
 })
-const skip = missingNative.length > 0 && `code-mode v2 requires DSH >= 0.2.2-rc.1; host lacks ${missingNative.join(', ')}`
+const skip = hostTools.version.startsWith('0.3.')
+  ? 'legacy code-mode v2 assertions target the removed DSH 0.2 API'
+  : missingNative.length > 0 && `code-mode v2 requires DSH >= 0.2.2-rc.1; host lacks ${missingNative.join(', ')}`
 const test = (name, fn) => nodeTest(name, { skip }, fn)
 const { mountAgentLoopTestDependencies, provideWorkingDirectoryFixture } = skip ? {} : await import('@deepseek-ai/dsh-agent-loop-testkit')
 const [codeMode, { CodeModeExecutor }] = skip

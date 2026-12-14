@@ -23,7 +23,7 @@ import { BLOCKING_CODES, PAUSED_CODES } from './turns.js'
 import { INPUT_CONTENT_BLOCKED, isContentModerationFailure, isContextOverflowMessage, isOutputConfigLimitMessage, isRequestTooLargeMessage, normalizeFailureCode, REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID } from './overload.js'
 import { isConsecutiveRecoverableCode } from '../shared/failure-recovery.js'
 import { DEFAULT_BYTES_PER_TOKEN, computeHandoffBudget, countMessageAttachments, fitHandoffHistory, measureMessagesBytes, utf8Bytes } from './handoff-budget.js'
-import { FORWARDED_UNKNOWN_SOURCE_KIND, isContextOnlyMessage, isContextOnlySource, isSilentBotSource } from './context-messages.js'
+import { FORWARDED_UNKNOWN_SOURCE_KIND, imChannelNameOfSource, isContextOnlyMessage, isContextOnlySource, isSilentBotSource } from './context-messages.js'
 import { buildCheckpointPack, clipHeadTail as packClipHeadTail, extractToolTrail, toolArgSummary as summarizeToolArg } from './context-pack.js'
 import { install as ensureContextRuntime } from './context-runtime.js'
 import { assembleLlmStream } from './models.js'
@@ -51,6 +51,7 @@ import { foregroundAddress, isMissingSessionError, ownChatSessions, pushThreadPa
 import { isScheduleChangeNotice } from './schedules.js'
 import { findMalformedToolHistory, isCorruptSessionError } from './session-log-repair.js'
 import { normalizeView, readViewReply, resolveViewInput, viewCardText, viewReply, viewReplyText } from '../deep-view/core.js'
+import { viewCardImText } from '../deep-view/im-format.js'
 
 export { findMalformedToolHistory }
 
@@ -72,7 +73,7 @@ export function cardText(args) {
 }
 
 // The card text and reply format live in the shared deep-view core.
-export { viewCardText, viewReply }
+export { viewCardImText, viewCardText, viewReply }
 
 // What one event adds to a Bot's chat history: an answer of the Bot's (its text, or a
 // question card), or a message from the user (`who: 'user'`) or another Bot
@@ -177,7 +178,8 @@ export function historyEntry(event, group) {
   }
   const source = event.data?.source
   if (event.type === 'user/message' && source?.kind === REPLY_KIND) {
-    return { answer: false, who: 'user', text: replyText(textOf(event.data.content)), keepAnswers: true }
+    const via = imChannelNameOfSource(source)
+    return { answer: false, who: 'user', text: replyText(textOf(event.data.content)), keepAnswers: true, ...(via === undefined ? {} : { via }) }
   }
   if (event.type === 'user/message' && source?.kind === 'schedule') {
     const prompts = reminderPrompts(textOf(event.data.content))
@@ -189,7 +191,8 @@ export function historyEntry(event, group) {
   const ours = source.kind === SOURCE_KIND
   const skipped = (ours && (source.handoff === true || source.role === 'kickoff' || source.role === 'goal' || source.role === 'task-handoff')) || (!group && text.startsWith('[Group chat'))
   // A turn that went on after a handoff did real work, so its answers stay.
-  return { answer: false, who: ours ? 'bot' : 'user', text: skipped ? '' : text, keepAnswers: !skipped || (ours && source.resume === true) }
+  const via = ours ? undefined : imChannelNameOfSource(source)
+  return { answer: false, who: ours ? 'bot' : 'user', text: skipped ? '' : text, keepAnswers: !skipped || (ours && source.resume === true), ...(via === undefined ? {} : { via }) }
 }
 
 // Iterates Markdown lines outside CommonMark fenced code blocks (` ``` ` / `~~~`).
@@ -986,6 +989,8 @@ export function install(rt) {
   async function* partLines(sessionId, signal, { group = false, pages, read, throughSeq, trackExternal = false, sinceSeq, lookbackEvents = 200 } = {}) {
     // Read backwards, a Bot's answers come before the message they answer.
     const scan = read ?? {}
+    const userText = entry => `${entry.via === undefined ? 'User' : `User (via ${entry.via})`}: ${entry.text}`
+    const userAttachmentText = entry => `${entry.via === undefined ? 'User' : `User (via ${entry.via})`}: [attachment]`
     const bound = Number.isInteger(throughSeq) ? throughSeq : undefined
     if (bound !== undefined && bound < 0) {
       scan.complete = true
@@ -1013,14 +1018,14 @@ export function install(rt) {
         const attachments = event.type === 'user/message' ? countMessageAttachments([{ content: event.data?.content }]) : 0
         if (entry.text !== '') {
           yield {
-            text: entry.who === 'user' ? `User: ${entry.text}` : entry.text,
+            text: entry.who === 'user' ? userText(entry) : entry.text,
             time: event.time,
             seq: event.seq,
             who: entry.who,
             ...(attachments > 0 ? { attachments } : {}),
           }
         } else if (attachments > 0 && entry.who === 'user' && event.data?.source?.kind === 'user') {
-          yield { text: 'User: [attachment]', time: event.time, seq: event.seq, who: 'user', attachments }
+          yield { text: userAttachmentText(entry), time: event.time, seq: event.seq, who: 'user', attachments }
         }
       }
       // If paging stopped at the page cap before reaching the initiating user message
@@ -1098,7 +1103,7 @@ export function install(rt) {
       const attachments = event.type === 'user/message' ? countMessageAttachments([{ content: event.data?.content }]) : 0
       const line = entry.text !== ''
         ? {
-            text: entry.who === 'user' ? `User: ${entry.text}` : entry.text,
+            text: entry.who === 'user' ? userText(entry) : entry.text,
             time: event.time,
             seq: event.seq,
             who: entry.who,
@@ -1106,7 +1111,7 @@ export function install(rt) {
             ...(attachments > 0 ? { attachments } : {}),
           }
         : (attachments > 0 && entry.who === 'user' && event.data?.source?.kind === 'user'
-            ? { text: 'User: [attachment]', time: event.time, seq: event.seq, who: 'user', ...(external ? { external: true } : {}), attachments }
+            ? { text: userAttachmentText(entry), time: event.time, seq: event.seq, who: 'user', ...(external ? { external: true } : {}), attachments }
             : undefined)
       if (entry.who === 'user' && entry.keepAnswers) {
         pendingUsers.push({ external: externalUser, keepAnswers: true, line })

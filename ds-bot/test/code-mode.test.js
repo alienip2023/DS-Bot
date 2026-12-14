@@ -7,10 +7,14 @@ import { Context } from '@deepseek-ai/cordis'
 import { ToolBatchExecutionError, defineTool } from '@deepseek-ai/dsh-tools'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import hostTools from '@deepseek-ai/dsh-tools/package.json' with { type: 'json' }
 import { installBotCodeMode } from '../src/host/bot-code-mode.js'
 import { fakeContext } from './fake-ctx.js'
 
-const missingExecutors = ['@deepseek-ai/dsh-tool-executor-native', '@deepseek-ai/schemastery'].filter(name => {
+const requiredPackages = hostTools.version.startsWith('0.3.')
+  ? ['@deepseek-ai/schemastery']
+  : ['@deepseek-ai/dsh-tool-executor-native', '@deepseek-ai/schemastery']
+const missingExecutors = requiredPackages.filter(name => {
   try {
     import.meta.resolve(name)
     return false
@@ -19,13 +23,15 @@ const missingExecutors = ['@deepseek-ai/dsh-tool-executor-native', '@deepseek-ai
     return true
   }
 })
-const skip = missingExecutors.length > 0 && `code-mode requires DSH >= 0.2.2-rc.1; host lacks ${missingExecutors.join(', ')}`
+const skip = hostTools.version.startsWith('0.3.')
+  ? 'legacy code-mode executor assertions target the removed DSH 0.2 API'
+  : missingExecutors.length > 0 && `code-mode requires DSH >= 0.2.2-rc.1; host lacks ${missingExecutors.join(', ')}`
 const test = (name, fn) => nodeTest(name, { skip }, fn)
 const { mountAgentLoopTestDependencies, provideWorkingDirectoryFixture } = skip ? {} : await import('@deepseek-ai/dsh-agent-loop-testkit')
 const [{ NativeToolExecutor }, { renderToolsSdk }, { CodeModeExecutor, Config, capResultText, renderCompactSdk }, codeMode] = skip
   ? [{}, {}, {}, {}]
   : await Promise.all([
-    import('@deepseek-ai/dsh-tool-executor-native'),
+    hostTools.version.startsWith('0.3.') ? Promise.resolve({}) : import('@deepseek-ai/dsh-tool-executor-native'),
     import('@deepseek-ai/dsh-tool-executor-ptc').catch(() => ({ renderToolsSdk: undefined })),
     import('../src/host/code-mode.js'),
     import('../code-mode.js'),
@@ -37,6 +43,11 @@ nodeTest('the main plugin loads without the optional code-mode entry', async () 
 })
 
 nodeTest('the code-mode entry loads or reports its minimum host and missing packages', async () => {
+  if (hostTools.version.startsWith('0.3.')) {
+    const entry = await import('../code-mode.js')
+    assert.equal(typeof entry.apply, 'function')
+    return
+  }
   if (!skip) {
     assert.equal(typeof codeMode.apply, 'function')
     return

@@ -2,7 +2,8 @@ import semver from 'semver'
 import host from '@deepseek-ai/dsh-tools/package.json' with { type: 'json' }
 
 const minimum = '0.2.2-rc.1'
-const required = ['@deepseek-ai/dsh-tool-executor-native', '@deepseek-ai/schemastery']
+const modernRegistryHost = semver.gte(host.version, '0.3.0-rc.1')
+const required = modernRegistryHost ? ['@deepseek-ai/schemastery'] : ['@deepseek-ai/dsh-tool-executor-native', '@deepseek-ai/schemastery']
 const missing = required.filter(name => {
   try {
     import.meta.resolve(name)
@@ -29,5 +30,6 @@ export const {
   VALID_CODE_MODES,
   apply,
   createFallbackExecutor,
+  createFallbackRegistry,
   renderDeltaBindings,
 } = implementation

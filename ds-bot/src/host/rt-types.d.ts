@@ -90,6 +90,8 @@ export interface HostRuntime {
   apiView: any
   /** @owner src/host/appearance.js */
   appearancePrefs: any
+  /** @owner src/host/im/index.js */
+  appendImChannelContext: any
   /** @owner src/host/parts.js */
   applyBotPreset: any
   /** @owner src/host/models.js */
@@ -1844,6 +1846,8 @@ export interface HostRuntime {
   withLocalAgentWorkspaceModels: any
   /** @owner src/host/groups.js */
   withoutLocalRoomRetryEchoes: any
+  /** @owner src/host/im/index.js */
+  withRoomImText: any
   /** @owner src/host/groups.js */
   withRoomSteps: any
   /** @owner src/host/session-pool.js */
