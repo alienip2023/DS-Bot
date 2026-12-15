@@ -113,7 +113,7 @@ test('an occupied v2 store cannot be used through a host write fallback', t => {
   assert.ok(warnings.length >= 1)
 })
 
-test('legacy import retains the original remote handoff and pending return across restart', t => {
+test('legacy import leaves persisted linked handoffs to reliable recovery across restart', t => {
   const path = makeV2(t)
   const state = {
     bots: { worker: { sessionId: 'worker-main' }, caller: { sessionId: 'caller-main' } },
@@ -142,6 +142,7 @@ test('legacy import retains the original remote handoff and pending return acros
       },
     },
   }
+  const original = structuredClone(state)
   const db = openCoordinationDb({ path })
   try {
     db.importLegacyState({ state })
@@ -151,15 +152,12 @@ test('legacy import retains the original remote handoff and pending return acros
   const reopened = openCoordinationDb({ path })
   try {
     reopened.importLegacyState({ state })
-    const work = reopened.getWork('handoff:original')
-    assert.equal(work.sessionId, 'worker-main')
-    assert.equal(work.meta.legacyWorkId, 'original')
-    assert.deepEqual(work.meta.link, state.works.original.link)
-    assert.equal(reopened.getCall('call:original').childWorkId, work.workId)
-    assert.equal(reopened.listCalls({ childWorkId: work.workId }).length, 1)
-    const outgoing = reopened.getWork('handoff:outgoing')
-    assert.deepEqual(outgoing.meta.remote, state.works.outgoing.remote)
-    assert.equal(reopened.getCall('call:outgoing').parentWorkId, work.workId)
+    assert.equal(reopened.getForegroundWork('worker').sessionId, 'worker-main')
+    assert.equal(reopened.getWork('handoff:original'), undefined)
+    assert.equal(reopened.getWork('handoff:outgoing'), undefined)
+    assert.equal(reopened.getCall('call:original'), undefined)
+    assert.equal(reopened.getCall('call:outgoing'), undefined)
+    assert.deepEqual(state, original, 'reliable handoff and result payloads remain available to bot-link')
   } finally {
     reopened.close()
   }
@@ -172,9 +170,10 @@ test('the v3 scheduler reopens without moving an occupied published v2 journal',
   const paths = coordinationPaths(botHome)
   assert.equal(paths.legacy, originalPath)
   assert.equal(paths.scheduler, join(botHome, 'work-scheduler.sqlite'))
-  const scheduler = openCoordinationDb({ path: paths.scheduler })
-  scheduler.ensureForegroundWork({ botId: 'owner', sessionId: 'owner-main' })
-  scheduler.close()
+  const rt = { home: botHome, coordinationPaths: paths }
+  install(rt)
+  rt.coordDb.ensureForegroundWork({ botId: 'owner', sessionId: 'owner-main' })
+  rt.coordDb.close()
 
   const reopened = openCoordinationDb({ path: coordinationPaths(botHome).scheduler, readonly: true })
   try {

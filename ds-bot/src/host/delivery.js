@@ -11,7 +11,7 @@ import { HISTORY_TIMEOUT_MS, LONG_HEAD, MESSAGE_INLINE_MAX, READ_LINE_MAX, SOURC
 import { joinedShadow, refuseJoinedDispatch } from './roster-join.js'
 import { headOf, textOf } from './text.js'
 import { classify } from './msg-classes.js'
-import { addressedSession, sameConversation, threadCurrentOfPart } from './threads.js'
+import { addressedSession, parseLogicalAddress, roomMemberAddress, sameConversation, threadCurrentOfPart } from './threads.js'
 import { workNotes } from './work-notes.js'
 import { WORK_FILE_HINT } from '../shared/work-message.js'
 
@@ -449,7 +449,57 @@ export function install(rt) {
     }
   }
 
-  async function deliverOnce({
+  const ownerBotOfTaskOrApiAddress = (canonicalAddress, parsed) => {
+    if (parsed.kind === 'task' && state?.bots && typeof state.bots === 'object') {
+      const stripped = parsed.taskId.startsWith('task:') ? parsed.taskId.slice('task:'.length) : parsed.taskId
+      for (const bot of Object.values(state.bots)) {
+        if (!bot || typeof bot !== 'object') continue
+        const matched = (bot.tasks ?? []).some(item =>
+          item?.id === parsed.taskId || item?.id === stripped || item?.workId === parsed.taskId || item?.workId === stripped)
+        if (matched && typeof bot.id === 'string' && bot.id !== '') return bot.id
+      }
+    }
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (coordDb && !coordDb.isClosed?.()) {
+      const work = parsed.kind === 'api'
+        ? (coordDb.getWorkByApiRunId?.(parsed.apiRunId) ?? coordDb.getWorkByLogicalAddress?.(canonicalAddress))
+        : (coordDb.getWorkByLogicalAddress?.(canonicalAddress)
+          ?? coordDb.getWork?.(parsed.taskId)
+          ?? coordDb.getWork?.(canonicalAddress))
+      if (typeof work?.botId === 'string' && work.botId !== '') return work.botId
+    }
+    return undefined
+  }
+
+  const resolveExplicitLogicalAddress = (address, toId) => {
+    const isFgAlias = address.startsWith('fg:') && address.length > 3
+    const canonicalAddress = isFgAlias ? `foreground:${address.slice(3)}` : address
+    const parsed = parseLogicalAddress(canonicalAddress)
+    if (parsed === undefined) return undefined
+    // Cross-Bot ownership guard: any logical address naming or owned by a different Bot
+    // MUST fail closed instead of delivering into Bot A's session while accounting under Bot B.
+    if (parsed.botId !== undefined && parsed.botId !== toId) return undefined
+    if (parsed.kind === 'task' || parsed.kind === 'api') {
+      const ownerBotId = ownerBotOfTaskOrApiAddress(canonicalAddress, parsed)
+      if (ownerBotId !== undefined && ownerBotId !== toId) return undefined
+    }
+
+    const resolved = rt.resolveLogicalSession?.(address)
+      ?? (isFgAlias ? rt.resolveLogicalSession?.(canonicalAddress) : undefined)
+    if (typeof resolved === 'string' && resolved !== '') return resolved
+
+    // Minimal-mock fallback only when `rt.resolveLogicalSession` is absent AND the address
+    // explicitly targets `toId`'s own foreground chat. Non-foreground addresses (`room:*`,
+    // `task:*`, `api:*`, etc.) NEVER fall back to `rt.chatOf(toId)`.
+    if (typeof rt.resolveLogicalSession !== 'function' && parsed.kind === 'foreground' && parsed.botId === toId && rt.botOf(toId) !== undefined) {
+      const chatId = rt.chatOf(toId)
+      return typeof chatId === 'string' && chatId !== '' ? chatId : undefined
+    }
+    return undefined
+  }
+
+  async function deliverOnce(args) {
+    const {
     fromId,
     fromName: senderName,
     pairFrom,
@@ -467,6 +517,7 @@ export function install(rt) {
     transferId,
     idempotencyKey,
     untilSent = false,
+    requireDurable = false,
     steer = false,
     wake = true,
     deferred = false,
@@ -511,7 +562,7 @@ export function install(rt) {
     ledgerDispatchSeqs,
     roomMessageIdentities,
     shouldEnqueue,
-  }) {
+    } = args
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw Object.assign(new Error(`Unknown Bot ${toId}`), { delivered: false })
@@ -572,6 +623,27 @@ export function install(rt) {
       && !ANSWER_ROLES.has(role) && classify(role) !== 'control') {
       return rt.handleRemoteTurn({ fromId, toId, text, role, exchangeId, replyTo, work })
     }
+    const explicitSessionId = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined
+    const explicitLogicalAddress = typeof logicalAddress === 'string' ? logicalAddress.trim() : undefined
+    let targetSessionId
+    let effectiveLogicalAddress = explicitLogicalAddress
+    if (address) {
+      targetSessionId = addressedSession(rt, toId, address) ?? (['reply', 'report'].includes(role) ? rt.chatOf(toId) : undefined)
+    } else if (explicitSessionId !== undefined) {
+      targetSessionId = explicitSessionId
+    } else if (logicalAddress !== undefined || role === 'room') {
+      if (logicalAddress === undefined) effectiveLogicalAddress = roomMemberAddress(roomId, toId)
+      targetSessionId = effectiveLogicalAddress && resolveExplicitLogicalAddress(effectiveLogicalAddress, toId)
+      if (!targetSessionId) {
+        rt.warn?.('ds-bot: refusing delivery %s to %s (%s): logical address %s has no live session',
+          exchangeId, toId, role ?? 'message', effectiveLogicalAddress || '<missing or invalid>')
+      }
+    } else {
+      targetSessionId = rt.chatOf(toId)
+    }
+    if (!targetSessionId) {
+      throw Object.assign(new Error('The delivery recipient is no longer active'), { code: 'bot/unresolved-return', delivered: false })
+    }
     const fromName = senderName ?? from?.name ?? 'You'
     const room = rt.roomOf(roomId)
     const asker = work === undefined ? undefined : rt.botOf(rt.resolveWork?.(work)?.work?.from ?? state.works?.[work]?.from)?.name
@@ -630,12 +702,6 @@ export function install(rt) {
       ...(validLedgerDispatchSeqs.length > 0 ? { ledgerDispatchSeqs: validLedgerDispatchSeqs } : {}),
       ...(validRoomMessageIdentities.length > 0 ? { roomMessageIdentities: validRoomMessageIdentities } : {}),
     }
-    const targetSessionId = address
-      ? (addressedSession(rt, toId, address) ?? (['reply', 'report'].includes(role) ? rt.chatOf(toId) : undefined))
-      : (sessionId ?? (logicalAddress ? rt.resolveLogicalSession?.(logicalAddress) : rt.chatOf(toId)))
-    if (!targetSessionId) {
-      throw Object.assign(new Error('The delivery recipient is no longer active'), { code: 'bot/unresolved-return', delivered: false })
-    }
     try {
       await writeBook()
     } catch (error) {
@@ -668,7 +734,7 @@ export function install(rt) {
       : undefined
     const markDelivered = () => markLedgerDelivered(ledgerMeta, targetSessionId)
     if (wake === false) {
-      const noteTarget = logicalAddress ?? (targetSessionId === rt.chatOf(toId) ? "fg:" + toId : targetSessionId)
+      const noteTarget = effectiveLogicalAddress || (targetSessionId === rt.chatOf(toId) ? 'fg:' + toId : targetSessionId)
       const admitted = await deliverNote(noteTarget, targetSessionId, message, renderedText, { idemKey, fromId, role, exchangeId, coordWorkId })
       if (admitted === 'archived') return exchangeId
       if (!admitted) {
@@ -678,6 +744,16 @@ export function install(rt) {
       return exchangeId
     }
     const withLease = fn => rt.withSessionLease === undefined ? fn() : rt.withSessionLease(targetSessionId, fn)
+    if (requireDurable) {
+      if (!wanted()) return exchangeId
+      const generation = rt.coordination?.upsertDelivery?.(targetSessionId, { ...args, exchangeId })
+      if (!(generation > 0)) {
+        throw Object.assign(new Error('The delivery could not be recorded'), { code: 'bot/delivery-not-recorded', delivered: false })
+      }
+    }
+    const clearDurableDelivery = () => {
+      if (requireDurable) rt.coordination.removeDelivery(exchangeId)
+    }
     const getReadyAgent = async () => {
       try {
         await rt.ensureCapabilities?.(targetSessionId)
@@ -743,6 +819,7 @@ export function install(rt) {
       try {
         await ctx.sessions.flush(currentAgent.session)
         if (book !== undefined) await markDelivered()
+        clearDurableDelivery()
       } catch (error) {
         // Admission happened; whether it was flushed is for recovery to verify.
         throw withAdmission(error, true)
@@ -751,14 +828,20 @@ export function install(rt) {
     // Admit a busy Main's assignment directly into the next-turn inbox. If the body
     // reaches the active model step it can execute before the dedicated work turn.
     if (admitWhileBusy || (steer && !mainRequest)) {
-      if (!wanted()) return exchangeId
+      if (!wanted()) {
+        clearDurableDelivery()
+        return exchangeId
+      }
       await send()
       return exchangeId
     }
     // Visible input is already on the timeline; the serial gate orders its wake
     // behind the Bot's current turn (thread-model §4.5).
     const run = async () => {
-      if (!wanted()) return
+      if (!wanted()) {
+        clearDurableDelivery()
+        return
+      }
       await send()
     }
     if (typeof rt.sendThreadTurn === 'function') {
@@ -788,6 +871,7 @@ export function install(rt) {
           ...(foregroundRequest && !steer ? { waitForActiveTurn: () => isBusyAgent(agent, targetSessionId) } : {}),
           onCancel: () => {
             clearQueued()
+            clearDurableDelivery()
             reject(Object.assign(new Error('the delivery was withdrawn before it went out'), { delivered: false }))
           },
           run: async () => {

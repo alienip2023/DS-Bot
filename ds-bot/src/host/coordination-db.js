@@ -130,18 +130,15 @@ const schemaNewerMessage = (version, dbPath) => [
   `Run the DS Bot version that wrote it, or upgrade to the latest one. Otherwise stop DS Bot and move ${basename(dbPath)} aside — together with its -wal, -shm and -journal files if they exist — then start again.`,
   'Moving them aside loses coordination history (works, calls, queues); Bots, chats and settings stay. Nothing is deleted automatically.',
 ].join(' ')
-const isFatalCorruptError = error =>
+const isFatalOpenError = error =>
   error instanceof CoordinationError
-  && (error.code === 'coordination/corrupt_backup_failed' || error.code === 'coordination/corrupt_reset_failed')
+  && (
+    error.code === 'coordination/corrupt_backup_failed'
+    || error.code === 'coordination/corrupt_reset_failed'
+    || error.code === 'coordination/legacy_v2_pending'
+  )
 
-const LEGACY_V2_TABLES_SQL = `
-  DROP TABLE IF EXISTS obligations;
-  DROP TABLE IF EXISTS deliveries;
-  DROP TABLE IF EXISTS active_turns;
-  DROP TABLE IF EXISTS silent_notes;
-  DROP TABLE IF EXISTS terminal_markers;
-  DROP TABLE IF EXISTS meta;
-`
+const LEGACY_V2_TABLES = ['obligations', 'deliveries', 'active_turns', 'silent_notes', 'terminal_markers']
 
 export const WORK_KINDS = Object.freeze(['foreground', 'task', 'room_work'])
 export const WORK_STATUSES = Object.freeze([
@@ -887,9 +884,19 @@ export function openCoordinationDb({
         }
         if (version < SCHEMA_VERSION) {
           schemaTransaction(() => {
-            if (version === 2) {
-              // Clean single-track upgrade from prior sidecar coordination tables (`user_version = 2`).
-              conn.exec(LEGACY_V2_TABLES_SQL)
+            if (version === 2 && conn.prepare('PRAGMA user_version').get()?.user_version === 2) {
+              const hasTable = conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+              const hasLegacyRows = LEGACY_V2_TABLES.some(table =>
+                hasTable.get(table) !== undefined && conn.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined)
+              if (hasLegacyRows) {
+                throw new CoordinationError(
+                  'coordination/legacy_v2_pending',
+                  'The previous DS Bot delivery journal still contains records and cannot be upgraded in place.',
+                  { dbPath },
+                )
+              }
+              for (const table of LEGACY_V2_TABLES) conn.exec(`DROP TABLE IF EXISTS ${table}`)
+              conn.exec('DROP TABLE IF EXISTS meta')
             }
             conn.exec(SCHEMA_SQL)
             // v3 -> v4: `CREATE TABLE IF NOT EXISTS` leaves pre-existing tables untouched,
@@ -4500,10 +4507,14 @@ export function openCoordinationDb({
       }
 
       const legacyWorks = legacyState?.works && typeof legacyState.works === 'object' ? legacyState.works : {}
+      const isLegacyForegroundBatch = work => work.origin === 'person' && !work.from && !work.child
+        && Array.isArray(work.open) && work.open.length > 0
+        && work.open.every(id => (Array.isArray(work.results) && work.results.some(result => result?.id === id && result.resume === true))
+          || legacyWorks[id]?.remote?.nodeId !== undefined)
       // Linked work is recovered by bot-link, including any SQLite child it has registered.
-      // Importing it here creates a second locally dispatched work for the same exchange.
+      // Foreground result batches already belong to the conversation that will consume them.
       const legacyWorkEntries = Object.entries(legacyWorks).filter(([, w]) => w && typeof w === 'object'
-        && w.link === undefined && w.remote === undefined)
+        && w.link === undefined && w.remote === undefined && !isLegacyForegroundBatch(w))
       const exchangeShellFields = new Set(['id', 'from', 'to', 'at', 'state', 'open', 'results', 'worked', 'rounds'])
 
       const hasLegacyInflightTurns = legacyInflight?.turns && typeof legacyInflight.turns === 'object'
@@ -4916,6 +4927,9 @@ export function openCoordinationDb({
       }
 
       const cancelledLegacyIds = new Set()
+      for (const id of Object.keys(legacyState?.stoppedWorks ?? {})) {
+        cancelledLegacyIds.add(id)
+      }
       const closedLegacyWorks = legacyState?.closedWorks && typeof legacyState.closedWorks === 'object' ? legacyState.closedWorks : {}
       for (const [id, cw] of Object.entries(closedLegacyWorks)) {
         if (cw?.status === 'cancelled') cancelledLegacyIds.add(id)
@@ -4943,6 +4957,11 @@ export function openCoordinationDb({
           const referencedWork = typeof args.exchangeId === 'string' ? legacyWorks[args.exchangeId] : undefined
           const askWork = typeof args.askWork === 'string' ? legacyWorks[args.askWork] : undefined
           const answerWork = typeof args.work === 'string' ? legacyWorks[args.work] : undefined
+          // Reliable redelivery owns requests whose linked admission has not been confirmed.
+          if (role === 'request' && (referencedWork?.link?.pendingRequest !== undefined || referencedWork?.remote !== undefined)) {
+            skipped.inbox += 1
+            continue
+          }
           if (Number.isFinite(item.at) && now() - item.at > LEGACY_QUEUED_TTL_MS) {
             skipped.inbox += 1
             continue
@@ -5454,7 +5473,7 @@ export function openCoordinationDb({
 // Host plugin lifecycle adapter: mounts `rt.coordDb`, respects `state.lock` read-only windows,
 // upgrades cleanly on `rt.onAdopted`, and closes SQLite deterministically on disposal.
 export function install(rt) {
-  const dbPath = join(rt.home, 'coordination.sqlite')
+  const dbPath = rt.coordinationPaths?.scheduler ?? join(rt.home, 'coordination.sqlite')
   let handle = null
   let handleLease
   let lastError = null
@@ -5505,7 +5524,7 @@ export function install(rt) {
       lastWarnedReason = null
       return null
     }
-    if (!forceRetry && lastError !== null && lastErrorIsReadOnly === access.readonly && isFatalCorruptError(lastError)) {
+    if (!forceRetry && lastError !== null && lastErrorIsReadOnly === access.readonly && isFatalOpenError(lastError)) {
       if (propagateFatal) throw lastError
       return null
     }
@@ -5541,7 +5560,7 @@ export function install(rt) {
         lastWarnedReason = reason
         rt.warn?.('ds-bot: coordination database unavailable: %s', error?.message ?? error)
       }
-      if (propagateFatal && isFatalCorruptError(error)) {
+      if (propagateFatal && isFatalOpenError(error)) {
         throw error
       }
     }

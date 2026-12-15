@@ -1408,7 +1408,6 @@ export function openOsPath(target, action, isDirectory, opts = {}) {
         child.unref?.()
         finishOk()
       }, settleMs)
-      timer.unref?.()
     })
   })
 }

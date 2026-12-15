@@ -108,7 +108,7 @@ export function installBotRoutines(rt) {
       const abort = () => reject(new Error('Routine was cancelled'))
       controller.signal.addEventListener('abort', abort, { once: true })
       try {
-        await rt.sendUser({ sessionId, requestId: run.id, content: [{ type: 'text', text }] })
+        await rt.sendUser({ sessionId, requestId: run.id, content: [{ type: 'text', text }], threadQueueAdmitted: true })
         await done
       } finally {
         clearTimeout(watch)

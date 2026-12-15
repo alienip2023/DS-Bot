@@ -13,6 +13,8 @@ import { install as installDelivery } from '../src/host/delivery.js'
 import { install as installLedger } from '../src/host/ledger.js'
 import { install as installThreads } from '../src/host/threads.js'
 
+const rejectsAddress = { code: 'bot/unresolved-return', delivered: false }
+
 const tempDirs = []
 const cleanups = []
 
@@ -141,15 +143,14 @@ test('deliver() fails closed for unresolvable room:<roomId>:<botId> logicalAddre
   delete state.rooms.r1.sessions.b
 
   // 1) Waking delivery (wake: true) with pair-ledger-tracked role ('request').
-  const wakeRes = await rt.deliver({
+  await assert.rejects(rt.deliver({
     fromId: 'a',
     toId: 'b',
     logicalAddress: 'room:r1:b',
     role: 'request',
     exchangeId: 'ex-room-missing-wake',
     text: 'Group task that must not leak to DM',
-  })
-  assert.equal(wakeRes, undefined, 'unresolvable room logicalAddress must fail closed and return undefined')
+  }), rejectsAddress)
   assert.equal(agents.get('dm-b').followups.length, 0, 'foreground DM must receive zero followups')
   assert.equal(agents.get('dm-b').steers.length, 0, 'foreground DM must receive zero steers')
   assert.equal(agents.get('gb').followups.length, 0, 'removed group session must receive zero followups')
@@ -158,7 +159,7 @@ test('deliver() fails closed for unresolvable room:<roomId>:<botId> logicalAddre
   assert.ok(warns.some(w => w.includes('room:r1:b')), `expected warning mentioning room:r1:b, got: ${JSON.stringify(warns)}`)
 
   // 2) Silent note (wake: false) must NOT invoke dispatchNote with fallback foreground sessionId.
-  const noteRes = await rt.deliver({
+  await assert.rejects(rt.deliver({
     fromId: 'a',
     toId: 'b',
     logicalAddress: 'room:r1:b',
@@ -166,32 +167,29 @@ test('deliver() fails closed for unresolvable room:<roomId>:<botId> logicalAddre
     wake: false,
     exchangeId: 'ex-room-missing-note',
     text: 'Silent group note that must not leak to DM',
-  })
-  assert.equal(noteRes, undefined)
+  }), rejectsAddress)
   assert.equal(dispatchNoteCalls.length, 0, 'dispatchNote must not be called for unresolvable room logicalAddress')
   assert.equal(agents.get('dm-b').notes.length, 0, 'foreground DM must receive zero silent notes')
   assert.equal(rt.ledger.records('pair-a-b').length, 0, 'pair ledger must stay clean after silent note refusal')
 
   // 3) Deleted room and stale sessions map after member removal also fail closed.
-  const deletedRes = await rt.deliver({
+  await assert.rejects(rt.deliver({
     fromId: 'a',
     toId: 'b',
     logicalAddress: 'room:r-deleted:b',
     role: 'report',
     exchangeId: 'ex-room-deleted',
     text: 'Deleted room report must not leak to DM',
-  })
-  assert.equal(deletedRes, undefined)
+  }), rejectsAddress)
   state.rooms.r1.sessions.b = 'gb' // stale session entry while 'b' is still not in r1.members
-  const staleRes = await rt.deliver({
+  await assert.rejects(rt.deliver({
     fromId: 'a',
     toId: 'b',
     logicalAddress: 'room:r1:b',
     role: 'report',
     exchangeId: 'ex-room-stale-session',
     text: 'Stale room session must not leak to DM',
-  })
-  assert.equal(staleRes, undefined)
+  }), rejectsAddress)
   assert.equal(agents.get('dm-b').followups.length, 0)
   assert.equal(agents.get('gb').followups.length, 0)
 })
@@ -199,25 +197,23 @@ test('deliver() fails closed for unresolvable room:<roomId>:<botId> logicalAddre
 test('deliver() fails closed for missing or settled task:<taskId> logicalAddress without falling back to foreground DM', async () => {
   const { rt, agents, warns } = makeDeliveryHarness({ withThreads: true, tag: 'missing-task' })
 
-  const settledRes = await rt.deliver({
+  await assert.rejects(rt.deliver({
     fromId: 'a',
     toId: 'b',
     logicalAddress: 'task:t-done',
     role: 'request',
     exchangeId: 'ex-task-settled',
     text: 'Settled task message must not leak to DM',
-  })
-  assert.equal(settledRes, undefined)
+  }), rejectsAddress)
 
-  const missingRes = await rt.deliver({
+  await assert.rejects(rt.deliver({
     fromId: 'a',
     toId: 'b',
     logicalAddress: 'task:t-nonexistent',
     role: 'request',
     exchangeId: 'ex-task-missing',
     text: 'Missing task message must not leak to DM',
-  })
-  assert.equal(missingRes, undefined)
+  }), rejectsAddress)
 
   assert.equal(agents.get('dm-b').followups.length, 0, 'foreground DM must receive zero messages for missing/settled tasks')
   assert.equal(agents.get('sess-t-done').followups.length, 0, 'settled task session must not be re-entered')
@@ -315,10 +311,7 @@ test('deliver() positive controls: no logicalAddress, fg:<botId>, foreground:<bo
     await minimal.rt.deliver({ toId: 'b', logicalAddress: 'foreground:b', role: 'update', text: 'Minimal foreground' }),
     minimal.agents.get('dm-b').followups[1].msg.source.exchangeId,
   )
-  assert.equal(
-    await minimal.rt.deliver({ toId: 'b', logicalAddress: 'room:r1:b', role: 'report', text: 'Must fail closed without resolver' }),
-    undefined,
-  )
+  await assert.rejects(minimal.rt.deliver({ toId: 'b', logicalAddress: 'room:r1:b', role: 'report', text: 'Must fail closed without resolver' }), rejectsAddress)
   assert.equal(minimal.agents.get('dm-b').followups.length, 2, 'minimal mock must still refuse room fallback to foreground')
 })
 
@@ -338,15 +331,14 @@ test('deliver() fails closed on cross-Bot logicalAddress mismatch, empty/invalid
     ['empty-string', ''],
     ['null', null],
   ]) {
-    const res = await rt.deliver({
+    await assert.rejects(rt.deliver({
       fromId: 'a',
       toId: 'b',
       logicalAddress: addr,
       role: 'request',
       exchangeId: `ex-bad-${label}`,
       text: `Contradictory or invalid address (${label})`,
-    })
-    assert.equal(res, undefined, `deliver() with toId='b' and logicalAddress=${String(addr)} must fail closed`)
+    }), rejectsAddress)
   }
 
   assert.equal(agents.get('dm-a').followups.length, 0, 'cross-Bot mismatch must never deliver into Bot A foreground')
@@ -394,33 +386,18 @@ test('deliver() with role:"room" and omitted sessionId honors live room session 
   assert.equal(agents.get('dm-b').followups.length, 0)
 
   // 2) Missing roomId -> fail closed (both wake:true and wake:false), zero ledger writes.
-  assert.equal(
-    await rt.deliver({ fromId: 'a', toId: 'b', role: 'room', exchangeId: 'ex-role-room-no-id', text: 'No roomId' }),
-    undefined,
-  )
-  assert.equal(
-    await rt.deliver({ fromId: 'a', toId: 'b', role: 'room', wake: false, exchangeId: 'ex-role-room-no-id-note', text: 'No roomId note' }),
-    undefined,
-  )
+  await assert.rejects(rt.deliver({ fromId: 'a', toId: 'b', role: 'room', exchangeId: 'ex-role-room-no-id', text: 'No roomId' }), rejectsAddress)
+  await assert.rejects(rt.deliver({ fromId: 'a', toId: 'b', role: 'room', wake: false, exchangeId: 'ex-role-room-no-id-note', text: 'No roomId note' }), rejectsAddress)
 
   // 3) Member removed from room r1 -> fail closed.
   state.rooms.r1.members = ['a']
   delete state.rooms.r1.sessions.b
-  assert.equal(
-    await rt.deliver({ fromId: 'a', toId: 'b', role: 'room', roomId: 'r1', exchangeId: 'ex-role-room-removed', text: 'After removal' }),
-    undefined,
-  )
-  assert.equal(
-    await rt.deliver({ fromId: 'a', toId: 'b', role: 'room', roomId: 'r1', wake: false, exchangeId: 'ex-role-room-removed-note', text: 'After removal note' }),
-    undefined,
-  )
+  await assert.rejects(rt.deliver({ fromId: 'a', toId: 'b', role: 'room', roomId: 'r1', exchangeId: 'ex-role-room-removed', text: 'After removal' }), rejectsAddress)
+  await assert.rejects(rt.deliver({ fromId: 'a', toId: 'b', role: 'room', roomId: 'r1', wake: false, exchangeId: 'ex-role-room-removed-note', text: 'After removal note' }), rejectsAddress)
 
   // 4) Room deleted -> fail closed.
   delete state.rooms.r1
-  assert.equal(
-    await rt.deliver({ fromId: 'a', toId: 'b', role: 'room', roomId: 'r1', exchangeId: 'ex-role-room-deleted', text: 'After delete' }),
-    undefined,
-  )
+  await assert.rejects(rt.deliver({ fromId: 'a', toId: 'b', role: 'room', roomId: 'r1', exchangeId: 'ex-role-room-deleted', text: 'After delete' }), rejectsAddress)
 
   assert.equal(agents.get('dm-b').followups.length, 0, 'role:room without live room session must NEVER fall back to foreground DM')
   assert.equal(dispatchNoteCalls.length, 1, 'failed role:room wake:false deliveries must never call dispatchNote')
@@ -456,10 +433,7 @@ test('deliver() enforces coordDb ownership for task:* and api:* (including apiRu
     'ex-coord-task-ok',
   )
   assert.equal(agents.get('sess-coord-task-b').followups.length, 1)
-  assert.equal(
-    await rt.deliver({ fromId: 'b', toId: 'a', logicalAddress: 'task:w-coord-b', role: 'update', exchangeId: 'ex-coord-task-cross', text: 'Cross-owner task update' }),
-    undefined,
-  )
+  await assert.rejects(rt.deliver({ fromId: 'b', toId: 'a', logicalAddress: 'task:w-coord-b', role: 'update', exchangeId: 'ex-coord-task-cross', text: 'Cross-owner task update' }), rejectsAddress)
   assert.equal(agents.get('sess-coord-task-b').followups.length, 1, 'cross-Bot coordDb task must not deliver')
   assert.equal(agents.get('dm-a').followups.length, 0)
 
@@ -469,10 +443,7 @@ test('deliver() enforces coordDb ownership for task:* and api:* (including apiRu
     'ex-api-ok',
   )
   assert.equal(agents.get('sess-api-b').followups.length, 1)
-  assert.equal(
-    await rt.deliver({ fromId: 'a', toId: 'b', logicalAddress: 'api:run-a', role: 'update', exchangeId: 'ex-api-cross', text: 'Cross-owner apiRunId collision' }),
-    undefined,
-  )
+  await assert.rejects(rt.deliver({ fromId: 'a', toId: 'b', logicalAddress: 'api:run-a', role: 'update', exchangeId: 'ex-api-cross', text: 'Cross-owner apiRunId collision' }), rejectsAddress)
   assert.equal(agents.get('sess-api-a').followups.length, 0, 'apiRunId owned by Bot A must fail closed when toId is Bot B')
   assert.equal(agents.get('sess-api-b').followups.length, 1, 'decoy logicalAddress must not divert or bypass apiRunId ownership')
   assert.equal(agents.get('dm-b').followups.length, 0, 'failed cross-owner api:* must never fall back to foreground DM')

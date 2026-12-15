@@ -6,7 +6,7 @@
 // readOnlyHint tools and write tools/call is refused locally.
 import { constants as bufferConstants } from 'node:buffer'
 import { createServer } from 'node:http'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { isIP } from 'node:net'
 
 // Loaded on the first call, not with this file, so that undici's own start-up (it installs a
@@ -206,6 +206,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
   maxToolsListBytes = validMaxToolsListBytes(maxToolsListBytes)
   const nonce = randomBytes(24).toString('base64url')
   let server = null
+  let listening = null
   let port = 0
   // Tool annotations seen in tools/list answers, per connector, for read-only checks.
   const annotations = new Map()
@@ -664,6 +665,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       sessions.delete(id)
     },
     async listen() {
+      if (listening !== null) return listening
       if (server !== null) return
       server = createServer((req, res) => {
         req.on('error', () => res.destroy())
@@ -679,18 +681,48 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
           badGateway(res)
         })
       })
-      server.on('error', error => log('ds-bot: connector gateway server failed: %s', error?.code ?? 'error'))
-      await new Promise((resolve, reject) => {
-        server.once('error', reject)
-        server.listen(0, '127.0.0.1', resolve)
+      const opening = server
+      const bind = candidate => new Promise((resolve, reject) => {
+        const onError = error => {
+          opening.off('listening', onListening)
+          reject(error)
+        }
+        const onListening = () => {
+          opening.off('error', onError)
+          resolve(opening.address().port)
+        }
+        opening.once('error', onError)
+        opening.once('listening', onListening)
+        opening.listen(candidate, '127.0.0.1')
       })
-      port = server.address().port
+      listening = (async () => {
+        const assigned = await bind(0)
+        // Fetch blocks specific low ports, including 10080.
+        if (assigned > 10080) return assigned
+        await new Promise((resolve, reject) => opening.close(error => error ? reject(error) : resolve()))
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            return await bind(randomInt(49152, 65536))
+          } catch (error) {
+            if (error?.code !== 'EADDRINUSE' || attempt === 15) throw error
+          }
+        }
+      })().then(assigned => {
+        port = assigned
+        opening.on('error', error => log('ds-bot: connector gateway server failed: %s', error?.code ?? 'error'))
+      }, error => {
+        server = null
+        throw error
+      }).finally(() => { listening = null })
+      return listening
     },
     async close() {
+      if (listening !== null) await listening.catch(() => {})
       for (const controller of active) controller.abort()
       active.clear()
       const closing = server
       server = null
+      port = 0
       if (closing !== null) {
         closing.closeAllConnections?.()
         await new Promise(resolve => closing.close(resolve))

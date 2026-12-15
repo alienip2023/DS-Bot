@@ -1307,7 +1307,6 @@ export function install(rt) {
           await pruneOrphanResultFiles()
         })
         .catch(error => rt.warn('ds-bot: lost waits not settled: %s', error))
-        .then(() => { if (!disposed) return reconcileLostResumes() })
         .finally(finishStartupSweep)
     }, 0)
     return () => {
@@ -1500,6 +1499,7 @@ export function install(rt) {
     pausedWorksView: () => [...pausedWorksView(), ...scheduler.pausedWorksView()],
     statusOf: botId => Object.values(works()).some(work => work.to === botId || work.from === botId)
       ? statusOf(botId) : scheduler.statusOf(botId),
+    reconcileLostResumes,
     reconcileLostWorks: (options) => {
       reconcileLostWorks()
       scheduler.reconcileLostWorks(options)

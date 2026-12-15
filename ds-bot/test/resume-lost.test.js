@@ -30,7 +30,9 @@ async function acceptedLink(t, { events, status = 'ok', acceptResult = true, inp
   }))
   const w = threadWorld({ home, services: { 'remote-agent:bot-network': network } })
   t.after(async () => { await w.ctx.dispose?.(); rmSync(home, { force: true, recursive: true }) })
-  w.rt.readSessionEvidence = async sid => sid === 'writer' ? { status, events: events ?? [] } : { status: 'not_found', events: [] }
+  w.rt.readSessionEvidence = async sid => sid === 'writer'
+    ? { status, persisted: status === 'ok', events: events ?? [] }
+    : { status: 'not_found', events: [] }
   await w.rt.load()
   return { ...w, id, frames, results: () => frames.filter(frame => frame.type === 'work/result') }
 }
@@ -51,8 +53,8 @@ test('startup returns a completed linked continuation to the original caller onc
     ...linkedTurn(2, { kind: 'bot', role: 'resume', work: 'accepted-link', exchangeId: 'continuation' }, 'the recovered result', 'completed'),
     ...linkedTurn(3, { kind: 'user' }, 'unrelated status message', 'completed'),
   ] })
-  await w.rt.reconcileOrphanWorks()
-  await w.rt.reconcileOrphanWorks()
+  await w.rt.adoptLiveWork()
+  await w.rt.reconcileLinkedWorks()
   assert.deepEqual(w.results().map(frame => frame.data), [{ id: w.id, text: 'the recovered result', outcome: 'done' }])
   assert.equal(w.rt.state.works[w.id], undefined)
   assert.equal(w.followups.length, 0)
@@ -66,8 +68,8 @@ test('startup reports the interrupted linked work without replaying an uncertain
     ]),
     ...linkedTurn(2, { kind: 'user' }, 'generic auto-continue output', 'completed'),
   ] })
-  await w.rt.reconcileOrphanWorks()
-  await w.rt.reconcileOrphanWorks()
+  await w.rt.adoptLiveWork()
+  await w.rt.reconcileLinkedWorks()
   assert.equal(w.results().length, 1)
   assert.equal(w.results()[0].data.id, w.id)
   assert.equal(w.results()[0].data.outcome, 'failed')
@@ -79,7 +81,7 @@ test('startup reports the interrupted linked work without replaying an uncertain
 
 test('startup holds accepted linked work when its history cannot be read', async t => {
   const w = await acceptedLink(t, { status: 'error' })
-  await w.rt.reconcileOrphanWorks()
+  await w.rt.adoptLiveWork()
   assert.equal(w.results().length, 0)
   assert.ok(w.rt.state.works[w.id])
   assert.equal(w.followups.length, 0)
@@ -94,8 +96,8 @@ test('startup returns the authorized artifact for a completed file-only linked w
     assert.deepEqual(locator, { sessionId: 'writer', seq: 3, index: 0 })
     return { bytes: Buffer.from('proof').toString('base64'), name: 'proof.txt', mime: 'text/plain' }
   }
-  await w.rt.reconcileOrphanWorks()
-  await w.rt.reconcileOrphanWorks()
+  await w.rt.adoptLiveWork()
+  await w.rt.reconcileLinkedWorks()
   assert.equal(w.results().length, 1)
   assert.equal(w.results()[0].data.outcome, 'done')
   assert.equal(w.results()[0].data.artifacts?.[0]?.name, 'proof.txt')
@@ -110,7 +112,7 @@ test('startup never returns an unrelated turn following a cut linked work', asyn
     ...cut,
     ...linkedTurn(2, { kind: 'user' }, 'unrelated ordinary chat', 'completed'),
   ] })
-  await w.rt.reconcileOrphanWorks()
+  await w.rt.adoptLiveWork()
   assert.equal(w.results().length, 1)
   assert.equal(w.results()[0].data.outcome, 'failed')
   assert.doesNotMatch(w.results()[0].data.text, /unrelated ordinary chat|interrupted draft/)
@@ -147,7 +149,10 @@ async function world(t, { inSession, marked = true, batch = false, partial = fal
   if (inSession) w.agentOf('chief').session.log.push({ type: 'user/message', seq: 1, data: { content: [], source: { kind: 'bot', role: 'results', work: 'w1', results: inSession } } })
   beforeLoad?.(w)
   await w.rt.load()
-  for (let i = 0; i < 100 && ![...w.followups, ...w.steers].some(d => d.sessionId === 'chief'); i += 1) await new Promise(r => setTimeout(r, 10))
+  await w.rt.adoptLiveWork()
+  if (w.rt.state.works.w1.resume !== undefined && inSession === undefined) {
+    for (let i = 0; i < 100 && ![...w.followups, ...w.steers].some(d => d.sessionId === 'chief'); i += 1) await new Promise(r => setTimeout(r, 10))
+  }
   return w
 }
 
@@ -263,7 +268,7 @@ test('an admitted result with an uncertain flush is not retried through the seri
 
 test('a remote child is not an orphan just because the hub has no local turn for it', async t => {
   const w = await world(t, { batch: true, partial: true, remote: true, marked: false })
-  assert.equal(await w.rt.reconcileOrphanWorks(), 0)
+  assert.equal(await w.rt.reconcileLinkedWorks(), 0)
   assert.equal(w.rt.state.works.r2?.remote.nodeId, 'node-b')
   assert.deepEqual(w.rt.state.works.w1.results.map(r => r.id), ['r1'])
   assert.equal(w.rt.state.works.w1.resume, undefined)
@@ -347,5 +352,6 @@ test('startup leaves an unacknowledged handoff to reliable link redelivery', asy
   await startup.promise
   assert.equal([...w.followups, ...w.steers].some(d => d.message.source?.exchangeId === 'linked-request'), false)
   assert.equal(w.rt.state.works['linked-request']?.link?.pendingRequest?.text, 'Deferred assignment')
-  assert.ok(w.rt.unreadOf('writer').some(args => args.exchangeId === 'linked-request'))
+  assert.equal(w.rt.unreadOf('writer').some(args => args.exchangeId === 'linked-request'), false)
+  assert.equal(await w.rt.hasRecoverableDelivery('writer', { toId: 'writer', role: 'request', exchangeId: 'linked-request' }), false)
 })

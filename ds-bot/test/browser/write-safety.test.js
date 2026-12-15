@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomInt } from 'node:crypto'
 import { createServer } from 'node:http'
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -273,7 +274,21 @@ async function fixtureServer() {
     sockets.add(socket)
     socket.on('close', () => sockets.delete(socket))
   })
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  // Port 0 can return a Chromium-restricted port on Windows.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(randomInt(49152, 65536), '127.0.0.1', () => {
+          server.off('error', reject)
+          resolve()
+        })
+      })
+      break
+    } catch (error) {
+      if (error.code !== 'EADDRINUSE' || attempt === 15) throw error
+    }
+  }
   const address = server.address()
   const url = `http://127.0.0.1:${address.port}/`
   return {

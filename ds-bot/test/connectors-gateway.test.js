@@ -15,9 +15,12 @@ test('gateway chooses a Fetch-compatible loopback port and retries a bind collis
   t.mock.method(Server.prototype, 'listen', function (port, ...args) {
     if (port === 0) {
       assignedLow.add(this)
-    } else if (!triedOccupiedPort) {
-      triedOccupiedPort = true
-      return listen.call(this, occupied.port, ...args)
+    } else {
+      assignedLow.delete(this)
+      if (!triedOccupiedPort) {
+        triedOccupiedPort = true
+        return listen.call(this, occupied.port, ...args)
+      }
     }
     return listen.call(this, port, ...args)
   })

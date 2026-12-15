@@ -6707,6 +6707,14 @@ export function install(rt) {
     const hitFloor = minSeq !== undefined && (rawEvents.length === 0 || (Number.isInteger(rawEvents[0]?.seq) && rawEvents[0].seq <= minSeq))
     const seedTurn = agent === undefined ? await turnBefore(part.sessionId, events[0]?.seq, signal) : undefined
     const items = displayItems(part.sessionId, events, agent?.session, seedTurn, options)
+    if (options.historyIdentity === true) {
+      const closedTurns = new Set(events.filter(event => event.type === 'turn/end').map(event => event.data?.turn))
+      for (const item of items) {
+        if (item.kind !== 'user' && item.kind !== 'bot') continue
+        item.partId = part.sessionId
+        item.turnComplete = Number.isInteger(item.turn) && closedTurns.has(item.turn)
+      }
+    }
     if (options.taskView === true) {
       for (const item of items) {
         if (item.sessionId === undefined) item.sessionId = part.sessionId
@@ -6939,12 +6947,12 @@ export function install(rt) {
     } catch { /* a tail miss must never take out the other listeners */ }
   })
 
-  async function chatPage(botId, cursor, steps = false) {
+  async function chatPage(botId, cursor, steps = false, historyIdentity = false) {
     const parts = partsOf(botId)
     if (parts.length === 0) throw Object.assign(new Error('Unknown Bot'), { code: 'bot/not-found' })
     const index = Number.isInteger(cursor?.part) ? cursor.part : parts.length - 1
     if (index < 0 || index >= parts.length) return { sessionId: parts.at(-1).sessionId, items: [], cursor: null }
-    return { sessionId: parts.at(-1).sessionId, ...(await partPage(parts, index, cursor, steps)) }
+    return { sessionId: parts.at(-1).sessionId, ...(await partPage(parts, index, cursor, steps, { historyIdentity })) }
   }
 
   function noteDefaultPresetPending(bot, sessionId) {

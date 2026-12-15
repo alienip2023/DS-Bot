@@ -5,9 +5,12 @@
 // write to SQLite and never kick the scheduler.
 import { existsSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
+import { eventMatchesReceipt, receiptKeyOf } from './coordination.js'
 import { HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isWorkTool, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { textOf } from './text.js'
-import { isActiveTask } from './threads.js'
+import { addressedSession, isActiveTask, threadCurrentOfPart } from './threads.js'
+import { cutOffText, failureLine, turnFailure } from './turns.js'
+import { presentationLocators, rememberWorkPresentations } from './work-artifacts.js'
 import { terminalWorkResultText } from './work-result.js'
 
 export const RESUME_DELAY_MS = 3000
@@ -178,6 +181,41 @@ export function answeredIn(events, exchangeId) {
   return events.some(event => event.type === 'user/message' && event.data?.source?.replyTo === exchangeId)
 }
 
+function linkedTurnsOf(events, workIds, sessionId) {
+  const latest = new Map()
+  let awaitingInput = false
+  let current
+  for (const event of events) {
+    if (event.type === 'turn/start') {
+      awaitingInput = true
+      current = undefined
+    } else if (event.type === 'user/message' && awaitingInput) {
+      awaitingInput = false
+      const source = event.data?.source
+      if (source?.kind !== SOURCE_KIND || source.audience === 'user') continue
+      const id = source.role === 'request' ? source.exchangeId : source.work
+      if (!workIds.has(id)) continue
+      current = { texts: [], files: [], reason: undefined }
+      latest.set(id, current)
+    } else if (current !== undefined) {
+      if (event.type === 'tool/result') current.texts.length = 0
+      if (event.type === 'assistant/message') {
+        const text = textOf(event.data?.message?.content)
+        if (text !== '') current.texts.push(text)
+      }
+      if (event.type === 'deliverables/presented' && current.files.length < 16) {
+        current.files.push(...presentationLocators(sessionId, event).slice(0, 16 - current.files.length))
+      }
+    }
+    if (event.type === 'turn/end') {
+      if (current !== undefined) current.reason = event.data?.reason
+      awaitingInput = false
+      current = undefined
+    }
+  }
+  return latest
+}
+
 const readJsonSafe = (filePath) => {
   try {
     return JSON.parse(readFileSync(filePath, 'utf8'))
@@ -202,6 +240,9 @@ export function install(rt) {
   let migratedLegacy = false
   let disposed = false
   let legacyTurnRecords = {}
+  const legacyStoppedRequests = new Map()
+  let recoveringLinkedWorks
+  let legacyResumesRecovered = false
   rt.ctx?.effect?.(() => () => { disposed = true }, 'ds-bot: resume lifecycle')
 
   // An "empty work shell" is a work row that carries nothing: no goal, no inbox content
@@ -601,6 +642,14 @@ export function install(rt) {
     const recoverySnapshot = inflight ?? archivedInflight
     const turns = recoverySnapshot?.turns
     legacyTurnRecords = turns !== null && typeof turns === 'object' && !Array.isArray(turns) ? turns : {}
+    for (const [sessionId, entries] of Object.entries(recoverySnapshot?.queued ?? {})) {
+      if (!Array.isArray(entries)) continue
+      for (const entry of entries) {
+        const args = entry?.args
+        if ((args?.role ?? 'request') !== 'request' || !rt.isStoppedWork?.(args?.exchangeId)) continue
+        legacyStoppedRequests.set(args.exchangeId, { to: args.toId, toSession: sessionId })
+      }
+    }
     const hasLegacyState = Object.keys(rt.state?.bots ?? {}).length > 0
       || Object.keys(rt.state?.works ?? {}).length > 0
       || Object.keys(rt.state?.roomBatches ?? {}).length > 0
@@ -629,6 +678,69 @@ export function install(rt) {
     }
     migratedLegacy = true
     return true
+  }
+
+  function reconcileLinkedWorks() {
+    if (recoveringLinkedWorks !== undefined) return recoveringLinkedWorks
+    if (disposed || rt.readOnly?.() !== undefined || rt.link?.answer === undefined) return Promise.resolve(0)
+    const historyBySession = new Map()
+    const works = Object.entries(rt.state?.works ?? {}).filter(([, work]) => typeof work?.link?.nodeId === 'string')
+    const workIds = new Set(works.map(([id]) => id))
+    const isCurrent = (id, work) => !disposed && rt.readOnly?.() === undefined
+      && rt.state?.works?.[id] === work && (work.state ?? 'open') === 'open'
+      && work.link.pendingRequest === undefined && work.link.pendingResult === undefined
+      && (work.open?.length ?? 0) === 0 && !rt.isStoppedWork?.(id)
+      && !rt.busyWithWork?.(id) && !rt.isDispatchingWork?.(id)
+    let settled = 0
+    recoveringLinkedWorks = runBounded(works, STARTUP_DELIVERY_CONCURRENCY, async ([id, work]) => {
+      if (!isCurrent(id, work)) return
+      const bot = rt.botOf(work.to)
+      if (bot === undefined) return
+      const chat = rt.chatOf(bot.id)
+      const current = work.toSession === undefined ? chat : (threadCurrentOfPart(bot, work.toSession) ?? work.toSession)
+      const liveSessions = new Set([current, chat].filter(Boolean))
+      const hasLiveInput = () => [...liveSessions].some(sessionId => {
+        const agent = rt.ctx?.get?.('agents')?.get?.(sessionId)
+        const matches = message => eventMatchesReceipt({ type: 'user/message', data: message }, { exchangeId: id, role: 'request' })
+          || message?.source?.work === id
+        return (rt.unreadOf?.(sessionId) ?? []).some(args => args.exchangeId === id || args.work === id)
+          || agent?.inbox?.nextStep?.some(matches) || agent?.inbox?.nextTurn?.some(matches)
+          || rt.isSwitchingPart?.(sessionId) === true
+      })
+      if (hasLiveInput()) return
+      const sessions = new Set([...liveSessions, work.part, work.toSession,
+        ...(bot.segments ?? []).slice().reverse().map(part => part.sessionId)].filter(Boolean))
+      for (const sessionId of sessions) {
+        if (!historyBySession.has(sessionId)) {
+          const history = rt.readSessionEvidence(sessionId, undefined, { preferPersisted: true }).then(evidence =>
+            evidence.status === 'ok' && evidence.persisted === true
+              ? linkedTurnsOf(evidence.events, workIds, sessionId)
+              : evidence.status === 'not_found' ? new Map() : undefined)
+          historyBySession.set(sessionId, history)
+        }
+        const turns = await historyBySession.get(sessionId)
+        if (turns === undefined || !isCurrent(id, work) || hasLiveInput()) return
+        const turn = turns.get(id)
+        if (turn === undefined) continue
+        const kind = turn.reason?.kind
+        if (kind === undefined || kind === 'blocked') return
+        const text = turn.texts.join('\n\n').trim()
+        if (kind === 'completed' || (kind === 'max-tokens' && text !== '')) {
+          rememberWorkPresentations(rt, id, turn.files)
+          await rt.link.answer({ id, text: rt.answerText(id, kind === 'max-tokens' ? cutOffText(text) : text, bot.name) })
+        } else {
+          const why = kind === 'error' ? `its model call failed (${failureLine(turnFailure(turn.reason.error))})`
+            : 'the worker restarted and no final reply attributable to this work was saved'
+          await rt.link.answer({ id, outcome: 'failed',
+            text: `${bot.name} could not return a result: ${why}. Some actions may already have taken effect. Verify what was done before retrying this work.` })
+        }
+        if (rt.state?.works?.[id] === undefined) settled += 1
+        return
+      }
+    }, (error, [id]) => rt.warn?.('ds-bot: recovering linked result %s failed: %s', id, error?.message ?? error))
+      .then(() => settled)
+      .finally(() => { recoveringLinkedWorks = undefined })
+    return recoveringLinkedWorks
   }
 
   async function legacyTurnEvents(sessionId, turnNumber) {
@@ -896,6 +1008,10 @@ export function install(rt) {
       if (disposed || !coordDb || coordDb.readonly || coordDb.isClosed()) return
 
       migrateLegacyToCoordDb()
+      for (const [id, work] of legacyStoppedRequests) {
+        if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+        if (await rt.stopWorkTurns?.(id, work) === true) legacyStoppedRequests.delete(id)
+      }
       // Drop empty exchange shells before anything else interprets them as unfinished work:
       // `reconcileLostWorks` would otherwise abandon them loudly, and the scheduler would
       // otherwise ghost-dispatch them as contentless "(continue work)" turns.
@@ -1401,6 +1517,13 @@ export function install(rt) {
           coordDb.noteForegroundTurn(botId, sessionId, turn, { ended: true })
         })
       }
+      await reconcileLinkedWorks()
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      if (!legacyResumesRecovered) {
+        await rt.reconcileLostResumes?.()
+        legacyResumesRecovered = true
+      }
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.reconcileTasksAfterRestart?.(liveTaskSessions)
       recovery.legacyTasksRecovered = true
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
@@ -1464,6 +1587,34 @@ export function install(rt) {
   const pendingDirectBySession = new Map()
   /** @type {Map<string, string>} exchangeId -> sessionId */
   const pendingDirectIndex = new Map()
+
+  async function hasRecoverableDelivery(originalSession, args, { requireAdmission = false } = {}) {
+    if (args.role === 'request' && rt.isStoppedWork?.(args.exchangeId) === true) return false
+    const currentSession = addressedSession(rt, args.toId, args.address)
+    const ids = new Set([originalSession, currentSession].filter(Boolean))
+    const receiptKey = receiptKeyOf(args)
+    if (!requireAdmission) {
+      const queued = rt.coordination?.loadInitialState?.().queued
+      for (const id of ids) {
+        if (queued?.[id]?.some(({ args: stored }) => stored?.toId === args.toId && receiptKeyOf(stored) === receiptKey)) return true
+      }
+    }
+    let unreadable = false
+    for (const id of ids) {
+      const agents = rt.ctx.get?.('agents')
+      const agent = typeof agents?.get === 'function' ? agents.get(id) : await rt.resolveAgent(id).catch(() => undefined)
+      const matchesInbox = message => eventMatchesReceipt({ type: 'user/message', data: message }, args)
+      if (agent?.inbox?.nextStep?.some(matchesInbox) || agent?.inbox?.nextTurn?.some(matchesInbox)) {
+        if (requireAdmission) await rt.ctx.sessions.flush(agent.session)
+        return true
+      }
+      const evidence = await rt.readSessionEvidence(id)
+      if (evidence.status === 'error') unreadable = true
+      if (evidence.status === 'ok' && evidence.events.some(event => eventMatchesReceipt(event, args))) return true
+    }
+    if (unreadable) throw new Error('could not verify delivery after restart')
+    return false
+  }
 
   const notePendingDelivery = (sessionId, entry) => {
     if (typeof sessionId !== 'string' || sessionId === '' || !entry?.exchangeId) return
@@ -1567,6 +1718,8 @@ export function install(rt) {
 
   Object.assign(rt, {
     adoptLiveWork,
+    reconcileLinkedWorks,
+    hasRecoverableDelivery,
     isAdoptingLiveWork: () => adopting !== null,
     startupDispatchHoldReason,
     migrateLegacyToCoordDb,
