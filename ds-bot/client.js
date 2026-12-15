@@ -45002,7 +45002,7 @@ body[data-bt-effects=off] :is([class^="bt-"],[class*=" bt-"]):not(.bt-spin):not(
 .bt-rn-layer{position:fixed;inset:0;z-index:var(--bt-z-release-notes);display:flex;align-items:center;justify-content:center;padding:16px}
 .bt-rn-layer[data-leaving] .bt-scrim{opacity:0;transition:opacity .16s ease-out}
 .bt-rn-layer[data-leaving] .bt-rn-dialog{animation:bt-dialog-sink .16s ease-in forwards}
-.bt-rn-dialog{position:relative;z-index:1;width:min(460px,100%);max-height:min(580px,calc(100vh - 48px));background:var(--bt-main);color:var(--bt-ink);border:.5px solid var(--bt-line-2);border-radius:16px;box-shadow:0 24px 80px rgba(0,0,0,.24);display:flex;flex-direction:column;overflow:hidden;font-family:var(--bt-font);outline:none;animation:bt-dialog-rise ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
+.bt-rn-dialog{position:relative;z-index:1;width:min(460px,100%);max-height:min(660px,calc(100vh - 48px));background:var(--bt-main);color:var(--bt-ink);border:.5px solid var(--bt-line-2);border-radius:16px;box-shadow:0 24px 80px rgba(0,0,0,.24);display:flex;flex-direction:column;overflow:hidden;font-family:var(--bt-font);outline:none;animation:bt-dialog-rise ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
 .bt-rn-head{flex:none;display:flex;align-items:center;gap:12px;padding:18px 16px 14px 20px}
 .bt-rn-mark{flex:none;display:inline-flex;align-items:center;justify-content:center}
 .bt-rn-head-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
@@ -45017,6 +45017,28 @@ body[data-bt-effects=off] :is([class^="bt-"],[class*=" bt-"]):not(.bt-spin):not(
 .bt-rn-dot{flex:none;width:6px;height:6px;margin-top:8px;border-radius:50%;corner-shape:round;background:var(--bt-accent)}
 .bt-rn-text{flex:1;min-width:0;overflow-wrap:anywhere}
 .bt-rn-outro{margin:2px 0 0;font-size:12px;line-height:18px;color:var(--bt-ink-3)}
+.bt-rn-sponsor{flex:none;display:flex;flex-direction:column;gap:6px;margin:0 20px 12px;padding:12px 14px;border-radius:12px;background:var(--bt-sidebar);border:.5px solid var(--bt-line-2)}
+.bt-rn-sponsor-head{display:flex;align-items:center;flex-wrap:wrap;gap:7px;min-width:0}
+.bt-rn-sponsor-logo{flex:none;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center}
+.bt-rn-sponsor-logo .bt-pv-logo-img{display:block;object-fit:contain;flex:none}
+.bt-rn-sponsor-logo .bt-pv-logo-rounded{border-radius:4px}
+.bt-rn-sponsor-logo .bt-pv-logo-dual{display:inline-flex;align-items:center;justify-content:center;flex:none}
+.bt-rn-sponsor-logo .bt-pv-only-dark{display:none}
+body[data-ds-dark-theme] .bt-rn-sponsor-logo .bt-pv-only-light{display:none}
+body[data-ds-dark-theme] .bt-rn-sponsor-logo .bt-pv-only-dark{display:block}
+body[data-ds-dark-theme] .bt-rn-sponsor-logo .bt-pv-invert-dark{filter:invert(1)}
+.bt-rn-sponsor-title{font-size:13px;line-height:18px;font-weight:600;color:var(--bt-ink)}
+.bt-rn-sponsor-tag{flex:none;font-size:11px;font-weight:500;line-height:16px;padding:1px 6px;border-radius:4px}
+.bt-rn-sponsor-body{margin:0;font-size:12.5px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
+.bt-rn-sponsor-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:4px}
+.bt-rn-sponsor-setup{border-radius:8px;border:.5px solid var(--bt-line-2);background:var(--bt-card);box-shadow:var(--bt-btn-shadow);padding:0 11px}
+.bt-rn-sponsor-setup:hover:not(:disabled){background:var(--bt-hover);border-color:color-mix(in srgb,var(--bt-ink) 22%,transparent)}
+body[data-ds-dark-theme] .bt-rn-sponsor-setup{background:color-mix(in srgb,var(--bt-ink) 6%,var(--bt-card))}
+body[data-ds-dark-theme] .bt-rn-sponsor-setup:hover:not(:disabled){background:color-mix(in srgb,var(--bt-ink) 11%,var(--bt-card))}
+.bt-rn-sponsor-link{display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 8px;border-radius:6px;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-accent);text-decoration:none;transition:background-color .12s ease,color .12s ease}
+.bt-rn-sponsor-link:hover{background:color-mix(in srgb,var(--bt-accent) 10%,transparent);color:var(--bt-accent)}
+.bt-rn-sponsor-link:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-rn-sponsor-link svg{width:13px;height:13px;flex:none}
 .bt-rn-empty{margin:4px 0;font-size:13px;line-height:20px;color:var(--bt-ink-2)}
 .bt-rn-foot{flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 20px 16px;border-top:1px solid var(--bt-line)}
 .bt-rn-link{font-size:12px;line-height:16px;color:var(--bt-ink-2);text-decoration:none;transition:color .12s ease}
@@ -45462,6 +45484,7 @@ function GripIcon() {
 }
 var RefreshIcon = lineIcon(["M15.5 8.5A5.75 5.75 0 0 0 5 6.6", "M4.5 3.75v3.5H8", "M4.5 11.5A5.75 5.75 0 0 0 15 13.4", "M15.5 16.25v-3.5H12"]);
 var MoveIcon = lineIcon(["M3.5 10h9.5", "M9.5 6l4 4-4 4", "M16.5 4.5v11"]);
+var ArrowUpRightIcon = lineIcon(["M6 14L14 6", "M8.5 6H14v5.5"]);
 var ArrowDownIcon = lineIcon(["M10 4v12", "M5 11l5 5 5-5"]);
 var DownloadIcon = lineIcon(["M10 3.5v9", "M6.5 9.5L10 13l3.5-3.5", "M4 16h12"]);
 var GaugeIcon = lineIcon(["M3.5 13.5a6.5 6.5 0 1 1 13 0", "M10 13.5l3-4", "M10 13.5h.01"]);
@@ -55239,7 +55262,7 @@ function describeTarget(target, roster, agent) {
   const providerLabel2 = agent?.name ?? served?.providerName ?? provider;
   return { name, provider: providerLabel2 };
 }
-function EngineSwitchConfirm({ bot, roster, target, agent, busy = false, onConfirm, onCancel }) {
+function EngineSwitchConfirm({ bot, roster, target, agent, busy = false, compact: compact2 = false, onConfirm, onCancel }) {
   if (!target) return null;
   const local = isLocalRoute(target);
   const info = describeTarget(target, roster, agent);
@@ -55251,7 +55274,17 @@ function EngineSwitchConfirm({ bot, roster, target, agent, busy = false, onConfi
       role: "group",
       "aria-label": t("Change what {name} runs on?", { name: bot.name })
     },
-    (0, import_react34.createElement)(
+    compact2 ? (0, import_react34.createElement)(
+      "div",
+      { className: "bt-runmode-head" },
+      (0, import_react34.createElement)("div", { className: "bt-runmode-title" }, t("Change what {name} runs on?", { name: bot.name })),
+      summary ? (0, import_react34.createElement)(
+        "div",
+        { className: "bt-runmode-target" },
+        local ? (0, import_react34.createElement)(AgentLogo, { route: routeOf(target), name: info.provider, size: 16, className: "bt-runmode-logo" }) : null,
+        (0, import_react34.createElement)("span", { className: "bt-runmode-target-text" }, summary)
+      ) : null
+    ) : (0, import_react34.createElement)(
       "div",
       { className: "bt-runmode-head" },
       local ? (0, import_react34.createElement)(AgentLogo, { route: routeOf(target), name: info.provider, size: 22, className: "bt-runmode-logo" }) : null,
@@ -55312,6 +55345,15 @@ var AGENT_CARDS_CSS = `
 .bt-runmode-notes{display:flex;flex-direction:column;gap:4px;margin:0;padding:0 0 0 16px;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
 .bt-runmode-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:2px}
 .bt-runmode-go{height:28px;min-width:0;padding:0 12px;font-size:12px;font-weight:500}
+.bt-runmode.bt-runmode-drawer{gap:0;padding:0}
+.bt-runmode-drawer>.bt-runmode-confirm{gap:10px;padding:14px 16px 16px;border:0;border-radius:0;background:color-mix(in srgb,var(--bt-hover) 55%,transparent)}
+.bt-runmode-drawer .bt-runmode-head{flex-direction:column;align-items:stretch;gap:5px}
+.bt-runmode-drawer .bt-runmode-logo{width:16px;height:16px;border-radius:4px;font-size:8px}
+.bt-runmode-drawer .bt-runmode-title{line-height:19px;text-wrap:pretty}
+.bt-runmode-drawer .bt-runmode-target{display:flex;align-items:center;gap:6px;font-weight:500;overflow:visible;white-space:normal}
+.bt-runmode-drawer .bt-runmode-target-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-runmode-drawer .bt-runmode-notes{gap:5px;padding-left:14px;line-height:18px;text-wrap:pretty}
+.bt-runmode-drawer .bt-runmode-notes li::marker{color:var(--bt-ink-3)}
 @media (prefers-reduced-motion:reduce){.bt-loading-spin{animation-duration:2s}}
 `;
 
@@ -60586,28 +60628,24 @@ function BotConnectors({ bot, roster, actions, run: run2, Card: Card3, disabled 
   if (list.length === 0 && !mailOn) return null;
   const local = isLocalAgentBot(bot);
   const mailRow = mailOn ? [{ id: "mail", name: t("Mailbox"), offFor: data.mail?.offFor ?? [] }] : [];
-  const switchFor = (connector, { blocked = false } = {}) => {
-    const off = blocked || (connector.offFor ?? []).includes(bot.id);
-    const rowDisabled = disabled || blocked;
+  const switchFor = (connector) => {
+    const off = (connector.offFor ?? []).includes(bot.id);
     return (0, import_react46.createElement)(SwitchRow, {
       key: connector.id,
       label: connector.name,
       on: !off,
-      disabled: rowDisabled,
+      disabled,
       onChange: (checked) => {
-        if (rowDisabled) return;
+        if (disabled) return;
         const next = checked ? (connector.offFor ?? []).filter((id) => id !== bot.id) : [...connector.offFor ?? [], bot.id];
         void run2(actions.connectorSet(connector.id, { offFor: next }));
       }
     });
   };
-  const localNote = local && list.length > 0 ? t("MCP connectors do not reach local agents. Local agents use their own integrations.") : null;
-  const note = localNote ? Card3 ? (0, import_react46.createElement)("div", { key: "local-note", className: "bt-set-row" }, (0, import_react46.createElement)("span", { className: "bt-set-hint" }, localNote)) : (0, import_react46.createElement)("div", { key: "local-note", className: "bt-note" }, localNote) : null;
-  const content = local ? [
-    ...mailRow.map((connector) => switchFor(connector)),
-    ...note ? [note] : [],
-    ...list.map((connector) => switchFor(connector, { blocked: true }))
-  ] : [...list, ...mailRow].map((connector) => switchFor(connector));
+  const bridged = list.filter((c) => c.bridged === true || c.id === "x");
+  const visible = local ? [...mailRow, ...bridged] : [...list, ...mailRow];
+  if (visible.length === 0) return null;
+  const content = visible.map((connector) => switchFor(connector));
   if (Card3) return (0, import_react46.createElement)(Card3, { title: t("Connectors") }, content);
   return (0, import_react46.createElement)(
     "div",
@@ -60631,7 +60669,7 @@ function modelHint(bot, roster) {
   if (bot.appliedModel && bot.appliedModel === bot.model) return "";
   return t("Applies from the next message.");
 }
-function RunModeCard({ bot, roster, actions, run: run2, Card: CardBox = SettingCard, disabled = false, hint }) {
+function RunModeCard({ bot, roster, actions, run: run2, Card: CardBox = SettingCard, disabled = false, hint, drawer = false }) {
   const [staged, setStaged] = (0, import_react47.useState)(null);
   const [confirming, setConfirming] = (0, import_react47.useState)(false);
   const confirmGenRef = (0, import_react47.useRef)(0);
@@ -60656,10 +60694,26 @@ function RunModeCard({ bot, roster, actions, run: run2, Card: CardBox = SettingC
     });
   };
   const open = staged !== null;
+  const modelMenu = (0, import_react47.createElement)(BotModelMenu, {
+    bot,
+    roster,
+    actions,
+    run: run2,
+    disabled: disabled || confirming,
+    allowEngineSwitch: true,
+    onStageEngineSwitch: (next) => {
+      if (!confirming) setStaged(next ?? null);
+    }
+  });
   return (0, import_react47.createElement)(
     CardBox,
     { title: t("Model") },
-    (0, import_react47.createElement)(
+    drawer ? (0, import_react47.createElement)(
+      "div",
+      { className: "bt-set-row bt-bs-row bt-bs-stack bt-runmode-drawer-row" },
+      modelMenu,
+      hint ? (0, import_react47.createElement)("span", { className: "bt-set-hint bt-runmode-drawer-hint" }, hint) : null
+    ) : (0, import_react47.createElement)(
       "div",
       { className: "bt-set-row bt-bs-row" },
       (0, import_react47.createElement)(
@@ -60668,30 +60722,21 @@ function RunModeCard({ bot, roster, actions, run: run2, Card: CardBox = SettingC
         (0, import_react47.createElement)("span", { className: "bt-bs-label" }, engineName),
         hint ? (0, import_react47.createElement)("span", { className: "bt-set-hint" }, hint) : null
       ),
-      (0, import_react47.createElement)(BotModelMenu, {
-        bot,
-        roster,
-        actions,
-        run: run2,
-        disabled: disabled || confirming,
-        allowEngineSwitch: true,
-        onStageEngineSwitch: (next) => {
-          if (!confirming) setStaged(next ?? null);
-        }
-      })
+      modelMenu
     ),
     (0, import_react47.createElement)(
       Collapse,
       { open },
       open ? (0, import_react47.createElement)(
         "div",
-        { className: "bt-runmode" },
+        { className: drawer ? "bt-runmode bt-runmode-drawer" : "bt-runmode" },
         (0, import_react47.createElement)(EngineSwitchConfirm, {
           bot,
           roster,
           target: staged.target,
           agent: staged.agent,
           busy: confirming,
+          compact: drawer,
           onConfirm: confirm,
           onCancel: () => setStaged(null)
         })
@@ -60852,7 +60897,7 @@ function deleteConsequences(bot, roster) {
   if (orphaned.length === 0) return [];
   return [t("{names} will have no admin.", { names: orphaned.map((room2) => room2.name).join(", ") })];
 }
-function BotSettingsForm({ bot: savedBot, roster, actions, run: run2 }) {
+function BotSettingsForm({ bot: savedBot, roster, actions, run: run2, drawer = false }) {
   const joined = isJoinedRemote(savedBot);
   const [remoteSettings, setRemoteSettings] = (0, import_react47.useState)(null);
   const settings = remoteSettings?.id === savedBot.id ? remoteSettings.value : void 0;
@@ -60971,14 +61016,14 @@ function BotSettingsForm({ bot: savedBot, roster, actions, run: run2 }) {
       SettingCard,
       { title: t("Profile") },
       (0, import_react47.createElement)(Row, { label: t("Name") }, (0, import_react47.createElement)(InlineText, { label: t("Name"), value: bot.name, placeholder: "Bob", required: true, maxLength: 40, disabled: readOnly, onSave: (name) => save({ name }) })),
-      (0, import_react47.createElement)(Row, { label: t("Label"), hint: t("Optional. Shown under the name.") }, (0, import_react47.createElement)(InlineText, { label: t("Label"), value: bot.role, placeholder: t("Research, admin…"), maxLength: 24, disabled: readOnly, onSave: (role) => save({ role }) }))
+      (0, import_react47.createElement)(Row, { label: t("Label") }, (0, import_react47.createElement)(InlineText, { label: t("Label"), value: bot.role, placeholder: t("Research, admin…"), maxLength: 24, disabled: readOnly, onSave: (role) => save({ role }) }))
     ),
     joined ? (0, import_react47.createElement)(SettingCard, { title: t("Model") }, (0, import_react47.createElement)(
       "div",
       { className: "bt-set-row bt-bs-row" },
       (0, import_react47.createElement)("span", { className: "bt-set-copy" }, (0, import_react47.createElement)("span", { className: "bt-bs-label" }, t("Model")), modelNote ? (0, import_react47.createElement)("span", { className: "bt-set-hint" }, modelNote) : null),
       (0, import_react47.createElement)(BotModelMenu, { bot, roster, actions, run: run2, disabled: readOnly })
-    )) : (0, import_react47.createElement)(RunModeCard, { bot, roster, actions, run: run2, Card: SettingCard, disabled: readOnly, hint: modelNote }),
+    )) : (0, import_react47.createElement)(RunModeCard, { bot, roster, actions, run: run2, Card: SettingCard, disabled: readOnly, hint: modelNote, drawer }),
     !botEngineOf(bot) ? (0, import_react47.createElement)(
       SettingCard,
       null,
@@ -61119,7 +61164,7 @@ function BotSettingsForm({ bot: savedBot, roster, actions, run: run2 }) {
       { title: t("Instructions") },
       (0, import_react47.createElement)(
         Row,
-        { label: t("What this Bot does"), hint: t("Its job on the team. Part of the Bot's system prompt."), stack: true },
+        { label: t("What this Bot does"), stack: true },
         (0, import_react47.createElement)(InlineText, { label: t("Instructions"), value: bot.instructions, multiline: true, disabled: readOnly, placeholder: t("What this Bot is responsible for…"), onSave: (instructions) => save({ instructions }) })
       )
     ),
@@ -61153,7 +61198,7 @@ function BotSettingsForm({ bot: savedBot, roster, actions, run: run2 }) {
     isTile ? null : (0, import_react47.createElement)(
       SettingCard,
       { title: t("Sidebar") },
-      (0, import_react47.createElement)(SwitchRow, { label: t("Pin"), hint: t("Kept above the other chats."), on: bot.pinned === true, disabled: readOnly, onChange: (pinned) => run2(actions.setFlags(bot.id, { pinned })) }),
+      (0, import_react47.createElement)(SwitchRow, { label: t("Pin"), on: bot.pinned === true, disabled: readOnly, onChange: (pinned) => run2(actions.setFlags(bot.id, { pinned })) }),
       isMainBot2 ? null : (0, import_react47.createElement)(SwitchRow, { label: t("Hide from sidebar"), hint: t("Search still finds it."), on: bot.hidden === true, disabled: readOnly, onChange: (hidden) => run2(actions.setFlags(bot.id, { hidden })) })
     ),
     (0, import_react47.createElement)(
@@ -61176,7 +61221,7 @@ function BotSettingsForm({ bot: savedBot, roster, actions, run: run2 }) {
           "span",
           { className: "bt-set-copy" },
           (0, import_react47.createElement)("span", { className: "bt-bs-label" }, confirming ? t("Delete {name}?", { name: bot.name }) : t("Delete Bot")),
-          (0, import_react47.createElement)("span", { className: "bt-set-hint" }, confirming ? [t("Click again to delete. Its chats are archived."), ...deleteConsequences(bot, roster)].join(" ") : t("Removes the Bot from the team."))
+          confirming ? (0, import_react47.createElement)("span", { className: "bt-set-hint" }, [t("Click again to delete. Its chats are archived."), ...deleteConsequences(bot, roster)].join(" ")) : null
         ),
         (0, import_react47.createElement)("span", { className: "bt-chevron" }, (0, import_react47.createElement)(ChevronRightIcon))
       )
@@ -61201,6 +61246,9 @@ label.bt-bs-row{cursor:text}
 .bt-bs-input:focus{background:var(--bt-main);border-color:var(--bt-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--bt-accent) 22%,transparent);text-align:left}
 .bt-bs-input::placeholder{color:var(--bt-ink-3)}
 .bt-bs-stack{flex-direction:column;align-items:stretch;gap:8px}
+.bt-bs-row.bt-runmode-drawer-row{gap:6px}
+.bt-bs-row.bt-runmode-drawer-row>.bt-model-trigger{flex:none;width:100%;min-width:0;max-width:100%;box-sizing:border-box;justify-content:space-between;padding:6px 10px 6px 12px}
+.bt-runmode-drawer-hint{padding:0 2px}
 .bt-bs-area{flex:none;width:100%;min-width:0;max-width:100%;min-height:112px;height:auto;margin:0;padding:8px 11px;border:.5px solid var(--bt-line-2);background:var(--bt-card);line-height:19px;text-align:left;resize:vertical}
 .bt-bs-area:hover:not(:focus){background:var(--bt-card);border-color:color-mix(in srgb,var(--bt-ink) 24%,transparent)}
 .bt-bs-danger .bt-bs-label{color:var(--bt-danger)}
@@ -92278,6 +92326,16 @@ var import_react101 = require("react");
 init_i18n();
 init_zh_tw();
 var DEFAULT_RELEASES_URL = "https://github.com/Fei-Craft/DS-Bot/releases";
+function localizeSponsor(sponsor) {
+  if (!sponsor) return void 0;
+  return {
+    ...sponsor,
+    title: toTraditional(sponsor.title),
+    body: toTraditional(sponsor.body),
+    ...sponsor.ctaLabel ? { ctaLabel: toTraditional(sponsor.ctaLabel) } : {},
+    ...sponsor.setupLabel ? { setupLabel: toTraditional(sponsor.setupLabel) } : {}
+  };
+}
 function localizeBlock(entry, loc) {
   const picked = selectReleaseNotes(entry, loc);
   if (picked === null) return null;
@@ -92287,7 +92345,8 @@ function localizeBlock(entry, loc) {
       ...picked,
       ...picked.intro ? { intro: toTraditional(picked.intro) } : {},
       items: picked.items.map(toTraditional),
-      ...picked.outro ? { outro: toTraditional(picked.outro) } : {}
+      ...picked.outro ? { outro: toTraditional(picked.outro) } : {},
+      ...picked.sponsor ? { sponsor: localizeSponsor(picked.sponsor) } : {}
     };
   }
   return picked;
@@ -92297,7 +92356,10 @@ function ReleaseNotesDialog({
   notesUrl = null,
   releases = RELEASE_NOTES,
   leaving = false,
-  onClose
+  readOnly = false,
+  actions = null,
+  onClose,
+  onSetupProvider
 }) {
   const titleId = (0, import_react101.useId)();
   const dialogRef = (0, import_react101.useRef)(null);
@@ -92313,7 +92375,48 @@ function ReleaseNotesDialog({
   );
   const titleText = cleanCurrent ? t("What's new in v{version}", { version: cleanCurrent }) : t("Release notes");
   const subtitle = entry?.date || "";
-  const changelogHref = typeof notesUrl === "string" && notesUrl.startsWith("https://") ? notesUrl : DEFAULT_RELEASES_URL;
+  const changelogHref = safeHttpsUrl(notesUrl) ?? DEFAULT_RELEASES_URL;
+  const sponsor = block?.sponsor ?? null;
+  const sponsorProvider = sponsor?.provider ?? null;
+  const sponsorHref = sponsor ? safeHttpsUrl(sponsor.url) : void 0;
+  const canProbeProvider = !readOnly && Boolean(sponsorProvider) && typeof onSetupProvider !== "function" && typeof actions?.openSettings === "function" && typeof actions?.providers === "function" && typeof actions?.providerDetail === "function";
+  const [verifiedSetup, setVerifiedSetup] = (0, import_react101.useState)(null);
+  (0, import_react101.useEffect)(() => {
+    if (!canProbeProvider) return void 0;
+    let live = true;
+    void Promise.resolve(actions.providerDetail(sponsorProvider)).then((detail) => {
+      if (!live) return;
+      if (detail?.preset === true) {
+        setVerifiedSetup({
+          provider: sponsorProvider,
+          actions,
+          route: `${detail.isNew === true ? "new" : "provider"}:${sponsorProvider}`
+        });
+      } else {
+        setVerifiedSetup(null);
+      }
+    }).catch(() => {
+      if (live) setVerifiedSetup(null);
+    });
+    return () => {
+      live = false;
+    };
+  }, [canProbeProvider, sponsorProvider, actions]);
+  const hasVerifiedRoute = canProbeProvider && verifiedSetup !== null && verifiedSetup.provider === sponsorProvider && verifiedSetup.actions === actions;
+  const canSetupSponsor = !readOnly && Boolean(sponsorProvider) && (typeof onSetupProvider === "function" || hasVerifiedRoute);
+  const handleSetupSponsor = () => {
+    if (leaving || readOnly || !sponsorProvider) return;
+    if (typeof onSetupProvider === "function") {
+      onSetupProvider(sponsorProvider);
+      return;
+    }
+    if (!hasVerifiedRoute) return;
+    onClose?.();
+    actions?.openSettings?.("models", verifiedSetup.route);
+  };
+  const sponsorLinkLabel = sponsor?.ctaLabel || (sponsorProvider ? t("Get API key") : t("Learn more"));
+  const hasSponsorLogo = Boolean(sponsorProvider && matchProviderId({ provider: sponsorProvider }) !== null);
+  const sponsorLogo = hasSponsorLogo ? (0, import_react101.createElement)(ProviderLogo, { provider: sponsorProvider, size: 20 }) : null;
   return (0, import_react101.createElement)(
     Dialog,
     {
@@ -92372,6 +92475,33 @@ function ReleaseNotesDialog({
         block.outro ? (0, import_react101.createElement)("p", { className: "bt-rn-outro" }, block.outro) : null
       ) : (0, import_react101.createElement)("p", { className: "bt-rn-empty" }, t("No release notes for this version yet."))
     ),
+    entry && sponsor ? (0, import_react101.createElement)(
+      "aside",
+      { className: "bt-rn-sponsor", "aria-label": t("Sponsored") },
+      (0, import_react101.createElement)(
+        "div",
+        { className: "bt-rn-sponsor-head" },
+        sponsorLogo ? (0, import_react101.createElement)("span", { className: "bt-rn-sponsor-logo", "aria-hidden": true }, sponsorLogo) : null,
+        (0, import_react101.createElement)("span", { className: "bt-rn-sponsor-title" }, sponsor.title),
+        (0, import_react101.createElement)("span", { className: "bt-tag bt-rn-sponsor-tag" }, t("Sponsored"))
+      ),
+      (0, import_react101.createElement)("p", { className: "bt-rn-sponsor-body" }, sponsor.body),
+      canSetupSponsor || sponsorHref ? (0, import_react101.createElement)(
+        "div",
+        { className: "bt-rn-sponsor-actions" },
+        canSetupSponsor ? (0, import_react101.createElement)("button", {
+          type: "button",
+          className: "bt-soft bt-soft-sm bt-rn-sponsor-setup",
+          onClick: handleSetupSponsor
+        }, sponsor.setupLabel || t("Configure")) : null,
+        sponsorHref ? (0, import_react101.createElement)("a", {
+          className: "bt-rn-sponsor-link",
+          href: sponsorHref,
+          target: "_blank",
+          rel: "noopener noreferrer"
+        }, sponsorLinkLabel, (0, import_react101.createElement)(ArrowUpRightIcon)) : null
+      ) : null
+    ) : null,
     (0, import_react101.createElement)(
       "div",
       { className: "bt-rn-foot" },
@@ -93494,6 +93624,8 @@ function SettingsShell(props) {
       current: rnKept.current ?? roster.releaseNotes?.current ?? null,
       notesUrl: rnKept.notesUrl ?? updateNotesUrl,
       leaving: rnLeaving,
+      readOnly: Boolean(roster.readOnly),
+      actions,
       onClose: () => actions.closeReleaseNotes?.()
     }), document.body)) : null,
     step !== void 0 ? renderSlot("settings.onboarding", {
@@ -102917,7 +103049,7 @@ function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, extraMenu
         "div",
         { key: "set-body", className: "bt-drawer-body bt-set-body", "data-move": move },
         errorLine,
-        bot ? (0, import_react131.createElement)(BotSettingsForm, { key: bot.id, bot, roster, actions, run: run2 }) : (0, import_react131.createElement)(GroupSettingsForm, { room: room2, roster, actions, run: run2, onDeleted: close })
+        bot ? (0, import_react131.createElement)(BotSettingsForm, { key: bot.id, bot, roster, actions, run: run2, drawer: true }) : (0, import_react131.createElement)(GroupSettingsForm, { room: room2, roster, actions, run: run2, onDeleted: close })
       )
     ];
   }
@@ -106314,6 +106446,8 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       current: releaseNotesOpen.current ?? rnCurrent,
       notesUrl: releaseNotesOpen.notesUrl ?? updateNotesUrl,
       leaving: releaseNotesLeaving,
+      readOnly: Boolean(roster.readOnly),
+      actions,
       onClose: closeReleaseNotes
     }), document.body)) : null
   );
