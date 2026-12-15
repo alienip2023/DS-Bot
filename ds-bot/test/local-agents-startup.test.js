@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import fs from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
-import { setImmediate, setTimeout } from 'node:timers/promises'
+import { setImmediate } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmAdapter, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
@@ -39,20 +38,12 @@ async function localHost(t) {
 
 test('startup leaves the host responsive while executable discovery is pending', async (t) => {
   const { llm, rt } = await localHost(t)
-  const entered = Promise.withResolvers()
   const release = Promise.withResolvers()
   t.after(release.resolve)
-  const stat = fs.stat
-  t.mock.method(fs, 'stat', async (file) => {
-    if (file === process.execPath) {
-      entered.resolve()
-      await release.promise
-    }
-    return stat(file)
-  })
-  install(rt)
+  const refreshSearchDirs = t.mock.fn(() => release.promise)
+  install(rt, { refreshSearchDirs })
   try {
-    assert.equal(await Promise.race([entered.promise.then(() => true), setTimeout(2_000, false, { ref: false })]), true)
+    assert.equal(refreshSearchDirs.mock.callCount(), 1)
     await setImmediate()
     assert.equal(llm.listProviders().length, 0)
   } finally {
@@ -64,21 +55,14 @@ test('startup leaves the host responsive while executable discovery is pending',
 
 test('startup discovery cannot register routes after plugin disposal', async (t) => {
   const { llm, rt } = await localHost(t)
-  const entered = Promise.withResolvers()
   const release = Promise.withResolvers()
-  const stat = fs.stat
-  t.mock.method(fs, 'stat', async (file) => {
-    if (file === process.execPath) {
-      entered.resolve()
-      await release.promise
-    }
-    return stat(file)
-  })
-  install(rt)
+  const refreshSearchDirs = t.mock.fn(() => release.promise)
+  install(rt, { refreshSearchDirs })
   try {
-    assert.equal(await Promise.race([entered.promise.then(() => true), setTimeout(2_000, false, { ref: false })]), true)
-    await rt.ctx.dispose()
+    assert.equal(refreshSearchDirs.mock.callCount(), 1)
+    const dispose = rt.ctx.dispose()
     release.resolve()
+    await dispose
     await rt.localAgentsReady()
     assert.equal(llm.listProviders().length, 0)
   } finally {

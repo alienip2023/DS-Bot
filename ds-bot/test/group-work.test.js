@@ -15,8 +15,19 @@ import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
 import { botMentionRule } from '../src/client/user-text-rule.js'
 import { linkMentions } from '../src/client/text.js'
+import { isDsh03 } from './session-test-plugins.js'
 
 let rt
+
+async function prepareSessionForStore(ctx, store, id) {
+  if (!isDsh03) return store.prepare(id, { cwd: '/tmp' })
+  const { buildSessionHeader, checkSessionLog } = await import('@deepseek-ai/dsh-session')
+  const { ArraySessionData } = await import('@deepseek-ai/dsh-session-data')
+  const header = buildSessionHeader(id, { cwd: '/tmp' })
+  const log = checkSessionLog(id, header, undefined, undefined, 'snapshot')
+  const data = new ArraySessionData(log, ctx.get('sessionData'))
+  return store.prepare(data, { mode: 'create' })
+}
 
 // Chief, the admin of group 'r1', speaks there from 'ga'; Writer from 'gb'; Tester from 'gc'.
 const seed = (room = {}, extraRooms = {}, bots = {}, top = {}) => ({
@@ -3034,9 +3045,13 @@ test('PR #3128 R58 P1-4: session-group-activity-stop retries exact failed Sessio
 })
 
 test('PR #3128 R59 P1-4: real SessionStore detaching old Session mid-flush retires old handle once replacement Session cleans and flushes without touching turn 2', async (t) => {
-  const { default: SessionStore } = await import('@deepseek-ai/dsh-session')
+  const { SessionStore } = await import('./session-test-plugins.js')
   const { Context } = await import('@deepseek-ai/cordis')
   const dshCtx = new Context()
+  if (isDsh03) {
+    const { MemorySessionDataService } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+    await dshCtx.plugin(MemorySessionDataService)
+  }
   await dshCtx.plugin(SessionStore)
   const store = dshCtx.sessions
 
@@ -3061,7 +3076,7 @@ test('PR #3128 R59 P1-4: real SessionStore detaching old Session mid-flush retir
     },
   })
 
-  s1 = store.prepare('gb', { cwd: '/tmp' })
+  s1 = await prepareSessionForStore(dshCtx, store, 'gb')
   detach1 = store.enter(s1)
   store.announce(s1)
 
@@ -3136,7 +3151,7 @@ test('PR #3128 R59 P1-4: real SessionStore detaching old Session mid-flush retir
   assert.equal(noReplacement.error.code, 'bot/refused')
 
   // 3. Enter replacement S2 into real SessionStore with agent2 + start newer turn 2 with job-2.
-  s2 = store.prepare('gb', { cwd: '/tmp' })
+  s2 = await prepareSessionForStore(dshCtx, store, 'gb')
   detach2 = store.enter(s2)
   store.announce(s2)
   agent2.session = s2
@@ -3170,9 +3185,13 @@ test('PR #3128 R59 P1-4: real SessionStore detaching old Session mid-flush retir
 })
 
 test('PR #3128 R60 P1-4: replacement Session S2 swapping to S3 mid-flush keeps original handle pending until S3 cleans and flushes without touching turn 2', async (t) => {
-  const { default: SessionStore } = await import('@deepseek-ai/dsh-session')
+  const { SessionStore } = await import('./session-test-plugins.js')
   const { Context } = await import('@deepseek-ai/cordis')
   const dshCtx = new Context()
+  if (isDsh03) {
+    const { MemorySessionDataService } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+    await dshCtx.plugin(MemorySessionDataService)
+  }
   await dshCtx.plugin(SessionStore)
   const store = dshCtx.sessions
 
@@ -3191,7 +3210,7 @@ test('PR #3128 R60 P1-4: replacement Session S2 swapping to S3 mid-flush keeps o
     },
   })
 
-  const s1 = store.prepare('gb', { cwd: '/tmp' })
+  const s1 = await prepareSessionForStore(dshCtx, store, 'gb')
   const detach1 = store.enter(s1)
   store.announce(s1)
   const agent1 = host.agentOf('gb')
@@ -3274,7 +3293,7 @@ test('PR #3128 R60 P1-4: replacement Session S2 swapping to S3 mid-flush keeps o
   assert.equal(first.error.code, 'bot/refused')
 
   // 2. Enter S2 + start turn 2 with job-2; call retry so S2 starts flushing and blocks inside listener.
-  s2 = store.prepare('gb', { cwd: '/tmp' })
+  s2 = await prepareSessionForStore(dshCtx, store, 'gb')
   detach2 = store.enter(s2)
   store.announce(s2)
   activeGbAgent = makeReplacementAgent(s2)
@@ -3288,7 +3307,7 @@ test('PR #3128 R60 P1-4: replacement Session S2 swapping to S3 mid-flush keeps o
 
   // While S2 flush is blocked: detach S2 and mount S3 (carrying stale job-1 + live job-2), then let S2 flush resolve!
   detach2()
-  s3 = store.prepare('gb', { cwd: '/tmp' })
+  s3 = await prepareSessionForStore(dshCtx, store, 'gb')
   detach3 = store.enter(s3)
   store.announce(s3)
   agent3 = makeReplacementAgent(s3)

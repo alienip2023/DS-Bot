@@ -18,6 +18,7 @@ import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
 import { WORK_FILE_HINT, workMessageText } from '../src/shared/work-message.js'
+import { ensureMirrorSession } from '../src/host/mirror.js'
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
 const repo = [process.env.REMOTE_AGENT_REPO, resolve(PLUGIN, '../../dsh-ai-cluster'), resolve(PLUGIN, '../../../Projects/dsh-ai-cluster')]
@@ -1201,6 +1202,62 @@ test('W4-2 a copy sent twice is written once, and a turn whose start the copy mi
   assert.deepEqual(hub.rt.ctx.get('remote-agent:bot-network').reliablePending(), [], 'nothing left to send again')
 })
 
+test('W4 replica state reads a long mirror history once for an incremental batch', { skip }, async t => {
+  const { hub, n10 } = await cluster(t)
+  const botId = 'joined:node010:e10'
+  const bot = { id: botId, name: 'Exec10', nodeId: 'node010' }
+  const session = await ensureMirrorSession(hub.rt, hub.rt.botOf(botId))
+  const oldLog = session.log
+  const history = []
+  history.push({ type: 'system/message', data: {} })
+  for (let turn = 1; turn <= 3333; turn += 1) {
+    history.push({ type: 'turn/start', data: { turn } })
+    history.push({ type: 'user/message', data: { turn } })
+    history.push({ type: 'step/start', data: { turn, step: 1 } })
+    history.push({ type: 'assistant/message', data: { turn, step: 1, message: { role: 'assistant', content: [] } } })
+    history.push({ type: 'step/end', data: { turn, step: 1 } })
+    history.push({ type: 'turn/end', data: { turn } })
+  }
+  history.push({ type: 'turn/start', data: { turn: 7000 } })
+  history.push({ type: 'turn/end', data: { turn: 7000 } })
+  history.push({ type: 'turn/start', data: { turn: 5000 } })
+  history.push({ type: 'turn/end', data: { turn: 5000 } })
+  let reads = 0
+  const logged = new Proxy([...oldLog, ...history], {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key)) reads += 1
+      return Reflect.get(target, key, receiver)
+    },
+  })
+  session.log = logged
+  session.seq = logged.length
+  const readsFrom = []
+  session.readEvents = async (from, to) => {
+    readsFrom.push([from, to])
+    return logged.slice(from, to)
+  }
+  const initialLength = logged.length
+
+  const post = (seq, type, data) => n10.network.post('team/conv', { bot, sid: 'e10-long-history', seq, type, data })
+  let seq = 0
+  for (let turn = 1; turn <= 24; turn += 1) {
+    post(++seq, 'turn/start', { turn })
+    post(++seq, 'user/message', { turn, message: { role: 'user', content: [{ type: 'text', text: `request ${turn}` }] } })
+    post(++seq, 'step/start', { turn, step: 1 })
+    post(++seq, 'assistant/message', { turn, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: `answer ${turn}` }] }, stream: [] })
+    post(++seq, 'step/end', { turn, step: 1 })
+    post(++seq, 'turn/end', { turn, reason: { kind: 'completed' } })
+  }
+
+  await until(() => session.log.length === initialLength + 144, 'all 144 events were appended')
+  await settle()
+  assert.ok(reads <= logged.length * 4, `expected linear history reads, got ${reads} indexed reads for ${logged.length} events`)
+  assert.deepEqual(readsFrom, [[0, initialLength]], 'replica appends keep the read cursor current')
+  assert.ok(session.log.some(event => event.type === 'turn/start' && event.data?.turn === 7001), 'the next hub turn follows the highest historical turn')
+  assert.equal(session.log.filter(event => event.type === 'turn/end').length, 3335 + 24)
+  assert.deepEqual(hub.rt.ctx.get('remote-agent:bot-network').reliablePending(), [])
+})
+
 test('W4 a mirror ignores old tool results and resumes at the next observed step', { skip }, async t => {
   const { hub, n10 } = await cluster(t)
   const bot = { id: 'joined:node010:e10', name: 'Exec10', nodeId: 'node010' }
@@ -1434,6 +1491,12 @@ test('W3-E2E-14 a stop that arrives before its work: the work is not taken when 
 // the node's steps that came next were written under a turn that was no longer open, and the page could not be opened.
 test('W4-8 the page closed a copied turn itself: the node\'s later steps go in a turn of their own, and nothing is written outside a turn', { skip }, async t => {
   const { hub, n10 } = await cluster(t)
+  const session = await ensureMirrorSession(hub.rt, hub.rt.botOf('joined:node010:e10'))
+  const readsFrom = []
+  session.readEvents = async (from, to) => {
+    readsFrom.push([from, to])
+    return session.log.slice(from, to)
+  }
   const ref = { id: 'joined:node010:e10', name: 'Exec10', nodeId: 'node010' }
   const post = (seq, type, data) => n10.network.post('team/conv', { bot: ref, sid: 'e10', seq, type, data })
   post(1, 'turn/start', { turn: 1 })
@@ -1474,6 +1537,7 @@ test('W4-8 the page closed a copied turn itself: the node\'s later steps go in a
   assert.equal(turn, undefined, 'no turn is left open')
   assert.equal(page.log.filter(e => e.type === 'turn/start').length, 2, 'the rest of the node turn has a turn of its own')
   assert.equal(JSON.stringify(page.log).includes('late result'), false, 'what belonged to the step the page had closed is not written again')
+  assert.deepEqual(readsFrom, [[4, before]], 'only the DSH-written closers are read after the cache is initialized')
   assert.equal(JSON.stringify(page.log).includes('all done'), true)
 })
 

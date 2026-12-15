@@ -11,6 +11,9 @@ import { pathToFileURL } from 'node:url'
 
 const plugin = resolve(import.meta.dirname, '..')
 
+// Isolate test gateways from the user's host and other test processes.
+process.env.DS_BOT_GATEWAY_PORT ??= '0'
+
 // A Bot's portable state (skills, journal) lives under botsRoot() = DSH_BOTS_DIR or ~/.dsh/bots.
 // Tests never touch ~/.dsh (AGENTS.md): point it at a temp dir for this run unless set.
 if (!process.env.DSH_BOTS_DIR) {

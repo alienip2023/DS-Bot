@@ -7,7 +7,7 @@ import { makeWorld as makeJoinedWorld, textRequest, types } from './joined-world
 import { mirrorTurnStart, mirrorTurnFinish, mirrorTurnFail, mirrorTurnAbort, mirrorStateOf } from '../src/host/mirror.js'
 import { startPageTurn, stopPageTurn } from '../src/host/executor.js'
 
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 const MIRROR = 'mirror-1'
 // The composer waits a moment for an immediate node refusal (joined-prompt.js REFUSAL_WAIT_MS); keep it short here.
 const makeWorld = (options) => { const w = makeJoinedWorld(options); w.rt.joinedRefusalWaitMs = 5; return w }

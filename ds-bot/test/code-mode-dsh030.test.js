@@ -32,6 +32,7 @@ test('code-mode uses the DSH 0.3 host registry without setExecutor', async () =>
   await fiber
   try {
     assert.equal(typeof tools.setExecutor, 'undefined')
+    assert.equal(executor.modernTools, true)
     assert.equal(typeof tools.setHosts, 'function')
     assert.deepEqual(tools.getAll(agent).map(tool => tool.name), ['read', 'run_code', 'wait_for_script'])
     const result = await tools.execute({

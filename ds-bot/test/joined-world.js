@@ -3,8 +3,25 @@
 import EventEmitter from 'node:events'
 import { install } from '../src/host/joined-prompt.js'
 import { createTurnTracker } from '../src/host/turn-tracker.js'
+import { isDsh03 } from './session-test-plugins.js'
 
-const { Session } = await import('@deepseek-ai/dsh-session')
+const sessionApi = await import('@deepseek-ai/dsh-session')
+let makeSession = id => new sessionApi.Session(id)
+if (isDsh03) {
+  const { Context } = await import('@deepseek-ai/cordis')
+  const { MemorySessionDataService } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+  const { ArraySessionData } = await import('@deepseek-ai/dsh-session-data')
+  const { Session } = await import('@deepseek-ai/dsh-session-store')
+  const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
+  makeSession = id => {
+    const header = sessionApi.buildSessionHeader(id)
+    const log = sessionApi.checkSessionLog(id, header, undefined, undefined, 'snapshot')
+    return Session.fromData(new ArraySessionData(log, ctx.get('sessionData')), { mode: 'create' })
+  }
+}
+
+export { makeSession }
 
 export function makeWorld({ sessionId = 'mirror-1', bot: botOverrides = {}, sendResult = true, sendThrows = false, noRegistry = false, failAppendOn, timeoutMs, botHomeEnabled, tracker = false, cancelImpl, listItems: listItemsOpt, otherBots = [], replicas } = {}) {
   const emitter = new EventEmitter()
@@ -43,7 +60,7 @@ export function makeWorld({ sessionId = 'mirror-1', bot: botOverrides = {}, send
   }
   const sessionOf = (sid) => {
     if (!sessions.has(sid)) {
-      const created = new Session(sid)
+      const created = makeSession(sid)
       if (failAppendOn !== undefined) {
         const append = created.append.bind(created)
         created.append = (type, ...rest) => { if (type === failAppendOn) throw new Error('disk full'); return append(type, ...rest) }

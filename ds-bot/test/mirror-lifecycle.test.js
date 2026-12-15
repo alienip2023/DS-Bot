@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './session-fixture.js'
 import { ensureMirrorSession } from '../src/host/mirror.js'
 import { applyRosterReport, shadowId } from '../src/host/roster-join.js'
 import { mainThreadOf } from '../src/host/bot-store.js'

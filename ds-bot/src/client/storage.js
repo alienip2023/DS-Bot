@@ -16,7 +16,13 @@ export const STORAGE = {
   browsers: 'ds-bot.browser.v2',
   drafts: 'ds-bot:drafts',
   rescuedDrafts: 'ds-bot:rescued-drafts',
+  failedSends: 'ds-bot:failed-sends',
 }
+
+export const SESSION_STORAGE = Object.freeze({
+  desktopSession: 'ds-bot:desktop-session',
+  safeAppearance: 'ds-bot.safe-appearance',
+})
 
 // Newest legacy name first: when both exist, the more recent value wins.
 const LEGACY_PREFIXES = ['dsh-bot:', 'dsh-bot-team:']

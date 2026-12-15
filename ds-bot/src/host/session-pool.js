@@ -172,6 +172,8 @@ function latestCompletedPrefixBoundary(events) {
 
 export function install(rt) {
   const { ctx, state, config = {} } = rt
+  const controller = serviceOf(ctx, 'sessionController')
+  let controllerFork = controller?.fork?.bind(controller)
 
   // Owned live AgentHandles persisted in shared host-keyed maps so a hot-reloaded
   // DS Bot runtime adopts every surviving handle and continues managing idle unloads.
@@ -288,9 +290,12 @@ export function install(rt) {
 
   function loadBuildForkSeed() {
     if (buildForkSeedPromise === undefined) {
-      buildForkSeedPromise = importOptional(DSH_FORK_PKG).then(mod => (
-        typeof mod?.buildForkSeed === 'function' ? mod.buildForkSeed : undefined
-      ))
+      buildForkSeedPromise = (async () => {
+        const mod = await importOptional('@deepseek-ai/dsh-session')
+        if (typeof mod?.buildForkSeed === 'function') return mod.buildForkSeed
+        const legacy = await importOptional(DSH_FORK_PKG)
+        return typeof legacy?.buildForkSeed === 'function' ? legacy.buildForkSeed : undefined
+      })()
     }
     return buildForkSeedPromise
   }
@@ -1013,7 +1018,11 @@ export function install(rt) {
     const { sessionId: fromSessionId, atSeq, allowMigration } = request
     const buildForkSeed = await loadBuildForkSeed()
     if (!canOwnAgents() || buildForkSeed === undefined) {
-      return ctx.sessionController.fork(request)
+      // The live controller method routes team forks back here.
+      if (controllerFork !== undefined) return controllerFork(request)
+      const fallback = service('sessionController')
+      if (typeof fallback?.fork === 'function') return fallback.fork(request)
+      throw new RemoteError('session/fork-unavailable', 'The SessionController does not support forking')
     }
     if (allowMigration === false && service('sessions')?.get?.(fromSessionId) === undefined) {
       const stored = await service('sessionPersistence')?.stat?.(fromSessionId)
@@ -1433,10 +1442,11 @@ export function install(rt) {
       // Route UI / RPC forks of team Sessions through `forkManagedSession` so
       // forked child Sessions also carry owned handles in SessionPool.
       patchMethod(controllerTarget, 'fork', (original) => async function (request, ...rest) {
+        controllerFork ??= original.bind(this)
         const sessionId = request?.sessionId
         if (typeof sessionId === 'string' && sessionId !== '' && canOwnAgents()) {
           await rt.load?.().catch(() => {})
-          if (isTeamSession(sessionId)) {
+          if (isTeamSession(sessionId) && rt.agentOf?.(sessionId) === undefined) {
             return forkManagedSession(request)
           }
         }

@@ -4,7 +4,7 @@
 import { Suspense, createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { PAGE_LOADING } from '../../../ds-bot/src/client/motion.js'
+import { PAGE_LOADING } from '../../../ds-bot/src/client/effects.js'
 import { LANGUAGE_OPTIONS, getAppLocale } from './locale.js'
 import { pluginRuntime, usePlugins } from './plugin-runtime.js'
 import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'

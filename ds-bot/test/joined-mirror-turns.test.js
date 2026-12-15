@@ -7,7 +7,7 @@ import EventEmitter from 'node:events'
 import { handleJoinedTurn, settleStoppedTurns, BRIDGE_DOWN_TEXT, PENDING_TURN_TEXT } from '../src/host/joined-turn.js'
 import { shadowId } from '../src/host/roster-join.js'
 
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 
 const settle = () => new Promise(resolve => setImmediate(resolve))
 

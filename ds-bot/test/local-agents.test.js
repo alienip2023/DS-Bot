@@ -1207,7 +1207,7 @@ test('routes and modes', () => {
   assert.equal(isLocalAgentRoute('local-acp-custom'), true)
   assert.equal(isLocalAgentRoute('deepseek'), false)
   assert.equal(acpMode('read-only', [{ id: 'ask' }, { id: 'bypass' }]), 'ask')
-  assert.equal(acpMode('danger-full-access', [{ id: 'ask' }, { id: 'bypass' }]), 'bypass')
+  assert.equal(acpMode('danger-full-access', [{ id: 'ask' }, { id: 'bypass' }]), 'ask')
   // Config options name a mode by `value`; an agent without a match keeps its own.
   assert.equal(acpMode('read-only', [{ value: 'agent' }, { value: 'plan' }, { value: 'ask' }]), 'ask')
   assert.equal(acpMode('workspace-write', [{ value: 'agent' }, { value: 'plan' }, { value: 'ask' }]), undefined)
@@ -1215,11 +1215,13 @@ test('routes and modes', () => {
   assert.equal(cliMode('acp', 'workspace-write'), undefined)
 })
 
-test('ACP selects full_access only for the full-access preset', () => {
-  const modes = [{ id: 'full_access' }]
-  assert.equal(acpMode('read-only', modes), undefined)
-  assert.equal(acpMode('workspace-write', modes), undefined)
-  assert.equal(acpMode('danger-full-access', modes), 'full_access')
+test('ACP selects full_access only with an explicit engine mapping for the preset', () => {
+  const advertised = [{ id: 'full_access' }]
+  const engineModes = { 'danger-full-access': ['full_access'] }
+  assert.equal(acpMode('read-only', advertised, engineModes), undefined)
+  assert.equal(acpMode('workspace-write', advertised, engineModes), undefined)
+  assert.equal(acpMode('danger-full-access', advertised), undefined)
+  assert.equal(acpMode('danger-full-access', advertised, engineModes), 'full_access')
 })
 
 test('acp: a resumed session that lists no modes keeps the ones its CLI listed', async (t) => {

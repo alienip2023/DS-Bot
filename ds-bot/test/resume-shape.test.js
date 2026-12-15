@@ -11,7 +11,7 @@ import { turnsOf, turnOf } from '../src/host/resume.js'
 import { turnEnd, DUPLICATE_RESULT } from '../src/host/turn-end.js'
 import { STEER_CUT } from '../src/host/constants.js'
 
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 
 const isCutOff = reason => reason?.kind === 'max-tokens'
 const isShutdown = reason => reason?.kind === 'aborted' && reason.reason?.kind === 'disposed'

@@ -12,7 +12,7 @@ import { install as installHandoffs } from '../src/host/handoffs.js'
 // No clock runs on a work (docs/plans/2026-11-24-work-model.md); an hour stands for "long after".
 const AN_HOUR = 60 * 60 * 1000
 
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 
 const settle = () => new Promise(resolve => setImmediate(resolve))
 

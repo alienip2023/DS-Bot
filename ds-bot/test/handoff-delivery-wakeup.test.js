@@ -8,13 +8,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmAdapter } from '@deepseek-ai/dsh-llm'
-import SessionStore from '@deepseek-ai/dsh-session'
+import { isDsh03, SessionStore, PersistedSessionDataService } from './session-test-plugins.js'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolsService from '@deepseek-ai/dsh-tools'
-import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as nativeToolExecutor from './native-tool-plugin.js'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { install as installCoordDb } from '../src/host/coordination-db.js'
@@ -418,6 +418,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    if (isDsh03) await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(jsonlPersistence, { root: join(home, 'sessions'), compression: 'none' })
     await ctx.plugin(RealSessionQuery)
@@ -425,7 +426,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     await ctx.plugin(ToolsService)
     await ctx.plugin(nativeToolExecutor)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, isDsh03 ? {} : { agents: [] })
 
     const slowLatch = Promise.withResolvers()
     ctx.tools.register({

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './session-fixture.js'
 import { handleJoinedTurn, BRIDGE_DOWN_TEXT } from '../src/host/joined-turn.js'
 
 test('a throwing transport closes the Bot-to-Bot mirror, work and result listeners', async () => {

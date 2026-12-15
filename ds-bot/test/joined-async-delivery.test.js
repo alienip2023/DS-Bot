@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './session-fixture.js'
 import { install as installDelivery } from '../src/host/delivery.js'
 import { install as installQueue } from '../src/host/thread-queue.js'
 import { handleJoinedTurn, createBotTurnReceiver, BRIDGE_DOWN_TEXT, LINK_LOST_TEXT, JOINED_TURN_TIMEOUT_MS } from '../src/host/joined-turn.js'

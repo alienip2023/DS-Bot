@@ -7,7 +7,7 @@ import { makeWorld } from './joined-world.js'
 import { handleJoinedTurn } from '../src/host/joined-turn.js'
 import { mirrorStateOf } from '../src/host/mirror.js'
 
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 
 const settle = () => new Promise(resolve => setImmediate(resolve))
 const drain = async (times = 4) => { for (let i = 0; i < times; i += 1) await settle() }

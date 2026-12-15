@@ -1598,6 +1598,45 @@ test('legacy inflight migration drops queued entries past the TTL and keeps the 
   )
 })
 
+test('legacy inflight migration filters stale work requests and mismatched ask/answer entries', (t) => {
+  const { db } = makeDb(t, { now: () => Date.now() })
+  const now = Date.now()
+  const result = db.importLegacyState({
+    state: {
+      version: 1,
+      bots: {
+        botA: { id: 'botA', sessionId: 'sess-a' },
+        botB: { id: 'botB', sessionId: 'sess-b' },
+      },
+      works: {
+        paused: { from: 'botA', to: 'botB', state: 'paused' },
+        openAsk: { from: 'botB', to: 'botA', state: 'open' },
+        waitingAsk: { from: 'botB', to: 'botA', state: 'need_input' },
+        openAnswer: { from: 'botA', to: 'botB', state: 'open' },
+      },
+    },
+    inflight: {
+      queued: {
+        'sess-b': [
+          { at: now, args: { exchangeId: 'paused', toId: 'botB', role: 'request', text: 'stale request' } },
+          { at: now, args: { exchangeId: 'bad-ask', toId: 'botB', role: 'ask_back', askWork: 'openAsk', text: 'stale ask' } },
+          { at: now, args: { exchangeId: 'bad-answer', toId: 'botB', role: 'answer', work: 'waitingAsk', text: 'stale answer' } },
+          { at: now, args: { exchangeId: 'good-ask', toId: 'botB', role: 'ask_back', askWork: 'waitingAsk', text: 'valid ask' } },
+          { at: now, args: { exchangeId: 'good-answer', toId: 'botB', role: 'answer', work: 'openAnswer', text: 'valid answer' } },
+          { at: now, args: { exchangeId: 'paused-child-reply', toId: 'botB', role: 'reply', work: 'paused', replyTo: 'child', text: 'child completed' } },
+        ],
+      },
+    },
+  })
+
+  assert.equal(result.imported.inbox, 3)
+  assert.equal(result.skipped.inbox, 3)
+  assert.deepEqual(
+    db.listInbox('fg:botB').map(message => message.dedupKey),
+    ['legacy:queued:good-ask', 'legacy:queued:good-answer', 'legacy:queued:paused-child-reply'],
+  )
+})
+
 test('verifier regressions: foreground chain isolation, reconcileDeliveryStatus edge cases, ask unblock on terminal target, chain revision stagnation, busy-session scan vs foreground, and readonly schema check', (t) => {
   const { db, path } = makeDb(t)
 

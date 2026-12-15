@@ -13,7 +13,7 @@ import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 import { install as installJoinedTurn } from '../src/host/joined-turn.js'
 
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 
 
 function team() {

@@ -1900,6 +1900,12 @@ const TOOL_PHRASES = [
 const GROUP_PHRASES = { create_group: 'Creating a group', update_group: 'Updating the group', delete_group: 'Deleting the group', post_to_group: 'Posting in the group' }
 function toolActivity(name, arg, findBot, self) {
   switch (name) {
+    case 'wait_for_script': {
+      const action = arg('action') ?? 'wait'
+      if (action === 'status') return { label: t('Checking script status…'), state: 'searching' }
+      if (action === 'kill') return { label: t('Stopping script…'), state: 'sending' }
+      return { label: t('Waiting for script…'), state: 'waiting' }
+    }
     case 'ask_user': return null
     case 'request_secret': return null
     case 'list_secrets': return { label: t('Checking the keys'), state: 'searching' }
@@ -2335,7 +2341,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
 // The calls ToolCell draws. A PTC program (`run_code`) dispatches the real tools as
 // its sub-calls, so a call draws by its own name wherever it sits in the tree.
 const isComputerCall = name => name === 'cua' || name?.startsWith('cua_driver_native__') === true
-const DRAWN = new Set(['message_bot', 'delegate_work', 'ask_back', 'answer_work', 'cancel_work', 'note_bot', 'stop_bot', 'create_bot', 'update_bot', 'group_relay', 'create_group', 'update_group', 'delete_group', 'post_to_group', 'ask_user', 'request_secret', 'request_connector', 'mail_send', 'ask_user_question', 'show_view', 'browser_handoff', 'computer_handoff', 'read_group_chat', 'bot_remember', 'bot_forget', 'remember', 'forget', 'open_canvas', 'open_reader'])
+const DRAWN = new Set(['message_bot', 'delegate_work', 'ask_back', 'answer_work', 'cancel_work', 'note_bot', 'stop_bot', 'create_bot', 'update_bot', 'group_relay', 'create_group', 'update_group', 'delete_group', 'post_to_group', 'ask_user', 'request_secret', 'request_connector', 'mail_send', 'ask_user_question', 'show_view', 'browser_handoff', 'computer_handoff', 'read_group_chat', 'bot_remember', 'bot_forget', 'remember', 'forget', 'open_canvas', 'open_reader', 'wait_for_script'])
 // Calls whose card a dock above the composer carries when the call is not drawn.
 const CARDS = new Set(['ask_user', 'request_secret', 'request_connector', 'mail_send', 'show_view', 'browser_handoff', 'computer_handoff'])
 export const isBotTool = name => DRAWN.has(name) || isComputerCall(name)
@@ -2375,6 +2381,13 @@ function renderCall(call, { sessionId, roster, actions, useRoster, useUi, useWor
   const { text: arg, value: argValue } = toolArgs(call)
   const self = roster.byId[sessionId]
   switch (tool) {
+    case 'wait_for_script': {
+      const action = arg('action') ?? 'wait'
+      const failed = done && call.isError === true
+      if (action === 'status') return h('div', { className: 'bt-event' }, t(done ? failed ? "Couldn't check script" : 'Checked script status' : 'Checking script status…'))
+      if (action === 'kill') return h('div', { className: 'bt-event' }, t(done ? failed ? "Couldn't stop script" : 'Stopped script' : 'Stopping script…'))
+      return h('div', { className: 'bt-event' }, t(done ? failed ? 'Script failed' : 'Script finished' : 'Waiting for script…'))
+    }
     case 'delegate_work':
     case 'message_bot': {
       const target = findBot(arg('to')) ?? { name: arg('to') ?? '…', color: 'gray' }

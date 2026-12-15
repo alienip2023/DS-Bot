@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './session-fixture.js'
 import { createBotOnNode } from '../src/host/joined-create.js'
 import { joinedChatPage, joinedUpdateBot, joinedDeleteBot } from '../src/host/joined-page.js'
 import { handleJoinedTurn, listenBotStopResult } from '../src/host/joined-turn.js'

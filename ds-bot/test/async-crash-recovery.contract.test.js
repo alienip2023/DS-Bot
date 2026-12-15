@@ -26,13 +26,13 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore from '@deepseek-ai/dsh-session'
+import { isDsh03, SessionStore, PersistedSessionDataService } from './session-test-plugins.js'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolsService from '@deepseek-ai/dsh-tools'
-import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as nativeToolExecutor from './native-tool-plugin.js'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { install as installCoordDb, openCoordinationDb } from '../src/host/coordination-db.js'
@@ -133,6 +133,7 @@ async function bootRealWorkerRuntime(home, { llmHandler, onSessionEvent, registe
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  if (isDsh03) await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(jsonlPersistence, { root: join(home, 'sessions'), compression: 'none' })
   await ctx.plugin(RealSessionQuery)
@@ -140,7 +141,7 @@ async function bootRealWorkerRuntime(home, { llmHandler, onSessionEvent, registe
   await ctx.plugin(ToolsService)
   await ctx.plugin(nativeToolExecutor)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, isDsh03 ? {} : { agents: [] })
 
   const adapter = new RecordingMockAdapter(home, llmHandler ?? (() => textStream('ok')))
   ctx.llm.registerAdapter(['mock'], adapter)

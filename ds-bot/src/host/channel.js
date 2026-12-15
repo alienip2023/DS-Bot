@@ -305,6 +305,28 @@ async function threadPage(rt, ctx, thread, cursor) {
   }
 }
 
+/**
+ * Create the main chat page route for a Bot.
+ * Joined Bots render their local mirror session when one exists. A mirror that
+ * has not been created yet has an intentionally empty page so the client does
+ * not open the remote node session directly.
+ */
+export function createChatPageRoute(rt) {
+  return async function chatPageRoute(body = {}) {
+    await rt.load()
+    const botId = String(body.botId ?? '')
+    const bot = rt.botOf?.(botId)
+    if (bot && joinedShadow(bot)) {
+      if (typeof bot.sessionId !== 'string' || bot.sessionId === '') {
+        return { sessionId: bot.id, items: [], cursor: null }
+      }
+      await ensureMirrorSession(rt, bot)
+      return await rt.chatPage(bot.id, body.cursor ?? undefined, body.steps === true)
+    }
+    return await rt.chatPage(botId, body.cursor ?? undefined, body.steps === true)
+  }
+}
+
 export { errorCode }
 
 export function trackerSweepMs(rt) {
@@ -476,6 +498,7 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
     // Linked clients choose their own idempotency key, which must not claim another channel's ID.
     const registerOwner = ownerComposer && !requestId.startsWith('im:') && !requestId.startsWith('api:')
     if (registerOwner) markOwnerPrompt?.(sessionId, requestId)
+    let promptReceipt
     const sendPrompt = async (modeToUse) => {
       await checkFileDispatch?.()
       if (checkFileDispatch !== undefined && hasFiles && sessionId !== resolveTarget()) {
@@ -488,12 +511,17 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
       const prompt = { ...request, mode: modeToUse }
       if (confirmAdmission) rt.retargetThreadSend?.(ref, sessionId, requestId)
       if (threadQueueAdmitted || confirmAdmission) rt.markThreadPromptAdmitted?.(prompt)
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), 30_000)
+      timeout.unref?.()
       try {
-        await _ctx.sessionController.prompt(prompt, AbortSignal.timeout(30_000))
+        promptReceipt = await _ctx.sessionController.prompt(prompt, controller.signal)
         return true
       } catch (error) {
         if (rt.isCorruptSessionError?.(error)) throw await rt.decorateCorruptSessionError(sessionId, error)
         throw error
+      } finally {
+        clearTimeout(timeout)
       }
     }
     let accepted = false
@@ -506,6 +534,9 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
       }
       rt.clearCorruptSession?.(sessionId)
       accepted = true
+      if (promptReceipt?.queued === true) {
+        return { sessionId, requestId, queued: true, queueId: promptReceipt.queueId, alreadyAdmitted: promptReceipt.alreadyAdmitted === true, durable: false }
+      }
       rt.noteSendPrompted?.(sessionId, requestId)
       return { sessionId, requestId, alreadyAdmitted: false, durable: false }
     } finally {
@@ -1606,7 +1637,7 @@ export function install(rt) {
               return ok(await threadPage(rt, ctx, thread, body.cursor))
             }
           }
-          return ok(await rt.chatPage(String(body.botId ?? ''), body.cursor ?? undefined, body.steps === true))
+          return ok(await createChatPageRoute(rt)(body))
         }
         // DSH's own whole-log figures for the current part of a Bot's chat, the ones its
         // status bar shows; a window without that bar shows them in the Bot's details.

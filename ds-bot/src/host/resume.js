@@ -5,7 +5,7 @@
 // write to SQLite and never kick the scheduler.
 import { existsSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
-import { HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isWorkTool, SOURCE_KIND, STEER_CUT } from './constants.js'
+import { HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isWorkTool, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { textOf } from './text.js'
 import { isActiveTask } from './threads.js'
 import { terminalWorkResultText } from './work-result.js'
@@ -189,6 +189,7 @@ const readJsonSafe = (filePath) => {
 export function install(rt) {
   const { home } = rt
   const inflightPath = join(home, 'inflight.json')
+  const migratedInflightPath = `${inflightPath}.migrated`
   const apiRunsPath = join(home, 'api-runs.json')
   /** @type {{ promise: Promise<void>, skipped: boolean } | null} */
   let adopting = null
@@ -200,6 +201,7 @@ export function install(rt) {
   }
   let migratedLegacy = false
   let disposed = false
+  let legacyTurnRecords = {}
   rt.ctx?.effect?.(() => () => { disposed = true }, 'ds-bot: resume lifecycle')
 
   // An "empty work shell" is a work row that carries nothing: no goal, no inbox content
@@ -593,6 +595,12 @@ export function install(rt) {
     if (!coordDb || coordDb.readonly || coordDb.isClosed()) return false
 
     const inflight = existsSync(inflightPath) ? readJsonSafe(inflightPath) : undefined
+    const archivedInflight = inflight === undefined && existsSync(migratedInflightPath)
+      ? readJsonSafe(migratedInflightPath)
+      : undefined
+    const recoverySnapshot = inflight ?? archivedInflight
+    const turns = recoverySnapshot?.turns
+    legacyTurnRecords = turns !== null && typeof turns === 'object' && !Array.isArray(turns) ? turns : {}
     const hasLegacyState = Object.keys(rt.state?.bots ?? {}).length > 0
       || Object.keys(rt.state?.works ?? {}).length > 0
       || Object.keys(rt.state?.roomBatches ?? {}).length > 0
@@ -621,6 +629,149 @@ export function install(rt) {
     }
     migratedLegacy = true
     return true
+  }
+
+  async function legacyTurnEvents(sessionId, turnNumber) {
+    if (typeof rt.eventsBackwards === 'function') {
+      const events = []
+      const read = {}
+      const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+      for await (const event of rt.eventsBackwards(sessionId, signal, HISTORY_PAGES_MAX, read)) {
+        events.push(event)
+        if (event?.type === 'turn/start' && event.data?.turn === turnNumber) return events.reverse()
+      }
+      return undefined
+    }
+    const inspected = await rt.ctx?.sessionController?.inspect?.(sessionId, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
+    if (!Array.isArray(inspected?.events)) return undefined
+    const events = inspected.events
+    const start = events.findIndex(event => event?.type === 'turn/start' && event.data?.turn === turnNumber)
+    if (start === -1) return undefined
+    const nextStart = events.findIndex((event, index) => index > start && event?.type === 'turn/start')
+    return events.slice(start, nextStart === -1 ? undefined : nextStart)
+  }
+
+  const legacyTurnDeferredRoles = new Set(['request', 'stopped', 'room', 'reply', 'ask_back', 'answer', 'report', 'task-report'])
+
+  async function recoverLegacyTurn(sessionId, record, work, deliveryStatus) {
+    if (!Number.isInteger(record?.turn)) return
+    const events = await legacyTurnEvents(sessionId, record.turn)
+    if (!Array.isArray(events)) return
+    const turns = turnsOf(events)
+    const turn = turns.find(item => item.turn === record.turn)
+    if (turn?.end === undefined) return
+
+    const afterTurn = events.filter(event => event?.seq !== undefined && event.seq > turn.end)
+    const handedBack = exchangeId => afterTurn.some(event => event?.type === 'user/message'
+      && (event.data?.source?.exchangeId === exchangeId
+        || event.data?.source?.joined?.some(item => item?.info?.exchangeId === exchangeId)))
+    const primaryExchange = record.trigger?.exchangeId
+    const primaryAccepted = typeof primaryExchange === 'string'
+      && events.some(event => event?.type === 'user/message'
+        && (event.data?.source?.exchangeId === primaryExchange
+          || event.data?.source?.joined?.some(item => item?.info?.exchangeId === primaryExchange)))
+
+    if (record.trigger?.role === 'request'
+      && typeof primaryExchange === 'string'
+      && !primaryAccepted
+      && deliveryStatus?.status === 'not_found'
+      && record.attempted === true
+      && record.rejected === true
+      && record.promptSubmitted === false
+      && record.producedOutput === false
+      && !handedBack(primaryExchange)
+      && !rt.unreadOf?.(sessionId)?.some(item => item.exchangeId === primaryExchange)) {
+      const sender = record.trigger.senderSessionId
+      const workText = rt.state?.works?.[primaryExchange]?.goal
+      const text = typeof record.trigger.text === 'string' ? record.trigger.text : workText
+      if (typeof text === 'string' && text !== '' && typeof sender === 'string' && rt.botOf(sender) !== undefined) {
+        await rt.deliver({
+          fromId: sender,
+          toId: record.botId,
+          sessionId,
+          ...(record.trigger.senderPart ? { fromPart: record.trigger.senderPart } : {}),
+          ...(record.trigger.senderRoomId ? { fromRoomId: record.trigger.senderRoomId } : {}),
+          ...(record.trigger.roomId ? { roomId: record.trigger.roomId } : {}),
+          role: 'request',
+          exchangeId: primaryExchange,
+          resumed: true,
+          text,
+          ...(record.trigger.work ? { work: record.trigger.work } : {}),
+          ...(record.trigger.workRef ? { workRef: record.trigger.workRef } : {}),
+          ...(record.trigger.taskId ? { taskId: record.trigger.taskId } : {}),
+          ...(record.trigger.imOrigin ? { imOrigin: record.trigger.imOrigin } : {}),
+          ...(record.trigger.resumedUpstream ? { resumedUpstream: true } : {}),
+          ...(Array.isArray(record.trigger.images) && record.trigger.images.length > 0 ? { images: record.trigger.images } : {}),
+          ...(Array.isArray(record.trigger.files) && record.trigger.files.length > 0 ? { files: record.trigger.files } : {}),
+        })
+      }
+    }
+
+    const primaryWork = rt.workOf?.(record.trigger)
+    const seen = new Set([primaryExchange])
+    for (const source of turn.took) {
+      if (source?.kind !== SOURCE_KIND || source.silent === true || source.audience === 'user') continue
+      if (!legacyTurnDeferredRoles.has(source.role)) continue
+      const exchangeId = source.exchangeId
+      if (typeof exchangeId !== 'string' || exchangeId === '' || seen.has(exchangeId)) continue
+      seen.add(exchangeId)
+      if (handedBack(exchangeId) || rt.unreadOf?.(sessionId)?.some(item => item.exchangeId === exchangeId)) continue
+
+      if (source.role === 'request') {
+        if (!rt.ownsWork(record.botId, exchangeId)
+          || ['paused', 'need_input'].includes(rt.workStateOf?.(exchangeId))
+          || rt.closedWorkOf?.(exchangeId)?.status === 'cancelled') continue
+      }
+      if (source.role === 'room') {
+        const room = rt.roomOf?.(source.roomId)
+        if (!rt.groupOwners?.has(sessionId) || room === undefined || !room.members?.includes(record.botId)) continue
+      }
+      if (source.role === 'ask_back' && source.askWork !== undefined && rt.workStateOf?.(source.askWork) !== 'need_input') continue
+      if (source.role === 'answer' && source.work !== undefined && (source.work === primaryWork || rt.workStateOf?.(source.work) !== 'open')) continue
+      if (source.role === 'reply' || source.role === 'report' || source.role === 'task-report') {
+        if (source.work === undefined || source.work === primaryWork
+          || !rt.ownsWork(record.botId, source.work)
+          || rt.closedWorkOf?.(source.work)?.status === 'cancelled') continue
+      }
+
+      const sender = source.senderSessionId
+      if (sender === undefined || rt.botOf(sender) === undefined) continue
+      const saved = turn.messages?.[exchangeId]
+      const content = Array.isArray(saved?.content) ? saved.content : []
+      const text = typeof saved?.text === 'string'
+        ? saved.text
+        : textOf(content).replace(/^\[(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')
+      const images = content.filter(block => block?.type === 'image' && block.attachment !== undefined && !block.offloaded).map(block => block.attachment)
+      const files = content.filter(block => block?.type === 'file' && block.attachment !== undefined).map(block => block.attachment)
+      await rt.deliver({
+        fromId: sender,
+        toId: record.botId,
+        sessionId,
+        text,
+        role: source.role,
+        exchangeId,
+        deferred: true,
+        ...(source.replyTo ? { replyTo: source.replyTo } : {}),
+        ...(source.work ? { work: source.work } : {}),
+        ...(source.askWork ? { askWork: source.askWork } : {}),
+        ...(source.workRef ? { workRef: source.workRef } : {}),
+        ...(source.taskId ? { taskId: source.taskId } : {}),
+        ...(source.imOrigin ? { imOrigin: source.imOrigin } : {}),
+        ...(source.senderPart ? { fromPart: source.senderPart } : {}),
+        ...(source.senderRoomId ? { fromRoomId: source.senderRoomId } : {}),
+        ...(source.roomId ? { roomId: source.roomId } : {}),
+        ...(source.askedBy ? { askedBy: source.askedBy } : {}),
+        ...(source.batchKey ? { batchKey: source.batchKey } : {}),
+        ...(source.resumedUpstream ? { resumedUpstream: true } : {}),
+        ...(source.resultRef ? { resultRef: source.resultRef } : {}),
+        ...(source.foregroundWork === true
+          ? { address: { foreground: true }, stillWanted: () => rt.isStoppedWork?.(exchangeId) !== true }
+          : {}),
+        ...(source.role === 'room' ? { note: 'you read this call during your last task; answer it now' } : {}),
+        ...(images.length > 0 ? { images } : {}),
+        ...(files.length > 0 ? { files } : {}),
+      })
+    }
   }
 
   // The composer sends through DSH directly, so it has no delivery key in SQLite.
@@ -868,6 +1019,34 @@ export function install(rt) {
         let deliveryStatus
         try {
           deliveryStatus = await queryStartupDeliveryStatus(sessionId, query)
+          if (isHostInterrupted(deliveryStatus) && deliveryStatus.consumed === false) {
+            const timeoutMs = deliveryStatusTimeoutMs()
+            let timer
+            let agent
+            try {
+              agent = await Promise.race([
+                rt.resolveAgent(sessionId, { activationTimeoutMs: timeoutMs, activationCancelTimeoutMs: timeoutMs }),
+                new Promise((_, reject) => {
+                  timer = setTimeout(() => reject(Object.assign(
+                    new Error(`Session activation for ${sessionId} did not finish within ${timeoutMs}ms`),
+                    { code: 'session/activation-timeout', sessionId, timeoutMs },
+                  )), timeoutMs)
+                }),
+              ])
+            } finally {
+              clearTimeout(timer)
+            }
+            deliveryStatus = await queryStartupDeliveryStatus(sessionId, query)
+            const key = work.activeDeliveryKey
+            const parked = typeof key === 'string' && key !== '' && [
+              ...(agent?.inbox?.nextStep ?? []),
+              ...(agent?.inbox?.nextTurn ?? []),
+            ].find(message => message?.source?.idempotencyKey === key
+              || message?.source?.rpcId === key || message?.source?.exchangeId === key)
+            if (parked && isHostInterrupted(deliveryStatus) && deliveryStatus.consumed === false) {
+              deliveryStatus = { status: 'queued', consumed: false, idempotencyKey: key, messageId: parked.id }
+            }
+          }
         } catch (error) {
           if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
           const corrupt = rt.isCorruptSessionError?.(error)
@@ -896,6 +1075,14 @@ export function install(rt) {
             })
           })
           return
+        }
+        const legacyTurn = legacyTurnRecords[sessionId]
+        if (legacyTurn?.botId === work.botId && legacyTurn.turn === work.activeTurn) {
+          try {
+            await recoverLegacyTurn(sessionId, legacyTurn, work, deliveryStatus)
+          } catch (error) {
+            rt.warn?.('ds-bot: recovering messages steered into %s failed: %s', sessionId, error?.message ?? error)
+          }
         }
         if (deliveryStatus?.status === 'not_found' && !deliveryStatus.truncated) {
           // The original may still be parked in an earlier part for its switch retry. A failed
@@ -1061,6 +1248,7 @@ export function install(rt) {
         work.meta?.migratedFrom === 'state.works'
         && typeof work.meta.legacyWorkId === 'string'
         && work.meta.legacyWorkId !== ''
+        && work.meta.legacyState !== 'need_input'
         && !interruptedWorkIds.has(work.workId)
         && !(Array.isArray(work.meta.legacyOpenChildren) && work.meta.legacyOpenChildren.length > 0)
         && !(Array.isArray(work.meta.legacyResults) && work.meta.legacyResults.length > 0))

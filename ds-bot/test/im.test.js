@@ -15,6 +15,7 @@ import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
+import { mountPromptDependencies } from './session-test-plugins.js'
 import { capSentStore } from '../src/host/im/index.js'
 import { adapters } from '../src/host/im/platforms/index.js'
 
@@ -456,7 +457,10 @@ test('a quoted reply carries the message it answers into the Bot', async (t) => 
   s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'Project A is done' }] } })
   const sentId = await waitFor(() => s.fake.sent.at(-1)?.messageId, { label: 'the sent message has an id' })
   await dm(s, 'u1', 'ship it', { quote: { ids: [sentId] } })
-  assert.equal(s.prompts.length, 2)
+  assert.equal(s.prompts.length, 1, 'the reply waits while the first turn is running')
+  assert.equal(s.rt.threadQueueLive('a').queued.length, 1)
+  s.emitEvent('a', 'turn/end', {})
+  await waitFor(() => s.prompts.length === 2, { label: 'the queued reply is delivered after the turn ends' })
   assert.equal(s.prompts[1].content[0].text, 'Replying to an earlier message:\n> Project A is done\n\nship it')
   // The reply can come after a restart, so the message is kept in the runtime file
   // (written on a debounce timer).
@@ -468,6 +472,25 @@ test('a quoted reply carries the message it answers into the Bot', async (t) => 
     return data?.sent?.['dm-u1']?.some(entry => entry.text === 'Project A is done') ? data : undefined
   }, { timeoutMs: 5000, stepMs: 25, label: 'runtime file persisted sent message for quote lookup' })
   assert.ok(runtime.sent['dm-u1'].some(entry => entry.text === 'Project A is done'))
+})
+
+test('an IM reply remains queued after the prompt admission timeout', { timeout: 45_000 }, async (t) => {
+  const s = await start({ adapter: fakeAdapter({ quote: true }) })
+  t.after(s.stop)
+  const conn = await add(s)
+  s.rt.state.im.connections[conn.id].paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
+  await dm(s, 'u1', 'hi')
+  s.imTurn('a')
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'First answer' }] } })
+  const sentId = await waitFor(() => s.fake.sent.at(-1)?.messageId, { label: 'the sent message has an id' })
+  await dm(s, 'u1', 'continue', { quote: { ids: [sentId] } })
+  assert.equal(s.rt.threadQueueLive('a').queued.length, 1)
+  await delay(31_000)
+  assert.equal(s.rt.threadQueueLive('a').queued.length, 1)
+  s.emitEvent('a', 'turn/end', {})
+  await waitFor(() => s.prompts.length === 2, { label: 'the queued reply is delivered after the turn ends' })
+  assert.equal(s.prompts[1].content[0].text, 'Replying to an earlier message:\n> First answer\n\ncontinue')
 })
 
 test('a platform whose replies cannot be quoted writes no sent messages', async (t) => {
@@ -546,6 +569,7 @@ test('a quote of a later chunk shows that chunk, not the start of the reply', as
   s.imTurn('a')
   s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'Project A is done\n\nProject B is done' }] } })
   await s.flush()
+  s.emitEvent('a', 'turn/end', {})
   await dm(s, 'u1', 'do that', { quote: { ids: ['chunk-b'] } })
   assert.equal(s.prompts[1].content[0].text, 'Replying to an earlier message:\n> Project B is done\n\ndo that')
 })
@@ -590,6 +614,7 @@ test('a partial send still remembers the chunks the platform accepted before fai
   assert.ok(adapter.sentCount >= 1, 'the adapter send was called')
   // A later quote naming only the accepted chunk, with no platform text, still
   // resolves to that chunk's text rather than "content unavailable".
+  s.emitEvent('a', 'turn/end', {})
   await dm(s, 'u1', 'do that', { quote: { ids: ['accepted-first'] } })
   assert.equal(s.prompts.at(-1).content[0].text, 'Replying to an earlier message:\n> Project A is done\n\ndo that')
 })
@@ -607,12 +632,15 @@ test('a quote resolves by its ids, then by the platform text, and says when both
   s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'Project A is done' }] } })
   await s.flush()
   const sentId = s.fake.sent.at(-1)?.messageId
+  s.emitEvent('a', 'turn/end', {})
   // Any of the ids may name the message; the first one that does is used.
   await dm(s, 'u1', 'this one', { quote: { ids: ['not-this-one', sentId] } })
   assert.equal(s.prompts[1].content[0].text, 'Replying to an earlier message:\n> Project A is done\n\nthis one')
   // An id this chat never sent falls back to the text the platform kept.
+  s.emitEvent('a', 'turn/end', {})
   await dm(s, 'u1', 'that one', { quote: { ids: ['gone'], text: 'Text the platform kept' } })
   assert.equal(s.prompts[2].content[0].text, 'Replying to an earlier message:\n> Text the platform kept\n\nthat one')
+  s.emitEvent('a', 'turn/end', {})
   await dm(s, 'u1', 'the other one', { quote: { ids: ['gone'] } })
   assert.equal(s.prompts[3].content[0].text, 'Replying to an earlier message (its text is not available).\n\nthe other one')
   // A command is read from the reply alone, never from the quote.
@@ -898,17 +926,22 @@ test('an out-of-range or stale-card number goes to the Bot as a normal message',
   s.rt.state.questions.a = { id: 'q1', question: 'Pick', options: [{ label: 'x' }, { label: 'y' }] }
   await s.rt.save()
   await s.flush()
-  s.prompts.length = 0
   await dm(s, 'u1', '9')
   assert.ok(s.rt.state.questions.a !== undefined, 'out of range answers nothing')
-  assert.equal(s.prompts.length, 1, 'the number reaches the Bot as a message')
+  assert.equal(s.rt.threadQueueLive('a').queued.length, 1, 'the number queues during the active turn')
+  s.emitEvent('a', 'turn/end', {})
+  await waitFor(() => s.prompts.length === 2, { label: 'the out-of-range number reaches the Bot' })
+  assert.deepEqual(s.prompts[1].content, [{ type: 'text', text: '9' }])
+  s.imTurn('a')
   // Answered on the computer: the card is stale; a later number is a message too.
   delete s.rt.state.questions.a
   await s.rt.save()
   await s.flush()
-  s.prompts.length = 0
   await dm(s, 'u1', '1')
-  assert.equal(s.prompts.length, 1, 'the stale-card number reaches the Bot')
+  assert.equal(s.rt.threadQueueLive('a').queued.length, 1)
+  s.emitEvent('a', 'turn/end', {})
+  await waitFor(() => s.prompts.length === 3, { label: 'the stale-card number reaches the Bot' })
+  assert.deepEqual(s.prompts[2].content, [{ type: 'text', text: '1' }])
   assert.ok(!s.fake.sent.some(entry => /already answered/.test(entry.text ?? '')), 'no stale reply for a bare number')
 })
 
@@ -2352,6 +2385,7 @@ for (const result of ['calculated total: 431', '', undefined]) {
     const agents = new Map()
     jobsCtx.provide('agents', agents)
     t.after(() => jobsCtx.fiber.dispose())
+    await mountPromptDependencies(jobsCtx)
     await jobsCtx.plugin(SystemPrompt)
     await jobsCtx.plugin(ToolRuntime)
     await jobsCtx.plugin(LocalJobRegistry)
@@ -2417,6 +2451,7 @@ test('reply origin: a background job from one IM turn must not be reported to th
   const agents = new Map()
   jobsCtx.provide('agents', agents)
   t.after(() => jobsCtx.fiber.dispose())
+  await mountPromptDependencies(jobsCtx)
   await jobsCtx.plugin(SystemPrompt)
   await jobsCtx.plugin(ToolRuntime)
   await jobsCtx.plugin(LocalJobRegistry)
@@ -3091,13 +3126,17 @@ for (const conflict of ['connection', 'chat', 'sender']) {
     }
     await dm(s, 'u1', 'first')
     s.imTurn('a')
+    const beforeConflict = s.prompts.length
     await incoming.handlers.onMessage({
       chat: { key: conflict === 'chat' ? 'dm-other' : 'dm-u1', kind: 'direct', title: 'Chat' },
-      sender: { id: conflict === 'sender' ? 'u2' : 'u1', name: 'User' }, text: 'conflicting request',
+      sender: { id: conflict === 'sender' ? 'u2' : 'u1', name: 'User' }, text: '/steer conflicting request',
     })
+    assert.equal(s.prompts.length, beforeConflict + 1)
+    assert.equal(s.prompts.at(-1).mode, 'steer')
     s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: s.prompts.at(-1).requestId } })
     s.emitEvent('a', 'user/message', { source: { kind: 'user-question-reply', callId: 'c1', outcome: 'answered' } })
-    await dm(s, 'u1', 'try to reclaim')
+    await dm(s, 'u1', '/steer try to reclaim')
+    assert.equal(s.prompts.length, beforeConflict + 2)
     s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: s.prompts.at(-1).requestId } })
     s.fake.sent.length = 0
     incoming.sent.length = 0
@@ -4691,6 +4730,32 @@ test('fg-handoff: task-handoff notice before IM message does not break IM reply,
   )
 })
 
+test('IM busy retries queue one platform message and confirm it after Session admission', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  await dm(s, 'u1', 'first', { messageId: 'busy-first' })
+  s.imTurn('a')
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await assert.rejects(
+      dm(s, 'u1', 'waiting', { messageId: 'busy-waiting' }),
+      error => error?.durable === false,
+    )
+  }
+  assert.equal(s.prompts.length, 1)
+  assert.equal(s.rt.threadQueueLive('a').queued.length, 1)
+  assert.equal(one.seenInbound?.some(key => key.endsWith(':dm-u1:busy-waiting')), false)
+
+  s.emitEvent('a', 'turn/end', { reason: { kind: 'completed' } })
+  await waitFor(() => s.prompts.length === 2, { label: 'waiting IM message must reach its Session' })
+  await dm(s, 'u1', 'waiting', { messageId: 'busy-waiting' })
+  assert.equal(s.prompts.length, 2)
+  assert.equal(s.prompts.at(-1).content[0].text, 'waiting')
+  assert.equal(s.rt.threadQueueLive('a').queued.length, 0)
+  assert.equal(one.seenInbound?.some(key => key.endsWith(':dm-u1:busy-waiting')), true)
+})
+
 test('IM /steer, /background, and platform messageId redelivery deduplication (#2077)', async (t) => {
   const s = await start()
   let active = s
@@ -4707,14 +4772,17 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
   assert.equal(s.prompts.length, 1)
   assert.equal(s.prompts[0].mode, 'steer')
   assert.equal(s.prompts[0].content[0].text, 'focus on API')
+  s.emitEvent('a', 'turn/end', { reason: { kind: 'completed' } })
 
   // 2) Duplicate platform messageId redelivery is deduplicated, while two distinct messageIds with identical text "?" both deliver.
   await dm(s, 'u1', '?', { messageId: 'qq-msg-1' })
   await dm(s, 'u1', '?', { messageId: 'qq-msg-1' })
   await dm(s, 'u1', '?', { messageId: 'qq-msg-1' })
   assert.equal(s.prompts.length, 2, 'duplicate platform messageId must deliver only once')
+  s.emitEvent('a', 'turn/end', { reason: { kind: 'completed' } })
   await dm(s, 'u1', '?', { messageId: 'qq-msg-2' })
   assert.equal(s.prompts.length, 3, 'distinct platform messageId with identical text must still deliver')
+  s.emitEvent('a', 'turn/end', { reason: { kind: 'completed' } })
 
   // 3) /background & /bg are retired (#2808): respond with a helpful retirement notice without prompting.
   const promptsBeforeBg = s.prompts.length
@@ -4743,6 +4811,7 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
   s.rt.save = origSave
   assert.equal(s.prompts.length, promptsBeforeWx + 1, 'redelivery after rememberWeixinRequest failure must not be swallowed')
   assert.equal(s.prompts.at(-1).content[0].text, 'weixin retryable text')
+  s.emitEvent('a', 'turn/end', { reason: { kind: 'completed' } })
 
   // 5) Redelivered ordinary numeric message "1" must NOT answer a newly opened question card,
   //    EVEN when `conn.seenInbound` is missing after a crash/restart and only DSH retains the prompt!

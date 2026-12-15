@@ -74,7 +74,10 @@ async function startHost(t, { home: existingHome, team, logs = new Map(), flushI
 
   const makeAgent = (id) => {
     const calls = []
-    const events = []
+    const events = structuredClone(logs.get(id) ?? []).map((event, index) => ({
+      ...event,
+      seq: Number.isInteger(event.seq) ? event.seq : index + 1,
+    }))
     const session = {
       id,
       get seq() { return events.length },
@@ -410,14 +413,33 @@ test('F4 (resume.js): legacy inflight migration and D2 recovery preserve user tu
   ])
 
   const host = await startHost(t, { home, team, logs })
+  const beforeAdoption = host.rt.coordDb.getWork('fg:c')
+  const hadActiveClaim = host.rt.hasActiveWorkClaim?.('fg:c', beforeAdoption.claimToken)
   await host.rt.adoptLiveWork()
-  await settle(() => (host.agents.get('dm-b')?.calls.length ?? 0) >= 1)
+  await settle(() => (host.agents.get('dm-b')?.calls.length ?? 0) >= 1, 4000, () => JSON.stringify({
+    calls: host.agents.get('dm-b')?.calls,
+    works: host.rt.coordDb.listWorks({ limit: null }),
+    switching: host.rt.state.switching,
+    startupRecovery: host.rt.startupRecovery?.(),
+  }))
 
-  // Legacy inflight.json becomes a generation-stamped downgrade mirror of the v2 journal.
-  await settle(() => {
-    try { return JSON.parse(readFileSync(join(home, 'inflight.json'), 'utf8'))._coordGen > 0 } catch { return false }
-  })
-  assert.ok(host.rt.coordination.currentGen() > 0, 'legacy inflight recovery must be committed')
+  // SQLite owns migrated coordination state; preserve the legacy file as a backup.
+  assert.equal(existsSync(join(home, 'inflight.json')), false, 'v2 must not keep writing inflight.json')
+  assert.equal(existsSync(join(home, 'inflight.json.migrated')), true, 'legacy inflight.json must be archived after migration')
+  assert.ok(host.rt.coordDb.listInbox('fg:b', { limit: null }).some(message =>
+    message.payload?.exchangeId === 'ex-requeue-1'
+      && message.payload?.text === 'queued follow-up after restart'),
+  'legacy queued delivery must be committed to the SQLite inbox')
+  const interruptedToolWork = host.rt.coordDb.getWork('fg:c')
+  const interruptedToolStatus = await host.rt.queryDeliveryStatus('dm-c', { idempotencyKey: 'cut-tool' })
+  assert.equal(interruptedToolWork.pauseReason, 'interrupted_tools', JSON.stringify({
+    work: interruptedToolWork,
+    deliveryStatus: interruptedToolStatus,
+    works: host.rt.coordDb.listWorks({ limit: null }),
+    startupRecovery: host.rt.startupRecovery?.(),
+    beforeAdoption,
+    hadActiveClaim,
+  }))
 
   // Completed user turn on dm-b was NOT re-run as role: 'resume'; queued request WAS delivered once.
   const bMsgs = host.agents.get('dm-b').calls.map(([, m]) => m)
@@ -459,15 +481,15 @@ async function checkDeferredRecovery(t, rejectedBeforeAccept) {
   // 2) dm-c had an interrupted turn that recorded a steered request. Only an explicit
   //    pre-accept rejection permits replay of the primary request.
   // 3) queued entries for dm-b include paused, mismatched ask_back, mismatched answer -> all skipped; valid one resent.
-  team.works.w_cut_primary = { from: 'a', to: 'c', open: [], results: [], at: 7 }
-  team.works.w_cut_steered = { from: 'b', to: 'c', open: [], results: [], at: 8 }
+  team.works.w_cut_primary = { from: 'a', to: 'c', goal: 'Primary cut work', open: [], results: [], at: 7 }
+  team.works.w_cut_steered = { from: 'b', to: 'c', goal: 'Steered during cut turn', open: [], results: [], at: 8 }
   const queuedAt = Date.now()
   writeFileSync(join(home, 'inflight.json'), JSON.stringify({
     turns: {
       'dm-b': { botId: 'b', turn: 1, since: 10 },
       'dm-c': {
         botId: 'c', turn: 1, since: 10,
-        trigger: { role: 'request', exchangeId: 'w_cut_primary', senderSessionId: 'a' },
+        trigger: { role: 'request', exchangeId: 'w_cut_primary', senderSessionId: 'a', text: 'Primary cut work' },
         ...(rejectedBeforeAccept ? { attempted: true, rejected: true, promptSubmitted: false, producedOutput: false } : {}),
       },
     },
@@ -511,14 +533,34 @@ async function checkDeferredRecovery(t, rejectedBeforeAccept) {
     ]],
     ['dm-c', [
       { type: 'turn/start', seq: 1, data: { turn: 1 } },
-      { type: 'user/message', seq: 2, data: { source: { kind: SOURCE_KIND, role: 'request', exchangeId: 'w_cut_primary', senderSessionId: 'a', senderName: 'Chief' }, content: textBlock('[Work from Chief]\nPrimary cut work') } },
-      { type: 'user/message', seq: 3, data: { source: { kind: SOURCE_KIND, role: 'request', exchangeId: 'w_cut_steered', senderSessionId: 'b', senderName: 'Writer' }, content: textBlock('[Work from Writer]\nSteered during cut turn') } },
+      ...(!rejectedBeforeAccept ? [{ type: 'user/message', seq: 2, data: { source: { kind: SOURCE_KIND, role: 'request', exchangeId: 'w_cut_primary', senderSessionId: 'a', senderName: 'Chief' }, content: textBlock('[Work from Chief]\nPrimary cut work') } }] : []),
+      { type: 'user/message', seq: rejectedBeforeAccept ? 2 : 3, data: { source: { kind: SOURCE_KIND, role: 'request', exchangeId: 'w_cut_steered', senderSessionId: 'b', senderName: 'Writer' }, content: textBlock('[Work from Writer]\nSteered during cut turn') } },
+      { type: 'turn/end', seq: rejectedBeforeAccept ? 3 : 4, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'interrupted' } } } },
     ]],
   ])
 
   const host = await startHost(t, { home, team, logs })
   t.mock.timers.tick(3000)
-  const observed = () => JSON.stringify(['dm-b', 'dm-c'].map(id => [id, host.agents.get(id)?.calls.map(([kind, msg]) => [kind, msg.source?.role, msg.source?.exchangeId])]))
+  const observed = () => JSON.stringify({
+    calls: ['dm-b', 'dm-c'].map(id => [id, host.agents.get(id)?.calls.map(([, message]) => ({
+      role: message.source?.role,
+      exchangeId: message.source?.exchangeId,
+      deferred: message.source?.deferred === true,
+    }))]),
+    works: host.rt.coordDb.listWorks({ limit: null }).map(work => ({
+      workId: work.workId,
+      status: work.status,
+      activeDeliveryKey: work.activeDeliveryKey,
+      legacyState: work.meta?.legacyState,
+    })),
+    inboxes: host.rt.coordDb.listWorks({ limit: null }).map(work => [
+      work.workId,
+      host.rt.coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: null }).map(message => ({
+        role: message.payload?.role,
+        exchangeId: message.payload?.exchangeId,
+      })),
+    ]),
+  })
   const expectedCutCalls = rejectedBeforeAccept ? 2 : 1
   await settle(() => (host.agents.get('dm-b')?.calls.length ?? 0) >= 4 && (host.agents.get('dm-c')?.calls.length ?? 0) >= expectedCutCalls, 4000, observed)
 
@@ -546,7 +588,8 @@ async function checkDeferredRecovery(t, rejectedBeforeAccept) {
   // Atomic inflight.json write leaves no leftover .tmp files once async persist settles.
   await host.stop()
   assert.equal(readdirSync(home).filter(name => name.startsWith('inflight.json.') && name.endsWith('.tmp')).length, 0, 'atomic inflight.json write must leave no leftover .tmp files')
-  assert.ok(JSON.parse(readFileSync(join(home, 'inflight.json'), 'utf8'))._coordGen > 0, 'legacy inflight becomes a generation-stamped downgrade mirror')
+  assert.equal(existsSync(join(home, 'inflight.json')), false, 'v2 must not write inflight.json')
+  assert.equal(existsSync(join(home, 'inflight.json.migrated')), true, 'legacy inflight.json must remain archived after recovery')
 }
 
 test('F4 (resume.js): deferred deliveries recover and an explicitly rejected primary request resumes once', t => checkDeferredRecovery(t, true))
@@ -562,7 +605,7 @@ test('startup orphan recovery removes previous work but leaves a newly opened re
   const child = rt.openWork('new-remote', { from: 'a', to: 'b', parent })
   child.remote = { nodeId: 'fixture-node' }
   t.mock.timers.tick(3000)
-  await settle(() => rt.state.works.old === undefined)
+  await settle(() => rt.coordDb.getWork('handoff:old')?.status === 'stopped')
   assert.deepEqual(rt.state.works[parent].open, ['new-remote'])
   assert.equal(rt.state.works['new-remote'], child)
   assert.deepEqual(cancelled, [])

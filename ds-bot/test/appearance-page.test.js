@@ -77,7 +77,7 @@ test('Chinese group background settings distinguish the image sizing label from 
   assert.deepEqual(buttons.map(textOfNode), ['铺满', '适应', '平铺'])
   assert.equal(choices.props['aria-label'], '显示方式')
   assert.ok(find(tree, node => node.type === 'span' && textOfNode(node) === '显示方式'))
-  assert.equal(find(tree, node => node.props?.className === 'bt-look-note'), undefined)
+  assert.equal(textOfNode(find(tree, node => node.props?.className === 'bt-look-note')), '打开这个聊天时，它的背景代替团队背景。')
   buttons[1].props.onClick()
   assert.deepEqual(saves, [{ roomId: owner.id, background: { ...owner.background, fit: 'contain' } }])
 })

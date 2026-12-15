@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { install as installSessionPool } from '../src/host/session-pool.js'
 import { fakeContext } from './fake-ctx.js'
 
-function poolHarness({ observation, agent, loader, selectionFor } = {}) {
+function poolHarness({ observation, agent, loader, selectionFor, fork } = {}) {
   const scopedListeners = []
   const resumeCalls = []
   const defaultSelection = { provider: 'default-provider', model: 'default-model', reasoningEffort: 'low' }
@@ -25,6 +25,7 @@ function poolHarness({ observation, agent, loader, selectionFor } = {}) {
     },
   }
   const sessionController = {
+    fork,
     agents: selectionFor === undefined ? {} : { selectionFor },
     prompt: async () => {},
     selectModel: async () => {},
@@ -65,6 +66,22 @@ function poolHarness({ observation, agent, loader, selectionFor } = {}) {
   installSessionPool(rt)
   return { rt, resumeCalls, scopedListeners }
 }
+
+test('fork falls back to the original controller once when fork seed APIs are unavailable', async t => {
+  const requests = []
+  const { rt } = poolHarness({
+    loader: { async import() { return {} } },
+    async fork(request) {
+      requests.push(request)
+      return { sessionId: 'forked' }
+    },
+  })
+  t.after(() => rt.ctx.dispose())
+  rt.chatOwners.set('s1', 'bot')
+  const request = { sessionId: 's1' }
+  assert.deepEqual(await rt.ctx.sessionController.fork(request), { sessionId: 'forked' })
+  assert.deepEqual(requests, [request])
+})
 
 function legacyAgent() {
   return {

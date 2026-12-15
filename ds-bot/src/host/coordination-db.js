@@ -4919,7 +4919,17 @@ export function openCoordinationDb({
           const item = list[idx]
           const args = item?.args
           if (!args || typeof args !== 'object') continue
+          const role = args.role ?? 'request'
+          const referencedWork = typeof args.exchangeId === 'string' ? legacyWorks[args.exchangeId] : undefined
+          const askWork = typeof args.askWork === 'string' ? legacyWorks[args.askWork] : undefined
+          const answerWork = typeof args.work === 'string' ? legacyWorks[args.work] : undefined
           if (Number.isFinite(item.at) && now() - item.at > LEGACY_QUEUED_TTL_MS) {
+            skipped.inbox += 1
+            continue
+          }
+          if ((role === 'request' && referencedWork?.state === 'paused')
+            || (role === 'ask_back' && askWork !== undefined && askWork.state !== 'need_input')
+            || (role === 'answer' && answerWork !== undefined && answerWork.state !== 'open')) {
             skipped.inbox += 1
             continue
           }

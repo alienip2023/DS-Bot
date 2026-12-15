@@ -16,7 +16,7 @@ import { ROUTE } from '../src/host/constants.js'
 import { fakeContext } from './fake-ctx.js'
 import { realAgentWorld, REAL_AGENT_SKIP } from './real-agent.js'
 
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 
 const JOINED = 'joined:n1:rb1'
 const LOCAL_A = 'local-a'

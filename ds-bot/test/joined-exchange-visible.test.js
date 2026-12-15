@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './session-fixture.js'
 import { install as installDelivery } from '../src/host/delivery.js'
 import { install as installQueue } from '../src/host/thread-queue.js'
 import { BRIDGE_DOWN_TEXT, handleJoinedTurn } from '../src/host/joined-turn.js'

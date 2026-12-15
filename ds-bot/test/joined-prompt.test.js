@@ -3,13 +3,11 @@
 // The page is a copy of the node Bot's chat (W4, conv-replica.js): the takeover only controls what is sent.
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { makeWorld as makeBaseWorld, textRequest, types } from './joined-world.js'
+import { makeWorld as makeBaseWorld, makeSession, textRequest, types } from './joined-world.js'
 import { mirrorTurnStart, mirrorTurnFinish, mirrorTurnFail, mirrorLateReply } from '../src/host/mirror.js'
 import { stopPageTurn } from '../src/host/executor.js'
-import { createJoinedEnsureRoute } from '../src/host/channel.js'
+import { install as installChannel } from '../src/host/channel.js'
 import { AC_NEEDED } from '../src/host/node-compat.js'
-
-const { Session } = await import('@deepseek-ai/dsh-session')
 
 // The composer waits REFUSAL_WAIT_MS for an immediate node refusal; these worlds keep that window short
 // (a test that answers inside the window sets it longer itself).
@@ -336,9 +334,14 @@ describe('S24: joined Bot page prompt takeover', () => {
 describe('S24: joined-ensure route', () => {
   it('S24-ensure creates the mirror session once for a Bot without one, and reuses it afterwards', async () => {
     const w = makeWorld({ sessionId: null })
-    const route = createJoinedEnsureRoute(w.rt)
+    w.rt.phoneServe = () => {}
+    w.rt.readOnly = () => undefined
+    w.rt.refresh = async () => {}
+    w.rt.ctx.effect = () => {}
+    installChannel(w.rt)
+    const route = body => w.rt.channelCall('joined-ensure', body)
     const first = await route({ botId: w.bot.id })
-    assert.equal(first.ok, true)
+    assert.equal(first.ok, true, JSON.stringify(first))
     assert.equal(first.value.sessionId, 'mirror-new-0')
     assert.equal(w.bot.sessionId, 'mirror-new-0')
     const second = await route({ botId: w.bot.id })
@@ -349,11 +352,16 @@ describe('S24: joined-ensure route', () => {
 
   it('S24-ensure-refuses a non-joined Bot and reports a creation failure', async () => {
     const w = makeWorld({ sessionId: null })
-    const refused = await createJoinedEnsureRoute(w.rt)({ botId: 'no-such-bot' })
+    w.rt.phoneServe = () => {}
+    w.rt.readOnly = () => undefined
+    w.rt.refresh = async () => {}
+    w.rt.ctx.effect = () => {}
+    installChannel(w.rt)
+    const refused = await w.rt.channelCall('joined-ensure', { botId: 'no-such-bot' })
     assert.equal(refused.ok, false)
-    assert.equal(refused.error.code, 'bot/refused')
+    assert.equal(refused.error.code, 'bot/refused', JSON.stringify(refused))
     w.rt.createSession = async () => { throw new Error('disk full') }
-    const failed = await createJoinedEnsureRoute(w.rt)({ botId: w.bot.id })
+    const failed = await w.rt.channelCall('joined-ensure', { botId: w.bot.id })
     assert.equal(failed.ok, false)
     assert.match(failed.error.message, /disk full/)
   })
@@ -361,7 +369,7 @@ describe('S24: joined-ensure route', () => {
 
 describe('S24: one turn/end per Start (closedTurns)', () => {
   it('S24-closed Finish, Fail, Finish on the same turn leave exactly one turn/end and one answer', () => {
-    const session = new Session('closed-1')
+    const session = makeSession('closed-1')
     const closedTurns = new Set()
     mirrorTurnStart(session, { turn: 1, userText: 'q', rpcId: 'r1' })
     const first = mirrorTurnFinish(session, { turn: 1, botText: 'a1', closedTurns })
@@ -376,7 +384,7 @@ describe('S24: one turn/end per Start (closedTurns)', () => {
   })
 
   it('S24-closed Fail then Finish: the failure stays the only ending', () => {
-    const session = new Session('closed-2')
+    const session = makeSession('closed-2')
     const closedTurns = new Set()
     mirrorTurnStart(session, { turn: 1, userText: 'q', rpcId: 'r1' })
     mirrorTurnFail(session, { turn: 1, code: 'E_TIMEOUT', message: 'timeout', closedTurns })
@@ -389,7 +397,7 @@ describe('S24: one turn/end per Start (closedTurns)', () => {
 
 describe('S30-seen: a late write is remembered by (bot, nodeSeq)', () => {
   it('S30-seen-b: a writer that only has seenKeys (the older deliverTurn path) writes the node turn once — the second delivery is skipped', () => {
-    const session = new Session('s')
+    const session = makeSession('s')
     const seenKeys = new Set()
     const first = mirrorLateReply(session, { botText: 'a', botId: 'b1', nodeSeq: 4, seenKeys })
     const written = session.log.length

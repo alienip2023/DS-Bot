@@ -19,7 +19,7 @@ import { fakeContext } from './fake-ctx.js'
 import { JOINED_TURN_TIMEOUT_MS } from '../src/host/joined-turn.js'
 import { trackerSweepMs } from '../src/host/channel.js'
 
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 
 function world({ withPrompt = true, config = {} } = {}) {
   const emitter = new EventEmitter()

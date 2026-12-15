@@ -5,8 +5,9 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
+import { mountPromptDependencies } from './session-test-plugins.js'
 import SystemPrompt, { renderContextSections, renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
-import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as nativeToolExecutor from './native-tool-plugin.js'
 import * as subagentControl from '@deepseek-ai/dsh-tool-subagent-control'
 import { ToolsService } from '@deepseek-ai/dsh-tools'
 import * as time from '@deepseek-ai/dsh-util-time'
@@ -412,6 +413,7 @@ test('a Bot schedules only into its own chat', async (t) => {
 // keep it and plugin teardown lifts the shadow cleanly.
 test('Bot Sessions shadow DSH required subagent:identity in assemble and refreshContext (#2795)', async (t) => {
   const root = new Context()
+  await mountPromptDependencies(root)
   await root.plugin(SystemPrompt)
   await root.plugin(ToolsService)
   await root.plugin(nativeToolExecutor)

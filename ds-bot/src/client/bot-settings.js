@@ -6,6 +6,7 @@ import { PencilIcon, ChevronRightIcon } from './icons.js'
 import { lookOf, BotMark } from './mark.js'
 import { modelOf } from './model-menu.js'
 import { BotModelMenu } from './node-models.js'
+import { CodeModeMenu, codeModeHint } from './code-mode-menu.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
 import { presetHint, presetState, presetUpdate } from './agent-preset.js'
 import { EngineSwitchConfirm } from './agent-cards.js'
@@ -302,6 +303,16 @@ export function BotSettingsForm({ bot: savedBot, roster, actions, run }) {
       h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Model')), modelNote ? h('span', { className: 'bt-set-hint' }, modelNote) : null),
       h(BotModelMenu, { bot, roster, actions, run, disabled: readOnly })))
       : h(RunModeCard, { bot, roster, actions, run, Card, disabled: readOnly, hint: modelNote }),
+    !botEngineOf(bot) ? h(Card, null,
+      h('div', { className: 'bt-set-row bt-bs-row' },
+        h('span', { className: 'bt-set-copy' },
+          h('span', { className: 'bt-bs-label' }, t('Code mode')),
+          h('span', { className: 'bt-set-hint' }, codeModeHint(bot.codeMode))),
+        h(CodeModeMenu, {
+          value: bot.codeMode,
+          disabled: readOnly || (joined && (offline || settings === undefined)),
+          onPick: codeMode => save({ codeMode }),
+        }))) : null,
     !botEngineOf(bot) ? h(Card, { title: t('Agent preset') },
 
       h('div', { className: 'bt-set-row bt-bs-row' },

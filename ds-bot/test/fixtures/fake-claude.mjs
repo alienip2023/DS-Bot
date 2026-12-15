@@ -103,6 +103,15 @@ function handle(message) {
       })
       return
     }
+    const requestedTool = /\bperm-tool:([\w-]+)/.exec(text)?.[1]
+    if (requestedTool !== undefined) {
+      send({
+        type: 'control_request',
+        request_id: 'cr-1',
+        request: { subtype: 'can_use_tool', tool_name: requestedTool, input: { prompt: 'which one?' } },
+      })
+      return
+    }
     if (text.includes('ask-claude-perm')) {
       send({ type: 'control_request', request_id: 'cr-1', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'rm -rf /tmp/test' } } })
       return

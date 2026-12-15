@@ -11,6 +11,7 @@ import { createScope } from '@deepseek-ai/dsh-scope'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { mountPromptDependencies } from './session-test-plugins.js'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 import { adapters } from '../src/host/im/platforms/index.js'
@@ -209,6 +210,7 @@ test('reply origin: #2033 a real background job settled after its IM turn ended 
   const agents = new Map()
   jobsCtx.provide('agents', agents)
   t.after(() => jobsCtx.fiber.dispose())
+  await mountPromptDependencies(jobsCtx)
   await jobsCtx.plugin(SystemPrompt)
   await jobsCtx.plugin(ToolRuntime)
   await jobsCtx.plugin(LocalJobRegistry)

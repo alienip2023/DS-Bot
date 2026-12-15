@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { createToolResultMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session } from '@deepseek-ai/dsh-session'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import { Session } from './session-fixture.js'
+import { isDsh03, mountPromptDependencies } from './session-test-plugins.js'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import { mountBrowserPlugin } from '../src/host/browser/mount.js'
@@ -14,20 +16,37 @@ const NativeExecutor = await import('@deepseek-ai/dsh-tool-executor-native').cat
   if (error?.code === 'ERR_MODULE_NOT_FOUND') return undefined
   throw error
 })
-async function mountTools(ctx) {
+async function mountTools(ctx, t) {
+  if (isDsh03) await mountPromptDependencies(ctx)
   await ctx.plugin(ToolRuntime)
-  if (NativeExecutor !== undefined) await ctx.plugin(NativeExecutor)
+  if (isDsh03) {
+    const NativeRegistry = await import('@deepseek-ai/dsh-tool-registry-native')
+    await ctx.plugin(NativeRegistry)
+  } else if (NativeExecutor !== undefined) {
+    await ctx.plugin(NativeExecutor)
+  }
+  const agent = { id: 'bot-1', session: { id: 'bot-1', header: { id: 'bot-1' } } }
+  const scope = createScope(ctx, agent)
+  agent.ctx = scope.ctx
+  t.after(() => scope.dispose())
+  let tools
+  const capture = inner => { tools = inner.tools }
+  capture.inject = ['tools']
+  await scope.ctx.plugin(capture)
+  return { agent, tools }
 }
-async function runTool(ctx, call) {
-  if (typeof ctx.tools.selectExecutor !== 'function') return ctx.tools.execute(call)
-  const batch = await ctx.tools.execute({ signal: call.signal, calls: [{ id: call.callId, name: call.name, arguments: JSON.stringify(call.arguments) }] })
+async function runTool({ agent, tools }, call) {
+  if (!isDsh03 && typeof tools.selectExecutor !== 'function') return tools.execute(call)
+  const block = { id: call.callId, name: call.name, arguments: JSON.stringify(call.arguments) }
+  if (isDsh03) block.type = 'tool-call'
+  const batch = await tools.execute({ agent, signal: call.signal, calls: [block] })
   return batch.results[0].result
 }
 
 test('browser handoff and resume return valid DSH outputs and clear the Bot hold', async t => {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
-  await mountTools(ctx)
+  const runtime = await mountTools(ctx, t)
   t.after(async () => ctx.fiber.dispose())
 
   let hold = null
@@ -64,7 +83,7 @@ test('browser handoff and resume return valid DSH outputs and clear the Bot hold
   plugin.inject = ['tools']
   await ctx.plugin(plugin)
 
-  const execute = (name, args) => runTool(ctx, {
+  const execute = (name, args) => runTool(runtime, {
     signal: new AbortController().signal,
     callId: ToolCallId(name),
     name,
@@ -105,7 +124,7 @@ test('browser handoff and resume return valid DSH outputs and clear the Bot hold
 test('a screenshot degrades to text when no attachments service is mounted', async t => {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
-  await mountTools(ctx)
+  const runtime = await mountTools(ctx, t)
   t.after(async () => ctx.fiber.dispose())
 
   const plugin = inner => {
@@ -124,7 +143,7 @@ test('a screenshot degrades to text when no attachments service is mounted', asy
   plugin.inject = ['tools']
   await ctx.plugin(plugin)
 
-  const screenshot = await runTool(ctx, {
+  const screenshot = await runTool(runtime, {
     signal: new AbortController().signal,
     callId: ToolCallId('browser_screenshot'),
     name: 'browser_screenshot',
@@ -140,7 +159,7 @@ test('a screenshot degrades to text when no attachments service is mounted', asy
 test('a stored browser screenshot is repaired before the next step and survives reload', async t => {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
-  await mountTools(ctx)
+  await mountTools(ctx, t)
   t.after(async () => ctx.fiber.dispose())
   const session = Session.create('old-browser-chat')
   const call = session.append('tool/call', { turn: 1, step: 1, callId: 'shot', name: 'browser_screenshot', arguments: '{}' })
@@ -177,7 +196,7 @@ test('a stored browser screenshot is repaired before the next step and survives 
 test('browser tools refuse every operation while a user hold is active', async t => {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
-  await mountTools(ctx)
+  const runtime = await mountTools(ctx, t)
   t.after(async () => ctx.fiber.dispose())
   const hold = { by: 'user', reason: 'stopped', note: 'The user is controlling this browser.' }
   const plugin = inner => {
@@ -199,7 +218,7 @@ test('browser tools refuse every operation while a user hold is active', async t
   }
   plugin.inject = ['tools']
   await ctx.plugin(plugin)
-  const execute = (name, args) => runTool(ctx, {
+  const execute = (name, args) => runTool(runtime, {
     signal: new AbortController().signal,
     callId: ToolCallId(name),
     name,
@@ -220,7 +239,7 @@ test('browser tools refuse every operation while a user hold is active', async t
 test('browser endpoint connection uses the execution Bot identity, not tool arguments', async t => {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
-  await mountTools(ctx)
+  const runtime = await mountTools(ctx, t)
   t.after(async () => ctx.fiber.dispose())
   let connected
   const plugin = inner => {
@@ -242,7 +261,7 @@ test('browser endpoint connection uses the execution Bot identity, not tool argu
   }
   plugin.inject = ['tools']
   await ctx.plugin(plugin)
-  const result = await runTool(ctx, {
+  const result = await runTool(runtime, {
     signal: new AbortController().signal,
     callId: ToolCallId('browser_open'),
     name: 'browser_open',
@@ -255,7 +274,7 @@ test('browser endpoint connection uses the execution Bot identity, not tool argu
 test('a channel user hold closes the cached Playwright session and give-back reconnects', async t => {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
-  await mountTools(ctx)
+  const runtime = await mountTools(ctx, t)
   t.after(async () => ctx.fiber.dispose())
   let hold = null
   let notifyHold
@@ -278,7 +297,7 @@ test('a channel user hold closes the cached Playwright session and give-back rec
   }
   plugin.inject = ['tools']
   await ctx.plugin(plugin)
-  const execute = () => runTool(ctx, {
+  const execute = () => runTool(runtime, {
     signal: new AbortController().signal,
     callId: ToolCallId('browser_snapshot'),
     name: 'browser_snapshot',

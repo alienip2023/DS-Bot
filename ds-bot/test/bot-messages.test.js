@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './session-fixture.js'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { createRuntime } from '../index.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
@@ -158,19 +158,24 @@ test('delegate_work when "queue" waits for the current work, and deliver_to "use
   emit('b', 'turn/start', { turn: 1 })
   const queued = await tool('delegate_work', { to: 'Writer', goal: 'later', when: 'queue' }, 'a')
   assert.match(queued, /^Queued work #W\d+ for Writer: it will run and return the result once done\. Do not wait or poll\. Writer now: working in its own chat for less than a minute, for the user\.$/)
-  assert.deepEqual(agents.get('b').calls.map(([kind]) => kind), ['followup'])
+  assert.deepEqual(agents.get('b').calls, [])
 
   const toUser = await tool('delegate_work', { to: 'Writer', goal: 'tell them', deliver_to: 'user', when: 'now' }, 'a')
   assert.equal(toUser, 'Delegated to Writer. It will answer the user in its own chat; nothing comes back to you, so point the user to Writer\'s chat instead of relaying.')
   assert.equal(rt.coordDb.listInbox('fg:b', { unreadOnly: true, includeNotes: false }).length, 1)
+  assert.deepEqual(agents.get('b').calls, [])
 
-  // Once #W1 finishes, the queued foreground deliver_to: 'user' request dispatches via followup with audience: 'user'.
-  const w1Msg = agents.get('b').calls[0][1]
-  emit('b', 'user/message', { content: w1Msg.content, source: w1Msg.source })
   emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settled(() => agents.get('b').calls.length === 1)
+  const first = agents.get('b').calls[0][1]
+  emit('b', 'turn/start', { turn: 2 })
+  emit('b', 'user/message', { content: first.content, source: first.source })
+  emit('b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
   await settled(() => agents.get('b').calls.length >= 2)
   assert.deepEqual(agents.get('b').calls.map(([kind]) => kind), ['followup', 'followup'])
-  assert.equal(agents.get('b').calls[1][1].source.audience, 'user')
+  const sent = agents.get('b').calls.map(([, message]) => message)
+  assert.equal(sent.filter(message => message.source.audience === 'user').length, 1)
+  assert.match(textOf(sent.find(message => message.source.audience === 'user').content), /tell them/)
 })
 
 test('a Bot busy in a group gets the work in its own chat, and the sender is told', async (t) => {
@@ -201,26 +206,23 @@ test('a Bot busy in a group gets the work in its own chat, and the sender is tol
   assert.match(back, /^Delegated work #W\d+ to Chief\. Its result returns automatically and closes work #W\d+ when done; do not wait or poll\. Chief now: working in group "Ops" for less than a minute\. This request does not reach its work in group "Ops"\.$/)
 })
 
-test('a request steered into a running turn is recorded once and answered in a turn of its own', async (t) => {
+test('a request queued behind a user turn is recorded once and answered in a turn of its own', async (t) => {
   const { agents, emit, tool, exchanges, stop } = await start(team())
   t.after(stop)
 
   emit('b', 'turn/start', { turn: 1 })
   emit('b', 'user/message', { content: textBlock('write the letter'), source: { kind: 'user' } })
   await tool('delegate_work', { to: 'Writer', goal: 'which year is the data?' }, 'a')
-  const steered = agents.get('b').calls[0][1]
-  emit('b', 'user/message', { content: steered.content, source: steered.source })
+  assert.deepEqual(agents.get('b').calls, [])
   emit('b', 'assistant/message', assistantText('the letter, for the user'))
   emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  for (let count = 0; count < 200 && agents.get('b').calls.length < 2; count += 1) await delay(5)
+  await settled(() => agents.get('b').calls.length === 1)
 
   // Nothing from the user's turn goes to Chief; the request comes back to Writer.
   assert.equal(agents.get('a')?.calls.length ?? 0, 0)
-  const [kind, again] = agents.get('b').calls[1]
+  const [kind, again] = agents.get('b').calls[0]
   assert.equal(kind, 'followup')
-  assert.match(textOf(again.content), /^\[Message from Chief · you read it during your last task; answer it now\]\nwhich year is the data\?$/)
-  assert.equal(again.source.deferred, true)
-  assert.equal(again.source.exchangeId, steered.source.exchangeId)
+  assert.match(textOf(again.content), /^\[Work #W\d+ from Chief[^\n]*\]\nwhich year is the data\?$/)
   assert.deepEqual((await exchanges()).map(entry => entry.role), ['request'])
 
   emit('b', 'turn/start', { turn: 2 })
@@ -230,7 +232,7 @@ test('a request steered into a running turn is recorded once and answered in a t
   for (let count = 0; count < 200 && (agents.get('a')?.calls ?? []).length < 1; count += 1) await delay(5)
   const reply = agents.get('a').calls[0][1]
   assert.match(textOf(reply.content), /^\[Work #W\d+ completed by Writer[^\n]*\]\n2025$/)
-  assert.equal(reply.source.replyTo, steered.source.exchangeId)
+  assert.equal(reply.source.replyTo, again.source.exchangeId)
   assert.deepEqual((await exchanges()).map(entry => entry.role), ['request', 'reply'])
 })
 
@@ -307,7 +309,7 @@ test('adoptLiveTurnMaps recovers steeredAt only from committed mid-turn user/mes
   assert.equal(state.work.steered.b, 3500, 'adopted turn with committed mid-turn user steer recovers steeredAt')
 })
 
-test('a request from a name with brackets keeps its body when replayed after the current work', async (t) => {
+test('a queued request from a name with brackets keeps its body and sender', async (t) => {
   const seed = team()
   seed.bots.a.name = 'R]2'
   const { agents, emit, tool, stop } = await start(seed)
@@ -316,16 +318,13 @@ test('a request from a name with brackets keeps its body when replayed after the
   emit('b', 'turn/start', { turn: 1 })
   emit('b', 'user/message', { content: textBlock('write the letter'), source: { kind: 'user' } })
   await tool('delegate_work', { to: 'Writer', goal: body }, 'a')
-  const steered = agents.get('b').calls[0][1]
-  assert.equal(steered.source.senderName, 'R]2')
-  emit('b', 'user/message', { content: steered.content, source: steered.source })
+  assert.deepEqual(agents.get('b').calls, [])
   emit('b', 'assistant/message', assistantText('the letter'))
   emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await settled(() => agents.get('b').calls.length === 2)
-  const [kind, again] = agents.get('b').calls[1]
+  await settled(() => agents.get('b').calls.length === 1)
+  const [kind, again] = agents.get('b').calls[0]
   assert.equal(kind, 'followup')
-  assert.equal(again.source.exchangeId, steered.source.exchangeId)
-  assert.match(textOf(again.content), /^\[Message from R\]2 · you read it during your last task; answer it now\]\n/)
+  assert.equal(again.source.senderName, 'R]2')
   assert.ok(textOf(again.content).endsWith(`\n${body}`))
 })
 
@@ -335,9 +334,8 @@ test('a busy worker admits each unread assignment separately and in order', asyn
   // Writer runs task 1 while tasks 2..12 queue separately and in FIFO order in SQLite `ready`.
   const writer = agentOf('b')
   writer.followup = (message) => { writer.calls.push(['followup', message]); writer.inbox.nextTurn.push(message) }
-  emit('b', 'turn/start', { turn: 1 })
-
   await tool('delegate_work', { to: 'Writer', goal: 'task 1', when: 'queue' }, 'a')
+  emit('b', 'turn/start', { turn: 1 })
   await delay(2)
   const second = await tool('delegate_work', { to: 'Writer', goal: 'task 2', when: 'queue' }, 'a')
   assert.match(second, /^Queued work #W2 for Writer/)
@@ -381,9 +379,8 @@ test('requests from two Bots, or for different work, stay apart', async (t) => {
   t.after(stop)
   const writer = agentOf('b')
   writer.followup = (message) => { writer.calls.push(['followup', message]); writer.inbox.nextTurn.push(message) }
-  emit('b', 'turn/start', { turn: 1 })
-
   await tool('delegate_work', { to: 'Writer', goal: 'from Chief', when: 'queue' }, 'a')
+  emit('b', 'turn/start', { turn: 1 })
   assert.doesNotMatch(await tool('delegate_work', { to: 'Writer', goal: 'from Tester', when: 'queue' }, 'c'), /added to it/)
   // Tester, now working on what Chief asked it for, writes for that work.
   await tool('delegate_work', { to: 'Tester', goal: 'check it' }, 'a')

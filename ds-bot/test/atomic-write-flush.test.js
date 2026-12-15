@@ -411,7 +411,11 @@ test('secrets.js completes FileHandle.sync before replacing secrets.json and sur
   ctx.sessions = { flush: async () => {} }
   ctx.workspaceRegistry = { archiveSession: async () => {} }
   let route
-  ctx.connection.fetch.register = (options) => { route = options; return () => {} }
+  const register = ctx.connection.fetch.register
+  ctx.connection.fetch.register = (options) => {
+    if (options.path === '/api/bot') route = options
+    return register(options)
+  }
   createRuntime(ctx, { home })
   cleanup.dispose(() => ctx.dispose())
 
@@ -1078,7 +1082,10 @@ test('learning.js completes FileHandle.sync for both learning/state.json and AGE
   })
   let route
   const origRegister = ctx.connection.fetch.register
-  ctx.connection.fetch.register = (options) => { route = options; return origRegister(options) }
+  ctx.connection.fetch.register = (options) => {
+    if (options.path === '/api/bot') route = options
+    return origRegister(options)
+  }
 
   const rt = createRuntime(ctx, {
     home,

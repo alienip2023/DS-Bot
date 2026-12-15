@@ -486,7 +486,7 @@ test('session-fork forks a Classic agent session, adopts it into the agent, and 
   }
 
   const forked = await call('session-fork', { sessionId: sourceId, atSeq: 5 })
-  assert.equal(forked.ok, true)
+  assert.equal(forked.ok, true, JSON.stringify(forked))
   assert.equal(forked.value.sessionId, 'forked-1')
   assert.equal(forked.value.agentId, agent.id)
   assert.deepEqual(forkCalls[0], { sessionId: sourceId, atSeq: 5 })

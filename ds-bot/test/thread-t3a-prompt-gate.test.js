@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import EventEmitter from 'node:events'
 import { ensureMainThread } from '../src/host/bot-store.js'
 import { threadWorld, makeBot } from './thread-t2-world.js'
+import { makeSession } from './joined-world.js'
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
@@ -105,6 +106,52 @@ test('two sends on one Session reach the queue once each', async () => {
   assert.equal(w.prompts.length, 2)
 })
 
+test('a new Bot indexes its default Session and queues direct sends behind its turn', async () => {
+  const w = threadWorld()
+  const bot = await makeBot(w)
+  assert.deepEqual(w.rt.bySessionIdFull(bot.id), { botId: bot.id, threadId: `${bot.id}:main` })
+  await startMainTurn(w, bot)
+  await w.rt.sendUser({ sessionId: bot.id, requestId: 'im:test:main', content: [{ type: 'text', text: 'next' }] })
+  assert.equal(w.prompts.length, 1)
+  assert.equal(w.rt.threadQueueLive(bot.id).queued.length, 1)
+  w.sessionEvent(bot.id, { type: 'turn/end', data: { turn: 1 } })
+  await tick()
+  assert.equal(w.prompts.length, 2)
+})
+
+test('IM redelivery while a Bot is busy does not queue the same request twice', async () => {
+  const { w, bot, threadSession } = await withThread()
+  await startMainTurn(w, bot)
+  const send = requestId => w.rt.sendUser({
+    sessionId: threadSession, requestId, content: [{ type: 'text', text: requestId }],
+  })
+  await send('im:test:one')
+  await send('im:test:one')
+  await send('im:test:two')
+  assert.equal(w.rt.threadQueueLive(bot.id).queued.length, 2)
+  w.sessionEvent(bot.id, { type: 'turn/end', data: { turn: 1 } })
+  await tick()
+  assert.equal(w.prompts.filter(item => item.request.requestId === 'im:test:one').length, 1)
+})
+
+test('a waiting direct send reports its queue receipt without claiming Session admission', async () => {
+  const { w, bot, threadSession } = await withThread()
+  await startMainTurn(w, bot)
+  const noted = []
+  const noteSendPrompted = w.rt.noteSendPrompted
+  w.rt.noteSendPrompted = (...args) => { noted.push(args); noteSendPrompted(...args) }
+  const result = await w.rt.sendUser({
+    sessionId: threadSession, requestId: 'im:test:waiting', content: [{ type: 'text', text: 'waiting' }],
+  })
+  assert.equal(result.queued, true)
+  assert.equal(result.durable, false)
+  assert.deepEqual(noted, [])
+  assert.equal(w.prompts.length, 1)
+  w.sessionEvent(bot.id, { type: 'turn/end', data: { turn: 1 } })
+  await tick()
+  assert.equal(w.prompts.filter(item => item.request.requestId === 'im:test:waiting').length, 1)
+})
+
 test('a disposed Session drops its queued prompt', async () => {
   const { w, bot, threadSession } = await withThread()
   await startMainTurn(w, bot)
@@ -135,9 +182,8 @@ test('stopping a Session clears its queued prompt and still reports the stop', a
 test('a joined Bot prompt goes to its node and never takes the Thread gate', async () => {
   const w = threadWorld()
   await w.rt.load()
-  const { Session } = await import('@deepseek-ai/dsh-session')
   const sessionId = 'mirror-beta'
-  const session = new Session(sessionId)
+  const session = makeSession(sessionId)
   const joined = {
     id: 'joined:n1:rb1', name: 'Joined beta', role: 'Worker', type: 'remote-worker', origin: 'joined',
     createdAt: Date.now(), capabilities: [], sessionId,

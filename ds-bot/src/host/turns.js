@@ -2764,6 +2764,15 @@ export function install(rt) {
         if (meta !== undefined) {
           guard.pendingArgs.delete(callId)
           const isError = message?.isError === true || event.data?.isError === true || event.data?.error !== undefined
+          // The local-agent approval bridge delivers a refusal as a successful
+          // decision. It records user input, not execution of the proposed action.
+          if (meta.name === 'approve_agent_action' && (
+            event.data?.error?.code === 'APPROVAL_REJECTED'
+            || (!isError && rawContentText(message?.content).trim() === '{"decision":"deny"}')
+          )) {
+            guard.recentCalls.length = 0
+            break
+          }
           // User-driven refusals, aborts and the host's own recovery envelopes are
           // neutral for the error streak (#3003): neither failures nor successes.
           const nonRunaway = isError && isNonRunawayToolError(event.data?.error)

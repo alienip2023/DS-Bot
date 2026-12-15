@@ -135,7 +135,8 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
   let consumed = false
   let targetTurn = wantedTurn
   let currentTurn
-  let turnInputKey
+  let turnInputSeen = false
+  let turnInputMatchesWanted = false
   let deferredAwaitingTurn = false
   let currentTurnStartSeq
   let currentAssistantTexts = []
@@ -250,7 +251,8 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
     if (event.type === 'turn/start') {
       currentTurn = event.data?.turn
       currentTurnStartSeq = event.seq
-      turnInputKey = undefined
+      turnInputSeen = false
+      turnInputMatchesWanted = false
       currentAssistantTexts = []
       currentToolCalls = 0
       openTools = new Map()
@@ -270,11 +272,9 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
 
     if (event.type === 'user/message') {
       const src = event.data?.source
-      const sourceKey = typeof src?.idempotencyKey === 'string' && src.idempotencyKey !== ''
-        ? src.idempotencyKey
-        : (typeof src?.rpcId === 'string' && src.rpcId !== '' ? src.rpcId : src?.exchangeId)
-      if (currentTurn !== undefined && turnInputKey === undefined && typeof sourceKey === 'string' && sourceKey !== '') {
-        turnInputKey = sourceKey
+      if (currentTurn !== undefined && !turnInputSeen) {
+        turnInputSeen = true
+        turnInputMatchesWanted = wantedKey !== undefined && matchesIdempotency(src, wantedKey)
       }
       const joinedMatch = wantedKey !== undefined && Array.isArray(src?.joined)
         && src.joined.some(item => matchesIdempotency(item?.info, wantedKey))
@@ -284,7 +284,7 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
         if (hasDeferredRetry && src?.deferred !== true) continue
         // Messages committed after the turn's opening input were steered into that
         // turn. Its answer belongs to the opening input, so recovery must replay them.
-        if (currentTurn !== undefined && turnInputKey !== wantedKey) continue
+        if (currentTurn !== undefined && !turnInputMatchesWanted) continue
         if (src?.deferred === true && currentTurn === undefined) {
           matchedMessageId = event.data?.message?.id ?? matchedMessageId
           state = 'queued'
@@ -514,7 +514,7 @@ export function install(rt) {
   const workSettledListeners = new Set()
   /** @type {Array<(payload: any) => Promise<any> | any>} */
   const promptGates = []
-  /** @type {Map<string, {workId:string, claimToken:string, claimedRevision:number, claimedInboxSeq:number, deliveryKey:string, continuationToken?:string, transferredMessageId?:string, throughSeq:number, exactSeq?:number|null, consumesInbox?:boolean, logicalAddress:string, consumedTurn?:number}>} */
+  /** @type {Map<string, {workId:string, claimToken:string, claimedRevision:number, claimedInboxSeq:number, deliveryKey:string, continuationToken?:string, transferredMessageId?:string, throughSeq:number, exactSeq?:number|null, consumesInbox?:boolean, logicalAddress:string, consumedTurn?:number, inboxClaim?:{turn:number, inbox:object, messageId:string}}> } */
   const activeClaims = new Map()
   /** @type {Map<string, string>} workId -> sessionId */
   const activeWorkClaims = new Map()
@@ -742,6 +742,13 @@ export function install(rt) {
     && source.coordClaimToken === active.claimToken
     && source.coordDeliveryKey === active.deliveryKey
   )
+
+  ctx.on('agent/inbox/claimed', ({ agent, message, turn } = {}) => {
+    const active = activeClaims.get(agent?.id ?? agent?.session?.id)
+    if (!Number.isInteger(turn) || message?.source?.kind !== SOURCE_KIND
+      || !matchesActiveRetryDelivery(message.source, active)) return
+    active.inboxClaim = { turn, inbox: agent.inbox, messageId: message.id }
+  })
 
   // Generation-aware check for whether `event.info` (the message that opened a turn)
   // belongs to `claim`: when `coordClaimToken` or `coordDeliveryKey` is carried on `info`,
@@ -3614,7 +3621,15 @@ export function install(rt) {
 
       const initialActive = pruneStaleActiveClaim(sessionId, { turnEnded: true })
       let active = initialActive
-      if (active) {
+      const inboxClaim = active?.inboxClaim
+      if (inboxClaim !== undefined) delete active.inboxClaim
+      // DSH 0.3 returns uncommitted input to its inbox before turn/end. The exact
+      // claimed message still identifies a blocking pre-step failure's owner.
+      const returnedClaim = inboxClaim !== undefined && inboxClaim.turn === event.turn && event.info === undefined
+        && event.hadUserMessage !== true && !turnHadObservedUserMessage && !turnEvidence?.size
+        && event.type === 'turn/failed' && BLOCKING_CODES.has(event.failure?.code)
+        ? inboxClaim : undefined
+      if (active && returnedClaim === undefined) {
         const exact = exactTurnDeliveryEvidence(sessionId, event, active.deliveryKey, turnEvidence)
         // `info` is the message that OPENED this turn (never a steered/joined one): when it
         // names this exact coordDb work AND matches its claim generation (`coordClaimToken` /
@@ -4047,6 +4062,16 @@ export function install(rt) {
           })
         }
         if (res.settled) {
+          if (returnedClaim !== undefined) {
+            // Inbox removal appends to the session. Wait until turn/end publication completes.
+            queueMicrotask(() => {
+              try {
+                returnedClaim.inbox?.remove?.(returnedClaim.messageId)
+              } catch (error) {
+                rt.warn?.('ds-bot: removing failed inbox claim for work %s: %s', active.workId, error?.message ?? error)
+              }
+            })
+          }
           emitWorkSettled({ outcome: 'failed', ...res })
           wokenAfterFailure.push(...(res.wokenParents ?? []), ...(res.wokenAskers ?? []))
         }

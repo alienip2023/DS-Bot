@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './session-fixture.js'
 import { createBotTurnReceiver, handleJoinedTurn, replyToSender } from '../src/host/joined-turn.js'
 import { DICTIONARY, ensureLocale, installLocale, language, t } from '../src/client/i18n.js'
 

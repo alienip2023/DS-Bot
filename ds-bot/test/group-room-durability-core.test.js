@@ -1192,6 +1192,11 @@ test('PR #3128 R7 P1-1: crash after member admission was flushed but before onDe
   cpSync(snapshot, directDir, { recursive: true })
 
   const receiptsOf = events => events.filter(ev => ev.type === 'user/message' && textOf(ev.data).includes(marker))
+  const dispatchedOnDisk = rt => {
+    const book = `group-${room.id}`
+    return rt.ledger.records(book).some(rec => rec.event === 'dispatched'
+      && rec.targetSeq === targetSeq && rec.botId === writer.id && rt.ledger.isPersisted(book, rec))
+  }
 
   // Path A: HTTP same-ID retry on restarted host.
   const restored = await createRealDshWebHost(t, { baseDir: snapshot })
@@ -1216,6 +1221,7 @@ test('PR #3128 R7 P1-1: crash after member admission was flushed but before onDe
     (await restored.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
     { ok: true, value: true },
   )
+  await settle(() => dispatchedOnDisk(restored.rt), 5000, 'HTTP retry recovery must persist the dispatched marker')
   await settle(() => !restored.rt.roomActive(room.id), 5000, 'recovery round should stay idle or finish')
   const { agent: targetAfterRetry } = await restored.root.sessionController.resolveAgent(writerSid)
   await targetAfterRetry.whenIdle()
@@ -1228,16 +1234,12 @@ test('PR #3128 R7 P1-1: crash after member admission was flushed but before onDe
   const repliesAfterRetry = afterRetry.events.filter(ev => ev.seq > beforeReceipts[0].seq && ev.type === 'assistant/message')
   assert.equal(seenAfterRetry.length, 1, 'HTTP retry must not repeat a member execution already on disk')
   assert.equal(repliesAfterRetry.length, 1, 'Writer must still have strictly 1 assistant reply')
-  assert.equal(
-    restored.rt.ledger.records(`group-${room.id}`).some(rec => rec.event === 'dispatched' && rec.targetSeq === targetSeq && rec.botId === writer.id),
-    true,
-    'recovery must backfill the missing dispatched marker on disk',
-  )
 
   // Path B: Direct DSH room hydration (`agent/created`) without HTTP retry.
   const direct = await createRealDshWebHost(t, { baseDir: directDir })
   const { agent: directRoomAgent } = await direct.root.sessionController.resolveAgent(sid)
   await directRoomAgent.whenIdle()
+  await settle(() => dispatchedOnDisk(direct.rt), 5000, 'direct wake recovery must persist the dispatched marker')
   await settle(() => !direct.rt.roomActive(room.id), 5000, 'direct wake recovery should settle')
   const { agent: directWriter } = await direct.root.sessionController.resolveAgent(writerSid)
   await directWriter.whenIdle()
@@ -1245,11 +1247,6 @@ test('PR #3128 R7 P1-1: crash after member admission was flushed but before onDe
   const afterDirect = await direct.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
   assert.equal(afterDirect.status, 'ok')
   assert.equal(receiptsOf(afterDirect.events).length, 1, 'direct DSH wake must not repeat a member execution already on disk')
-  assert.equal(
-    direct.rt.ledger.records(`group-${room.id}`).some(rec => rec.event === 'dispatched' && rec.targetSeq === targetSeq && rec.botId === writer.id),
-    true,
-    'direct wake recovery must backfill the missing dispatched marker on disk',
-  )
 })
 
 test('PR #3128 R7 P1-2: stop-room-work durably cancels waiting ledger-owned invite and same-ID retry or cold restart must not revive it', { timeout: 15000 }, async (t) => {

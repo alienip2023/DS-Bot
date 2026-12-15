@@ -8,7 +8,7 @@ import { mkdirSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { migrateLegacyJoined } from '../src/host/roster-join.js'
 
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 
 function makeJoinedBot(overrides = {}) {
   return {

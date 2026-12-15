@@ -3,8 +3,9 @@
 // member details, Inbox, the background task deck, an inline app ask — draws it
 // here, on ViewCard, so the same request reads and answers the same way wherever
 // it shows up.
-import { createElement as h, useCallback, useEffect, useRef, useState } from 'react'
+import { createElement as h, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { alwaysAllowScopeLabel, cleanApprovalReason } from './approval-helpers.js'
+import { approvalNoteKeys } from './approval-match.js'
 import { isImeComposing } from './enter-key.js'
 import { hostText, t } from './i18n.js'
 import { hasEscapeLayer } from './overlay-hooks.js'
@@ -228,6 +229,20 @@ export function ToolApprovalCard({
  * holds, `titleId`) pass through to ViewCard, so the inline, docked and island
  * forms are the same card.
  */
+export function InlineToolApprovals({ approvals, sessionId, botName = '', actions, readOnly = false }) {
+  const list = Array.isArray(approvals) ? approvals : []
+  const noteKeys = [...new Set(list.flatMap(approvalNoteKeys))].join('\0')
+  useLayoutEffect(() => {
+    if (!sessionId || !noteKeys || typeof actions?.noteCards !== 'function') return undefined
+    const keys = noteKeys.split('\0')
+    actions.noteCards(sessionId, keys, 1)
+    return () => { actions.noteCards(sessionId, keys, -1) }
+  }, [actions, sessionId, noteKeys])
+  if (list.length === 0) return null
+  return list.map(approval => h('div', { key: approval.id, className: 'bt-q-inline' },
+    h(ToolApprovalCard, { approval, botName, actions, readOnly, shortcuts: !readOnly })))
+}
+
 export function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswer = null, icon = null, headMeta = null, className = '', ...frame }) {
   const name = botName ?? ask.botName ?? t('a Bot')
   const send = useCallback(choice => (onAnswer ? onAnswer(choice) : actions?.computerAppAnswer?.(ask.id, choice)), [onAnswer, actions, ask.id])

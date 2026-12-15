@@ -170,7 +170,22 @@ async function traceFromEvents(rt, { sessionId, turn, step }, events) {
   }
   if (selected?.requestThroughSeq == null) return result
 
-  const { deriveEventMessage, foldSurface, foldRequestHeader } = await import('@deepseek-ai/dsh-session')
+  const sessionApi = await import('@deepseek-ai/dsh-session')
+  let storeApi = {}
+  try { storeApi = await import('@deepseek-ai/dsh-session-store') } catch {}
+  const deriveEventMessage = sessionApi.deriveEventMessage
+  const foldSurface = sessionApi.foldSurface ?? storeApi.foldSurface
+  const canonicalHeader = sessionApi.canonicalHeader ?? storeApi.canonicalHeader
+  const foldRequestHeader = sessionApi.foldRequestHeader ?? (events => {
+    let header = null
+    for (const event of events) {
+      if (event.type === 'request/header' && canonicalHeader !== undefined) header = canonicalHeader(event.data.header)
+    }
+    return header
+  })
+  if (typeof deriveEventMessage !== 'function' || typeof foldSurface !== 'function' || typeof foldRequestHeader !== 'function') {
+    throw traceUnavailable()
+  }
   requireClassicSession(rt, sessionId)
   const prefix = events.slice(0, selected.requestThroughSeq + 1)
   let surface

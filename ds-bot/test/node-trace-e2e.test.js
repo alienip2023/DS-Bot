@@ -29,7 +29,7 @@ const skip = repo === undefined ? 'AC repo not found (set REMOTE_AGENT_REPO)' : 
 const load = file => import(pathToFileURL(join(repo, 'lib', file)).href)
 
 const { createAssistantMessage, createToolResultMessage, createUserMessage } = await import('@deepseek-ai/dsh-llm')
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 const model = { provider: 'node-model', model: 'm' }
 

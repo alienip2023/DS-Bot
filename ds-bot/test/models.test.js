@@ -1255,6 +1255,48 @@ test('a Bot whose model could not be applied is retried at the next sync, though
   assert.equal(selected.length, 1)
 })
 
+test('an unavailable model backs off on every failure and retries immediately when the catalog refreshes (#9)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 })
+  const { rt, providers } = bench()
+  rt.state.bots = { b1: { id: 'b1', name: 'Writer', model: 'deepseek/v4-flash' } }
+  const warnings = []
+  const selected = []
+  rt.warn = (...args) => warnings.push(args)
+  rt.resolveAgent = async () => ({ model: { select: selection => selected.push(selection) } })
+  rt.ctx.llm.resolveCallConfig = async () => ({})
+  const list = rt.ctx.llm.listModels
+  let probes = 0
+  rt.ctx.llm.listModels = async (id) => {
+    if (id === 'deepseek') probes += 1
+    return list(id)
+  }
+
+  await rt.catalog()
+  providers.deepseek = []
+  await rt.syncModels()
+  assert.equal(probes, 2)
+  assert.equal(warnings.length, 1)
+  await rt.retryModel('b1')
+  await rt.syncModels()
+  assert.equal(probes, 2)
+  assert.equal(warnings.length, 1)
+
+  t.mock.timers.tick(30_000)
+  await rt.syncModels()
+  assert.equal(probes, 3)
+  assert.equal(warnings.length, 2)
+  await rt.syncModels()
+  assert.equal(probes, 3, 'the failed retry starts a fresh cooldown')
+  assert.equal(warnings.length, 2)
+
+  providers.deepseek = ['v4-flash']
+  await rt.catalog({ fresh: true })
+  await rt.syncModels()
+  await rt.syncModels()
+  assert.deepEqual(selected, [{ provider: 'deepseek', model: 'v4-flash' }])
+  assert.equal(probes, 5)
+})
+
 test('a provider change applies the team\'s models again, so a Session left on a removed provider is fixed without a restart', async () => {
   const { rt, selected, listeners } = bench()
   rt.state.bots = { b1: { id: 'b1', name: 'Writer', model: 'deepseek/v4-flash', appliedModel: 'gone/x' } }

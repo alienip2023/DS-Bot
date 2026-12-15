@@ -296,6 +296,33 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(carriedStatus.status, 'not_found')
   })
 
+  it('D2 leaves steered messages unresolved when the opening user message has no delivery key', () => {
+    const events = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { source: { kind: 'user' } } },
+      { seq: 3, type: 'user/message', data: { source: { kind: 'bot', role: 'reply', exchangeId: 'steered-reply' } } },
+      { seq: 4, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'answered the user' }] } } },
+      { seq: 5, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+
+    const status = inspectDeliveryStatusFromEvents(events, { idempotencyKey: 'steered-reply' }, { liveStatus: 'idle' })
+    assert.equal(status.status, 'not_found')
+    assert.equal(status.consumed, false)
+  })
+
+  it('D2 matches a legacy exchange ID when the opening message also has a different idempotency key', () => {
+    const events = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { source: { kind: 'bot', role: 'request', exchangeId: 'legacy-exchange', idempotencyKey: 'current-delivery-key' } } },
+      { seq: 3, type: 'tool/call', data: { callId: 'c1', name: 'deploy' } },
+    ]
+
+    const status = inspectDeliveryStatusFromEvents(events, { idempotencyKey: 'legacy-exchange' }, { liveStatus: 'idle' })
+    assert.equal(status.status, 'aborted')
+    assert.equal(status.consumed, true)
+    assert.deepEqual(status.interruptedTools, ['deploy'])
+  })
+
   it('D2 native deliveryStatus uses flat { sessionId, ...query }, disposes observeSession, and propagates I/O errors', async () => {
     const home = makeHome()
     const seenReqs = []

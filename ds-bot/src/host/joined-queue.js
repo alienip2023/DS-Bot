@@ -8,11 +8,13 @@ import { joinedShadow } from './roster-join.js'
 
 const POLL_MS = 250
 const RETRY_MS = 2_000
+const MAX_RETRY_MS = 30_000
 
 export function installJoinedQueue(rt) {
   const active = new Map()
   const callbacks = new Map()
   const retryAt = new Map()
+  const retryDelay = new Map()
   const committing = new Set()
   let changes = Promise.resolve()
   let timer
@@ -31,6 +33,11 @@ export function installJoinedQueue(rt) {
     return next
   }
   const save = () => rt.save({ required: true })
+  const deferRetry = botId => {
+    const delay = Math.min((retryDelay.get(botId) ?? RETRY_MS / 2) * 2, MAX_RETRY_MS)
+    retryDelay.set(botId, delay)
+    retryAt.set(botId, Date.now() + delay)
+  }
 
   const settled = (item, result, error) => {
     const callback = callbacks.get(item.queueId)
@@ -64,11 +71,12 @@ export function installJoinedQueue(rt) {
       const result = await started.done
       if (closed) return
       await change(() => remove(bot.id, item))
+      retryDelay.delete(bot.id)
       settled(item, result)
     } catch (error) {
       if (closed) return
       if (error?.code === 'E_BUSY' || error?.code === 'E_OFFLINE' || error?.code === 'E_TIMEOUT' || error?.code === undefined) {
-        retryAt.set(bot.id, Date.now() + RETRY_MS)
+        deferRetry(bot.id)
         rt.warn?.('ds-bot: queued message for %s will retry: %s', bot.id, error?.message ?? error)
         return
       }
@@ -77,7 +85,7 @@ export function installJoinedQueue(rt) {
         settled(item, undefined, error)
         rt.warn?.('ds-bot: queued message for %s was refused: %s', bot.id, error?.message ?? error)
       } catch (saveError) {
-        retryAt.set(bot.id, Date.now() + RETRY_MS)
+        deferRetry(bot.id)
         rt.warn?.('ds-bot: saving the queue for %s failed: %s', bot.id, saveError?.message ?? saveError)
       }
     }
@@ -105,10 +113,17 @@ export function installJoinedQueue(rt) {
 
   function wake() {
     if (closed) return
+    clearTimeout(timer)
+    timer = undefined
     const ids = Object.keys(rt.state?.replicas ?? {}).filter(id => items(id).length > 0)
     for (const id of ids) flush(id)
-    if (ids.length > 0 && timer === undefined) {
-      timer = setTimeout(() => { timer = undefined; wake() }, POLL_MS)
+    if (ids.length > 0) {
+      const now = Date.now()
+      const delay = Math.min(...ids.map(id => {
+        if (rt.botOf?.(id)?.worker?.online === false) return RETRY_MS
+        return Math.max(POLL_MS, (retryAt.get(id) ?? now) - now)
+      }))
+      timer = setTimeout(() => { timer = undefined; wake() }, delay)
       timer.unref?.()
     }
   }
@@ -144,6 +159,10 @@ export function installJoinedQueue(rt) {
       const item = pending(botId).find(row => row.queueId === queueId)
       if (item === undefined) return { cancelled: false, remaining: pending(botId).length }
       await remove(botId, item)
+      if (items(botId).length === 0) {
+        retryAt.delete(botId)
+        retryDelay.delete(botId)
+      }
       settled(item, { ok: false, aborted: true })
       return { cancelled: true, remaining: pending(botId).length }
     })

@@ -30,6 +30,7 @@ const CATALOG_OK_TTL_MS = 60_000
 const ROUTE_WAIT_MS = 30_000
 const ROOM_RETRY_MS = 1500
 const ROOM_RETRY_MAX_MS = 5 * 60_000
+const UNAVAILABLE_MODEL_RETRY_MS = 30_000
 // Providers register one by one at every start; a provider that was added or removed
 // re-applies the team's models once after the registrations settle (#1937).
 const ADAPTERS_SYNC_MS = 100
@@ -1285,11 +1286,22 @@ export function install(rt) {
   // rewrites only what failed instead of forcing every part and group Session of the Bot
   // (#2002 review). A `force` that failed stays forced: the Session may still name the
   // provider that is gone while the Bot's record matches (#1937).
-  // sessionId -> { botId, force }
+  // sessionId -> { botId, force, unavailable? }
   const sessionRetry = new Map()
-  const noteSessionRetry = (botId, sessionId, force) => {
+  const retryDue = (record) => {
+    const unavailable = record.unavailable
+    return unavailable === undefined || unavailable.catalogRead !== catalogReads || unavailable.nextAt <= Date.now()
+  }
+  const noteSessionRetry = (botId, sessionId, force, error, route, catalogRead) => {
     const prior = sessionRetry.get(sessionId)
-    sessionRetry.set(sessionId, { botId, force: force === true || prior?.force === true })
+    const unavailable = error?.code === 'session/model-unavailable' && route !== undefined
+      ? { route, catalogRead, nextAt: Date.now() + UNAVAILABLE_MODEL_RETRY_MS }
+      : undefined
+    sessionRetry.set(sessionId, {
+      botId,
+      force: force === true || prior?.force === true,
+      unavailable,
+    })
   }
   // A plain look that finds the record already matching did not rewrite the Session, so
   // it settles a forced record only when it was itself forced (#2002 review).
@@ -1303,7 +1315,7 @@ export function install(rt) {
     for (const [sessionId, record] of sessionRetry) if (record.botId === botId) sessionRetry.delete(sessionId)
   }
   const botHasRetry = (botId) => {
-    for (const record of sessionRetry.values()) if (record.botId === botId) return true
+    for (const record of sessionRetry.values()) if (record.botId === botId && retryDue(record)) return true
     return false
   }
   const forcedSessionsOf = (botId) => {
@@ -1330,7 +1342,7 @@ export function install(rt) {
   // model picker can move the Session without telling this plugin. `forceSessions` does
   // the same for the named Sessions only, which is how a retry touches nothing else
   // (#2002 review).
-  async function applyModel(bot, { force = false, forceSessions, syncGroups = true, modelScope = { cwd: bot.workDir }, movingFolder = false } = {}) {
+  async function applyModel(bot, { force = false, forceSessions, syncGroups = true, modelScope = { cwd: bot.workDir }, movingFolder = false, automatic = false } = {}) {
     if (llm() === undefined || readOnly() || isShadow(bot)) return undefined
     let ref
     let foreground
@@ -1363,6 +1375,10 @@ export function install(rt) {
     // A Session of a group this Bot left, or a part moved on to a fresh one, owes nothing.
     pruneSessionRetries(bot.id, coveredSessions)
     const forced = sessionId => force === true || forceSessions?.has(sessionId) === true || sessionRetry.get(sessionId)?.force === true
+    const cooling = (sessionId, route) => {
+      const record = sessionRetry.get(sessionId)
+      return automatic && record?.unavailable !== undefined && !retryDue(record) && sameSelection(record.unavailable.route, route)
+    }
     // A Session owes its write when the Bot record changed, a retry/force names it, or
     // its last applied selection in this process differs from the desired route (e.g. a
     // background part succeeded on a fallback while another part failed before
@@ -1380,6 +1396,7 @@ export function install(rt) {
     // the first one would leave the later parts unapplied with nothing recorded to retry
     // them once another pass has advanced the Bot's record (#2002 review).
     let currentMissed = foreground === undefined
+    let ownRetryDeferred = false
     let healedCurrent = false
     let failure
     const mayHeal = (force || forceSessions !== undefined) && (
@@ -1411,6 +1428,8 @@ export function install(rt) {
         continue
       }
       let sessionForced = forced(sessionId)
+      let attemptRoute
+      let attemptCatalogRead
       try {
         const task = taskOfSession(bot, sessionId)
         const roomId = rt.taskOwners?.get(sessionId)?.roomId ?? task?.roomId
@@ -1420,8 +1439,14 @@ export function install(rt) {
           && (fallback.cwd ?? rt.teamFolder?.()) !== destination.cwd
         const picked = sessionId === currentChat ? foreground : await botSessionRoute(bot, ref, sessionId, fallback, destination, fixedFolder)
         if (picked === undefined) continue
+        if (cooling(sessionId, picked.route)) {
+          ownRetryDeferred = true
+          continue
+        }
         sessionForced ||= await needsEffortReset(sessionId, ref, picked.modelScope)
         if (!sessionForced && !owesWrite(sessionId, picked.route)) continue
+        attemptRoute = picked.route
+        attemptCatalogRead = catalogReads
         await selectSessionModel(sessionId, picked.route, { force: sessionForced, modelScope: picked.modelScope })
         if (llm() === undefined || readOnly()) return
         settleSessionRetry(sessionId, sessionForced)
@@ -1439,7 +1464,7 @@ export function install(rt) {
           }
           continue
         }
-        noteSessionRetry(bot.id, sessionId, sessionForced)
+        noteSessionRetry(bot.id, sessionId, sessionForced, error, attemptRoute, attemptCatalogRead)
         failure ??= error
       }
     }
@@ -1452,14 +1477,19 @@ export function install(rt) {
         continue
       }
       let sessionForced = forced(sessionId)
+      let attemptRoute
+      let attemptCatalogRead
       try {
         const owner = rt.groupOwners?.get(sessionId)
         const fallback = owner === undefined ? modelScope : { cwd: rt.workDirOf?.(owner) }
         const picked = await botSessionRoute(bot, ref, sessionId, fallback, destination)
         if (picked === undefined) continue
+        if (cooling(sessionId, picked.route)) continue
         sessionForced ||= await needsEffortReset(sessionId, ref, picked.modelScope)
         const applied = sessionSelections.get(sessionId)
         if (!sessionForced && applied !== undefined && sameSelection(applied, picked.route)) { settleSessionRetry(sessionId, false); continue }
+        attemptRoute = picked.route
+        attemptCatalogRead = catalogReads
         await selectSessionModel(sessionId, picked.route, { force: sessionForced, modelScope: picked.modelScope })
         if (llm() === undefined || readOnly()) return
         settleSessionRetry(sessionId, sessionForced)
@@ -1470,7 +1500,7 @@ export function install(rt) {
           rt.warn('ds-bot: group member Session %s for %s no longer exists; stopped retrying model selection: %s', sessionId, bot.name, error)
           continue
         }
-        noteSessionRetry(bot.id, sessionId, sessionForced)
+        noteSessionRetry(bot.id, sessionId, sessionForced, error, attemptRoute, attemptCatalogRead)
         rt.warn('ds-bot: model for %s in a group not applied: %s', bot.name, error)
       }
     }
@@ -1488,7 +1518,7 @@ export function install(rt) {
     }
     if (failure !== undefined) throw failure
     if (llm() === undefined || readOnly()) return ref
-    if (ownChanged && !currentMissed) {
+    if (ownChanged && !currentMissed && !ownRetryDeferred) {
       bot.appliedModel = ref
       if (effort === undefined) delete bot.appliedEffort
       else bot.appliedEffort = effort
@@ -1656,7 +1686,7 @@ export function install(rt) {
       syncedKey = key
       retryQueued = false
       modelsSynced = modelsSynced?.then(syncAll, syncAll) ?? syncAll()
-    } else if ([...currentRoomSessions()].some(id => roomSelectionDue(id) && (roomRetry.has(id) || !sessionSelections.has(id))) || sessionRetry.size > 0 || healDue()) {
+    } else if ([...currentRoomSessions()].some(id => roomSelectionDue(id) && (roomRetry.has(id) || !sessionSelections.has(id))) || [...sessionRetry.values()].some(retryDue) || healDue()) {
       if (!retryQueued) {
         retryQueued = true
         const run = () => { retryQueued = false; return syncRetry() }
@@ -1734,7 +1764,7 @@ export function install(rt) {
   // pass may have advanced it meanwhile (#2002 review). Only the Sessions recorded as
   // forced are written with `force`, so a retry rewrites nothing else of the Bot. Each
   // Session's record is cleared by its own successful write, inside applyModel.
-  const retryBot = (bot, { syncGroups = false } = {}) => applyModel(bot, { syncGroups, forceSessions: forcedSessionsOf(bot.id) })
+  const retryBot = (bot, { syncGroups = false } = {}) => applyModel(bot, { syncGroups, forceSessions: forcedSessionsOf(bot.id), automatic: true })
     .catch(error => rt.warn('ds-bot: model for %s not applied: %s', bot.name, error))
   async function syncAll() {
     if (readOnly()) return
@@ -1747,7 +1777,7 @@ export function install(rt) {
       const forceSessions = partForced === undefined
         ? forcedSessionsOf(bot.id)
         : new Set([...forcedSessionsOf(bot.id), ...partForced])
-      await applyModel(bot, { force: botHealed, forceSessions, syncGroups: false })
+      await applyModel(bot, { force: botHealed, forceSessions, syncGroups: false, automatic: true })
         .catch(error => rt.warn('ds-bot: model for %s not applied: %s', bot.name, error))
       if (botHealed && bot.sessionMissing === undefined && bot.blocked === undefined && !readOnly()) {
         await rt.releaseKickoff?.(bot).catch(error => rt.warn('ds-bot: greeting for %s not sent: %s', bot.name, error))
@@ -1758,9 +1788,10 @@ export function install(rt) {
   // Only what failed or just healed is tried again; a Bot or group that is now applied costs nothing.
   async function syncRetry() {
     if (readOnly()) return
+    pruneOrphanBotRetries()
     const { healedBots, healedParts } = await healMissingSessions().catch(() => ({ healedBots: new Set(), healedParts: new Map() }))
     const botIds = new Set([
-      ...[...sessionRetry.values()].map(record => record.botId),
+      ...[...sessionRetry.values()].filter(retryDue).map(record => record.botId),
       ...healedBots,
       ...healedParts.keys(),
     ])
@@ -1775,7 +1806,7 @@ export function install(rt) {
       const forceSessions = partForced === undefined
         ? forcedSessionsOf(bot.id)
         : new Set([...forcedSessionsOf(bot.id), ...partForced])
-      await applyModel(bot, { force: botHealed, forceSessions, syncGroups: false })
+      await applyModel(bot, { force: botHealed, forceSessions, syncGroups: false, automatic: true })
         .catch(error => rt.warn('ds-bot: model for %s not applied: %s', bot.name, error))
       if (botHealed && bot.sessionMissing === undefined && bot.blocked === undefined && !readOnly()) {
         await rt.releaseKickoff?.(bot).catch(error => rt.warn('ds-bot: greeting for %s not sent: %s', bot.name, error))

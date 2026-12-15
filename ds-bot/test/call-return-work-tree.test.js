@@ -401,12 +401,12 @@ async function createRealAgentRig(t, { bots, rooms, prefs = {}, streamHandler, p
     })
   }
   root.on('agent/pre-step', async (payload, next) => {
-    if (typeof preStepHook === 'function') {
-      const res = await preStepHook(payload, next)
-      if (res !== undefined) return res
-    }
     const chain = ctx.listeners.get('agent/pre-step') ?? []
     const run = index => (index < chain.length ? chain[index](payload, () => run(index + 1)) : next())
+    if (typeof preStepHook === 'function') {
+      const res = await preStepHook(payload, () => run(0))
+      if (res !== undefined) return res
+    }
     return run(0)
   })
 
@@ -551,11 +551,6 @@ test('F1 (real ReactLoopAgent): a steer queues behind peer work and both turns r
   peerModelRelease.resolve()
   await settle(() => rig.rt.state.works[workId] === undefined, 4000, 'the assignment closes')
   await settle(() => (rig.repliesBySession.get('dm-b') ?? []).some(r => r.includes('Hi user')), 4000, 'the user receives a separate Main reply')
-  await settle(
-    () => (rig.rt.state.exchangeTurns['dm-b'] ?? []).length === 0,
-    4000,
-    `both Main turns have ended: ${JSON.stringify(rig.rt.state.exchangeTurns['dm-b'])}`,
-  )
   await settle(() => {
     const events = rig.agents.get('dm-a').session.snapshotEvents()
     return events.some(ev => ev.type === 'user/message' && ev.data?.source?.role === 'reply' && textOf(ev.data?.content).includes('Config audit complete.'))
@@ -564,12 +559,13 @@ test('F1 (real ReactLoopAgent): a steer queues behind peer work and both turns r
   assert.equal(steerCutObserved, false)
   assert.equal(rig.rt.botOf('b').sessionId, 'dm-b')
   assert.equal(rig.rt.botOf('b').tasks?.length ?? 0, 0)
-  assert.equal((rig.rt.state.exchangeTurns['dm-b'] ?? []).length, 0, 'both turns are visible in Main')
   const writerEvents = writer.session.snapshotEvents()
   const assignmentAt = writerEvents.findIndex(event => event.type === 'user/message' && textOf(event.data.content).includes('audit config'))
   const steeredAt = writerEvents.findIndex(event => event.type === 'user/message' && event.data.source?.rpcId === requestId)
   assert.ok(assignmentAt >= 0 && steeredAt > assignmentAt)
-  assert.ok(writerEvents.slice(assignmentAt + 1, steeredAt).some(event => event.type === 'turn/end'), 'the user input belongs to a later turn')
+  const assignmentEnd = writerEvents.slice(assignmentAt + 1, steeredAt).find(event => event.type === 'turn/end')
+  assert.ok(assignmentEnd, 'the user input belongs to a later turn')
+  assert.deepEqual(rig.rt.state.exchangeTurns['dm-b'], [assignmentEnd.data.turn], 'only internal work is hidden from the user chat')
   const chiefEvents = rig.agents.get('dm-a').session.snapshotEvents()
   assert.equal(
     chiefEvents.some(ev => textOf(ev.data?.content).includes('Hi user')),
@@ -1145,6 +1141,7 @@ test('Empirical #1 (real ReactLoopAgent): preStep hard error (info === undefined
     const replyAt = events.findIndex(ev => ev.type === 'user/message' && ev.data?.source?.role === 'reply' && textOf(ev.data?.content).includes('LOCAL_AGENT_MISSING'))
     return replyAt !== -1 && events.slice(replyAt + 1).some(ev => ev.type === 'turn/end')
   }, 4000, 'Chief must receive and finish the failure notice for preStep-errored work')
+  assert.equal(rig.agents.get('dm-b').inbox.nextTurn.some(message => textOf(message.content).includes('run cli task')), false)
 
   // Case 2: Turn fails with BLOCKING_CODES (LOCAL_AGENT_QUOTA) while another peer work sits queued in SQLite `ready`
   // AND a user-facing message sits in nextTurn.

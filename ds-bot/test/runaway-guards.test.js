@@ -638,6 +638,23 @@ test('#3003: distinct user refusals never error-pause, but identical refusals st
   }
 })
 
+test('repeated local-agent approval denials do not pause the turn', async (t) => {
+  const { rt, call, emit, runPreStep } = createBotHarness(t)
+  const botId = (await call('state', {})).value.mainBotId
+  const sid = rt.chatOf(botId)
+  await emit(sid, { type: 'turn/start', data: { turn: 1 } })
+
+  for (let step = 1; step <= REPEAT_TOOL_CALL_PAUSE; step += 1) {
+    const callId = `approval-${step}`
+    await emit(sid, {
+      type: 'tool/call',
+      data: { callId, name: 'approve_agent_action', arguments: '{"action":"Update a file"}' },
+    })
+    await emit(sid, toolResultEvent(callId, { step, text: '{"decision":"deny"}' }))
+    await runPreStep(sid, { turn: 1, step: step + 1 })
+  }
+})
+
 test('#3003: separate human turns calling the same tool are not falsely paused', async (t) => {
   const { rt, call, emit, runPreStep } = createBotHarness(t)
   const botId = (await call('state', {})).value.mainBotId

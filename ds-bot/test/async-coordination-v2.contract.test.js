@@ -13,13 +13,13 @@ import { Context } from '@deepseek-ai/cordis'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import * as fsObservationPolicy from '@deepseek-ai/dsh-fs-observation-policy'
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore from '@deepseek-ai/dsh-session'
+import { isDsh03, SessionStore, PersistedSessionDataService } from './session-test-plugins.js'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolsService from '@deepseek-ai/dsh-tools'
-import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as nativeToolExecutor from './native-tool-plugin.js'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import {
@@ -138,6 +138,7 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  if (isDsh03) await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(jsonlPersistence, { root: join(home, 'sessions'), compression: 'none' })
   await ctx.plugin(RealSessionQuery)
@@ -145,7 +146,7 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
   await ctx.plugin(ToolsService)
   await ctx.plugin(nativeToolExecutor)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, isDsh03 ? {} : { agents: [] })
 
   const llmCalls = []
   const adapter = new RecordingStreamAdapter(llmCalls, llmHandler ?? (() => textStream('ok')))

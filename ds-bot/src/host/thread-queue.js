@@ -337,10 +337,20 @@ export function install(rt) {
       onCancel: spec.onCancel,
     }
     const slot = slotOf(owner.botId)
-    if (spec.kind === 'send' && spec.durableReceipt === true) {
-      for (const saved of pending.values()) {
-        if (saved.requestId === entry.requestId && saved.threadId === entry.threadId && saved.botId === entry.botId) {
-          return { queued: true, queueId: saved.queueId, durable: true, alreadyAdmitted: true }
+    if (restored === undefined && spec.kind === 'send') {
+      const matches = item => item?.kind !== 'dispatch' && item?.requestId === entry.requestId && item.threadId === entry.threadId && item.botId === entry.botId
+      let existing = slot.queue.find(matches) ?? (matches(slot.entry) ? slot.entry : undefined)
+      if (existing === undefined) {
+        for (const saved of pending.values()) {
+          if (!matches(saved)) continue
+          existing = saved
+          break
+        }
+      }
+      if (existing !== undefined) {
+        return {
+          queued: true, queueId: existing.queueId, alreadyAdmitted: true,
+          ...(spec.durableReceipt === true ? { durable: pending.has(existing.queueId) } : {}),
         }
       }
     }
@@ -415,7 +425,13 @@ export function install(rt) {
       }
       valid.set(item.queueId, savedItem(item))
     }
-    const items = [...valid.values()].sort((a, b) => a.enqueuedAt - b.enqueuedAt)
+    const requests = new Set()
+    const items = [...valid.values()].sort((a, b) => a.enqueuedAt - b.enqueuedAt).filter(item => {
+      const key = JSON.stringify([item.botId, item.threadId, item.requestId])
+      if (requests.has(key)) return false
+      requests.add(key)
+      return true
+    })
     // A plugin reload can leave a Session turn running, even on another Thread of
     // this Bot. Reserve its slot until turn/end, without replaying the running turn.
     const botIds = [...new Set(items.map(item => item.botId))]
@@ -437,13 +453,13 @@ export function install(rt) {
       holdRunningTurn(slot, threadId, sessionId)
     }
     for (const item of items) pending.set(item.queueId, item)
-    if (valid.size !== file.items.length) persist()
+    if (items.length !== file.items.length) persist()
     for (const item of items) {
       const { botId, threadId, requestId, preview, text } = item
       const sessionId = ownerOf(item)?.sessionId
       void rt.sendThreadTurn({
         botId, threadId, sessionId, requestId, kind: 'send', preview,
-        run: () => rt.sendUser({ sessionId, requestId, content: [{ type: 'text', text }], queueReceipt: true }),
+        run: () => rt.sendUser({ sessionId, requestId, content: [{ type: 'text', text }], queueReceipt: true, threadQueueAdmitted: true }),
       }, item).catch(error => rt.warn?.('ds-bot: restored thread queue turn for %s failed: %s', botId, error))
     }
   }

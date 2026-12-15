@@ -6,7 +6,7 @@ import { build } from 'esbuild'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './session-fixture.js'
 import { migrateLegacyJoined, markNodeOffline } from '../src/host/roster-join.js'
 
 const bundle = await build({

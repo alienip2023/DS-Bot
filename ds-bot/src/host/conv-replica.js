@@ -107,6 +107,8 @@ function publishFrom(rt) {
 
 const HELD = Symbol('ds-bot replica page')
 const WRITING = Symbol('ds-bot replica writing')
+const replicaStates = new WeakMap()
+const replicaQueues = new WeakMap()
 
 export const isReplicaPage = session => session?.[HELD] !== undefined
 
@@ -128,22 +130,101 @@ const writeAs = (session, fn) => {
   try { return fn() } finally { session[WRITING] = false }
 }
 
-// The turn the page is in: the last turn/start without its turn/end.
-const openTurnOf = (session) => {
-  let open
-  for (const event of Array.isArray(session.log) ? session.log : []) {
-    if (event?.type === 'turn/start') open = event.data?.turn
-    else if (event?.type === 'turn/end' && event.data?.turn === open) open = undefined
+function applyReplicaState(state, type, data = {}) {
+  if (type === 'turn/start') {
+    if (state.openTurn !== undefined && state.openTurn !== data.turn) state.lastSteps.delete(state.openTurn)
+    if (Number.isInteger(data.turn)) state.lastTurn = Math.max(state.lastTurn, data.turn)
+    state.openTurn = data.turn
+    state.openStep = undefined
+    return
   }
-  return open
-}
-const lastTurnOf = (session) => {
-  let last = 0
-  for (const event of Array.isArray(session.log) ? session.log : []) {
-    if (event?.type === 'turn/start' && Number.isInteger(event.data?.turn)) last = Math.max(last, event.data.turn)
+  if (type === 'step/start') {
+    if (!Number.isInteger(data.turn) || !Number.isInteger(data.step)) return
+    state.lastSteps.set(data.turn, data.step)
+    state.openStep = { turn: data.turn, step: data.step, calls: new Map() }
+    return
   }
-  return last
+  const open = state.openStep
+  if (type === 'assistant/message' && open !== undefined && open.turn === data.turn && open.step === data.step) {
+    for (const block of data.message?.content ?? []) {
+      if (block?.type === 'tool-call' && typeof block.id === 'string') {
+        open.calls.set(block.id, { name: block.name, arguments: block.arguments, started: false })
+      }
+    }
+    return
+  }
+  if (type === 'tool/call' && open !== undefined && open.turn === data.turn && open.step === data.step) {
+    const call = open.calls.get(data.callId)
+    if (call !== undefined) call.started = true
+    return
+  }
+  if (type === 'tool/result' && open !== undefined && open.turn === data.turn && open.step === data.step) {
+    open.calls.delete(data.message?.source?.callId ?? data.callId ?? data.message?.toolCallId)
+    return
+  }
+  if (type === 'step/end' && open !== undefined && open.turn === data.turn && open.step === data.step) {
+    state.openStep = undefined
+    return
+  }
+  if (type === 'turn/end') {
+    if (open !== undefined && open.turn === data.turn) state.openStep = undefined
+    if (state.openTurn === data.turn) state.openTurn = undefined
+    state.lastSteps.delete(data.turn)
+  }
 }
+
+function replicaStateOf(session) {
+  let state = replicaStates.get(session)
+  if (state !== undefined) return state
+  state = { lastTurn: 0, openTurn: undefined, lastSteps: new Map(), openStep: undefined, cursor: 0, log: undefined }
+  replicaStates.set(session, state)
+  return state
+}
+
+function resetReplicaState(state) {
+  state.lastTurn = 0
+  state.openTurn = undefined
+  state.lastSteps.clear()
+  state.openStep = undefined
+  state.cursor = 0
+}
+
+async function syncReplicaState(session) {
+  const state = replicaStateOf(session)
+  const to = session.seq
+  const log = typeof session.readEvents !== 'function' && Array.isArray(session.log) ? session.log : undefined
+  if (to < state.cursor || (log !== undefined && state.log !== log)) resetReplicaState(state)
+  state.log = log
+  if (to <= state.cursor) return state
+  const events = typeof session.readEvents === 'function'
+    ? await session.readEvents(state.cursor, to)
+    : eventsOf(session).slice(state.cursor, to)
+  if (!Array.isArray(events) || events.length !== to - state.cursor) {
+    throw new Error(`the mirror Session history returned an incomplete range from ${state.cursor} to ${to}`)
+  }
+  for (const event of events) applyReplicaState(state, event?.type, event?.data)
+  state.cursor = to
+  return state
+}
+
+function serializeReplica(session, apply) {
+  const previous = replicaQueues.get(session) ?? Promise.resolve()
+  const current = previous.then(apply)
+  replicaQueues.set(session, current.catch(() => {}))
+  return current
+}
+
+function appendReplica(session, type, data, options) {
+  const state = replicaStateOf(session)
+  const event = session.append(type, data, options)
+  applyReplicaState(state, type, data)
+  state.cursor = session.seq
+  return event
+}
+
+// The page state is initialized from its history once and updated as frames are written.
+const openTurnOf = session => replicaStateOf(session).openTurn
+const lastTurnOf = session => replicaStateOf(session).lastTurn
 
 // A Bot the node names by its own id (its local Bot, or its row for a Bot elsewhere, `peer:<hub>:<home>:<id>`),
 // by the id the hub knows it under; an id the hub cannot place stays as it is.
@@ -173,39 +254,13 @@ function hubSource(rt, nodeId, source) {
 const eventsOf = session => (typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : Array.isArray(session.log) ? session.log : [])
 
 function lastStepOf(session, turn) {
-  const events = eventsOf(session)
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i]
-    if (event.type === 'turn/start') break
-    if (event.type === 'step/start' && event.data?.turn === turn) return event.data.step
-  }
-  return 0
+  return replicaStateOf(session).lastSteps.get(turn) ?? 0
 }
 
 // The page's open step and the tool calls in it that have no result yet (DSH refuses to load a Session whose step
 // ends with one: "step/end leaves unresolved tool call").
 function openStepOf(session) {
-  let step
-  let calls = new Map()
-  for (const event of eventsOf(session)) {
-    const data = event?.data ?? {}
-    if (event?.type === 'step/start') {
-      step = { turn: data.turn, step: data.step }
-      calls = new Map()
-    } else if (event?.type === 'step/end' || event?.type === 'turn/end') {
-      step = undefined
-      calls = new Map()
-    } else if (step !== undefined && event?.type === 'assistant/message') {
-      for (const block of data.message?.content ?? []) {
-        if (block?.type === 'tool-call' && typeof block.id === 'string') calls.set(block.id, { name: block.name, arguments: block.arguments, started: false })
-      }
-    } else if (step !== undefined && event?.type === 'tool/call' && calls.has(data.callId)) {
-      calls.get(data.callId).started = true
-    } else if (step !== undefined && event?.type === 'tool/result') {
-      calls.delete(data.message?.source?.callId ?? data.callId)
-    }
-  }
-  return step === undefined ? undefined : { ...step, calls }
+  return replicaStateOf(session).openStep
 }
 
 const UNCOPIED = '[The result of this call did not reach the hub; the call itself ran on the node.]'
@@ -217,18 +272,18 @@ function settleStep(session, close) {
   const open = openStepOf(session)
   if (open === undefined) return
   for (const [callId, call] of open.calls) {
-    if (!call.started) session.append('tool/call', { turn: open.turn, step: open.step, callId, name: call.name, arguments: call.arguments })
-    session.append('tool/result', {
+    if (!call.started) appendReplica(session, 'tool/call', { turn: open.turn, step: open.step, callId, name: call.name, arguments: call.arguments })
+    appendReplica(session, 'tool/result', {
       turn: open.turn,
       step: open.step,
       message: { role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, content: [{ type: 'text', text: UNCOPIED }], isError: false, id: randomUUID() },
     }, { surfaceOp: 'append' })
   }
-  if (close) session.append('step/end', { turn: open.turn, step: open.step })
+  if (close) appendReplica(session, 'step/end', { turn: open.turn, step: open.step })
 }
 const closeTurn = (session, turn) => {
   settleStep(session, true)
-  session.append('turn/end', { turn, reason: turnEnd.interrupted() })
+  appendReplica(session, 'turn/end', { turn, reason: turnEnd.interrupted() })
 }
 
 async function onConv(rt, msg) {
@@ -243,6 +298,11 @@ async function onConv(rt, msg) {
   const task = taskOf(data.task)
   const copy = task === undefined ? undefined : await taskCopyOf(rt, bot, mine, task)
   const session = copy === undefined ? holdPage(rt, await ensureMirrorSession(rt, bot)) : copy.session
+  return serializeReplica(session, () => applyConv(rt, msg, data, bot, mine, copy, session))
+}
+
+async function applyConv(rt, msg, data, bot, mine, copy, session) {
+  await syncReplicaState(session)
   const book = copy === undefined ? mine.sessions : (copy.entry.sessions ??= {})
   const from = (book[data.sid] ??= { seq: -1, turns: {} })
   if (data.seq <= from.seq) return
@@ -261,7 +321,7 @@ async function onConv(rt, msg) {
         if (open !== undefined) closeTurn(session, open)
         const turn = lastTurnOf(session) + 1
         if (Number.isInteger(nodeTurn)) from.turns[nodeTurn] = turn
-        session.append('turn/start', { ...event, turn })
+        appendReplica(session, 'turn/start', { ...event, turn })
         running(true)
         return
       }
@@ -283,7 +343,7 @@ async function onConv(rt, msg) {
         turn = lastTurnOf(session) + 1
         from.turns[nodeTurn] = turn
         ;(from.stepBase ??= {})[nodeTurn] = event.step - 1
-        session.append('turn/start', { turn })
+        appendReplica(session, 'turn/start', { turn })
         running(true)
       }
       if (turn === undefined && Number.isInteger(nodeTurn)) {
@@ -294,7 +354,7 @@ async function onConv(rt, msg) {
         from.turns[nodeTurn] = turn
         const open = openTurnOf(session)
         if (open !== undefined) closeTurn(session, open)
-        session.append('turn/start', { turn })
+        appendReplica(session, 'turn/start', { turn })
         running(true)
       }
       const written = turn === undefined ? event : { ...event, turn }
@@ -337,7 +397,7 @@ async function onConv(rt, msg) {
       }
       if (data.type === 'step/end') settleStep(session, false)
       else if (data.type === 'turn/end') settleStep(session, true)
-      session.append(data.type, written, SURFACED.has(data.type) ? { surfaceOp: 'append' } : undefined)
+      appendReplica(session, data.type, written, SURFACED.has(data.type) ? { surfaceOp: 'append' } : undefined)
       wroteUpload = upload !== undefined
       if (data.type === 'turn/end') {
         if (Number.isInteger(nodeTurn)) {

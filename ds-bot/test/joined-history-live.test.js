@@ -4,7 +4,7 @@
 // turns the node adds afterwards are imported, and the live turns are recognised by what was said — never twice.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './session-fixture.js'
 import { syncJoinedHistory } from '../src/host/joined-history.js'
 import { allocateTurn, mirrorTurnFinish, mirrorTurnStart } from '../src/host/mirror.js'
 

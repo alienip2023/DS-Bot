@@ -225,7 +225,7 @@ export class CodeModeExecutor {
     this.redactSecrets = typeof options.redactSecrets === 'function' ? options.redactSecrets : (s => s)
     this.getUnloadedPacks = typeof options.getUnloadedPacks === 'function' ? options.getUnloadedPacks : (() => [])
     this.logDir = options.logDir ?? join(tmpdir(), 'ds-bot-script-logs')
-    this.modernTools = typeof ctx.tools?.setRoot === 'function' && typeof ctx.tools?.setExecutor !== 'function'
+    this.modernTools = typeof ctx.tools?.setHosts === 'function'
     if (!this.modernTools && typeof NativeToolExecutor !== 'function') {
       throw new Error('DS Bot code-mode requires DSH 0.2.2 executor support or DSH 0.3 tool registries')
     }
@@ -840,7 +840,11 @@ export const createFallbackRegistry = () => new NativeToolRegistry('ds-bot nativ
 export function apply(ctx, config, options) {
   const executor = new CodeModeExecutor(ctx, config, options)
   if (executor.modernTools) executor.mountRoot()
-  const disposeExecutor = executor.modernTools ? undefined : ctx.tools.setExecutor(executor)
+  const disposeExecutor = executor.modernTools
+    ? undefined
+    : typeof ctx.tools?.setExecutor === 'function'
+      ? ctx.tools.setExecutor(executor)
+      : (() => { throw new Error('DSH tools API provides neither setHosts nor setExecutor') })()
   let disposed = false
   const disposeAll = () => {
     if (disposed) return

@@ -12,6 +12,59 @@ const outcome = (w, index) => { const entry = w.rt.turnTracker.get(w.frames[inde
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 describe('msg-s2: a second message queues behind the running joined turn', () => {
+  it('reschedules polling when another busy Bot joins an offline queue', async (t) => {
+    const w = makeWorld({ otherBots: [{}] })
+    t.after(() => { for (const dispose of w.disposers.toReversed()) dispose() })
+    const other = w.bots[1]
+    w.bot.worker.online = false
+    await w.rt.joinedQueue.enqueue(w.bot.id, { requestId: 'offline', text: 'offline' })
+    w.rt.replicaOpen = new Set([other.id])
+    await w.rt.joinedQueue.enqueue(other.id, { requestId: 'busy', text: 'busy' })
+    w.rt.replicaOpen.delete(other.id)
+    for (let i = 0; i < 100 && w.frames.length === 0; i += 1) await sleep(10)
+    assert.equal(w.frames.length, 1)
+    assert.equal(w.frames[0].payload.text, 'busy')
+    w.reply(0)
+  })
+
+  it('waits while offline and delivers the saved message after the node returns', async (t) => {
+    const w = makeWorld()
+    t.after(() => { for (const dispose of w.disposers.toReversed()) dispose() })
+    w.bot.worker.online = false
+    const botOf = w.rt.botOf
+    let lookups = 0
+    w.rt.botOf = id => { lookups += 1; return botOf(id) }
+    await w.rt.joinedQueue.enqueue(w.bot.id, { requestId: 'offline', text: 'deliver after reconnect' })
+    await sleep(750)
+    assert.ok(lookups <= 4, 'offline queue does not scan every 250ms')
+    assert.equal(w.frames.length, 0)
+    w.bot.worker.online = true
+    for (let i = 0; i < 300 && w.frames.length === 0; i += 1) await sleep(10)
+    assert.equal(w.frames.length, 1)
+    assert.equal(w.frames[0].payload.text, 'deliver after reconnect')
+    w.reply(0)
+    for (let i = 0; i < 100 && w.rt.joinedQueue.hasWork(w.bot.id); i += 1) await sleep(10)
+    assert.equal(w.rt.joinedQueue.hasWork(w.bot.id), false)
+  })
+
+  it('backs off repeated offline sends and keeps the queued message cancellable', async (t) => {
+    const w = makeWorld()
+    t.after(() => { for (const dispose of w.disposers.toReversed()) dispose() })
+    const registry = w.rt.ctx.get('remote-agent:registry')
+    let attempts = 0
+    registry.send = () => { attempts += 1; return false }
+    await w.rt.joinedQueue.enqueue(w.bot.id, { requestId: 'offline', text: 'wait for node' })
+    for (let i = 0; i < 50 && attempts < 1; i += 1) await sleep(10)
+    assert.equal(attempts, 1)
+    for (let i = 0; i < 300 && attempts < 2; i += 1) await sleep(10)
+    assert.equal(attempts, 2)
+    await sleep(2300)
+    assert.equal(attempts, 2, 'the second failure waits longer before retrying')
+    const [queued] = w.rt.joinedQueue.list(w.bot.id)
+    assert.equal(queued.preview, 'wait for node')
+    assert.deepEqual(await w.rt.joinedQueue.cancel(w.bot.id, queued.queueId), { cancelled: true, remaining: 0 })
+  })
+
   it('does not send a stopped prompt after its exchange save finishes', async () => {
     const w = makeWorld()
     const sendUser = createSendUser(w.rt)

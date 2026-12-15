@@ -107,6 +107,24 @@ test('PERSIST-DRAIN removes the second send after the Session takes it', async (
   assert.deepEqual(itemsOf(w), [])
 })
 
+test('PERSIST-DEDUP restores the earliest waiting copy of a request once', async () => {
+  const { w, id } = await queuedPair()
+  const [item] = itemsOf(w)
+  writeQueue(w, [
+    { ...item, queueId: 'later-copy', enqueuedAt: item.enqueuedAt + 1 },
+    item,
+  ])
+  const { next } = await restart(w, id)
+  const queued = next.rt.threadQueueLive(item.botId).queued
+  assert.equal(queued.length, 1)
+  assert.equal(queued[0].queueId, item.queueId)
+  assert.equal(itemsOf(next).length, 1)
+  end(next, id)
+  await settle()
+  assert.deepEqual(texts(next), ['second'])
+  assert.deepEqual(itemsOf(next), [])
+})
+
 test('PERSIST-PRE-ADMISSION keeps the item on disk while the Session submission is held', async () => {
   const { w, id } = await queuedPair()
   const [record] = itemsOf(w)

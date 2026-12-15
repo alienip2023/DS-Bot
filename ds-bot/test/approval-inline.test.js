@@ -19,7 +19,10 @@ import { approvalQuestionTitle } from '../src/client/approval-card.js'
 
 const { outputFiles } = await build({
   stdin: {
-    contents: `export { ToolCell } from './src/client/cells.js'`,
+    contents: `
+      export { ToolCell } from './src/client/cells.js'
+      export { InlineToolApprovals } from './src/client/approval-card.js'
+    `,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'js',
   },
@@ -163,7 +166,7 @@ function loadToolCellHarness() {
     if (Array.isArray(node)) return node.map(textOf).join(' ')
     return textOf(node.props?.children)
   }
-  return { ToolCell: sandbox.module.exports.ToolCell, mount, all, textOf }
+  return { ...sandbox.module.exports, mount, all, textOf }
 }
 
 test('approvalViewOf normalizes host `tool` and DSH `toolName` payloads into one canonical shape', () => {
@@ -336,8 +339,8 @@ test('matchCallApprovals requires exact sessionId and scopes by callId, ownershi
   assert.equal(approvalCallKey('call_0'), 'approval:call:call_0')
 })
 
-test('ToolCell renders inline approval for non-DRAWN running call, toggles approvalNoteKeys on mount/unmount, respects readOnly, and skips settled/hidden turns', () => {
-  const { ToolCell, mount, all, textOf } = loadToolCellHarness()
+test('the approval carrier renders a running shell approval and the tool cell has no duplicate', () => {
+  const { ToolCell, InlineToolApprovals, mount, all, textOf } = loadToolCellHarness()
   const cards = {}
   const roster = {
     byId: { b1: { id: 'b1', name: 'Chief', color: 'blue' } },
@@ -374,28 +377,27 @@ test('ToolCell renders inline approval for non-DRAWN running call, toggles appro
     actions,
   }
 
-  // Running bash call in turn 4 renders the unified inline DeepView approval card and notes both keys.
+  const approvalProps = { approvals: [approval], sessionId: 'b1', botName: 'Chief', actions }
+  const carrier = mount(InlineToolApprovals, approvalProps)
+  const runningTree = carrier.render()
+  assert.equal(all(runningTree, n => n.props?.['data-approval-card'] === '').length, 1)
+  assert.match(textOf(runningTree), /Waiting for approval/)
+  assert.match(textOf(runningTree), /Write outside workspace/)
+  assert.match(textOf(runningTree), /echo ok/)
+  assert.equal(cards.b1[approvalCallKey('call-bash-1')], 1)
+  assert.equal(cards.b1[approvalCardKey('ap-dm-1')], 1)
+
   const runningInst = mount(ToolCell, {
     ...baseProps,
     node: { key: 'k1', data: { root: { callId: 'call-bash-1', name: 'bash', kind: 'tool-call', phase: 'start', turn: 4 } }, location: { turn: { turn: 4 } } },
   })
-  const runningTree = runningInst.render()
-  assert.equal(all(runningTree, n => n.props?.['data-approval-card'] === '').length, 1)
-  assert.match(textOf(runningTree), /Allow Chief to run this command\?/)
-  assert.match(textOf(runningTree), /echo ok/)
-  assert.equal(cards.b1[approvalCallKey('call-bash-1')], 1)
-  assert.equal(cards.b1[approvalCardKey('ap-dm-1')], 1)
+  assert.equal(all(runningInst.render(), n => n.props?.['data-approval-card'] === '').length, 0)
   runningInst.unmount()
+  carrier.unmount()
   assert.equal(cards.b1[approvalCallKey('call-bash-1')], 0)
   assert.equal(cards.b1[approvalCardKey('ap-dm-1')], 0)
 
-  // Read-only roster disables inline approval buttons and hides Always allow.
-  const roRoster = { ...roster, readOnly: true }
-  const roInst = mount(ToolCell, {
-    ...baseProps,
-    useRoster: sel => sel(roRoster),
-    node: { key: 'k-ro', data: { root: { callId: 'call-bash-1', name: 'bash', kind: 'tool-call', phase: 'start', turn: 4 } }, location: { turn: { turn: 4 } } },
-  })
+  const roInst = mount(InlineToolApprovals, { ...approvalProps, readOnly: true })
   const roTree = roInst.render()
   const roBtns = all(roTree, n => n.type === 'button')
   assert.equal(roBtns.length, 2)

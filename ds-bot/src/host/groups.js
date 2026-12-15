@@ -5930,7 +5930,8 @@ export function install(rt) {
   // Uses cold DSH D2 `queryDeliveryStatus` whenever a durable delivery key was recorded so
   // restarts recover completed results, adopt queued/running turns via group-owned observers,
   // or visibly pause yielded/interrupted work as `needs_verification` instead of blindly stopping.
-  rt.settleRoomBatches = async () => {
+  let roomBatchSettlement
+  const settleRoomBatches = async () => {
     const liveAgents = ctx.get?.('agents')
     for (const room of Object.values(rt.state?.rooms ?? {})) {
       const roomSid = rt.sessionOfRoom(room)
@@ -6045,6 +6046,15 @@ export function install(rt) {
         if (message.kind === 'ask' && waits.has(message.waitId)) await wakeRoomClarification(workId, 'ask', message, { recover: true })
       }
     }
+  }
+  rt.settleRoomBatches = () => {
+    if (roomBatchSettlement !== undefined) return roomBatchSettlement
+    const pending = settleRoomBatches()
+    roomBatchSettlement = pending.finally(() => {
+      if (roomBatchSettlement === settled) roomBatchSettlement = undefined
+    })
+    const settled = roomBatchSettlement
+    return settled
   }
 
   const finishedNote = names => `${names.join(' and ')} finished the work you asked for`

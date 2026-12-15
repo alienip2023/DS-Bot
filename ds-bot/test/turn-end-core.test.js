@@ -15,7 +15,7 @@ import {
 } from '../src/host/mirror.js'
 import { turnEnd, DUPLICATE_RESULT } from '../src/host/turn-end.js'
 
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 
 const chat = coreSource([
   { file: 'client/ui-chat/src/client/conversation-nodes/event-projection.ts', functions: ['displayFailure'] },

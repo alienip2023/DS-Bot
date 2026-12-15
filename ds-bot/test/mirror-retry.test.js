@@ -5,7 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { mirrorTurn } from '../src/host/mirror.js'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './session-fixture.js'
 
 test('a failed assistant write closes its open step before closing the mirror turn', async () => {
   const session = new Session('mirror-failed-step')

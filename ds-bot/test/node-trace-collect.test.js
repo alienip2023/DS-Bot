@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import { clipArgs, createNodeTracer, createTraceFeed, TRACE_LIMITS } from '../src/host/node-trace.js'
 
 const { createAssistantMessage, createToolResultMessage, createUserMessage } = await import('@deepseek-ai/dsh-llm')
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 const model = { provider: 'node-model', model: 'm' }

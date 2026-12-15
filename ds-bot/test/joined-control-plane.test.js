@@ -12,7 +12,7 @@ import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 import { install as installJoinedTurn, createBotStopReceiver, BRIDGE_DOWN_TEXT, LINK_LOST_TEXT, STOPPED_TEXT } from '../src/host/joined-turn.js'
 
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 
 const settle = async (times = 6) => { for (let i = 0; i < times; i += 1) await new Promise(resolve => setImmediate(resolve)) }
 

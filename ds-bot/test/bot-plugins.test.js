@@ -14,6 +14,7 @@ import {
   validateRegistryUrl,
 } from '../src/host/plugins/catalog.js'
 import { mcpServerNameOf } from '../src/host/plugins/index.js'
+import { toolSchemasOf } from '../src/host/tools.js'
 import { BROWSER_ALLOWED } from '../src/shared/browser-endpoints.js'
 import { fakeContext } from './fake-ctx.js'
 import { Context } from '@deepseek-ai/cordis'
@@ -633,7 +634,7 @@ test('real DSH ToolsService + SystemPromptService + Cordis provide contract', as
   rt.hideBotUnusedTools(agentA)
   rt.hideBotUnusedTools(agentB)
 
-  const namesOf = agent => root.tools.schemas(agent).map(s => s.name)
+  const namesOf = agent => toolSchemasOf(root, agent).map(schema => schema.name)
 
   // Under builtin:readonly: `acme_b_open` (global) is masked, `read_browser` (scoped) is present.
   assert.equal(namesOf(agentA).includes('acme_b_open'), false)

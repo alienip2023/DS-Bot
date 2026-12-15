@@ -148,7 +148,7 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
   // context so live Sessions keep working after losing Bot ownership, turning off codeMode, or unload.
   const restoreNative = async (id, agent, key) => {
     if (agent === undefined || key === undefined || disposedAgents.has(agent) || releasedAgents.has(agent)) return
-    const modernTools = typeof scopeCtx.tools?.setRoot === 'function' && typeof scopeCtx.tools?.setExecutor !== 'function'
+    const modernTools = typeof scopeCtx.tools?.setHosts === 'function'
     if ((!modernTools && typeof plugin.createFallbackExecutor !== 'function')
       || typeof agent.ctx?.plugin !== 'function') return
     if (agent.ctx.fiber?.disposed === true) return
@@ -170,10 +170,14 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
             void fiber?.dispose?.().catch?.(() => {})
             return
           }
-          const modernChild = typeof child.tools?.setRoot === 'function' && typeof child.tools?.setExecutor !== 'function'
+          const modernChild = typeof child.tools?.setHosts === 'function'
           const executor = modernChild ? undefined : plugin.createFallbackExecutor(child)
           const registry = modernChild ? plugin.createFallbackRegistry?.() : undefined
-          const disposeExecutor = modernChild ? child.tools.setHosts(registry) : child.tools.setExecutor(executor)
+          const disposeExecutor = modernChild
+            ? child.tools.setHosts(registry)
+            : typeof child.tools?.setExecutor === 'function'
+              ? child.tools.setExecutor(executor)
+              : (() => { throw new Error('DSH tools API provides neither setHosts nor setExecutor') })()
           fallbackKeys.set(id, { agent, key })
           fallbacks.set(key, {
             executor,

@@ -2,10 +2,20 @@
 // Canonical ownership map for the host `rt` service-locator surface (#3140).
 
 export interface HostRuntime {
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/joined-mirror-writer.js */
+  _joinedMirrorWriters: any
+  /** @owner src/host/roster-join.js */
+  _migrationWarnSeen: any
+  /** @owner src/host/mirror.js */
+  _mirrorState: any
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   abandonedWork: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   abandonWork: any
+  /** @owner src/host/joined-turn.js */
+  abortJoinedTurnsForSession: any
+  /** @owner src/host/tools.js */
+  abortLegacyWorkExecution: any
   /** @owner src/host/groups.js */
   abortRoomClarification: any
   /** @owner src/host/groups.js */
@@ -36,7 +46,7 @@ export interface HostRuntime {
   addTeamTool: any
   /** @owner src/host/requests.js */
   admitRequest: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js */
   admitUserDelegation: any
   /** @owner src/host/dsh-adapter.js */
   adoptActiveDelivery: any
@@ -46,7 +56,7 @@ export interface HostRuntime {
   adoptDirectContinuation: any
   /** @owner src/host/turns.js */
   adoptLiveTurnMaps: any
-  /** @owner src/host/resume.js */
+  /** @owner src/host/resume-scheduler.js, src/host/resume.js (legacy overwrite) */
   adoptLiveWork: any
   /** @owner src/host/dsh-adapter.js */
   adoptQueuedDelivery: any
@@ -64,17 +74,17 @@ export interface HostRuntime {
   agentPresetRows: any
   /** @owner src/host/turns.js */
   agentWorkView: any
-  /** @owner src/host/approvals.js */
+  /** @owner src/host/approvals.js, src/host/node-cards.js (legacy overwrite) */
   answerApproval: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   answerMissed: any
-  /** @owner src/host/channel.js */
+  /** @owner src/host/channel.js, src/host/node-cards.js, src/host/steer-ask.js (legacy overwrite) */
   answerQuestion: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   answerText: any
-  /** @owner src/host/channel.js */
+  /** @owner src/host/channel.js, src/host/node-cards.js (legacy overwrite) */
   answerView: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   answerWork: any
   /** @owner src/host/api/routes.js */
   apiEmitGlobal: any
@@ -94,19 +104,27 @@ export interface HostRuntime {
   appendImChannelContext: any
   /** @owner src/host/parts.js */
   applyBotPreset: any
+  /** @owner src/host/secrets.js */
+  applyHubSecrets: any
   /** @owner src/host/models.js */
   applyModel: any
+  /** @owner src/host/models.js */
+  applyModelSync: any
   /** @owner src/host/permissions.js */
   applyPermission: any
   /** @owner src/host/permissions.js */
   applyReviewPolicy: any
   /** @owner src/host/parts.js */
   applySteps: any
+  /** @owner src/host/models.js */
+  applyThreadModel: any
+  /** @owner src/host/approvals.js */
+  approvalAudit: any
   /** @owner src/host/approvals.js */
   approvalById: any
   /** @owner src/host/approvals.js */
   approvalReviewsView: any
-  /** @owner src/host/approvals.js */
+  /** @owner src/host/approvals.js, src/host/node-cards.js (legacy overwrite) */
   approvalsView: any
   /** @owner src/host/extra-folders.js */
   approveExtraDirs: any
@@ -122,8 +140,12 @@ export interface HostRuntime {
   archivesView: any
   /** @owner src/host/chat-index.js */
   aroundOwnChat: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   askBackWork: any
+  /** @owner src/host/steer-ask.js */
+  askSteer: any
+  /** @owner src/host/joined-attachments.js */
+  assembleAttachmentParts: any
   /** @owner src/host/models.js */
   assembleLlm: any
   /** @owner src/host/store.js */
@@ -156,12 +178,20 @@ export interface HostRuntime {
   backgroundWaitMs: any
   /** @owner src/host/room-reports.js */
   beginWithdrawingRelay: any
+  /** @owner src/host/api/runs.js */
+  bindApiRootWork: any
   /** @owner src/host/schedules.js */
   blockedScheduleSessionIds: any
   /** @owner src/host/tasks.js */
   blockTasks: any
   /** @owner src/host/roster.js */
   bootstrap: any
+  /** @owner src/host/node-cards.js */
+  botAction: any
+  /** @owner index.js */
+  botHomeEnabled: any
+  /** @owner src/host/bot-network.js */
+  botNetwork: any
   /** @owner src/host/store.js */
   botOf: any
   /** @owner src/host/roster.js */
@@ -190,6 +220,12 @@ export interface HostRuntime {
   btwPartCards: any
   /** @owner src/host/btw.js */
   btwView: any
+  /** @owner src/host/turns.js */
+  busyWithWork: any
+  /** @owner src/host/store.js */
+  bySessionId: any
+  /** @owner src/host/store.js */
+  bySessionIdFull: any
   /** @owner src/host/store.js */
   cacheAffinityOf: any
   /** @owner src/host/models.js */
@@ -204,6 +240,8 @@ export interface HostRuntime {
   callsRoomMember: any
   /** @owner src/host/bot-tasks.js */
   canBackgroundView: any
+  /** @owner src/host/handoffs.js */
+  cancelApiRootWork: any
   /** @owner src/host/approvals.js */
   cancelApprovalReviews: any
   /** @owner src/host/approvals.js, src/host/computer/index.js (legacy overwrite) */
@@ -216,10 +254,12 @@ export interface HostRuntime {
   cancelMemberTasks: any
   /** @owner src/host/secrets.js */
   cancelStoppedGroupSecretRequests: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   cancelWork: any
   /** @owner src/host/tools.js */
   cancelWorkByUser: any
+  /** @owner src/host/team-act.js */
+  canManage: any
   /** @owner src/host/bot-tasks.js */
   canMoveForeground: any
   /** @owner src/host/schedules.js */
@@ -240,10 +280,14 @@ export interface HostRuntime {
   capabilityEndpoint: any
   /** @owner src/host/capabilities.js */
   capabilityLibraryView: any
+  /** @owner src/host/capability-share.js */
+  capabilityProxy: any
   /** @owner src/host/capabilities.js */
   capabilitySave: any
   /** @owner src/host/capabilities.js */
   capabilityStatusesView: any
+  /** @owner src/host/capability-share.js */
+  capsSent: any
   /** @owner src/host/im/index.js */
   captureImOrigin: any
   /** @owner src/host/turns.js */
@@ -252,6 +296,8 @@ export interface HostRuntime {
   carryUsageTag: any
   /** @owner src/host/models.js */
   catalog: any
+  /** @owner src/host/handoffs.js */
+  chainOf: any
   /** @owner src/host/capabilities.js */
   changeCapabilityAttachment: any
   /** @owner src/host/changes.js */
@@ -286,7 +332,7 @@ export interface HostRuntime {
   checkedPreset: any
   /** @owner src/host/privacy.js */
   checkNoPrivate: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   checkPairLoop: any
   /** @owner src/host/chat-index.js */
   checkpointChatIndex: any
@@ -322,6 +368,8 @@ export interface HostRuntime {
   clearCorruptSession: any
   /** @owner src/host/roster.js */
   clearDoneRoomTodos: any
+  /** @owner src/host/dsh-adapter.js */
+  clearFallbackYield: any
   /** @owner src/host/groups.js */
   clearGroupPresented: any
   /** @owner src/host/im/index.js */
@@ -338,17 +386,19 @@ export interface HostRuntime {
   clearSentKickoff: any
   /** @owner src/host/parts.js */
   clearToolHistoryRecovery: any
+  /** @owner src/host/delivery.js */
+  clearWorkNotes: any
   /** @owner src/host/parts.js */
   clock: any
   /** @owner src/host/store.js */
   closeCard: any
   /** @owner src/host/computer/index.js */
   closeComputerWaiters: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   closedWorkOf: any
   /** @owner src/host/local-agents/index.js */
   closeLocalAgentSession: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   closeWork: any
   /** @owner src/host/cloud-auth.js */
   cloudAuthEndpoint: any
@@ -370,10 +420,16 @@ export interface HostRuntime {
   computerView: any
   /** @owner index.js */
   config: any
+  /** @owner src/host/config-source.js */
+  configSyncStatus: any
   /** @owner src/host/bot-tasks.js */
   confirmSessionFlushed: any
   /** @owner src/host/connectors/index.js */
+  connectorConnected: any
+  /** @owner src/host/connectors/index.js */
   connectorEndpoint: any
+  /** @owner src/host/connectors/index.js */
+  connectorHosts: any
   /** @owner src/host/connectors/index.js */
   connectorOffFor: any
   /** @owner src/host/connectors/index.js */
@@ -390,6 +446,10 @@ export interface HostRuntime {
   coordDb: any
   /** @owner src/host/coordination-db.js */
   coordDbError: any
+  /** @owner src/host/coordination.js */
+  coordination: any
+  /** @owner index.js */
+  coordinationPaths: any
   /** @owner src/host/im/index.js */
   coordWorkImOrigin: any
   /** @owner src/host/session-recovery.js */
@@ -398,9 +458,11 @@ export interface HostRuntime {
   corruptSessions: any
   /** @owner src/host/agents.js */
   createAgentSession: any
-  /** @owner src/host/roster.js */
+  /** @owner src/host/node-team.js, src/host/roster.js (legacy overwrite) */
   createBot: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/joined-create.js */
+  createBotOnNode: any
+  /** @owner src/host/handoffs-scheduler.js */
   createCall: any
   /** @owner src/host/session-pool.js */
   createManagedSession: any
@@ -408,6 +470,8 @@ export interface HostRuntime {
   createRoom: any
   /** @owner src/host/roster.js */
   createSession: any
+  /** @owner src/host/roster.js */
+  createThread: any
   /** @owner index.js */
   ctx: any
   /** @owner src/host/release-notes.js */
@@ -444,8 +508,16 @@ export interface HostRuntime {
   deliveredFailuresOf: any
   /** @owner src/host/delivery.js */
   deliveredReplyOf: any
-  /** @owner src/host/bot-tasks.js */
+  /** @owner src/host/delivery.js */
+  deliverHandoff: any
+  /** @owner src/host/delivery.js */
+  deliverProgress: any
+  /** @owner src/host/bot-tasks.js, src/host/node-cards.js (legacy overwrite) */
   deliverToTask: any
+  /** @owner src/host/node-team.js */
+  demoteNodeMains: any
+  /** @owner src/host/handoffs.js */
+  depthAfter: any
   /** @owner src/host/turns.js */
   descendantSubagentIds: any
   /** @owner src/host/models.js */
@@ -454,6 +526,8 @@ export interface HostRuntime {
   desiredModel: any
   /** @owner src/host/diagnostics.js */
   diagnostics: any
+  /** @owner src/host/joined-attachments.js */
+  discardAttachmentParts: any
   /** @owner src/host/schedules.js */
   discardGroupSchedule: any
   /** @owner src/host/providers.js */
@@ -484,7 +558,11 @@ export interface HostRuntime {
   dropRoomReport: any
   /** @owner src/host/groups.js */
   dropRoomStepEcho: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/thread-queue.js */
+  dropThreadQueue: any
+  /** @owner src/host/thread-queue.js */
+  dropThreadQueueSession: any
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   dropWork: any
   /** @owner src/host/dsh-adapter.js */
   dshCapabilities: any
@@ -514,9 +592,13 @@ export interface HostRuntime {
   engineOf: any
   /** @owner src/host/local-agents/index.js */
   engineOfBot: any
+  /** @owner src/host/thread-queue.js */
+  enqueueThreadTurn: any
+  /** @owner src/host/delivery.js */
+  enqueueWorkNote: any
   /** @owner src/host/capabilities.js */
   ensureCapabilities: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js */
   ensureForegroundWorkForBot: any
   /** @owner src/host/local-agents/index.js */
   ensureLocalAgentForkCapability: any
@@ -536,6 +618,8 @@ export interface HostRuntime {
   exchangesOf: any
   /** @owner src/host/delivery.js */
   exchangeText: any
+  /** @owner src/host/waker.js */
+  executePlanWakes: any
   /** @owner src/host/coordination-db.js */
   existingCoordDb: any
   /** @owner src/host/capabilities.js */
@@ -546,6 +630,8 @@ export interface HostRuntime {
   extraDirsOfSession: any
   /** @owner src/host/groups.js */
   failRoomTurn: any
+  /** @owner src/host/federation.js */
+  federationView: any
   /** @owner src/host/message-feedback.js */
   feedbackEndpoint: any
   /** @owner src/host/feed.js */
@@ -564,6 +650,10 @@ export interface HostRuntime {
   findRooms: any
   /** @owner src/host/groups.js */
   finishLateRoomExchange: any
+  /** @owner src/host/store.js */
+  flush: any
+  /** @owner src/host/joined-prompt.js */
+  flushLateReplies: any
   /** @owner src/host/tools.js */
   flushPendingToolMasks: any
   /** @owner src/host/folders.js */
@@ -586,13 +676,13 @@ export interface HostRuntime {
   forgetBotSecrets: any
   /** @owner src/host/bot-tasks.js */
   forgetBotTasks: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   forgetBotWork: any
   /** @owner src/host/store.js */
   forgetCacheAffinity: any
   /** @owner src/host/chat-index.js */
   forgetChatIndexSession: any
-  /** @owner src/host/resume.js */
+  /** @owner src/host/resume-scheduler.js, src/host/resume.js (legacy overwrite) */
   forgetDelivery: any
   /** @owner src/host/groups.js */
   forgetHeldSteps: any
@@ -610,7 +700,7 @@ export interface HostRuntime {
   forgetSessionParts: any
   /** @owner src/host/turns.js */
   forgetSessionTurn: any
-  /** @owner src/host/resume.js */
+  /** @owner src/host/resume-scheduler.js, src/host/resume.js (legacy overwrite) */
   forgetWorkDeliveries: any
   /** @owner src/host/agents.js */
   forkAgentSession: any
@@ -622,6 +712,8 @@ export interface HostRuntime {
   forkManagedSession: any
   /** @owner src/host/memory.js */
   freshMemoryView: any
+  /** @owner src/host/tasks.js */
+  getConnectedApp: any
   /** @owner src/host/goals.js */
   goalAdminCleared: any
   /** @owner src/host/goals.js */
@@ -636,6 +728,8 @@ export interface HostRuntime {
   goalLedger: any
   /** @owner src/host/goals.js */
   goalMemberRemoved: any
+  /** @owner src/host/goals.js */
+  goalRemind: any
   /** @owner src/host/goals.js */
   goalSettled: any
   /** @owner src/host/goals.js */
@@ -682,14 +776,22 @@ export interface HostRuntime {
   groupVaultUnavailable: any
   /** @owner src/host/folders.js */
   guarded: any
+  /** @owner src/host/mirror-guard.js */
+  guardMirrorAgent: any
   /** @owner src/host/bot-tasks.js */
   guardTaskInputPreStep: any
+  /** @owner src/host/joined-turn.js */
+  handleJoinedTurn: any
+  /** @owner src/host/worker-bridge.js */
+  handleRemoteTurn: any
   /** @owner src/host/bot-tasks.js */
   handoffForeground: any
   /** @owner src/host/dsh-adapter.js */
   hasActiveSessionClaim: any
   /** @owner src/host/dsh-adapter.js */
   hasActiveWorkClaim: any
+  /** @owner src/host/api/runs.js */
+  hasApiChatTurn: any
   /** @owner src/host/coordination-db.js */
   hasExistingCoordDb: any
   /** @owner src/host/store.js */
@@ -700,7 +802,7 @@ export interface HostRuntime {
   hasGroupVaultHistory: any
   /** @owner src/host/parts.js */
   hasHeldPartDelivery: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   hasHeldWork: any
   /** @owner src/host/store.js */
   hasLoaded: any
@@ -712,9 +814,9 @@ export interface HostRuntime {
   hasPendingApproval: any
   /** @owner src/host/turns.js */
   hasPendingHandback: any
-  /** @owner src/host/resume.js */
+  /** @owner src/host/resume-scheduler.js, src/host/resume.js (legacy overwrite) */
   hasPendingRecovery: any
-  /** @owner src/host/resume.js */
+  /** @owner src/host/resume-scheduler.js, src/host/resume.js (legacy overwrite) */
   hasPendingTaskReport: any
   /** @owner src/host/turns.js */
   hasRoomActivityJobs: any
@@ -744,17 +846,27 @@ export interface HostRuntime {
   holdImOrigin: any
   /** @owner src/host/roster.js */
   holdKickoffAgain: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/conv-replica.js */
+  holdReplicaPage: any
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   holdWork: any
   /** @owner index.js */
   home: any
   /** @owner src/host/models.js */
   hostClosing: any
+  /** @owner src/host/bot-network.js */
+  hubMachines: any
+  /** @owner src/host/bot-network.js */
+  hubOnline: any
+  /** @owner src/host/bot-network.js */
+  hubRooms: any
+  /** @owner src/host/secrets.js */
+  hubSecretNames: any
   /** @owner src/host/images.js */
   imagesForGroup: any
   /** @owner src/host/im/index.js */
   imEndpoint: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   imReplyOrigin: any
   /** @owner src/host/im/index.js */
   imStatusView: any
@@ -784,7 +896,7 @@ export interface HostRuntime {
   isAdmittedForSend: any
   /** @owner src/host/bot-tasks.js */
   isAdmittedOn: any
-  /** @owner src/host/resume.js */
+  /** @owner src/host/resume-scheduler.js, src/host/resume.js (legacy overwrite) */
   isAdoptingLiveWork: any
   /** @owner src/host/store.js */
   isBotSession: any
@@ -802,6 +914,8 @@ export interface HostRuntime {
   isComputerBusy: any
   /** @owner src/host/session-recovery.js */
   isCorruptSessionError: any
+  /** @owner src/host/tools.js */
+  isDispatchingWork: any
   /** @owner src/host/bot-tasks.js */
   isDurableProofStillValid: any
   /** @owner src/host/folders.js */
@@ -852,10 +966,14 @@ export interface HostRuntime {
   isRoomIdentityCancelled: any
   /** @owner src/host/groups.js */
   isRoomMemberActive: any
+  /** @owner src/host/handoffs.js */
+  isRootWork: any
   /** @owner src/host/session-pool.js */
   isSessionDisposing: any
   /** @owner src/host/bot-tasks.js */
   isStartupLegacyTaskWork: any
+  /** @owner src/host/handoffs.js */
+  isStoppedWork: any
   /** @owner src/host/bot-tasks.js */
   isSupersededPart: any
   /** @owner src/host/parts.js */
@@ -870,9 +988,43 @@ export interface HostRuntime {
   isUserMessageDurable: any
   /** @owner src/host/jobs.js */
   jobEndpoint: any
+  /** @owner src/host/joined-page.js */
+  joinedChatPage: any
+  /** @owner src/host/joined-page.js */
+  joinedDeleteBot: any
+  /** @owner src/host/joined-turn.js */
+  joinedDeliveries: any
+  /** @owner src/host/executor.js */
+  joinedInFlight: any
+  /** @owner src/host/executor.js, src/host/hub-trace.js, src/host/joined-turn.js (legacy overwrite) */
+  joinedLate: any
+  /** @owner src/host/joined-prompt.js */
+  joinedLateClosed: any
+  /** @owner src/host/joined-mirror-writer.js */
+  joinedLateQueue: any
+  /** @owner src/host/executor.js, src/host/joined-prompt.js (legacy overwrite) */
+  joinedPromptTasks: any
+  /** @owner src/host/joined-queue.js */
+  joinedQueue: any
+  /** @owner src/host/executor.js */
+  joinedRequestOf: any
+  /** @owner src/host/executor.js */
+  joinedRequests: any
+  /** @owner src/host/joined-running.js */
+  joinedRunning: any
+  /** @owner src/host/joined-settings.js */
+  joinedSettings: any
+  /** @owner src/host/executor.js */
+  joinedSide: any
+  /** @owner src/host/joined-prompt.js */
+  joinedStopping: any
+  /** @owner index.js */
+  joinedTurnTimeoutMs: any
+  /** @owner src/host/joined-page.js */
+  joinedUpdateBot: any
   /** @owner src/host/groups.js */
   keepGroupLine: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js */
   keepResultFile: any
   /** @owner src/host/roster.js */
   keepTeamFolder: any
@@ -890,7 +1042,7 @@ export interface HostRuntime {
   latestOwnChat: any
   /** @owner src/host/turns.js */
   latestTurnOf: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   lateWork: any
   /** @owner src/host/learning.js */
   learningAvailable: any
@@ -900,7 +1052,7 @@ export interface HostRuntime {
   learningDue: any
   /** @owner src/host/learning.js */
   learningEnabled: any
-  /** @owner src/host/learning.js */
+  /** @owner src/host/learning.js, src/host/node-cards.js (legacy overwrite) */
   learningEndpoint: any
   /** @owner src/host/memory.js */
   learningMemoryLines: any
@@ -908,12 +1060,18 @@ export interface HostRuntime {
   learningRun: any
   /** @owner src/host/learning.js */
   learningSettledView: any
-  /** @owner src/host/learning.js */
+  /** @owner src/host/learning.js, src/host/node-cards.js (legacy overwrite) */
   learningView: any
   /** @owner src/host/ledger.js */
   ledger: any
   /** @owner src/host/groups.js */
   lineWriteKeysOf: any
+  /** @owner src/host/bot-link.js */
+  link: any
+  /** @owner src/host/tasks.js */
+  listConnectedApps: any
+  /** @owner src/host/remote-tasks.js */
+  listRemoteTasks: any
   /** @owner src/host/turns.js */
   live: any
   /** @owner src/host/session-pool.js */
@@ -922,7 +1080,7 @@ export interface HostRuntime {
   liveOf: any
   /** @owner src/host/turns.js */
   liveRoomActivityJobTurn: any
-  /** @owner src/host/btw.js, src/host/side.js, src/host/store.js (legacy overwrite) */
+  /** @owner src/host/btw.js, src/host/side.js, src/host/steer-ask.js, src/host/store.js (legacy overwrite) */
   load: any
   /** @owner src/host/capabilities.js */
   loadedPacksOf: any
@@ -953,6 +1111,8 @@ export interface HostRuntime {
   /** @owner src/host/local-agents/index.js */
   localAgentSessionCwd: any
   /** @owner src/host/local-agents/index.js */
+  localAgentsReady: any
+  /** @owner src/host/local-agents/index.js */
   localAgentSupportsFork: any
   /** @owner src/host/local-agents/index.js */
   localAgentTools: any
@@ -966,19 +1126,27 @@ export interface HostRuntime {
   logRoom: any
   /** @owner src/host/connectors/index.js */
   mailView: any
+  /** @owner src/host/store.js */
+  mainThreadOf: any
   /** @owner src/host/groups.js */
   markExplicitRoomCall: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/delivery.js */
+  markPairDelivered: any
+  /** @owner src/host/handoffs-scheduler.js */
   markPairExchangeDelivered: any
+  /** @owner src/host/federation.js */
+  markPeerRosterDirty: any
   /** @owner src/host/delivery.js */
   markReplyDelivered: any
   /** @owner src/host/room-reports.js */
   markRoomReportsWorked: any
   /** @owner src/host/turns.js */
   markSteerCut: any
+  /** @owner src/host/thread-prompt.js */
+  markThreadPromptAdmitted: any
   /** @owner src/host/dsh-adapter.js */
   markWorkDeliveredPairs: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   markWorkWorked: any
   /** @owner src/host/memory.js */
   memoryAdd: any
@@ -988,22 +1156,40 @@ export interface HostRuntime {
   memoryEnabled: any
   /** @owner src/host/memory.js */
   memoryEndpoint: any
+  /** @owner src/host/memory-federation.js */
+  memoryFederationView: any
+  /** @owner src/host/memory.js */
+  memoryHost: any
+  /** @owner src/host/memory-federation.js */
+  memoryHub: any
+  /** @owner src/host/memory-federation.js */
+  memoryHubEndpoint: any
+  /** @owner src/host/memory-federation.js */
+  memoryMeta: any
+  /** @owner src/host/memory-federation.js */
+  memoryMetaReady: any
   /** @owner src/host/memory.js */
   memoryNews: any
+  /** @owner src/host/memory-federation.js */
+  memoryNode: any
   /** @owner src/host/memory.js */
   memoryReviewChanged: any
   /** @owner src/host/memory.js */
   memoryReviewEnabled: any
   /** @owner src/host/memory.js */
   memoryReviews: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js */
   mergeDuplicateRevision: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   mergeWorkImOrigin: any
   /** @owner src/host/delivery.js */
   migrateLegacyExchanges: any
-  /** @owner src/host/resume.js */
+  /** @owner src/host/resume-scheduler.js, src/host/resume.js (legacy overwrite) */
   migrateLegacyToCoordDb: any
+  /** @owner src/host/worker-bridge.js */
+  mintEnrollToken: any
+  /** @owner src/host/mirror-guard.js */
+  mirrorGuardRefused: any
   /** @owner src/host/providers.js */
   missingKeys: any
   /** @owner src/host/mobile.js */
@@ -1018,10 +1204,20 @@ export interface HostRuntime {
   moveSilentNotes: any
   /** @owner src/host/bot-tasks.js */
   mustIsolateHiddenWork: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   nameSubWork: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   needInputWorksFor: any
+  /** @owner src/host/node-cards.js */
+  nodeCardsOf: any
+  /** @owner src/host/node-config.js */
+  nodeConcurrencyView: any
+  /** @owner src/host/node-cards.js */
+  nodeQuestionsView: any
+  /** @owner src/host/node-cards.js */
+  nodeTaskOf: any
+  /** @owner src/host/node-cards.js */
+  nodeViewsView: any
   /** @owner src/host/bot-tasks.js */
   noteAdmittedRpc: any
   /** @owner src/host/session-recovery.js */
@@ -1036,7 +1232,7 @@ export interface HostRuntime {
   noteHeldPartDeliveryRecovery: any
   /** @owner src/host/turns.js */
   noteLocalAgentEvent: any
-  /** @owner src/host/resume.js */
+  /** @owner src/host/resume-scheduler.js, src/host/resume.js (legacy overwrite) */
   notePendingDelivery: any
   /** @owner src/host/models.js */
   noteProviderStreamDispatch: any
@@ -1048,14 +1244,20 @@ export interface HostRuntime {
   noteSendPrompted: any
   /** @owner src/host/parts.js */
   noteText: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   noteWorkCompleted: any
+  /** @owner src/host/handoffs.js */
+  noteWorkPart: any
   /** @owner src/host/mobile.js */
   noticeCursor: any
+  /** @owner src/host/handoffs.js */
+  notifyBlockedDelegators: any
   /** @owner src/host/feed.js */
   notifyLive: any
   /** @owner src/host/local-agents/index.js */
   notifyLocalAgentToolsChanged: any
+  /** @owner src/host/handoffs.js */
+  notifyParentCancelled: any
   /** @owner src/host/dsh-adapter.js */
   notifyTurnLifecycle: any
   /** @owner src/host/groups.js */
@@ -1068,6 +1270,8 @@ export interface HostRuntime {
   onAdopted: any
   /** @owner src/host/api/runs.js */
   onApiCardClosed: any
+  /** @owner src/host/api/runs.js */
+  onApiRootSettled: any
   /** @owner src/host/api/index.js */
   onApiStoreSync: any
   /** @owner src/host/approvals.js */
@@ -1110,17 +1314,19 @@ export interface HostRuntime {
   onTaskEvent: any
   /** @owner src/host/dsh-adapter.js */
   onWorkSettled: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js */
   openCall: any
   /** @owner src/host/groups.js */
   openRoomCall: any
   /** @owner src/host/room-reports.js */
   openRoomReportCall: any
+  /** @owner src/host/handoffs.js */
+  openRootWork: any
   /** @owner src/host/parts.js */
   openTaskPart: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   openWork: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   openWorksBetween: any
   /** @owner src/host/chatgpt.js */
   originalSessionId: any
@@ -1132,7 +1338,7 @@ export interface HostRuntime {
   ownChatBrief: any
   /** @owner src/host/usage.js */
   ownRequest: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   ownsWork: any
   /** @owner src/host/threads.js */
   parseLogicalAddress: any
@@ -1148,12 +1354,14 @@ export interface HostRuntime {
   partsOfThread: any
   /** @owner src/host/store.js */
   pastOwners: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   pausedWorksView: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js */
   pauseWork: any
   /** @owner src/host/im/index.js */
   peekImOrigin: any
+  /** @owner src/host/federation.js */
+  peerBots: any
   /** @owner src/host/permissions.js */
   permissionCatalog: any
   /** @owner src/host/phone.js */
@@ -1166,6 +1374,10 @@ export interface HostRuntime {
   phoneView: any
   /** @owner src/host/tools.js */
   pickRoom: any
+  /** @owner src/host/worker-bridge.js */
+  pickWorkerNode: any
+  /** @owner src/host/waker.js */
+  planWakes: any
   /** @owner src/host/plugins/index.js */
   pluginDeniedRules: any
   /** @owner src/host/plugins/index.js */
@@ -1236,23 +1448,29 @@ export interface HostRuntime {
   publishFeed: any
   /** @owner src/host/feed.js */
   publishLocalFeed: any
+  /** @owner src/host/roster-join.js */
+  publishSkillRoster: any
   /** @owner src/host/secrets.js */
   purgeGroupTombstones: any
   /** @owner src/host/secrets.js */
   purgeRemovedRoomTombstones: any
+  /** @owner src/host/capability-share.js */
+  pushSharedCatalog: any
   /** @owner src/host/dsh-adapter.js */
   queryDeliveryStatus: any
   /** @owner src/host/im/index.js */
   questionImWithheld: any
+  /** @owner src/host/coordination.js */
+  readColdSessionEvents: any
   /** @owner src/host/store.js */
   readOnly: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js */
   readResultFile: any
   /** @owner src/host/store.js */
   readSegmentNote: any
   /** @owner src/host/store.js */
   readSegmentNoteAsync: any
-  /** @owner src/host/dsh-adapter.js */
+  /** @owner src/host/coordination.js, src/host/dsh-adapter.js (legacy overwrite) */
   readSessionEvidence: any
   /** @owner src/host/session-pool.js */
   readSessionFolder: any
@@ -1280,7 +1498,7 @@ export interface HostRuntime {
   reconcileCapabilities: any
   /** @owner src/host/bot-tasks.js */
   reconcileEndedTask: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   reconcileLostWorks: any
   /** @owner src/host/plugins/index.js */
   reconcilePlugins: any
@@ -1290,11 +1508,13 @@ export interface HostRuntime {
   reconcileStoppedRoomTask: any
   /** @owner src/host/bot-tasks.js */
   reconcileTasksAfterRestart: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js */
   recordPairExchange: any
+  /** @owner src/host/delivery.js */
+  recordPairMessage: any
   /** @owner src/host/usage.js */
   recordUsage: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js */
   recordWorkProgress: any
   /** @owner src/host/parts.js */
   recoverGroupNewPart: any
@@ -1342,10 +1562,12 @@ export interface HostRuntime {
   releaseNotesView: any
   /** @owner src/host/session-lifecycle.js */
   releaseSession: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   rememberImReplyOrigin: any
   /** @owner src/host/remote.js */
   remoteRpc: any
+  /** @owner src/host/remote-tasks.js */
+  remoteTasks: any
   /** @owner src/host/agents.js */
   removeAgent: any
   /** @owner src/host/providers.js */
@@ -1364,15 +1586,17 @@ export interface HostRuntime {
   reorderSections: any
   /** @owner src/host/feed.js */
   replayFeed: any
+  /** @owner src/host/conv-replica.js */
+  replicaOpen: any
   /** @owner src/host/update.js */
   repoStars: any
   /** @owner src/host/approvals.js */
   requestActionApproval: any
   /** @owner src/host/requests.js */
   requestIdentity: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   resetBotLoops: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   resetPairLoop: any
   /** @owner src/host/extra-folders.js */
   resolvableExtraDirs: any
@@ -1390,11 +1614,13 @@ export interface HostRuntime {
   resolveModel: any
   /** @owner src/host/roster.js */
   resolveOwnedPreset: any
+  /** @owner src/host/tasks.js */
+  resolveTaskToken: any
   /** @owner src/host/channel.js */
   resolveUserQuestionWait: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   resolveWork: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js */
   resolveWorkForSession: any
   /** @owner src/host/workspace-panel.js */
   resolveWorkspaceRoot: any
@@ -1402,6 +1628,10 @@ export interface HostRuntime {
   resolveWorkspaceRoots: any
   /** @owner src/host/workspace-panel.js */
   resolveWorkspaceTarget: any
+  /** @owner src/host/handoffs.js */
+  restoreApiWorkSettlement: any
+  /** @owner src/host/delivery.js */
+  restoreSilentNotes: any
   /** @owner src/host/parts.js */
   restoreStepInput: any
   /** @owner src/host/turns.js */
@@ -1410,10 +1640,12 @@ export interface HostRuntime {
   resumePausedWork: any
   /** @owner src/host/groups.js */
   resumeRoomPause: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   resumeWork: any
   /** @owner src/host/local-agents/index.js */
   retainLocalAgentSession: any
+  /** @owner src/host/thread-queue.js */
+  retargetThreadSend: any
   /** @owner src/host/dsh-adapter.js */
   retireForegroundNotes: any
   /** @owner src/host/store.js */
@@ -1486,13 +1718,19 @@ export interface HostRuntime {
   roomWaiters: any
   /** @owner src/host/turns.js */
   roomWorkView: any
+  /** @owner src/host/turns.js */
+  rootWorkOf: any
   /** @owner src/host/dsh-adapter.js */
   rotateCoordRetryDelivery: any
   /** @owner src/host/models.js */
   routeRefused: any
+  /** @owner src/host/schedules.js */
+  routines: any
+  /** @owner src/host/bot-routines.js */
+  runDueRoutines: any
   /** @owner src/host/steer.js */
   runningJobs: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   sameWork: any
   /** @owner src/host/store.js */
   save: any
@@ -1502,7 +1740,7 @@ export interface HostRuntime {
   saveProviderModels: any
   /** @owner src/host/roster.js */
   saveSection: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js */
   scanDuplicateAdmission: any
   /** @owner src/host/groups.js */
   scanGroupInvites: any
@@ -1534,8 +1772,10 @@ export interface HostRuntime {
   secretEnvForSession: any
   /** @owner src/host/secrets.js */
   secrets: any
-  /** @owner src/host/capabilities.js, src/host/connectors/index.js, src/host/local-agents/index.js (legacy overwrite) */
+  /** @owner src/host/capabilities.js, src/host/capability-share.js, src/host/connectors/index.js, src/host/local-agents/index.js (legacy overwrite) */
   secretsChanged: any
+  /** @owner src/host/secrets.js */
+  secretsRev: any
   /** @owner src/host/secrets.js */
   secretStoreStatus: any
   /** @owner src/host/secrets.js */
@@ -1552,6 +1792,8 @@ export interface HostRuntime {
   selfOf: any
   /** @owner src/host/dsh-adapter.js */
   sendDirectContinuation: any
+  /** @owner src/host/thread-queue.js */
+  sendThreadTurn: any
   /** @owner src/host/channel.js */
   sendUser: any
   /** @owner src/host/deepseek-services.js */
@@ -1582,10 +1824,14 @@ export interface HostRuntime {
   setCacheAffinity: any
   /** @owner src/host/appearance.js */
   setChatBackground: any
+  /** @owner src/host/federation.js */
+  setFederationLevel: any
   /** @owner src/host/roster.js */
   setFlags: any
-  /** @owner src/host/roster.js */
+  /** @owner src/host/node-team.js, src/host/roster.js (legacy overwrite) */
   setMain: any
+  /** @owner src/host/node-config.js */
+  setNodeConcurrency: any
   /** @owner src/host/permissions.js */
   setPermission: any
   /** @owner src/host/providers.js */
@@ -1600,20 +1846,26 @@ export interface HostRuntime {
   settleEffortReplay: any
   /** @owner src/host/issue-report.js */
   settleIssueReport: any
+  /** @owner src/host/joined-turn.js */
+  settleJoinedTurn: any
   /** @owner src/host/groups.js */
   settleRoomBatches: any
   /** @owner src/host/room-reports.js */
   settleRoomReports: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   settleSubWork: any
   /** @owner src/host/dsh-adapter.js */
   settleUnadmittedDelivery: any
   /** @owner src/host/groups.js */
   settleUnadmittedRoomCall: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   setWorkTargetSession: any
   /** @owner src/host/steer.js */
   shadowShells: any
+  /** @owner src/host/secrets.js */
+  sharedSecretNames: any
+  /** @owner src/host/secrets.js */
+  sharedSecretsForNodes: any
   /** @owner src/host/bot-tasks.js */
   shouldMoveForeground: any
   /** @owner src/host/bot-tasks.js */
@@ -1652,10 +1904,14 @@ export interface HostRuntime {
   state: any
   /** @owner index.js */
   statePath: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   statusOf: any
   /** @owner src/host/turns.js */
   steeredView: any
+  /** @owner src/host/steer-latency.js */
+  steerLatencyStats: any
+  /** @owner src/host/steer.js */
+  steerPhaseOf: any
   /** @owner src/host/steer.js */
   steerQueued: any
   /** @owner src/host/turns.js */
@@ -1666,6 +1922,10 @@ export interface HostRuntime {
   stopBlockedPartRuns: any
   /** @owner src/host/turns.js */
   stopChat: any
+  /** @owner src/host/handoffs.js */
+  stopHandedOn: any
+  /** @owner src/host/joined-prompt.js */
+  stopJoinedTurn: any
   /** @owner src/host/bot-tasks.js */
   stopMemberRoomTasks: any
   /** @owner src/host/groups.js */
@@ -1692,15 +1952,19 @@ export interface HostRuntime {
   stopSubagent: any
   /** @owner src/host/turns.js */
   stopSubagents: any
-  /** @owner src/host/bot-tasks.js */
+  /** @owner src/host/bot-tasks.js, src/host/node-cards.js (legacy overwrite) */
   stopTask: any
+  /** @owner src/host/handoffs.js */
+  stopWaitingIn: any
+  /** @owner src/host/turns.js */
+  stopWorkTurns: any
   /** @owner src/host/groups.js */
   subagentFailureNotice: any
   /** @owner src/host/turns.js */
   subagentsForWork: any
   /** @owner src/host/feed.js */
   subscribeFeed: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   subWorkRun: any
   /** @owner src/host/turns.js */
   suppressToolJobs: any
@@ -1722,7 +1986,7 @@ export interface HostRuntime {
   tagUsage: any
   /** @owner src/host/im/index.js */
   taintRoomImOrigin: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   takenWork: any
   /** @owner src/host/channel.js */
   takeOwnerComposerPrompt: any
@@ -1758,6 +2022,8 @@ export interface HostRuntime {
   teamWriteLease: any
   /** @owner src/host/telemetry.js */
   telemetry: any
+  /** @owner src/host/joined-prompt.js */
+  tellNodeToStop: any
   /** @owner src/host/workspace-panel.js */
   terminalDispose: any
   /** @owner src/host/workspace-panel.js */
@@ -1766,6 +2032,14 @@ export interface HostRuntime {
   testProvider: any
   /** @owner src/host/thinking.js */
   thinkingOf: any
+  /** @owner src/host/store.js */
+  threadOf: any
+  /** @owner src/host/thread-queue.js */
+  threadQueueCancel: any
+  /** @owner src/host/thread-queue.js */
+  threadQueueLive: any
+  /** @owner src/host/store.js */
+  threadsOfBot: any
   /** @owner src/host/memory.js */
   tidyMemoryNow: any
   /** @owner src/host/memory.js */
@@ -1783,6 +2057,8 @@ export interface HostRuntime {
   /** @owner src/host/turns.js */
   turnsView: any
   /** @owner src/host/channel.js */
+  turnTracker: any
+  /** @owner src/host/channel.js */
   uiLanguage: any
   /** @owner src/host/channel.js */
   uiLocale: any
@@ -1792,10 +2068,14 @@ export interface HostRuntime {
   unblockTasks: any
   /** @owner src/host/delivery.js */
   undeliveredReplyOf: any
-  /** @owner src/host/resume.js */
+  /** @owner src/host/resume-scheduler.js, src/host/resume.js (legacy overwrite) */
   unreadOf: any
+  /** @owner src/host/delivery.js */
+  unreadWorkNotes: any
   /** @owner src/host/roster.js */
   updateBot: any
+  /** @owner src/host/store.js */
+  updateBySessionId: any
   /** @owner src/host/update.js */
   updateCheck: any
   /** @owner src/host/roster.js */
@@ -1804,7 +2084,7 @@ export interface HostRuntime {
   updateStart: any
   /** @owner src/host/update.js */
   updateView: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   upstreamOf: any
   /** @owner src/host/usage.js */
   usageDayRows: any
@@ -1824,13 +2104,13 @@ export interface HostRuntime {
   waitForModel: any
   /** @owner src/host/store.js */
   waitForRestore: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js */
   waitForResultPrunes: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   waitingView: any
   /** @owner src/host/approvals.js, src/host/computer/index.js (legacy overwrite) */
   waitsForApproval: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   waitsWork: any
   /** @owner src/host/groups.js */
   wakeRoomClarification: any
@@ -1842,6 +2122,8 @@ export interface HostRuntime {
   wasFallbackYielded: any
   /** @owner src/host/delivery.js */
   wasReplyDelivered: any
+  /** @owner src/host/dsh-adapter.js */
+  withdrawStoppedDelivery: any
   /** @owner src/host/local-agents/index.js */
   withLocalAgentWorkspaceModels: any
   /** @owner src/host/groups.js */
@@ -1854,19 +2136,25 @@ export interface HostRuntime {
   withSessionLease: any
   /** @owner src/host/models.js */
   withSessionModelScope: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   workAsker: any
   /** @owner src/host/folders.js */
   workDirOf: any
   /** @owner src/host/folders.js */
   workFolder: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/dsh-adapter.js */
+  workHasExternalActivity: any
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   workImOrigin: any
   /** @owner src/host/groups.js */
   workingInRoom: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/delivery.js */
+  workNotesAtStep: any
+  /** @owner src/host/delivery.js */
+  workNoteTaken: any
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   workOf: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   workRefOf: any
   /** @owner src/host/groups.js */
   workRoomTurn: any
@@ -1876,8 +2164,12 @@ export interface HostRuntime {
   workspaceMediaRequest: any
   /** @owner src/host/models.js */
   workspaceModels: any
-  /** @owner src/host/handoffs.js */
+  /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   workStateOf: any
+  /** @owner src/host/handoffs.js */
+  workTurnEnded: any
+  /** @owner src/host/turns.js */
+  workTurnSessionOf: any
   /** @owner src/host/turns.js */
   workView: any
   /** @owner src/host/store.js */
@@ -1892,7 +2184,6 @@ export interface HostRuntime {
   yieldRoomTurn: any
   /** @owner src/host/dsh-adapter.js */
   yieldToolTurn: any
-  clearFallbackYield: any
 
   // Documented external / host / test injection seams
   /** @externalHook test timing override in capabilities.js */

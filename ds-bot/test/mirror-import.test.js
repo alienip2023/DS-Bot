@@ -5,7 +5,7 @@ import { describe, it } from 'node:test'
 import { importHistory } from '../src/host/mirror.js'
 
 // Real Session from dsh-session (validates event shapes)
-const { Session } = await import('@deepseek-ai/dsh-session')
+const { Session } = await import('./session-fixture.js')
 const makeSession = () => new Session('test-import-' + Math.random().toString(36).slice(2))
 
 describe('importHistory', () => {

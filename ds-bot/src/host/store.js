@@ -1799,6 +1799,7 @@ export function install(rt) {
       indexPast(bot.segments, { botId })
       const currentSid = chatOf(botId)
       if (sessionIdOf(currentSid) !== undefined) {
+        indexOwn(currentSid)
         chatOwners.set(currentSid, botId)
         if (sessionIdOf(bot.cacheAffinitySessionId) === currentSid) {
           setCacheAffinity(currentSid, bot.cacheAffinityId)
