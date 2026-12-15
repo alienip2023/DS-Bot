@@ -539,8 +539,12 @@ test('reply origin: #2033 a mixed launch turn carries no launch origin forward',
   s.imTurn('a')
   s.emitEvent('a', 'job/registered', { jobId: 'bash-mixed', owner: 'a' })
   // A conflicting IM claim mixes the turn before it ends.
-  await dm(s, 'u2', 'conflicting request')
-  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: s.prompts.at(-1).requestId }, content: [{ type: 'text', text: 'conflicting' }] })
+  const originalRequest = s.prompts.at(-1).requestId
+  await dm(s, 'u2', '/steer conflicting request')
+  const secondPrompt = s.prompts.at(-1)
+  assert.notEqual(secondPrompt.requestId, originalRequest, 'the second chat must be admitted')
+  assert.equal(secondPrompt.mode, 'steer')
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: secondPrompt.requestId }, content: [{ type: 'text', text: 'conflicting' }] })
   reply(s, 'mixed turn answer')
   endTurn(s, 1)
   await s.flush()

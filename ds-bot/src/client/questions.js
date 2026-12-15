@@ -9,7 +9,7 @@ import { useDockHold } from './card-hold.js'
 import { blockingQuestionId } from './question-draft.js'
 import { SPRING_SHAPE, SPRING_SLIDE, reducedEffects, reducedMotion, useMorph } from './motion.js'
 import { heldCardKey } from './sources.js'
-import { ViewCard } from './ui/card.js'
+import { CardDock, ViewCard } from './ui/card.js'
 import { wrapCellBoundary } from './error-boundary.js'
 
 // -------------------------------------------------------------------------
@@ -389,7 +389,7 @@ export function PendingQuestion({ sessionId, question, actions, inline, enterToS
     })
   }
   const onDismiss = () => run(() => actions.dismissQuestion(sessionId), { outcome: 'dismissed' })
-  return h('div', { ref: boxRef, className: bare ? 'bt-q-hold' : (inline ? 'bt-q-inline' : 'bt-q-dock') },
+  return h(bare || inline ? 'div' : CardDock, { ref: boxRef, className: bare ? 'bt-q-hold' : inline ? 'bt-q-inline' : undefined },
     h(QuestionView, { key: question.id, question, initialOwn, onOwnChange, onAnswer, onDismiss, onInteract: hold, busy, ownAnswer: question.allowCustom === true, raised: !inline, enterToSend }))
 }
 
@@ -444,7 +444,7 @@ export function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, act
   if (!visible) {
     if (question === undefined && exiting) {
       return wrapCellBoundary(
-        h('div', { className: 'bt-q-dock', 'data-leaving': '' },
+        h(CardDock, { 'data-leaving': '' },
           h(QuestionView, { key: exiting.id, question: exiting, busy: true, ownAnswer: exiting.allowCustom === true, raised: true, enterToSend })),
         { name: 'ask_user', resetKey: `${sessionId}:${exiting.id}:leaving`, raised: true, actions },
       )

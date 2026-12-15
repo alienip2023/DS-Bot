@@ -1,3 +1,4 @@
+import { LAYER } from './ui/layers.js'
 // #1815: replace DSH's misplaced Firefox Menu until its positioning is fixed.
 import { createElement as h, Fragment, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
@@ -59,7 +60,7 @@ export function PreferenceSelect({ label, value, options, disabled, pick }) {
     }, selected?.label ?? (options.length === 0 ? t('Loading…') : value ?? '')),
     menu.shownPlace ? createPortal(h('div', {
       ref: menu.menu, role: 'menu', 'aria-label': label, className: 'bt-menu',
-      'data-leaving': menu.leaving ? '' : undefined, style: { ...menu.shownPlace, overflowY: 'auto', zIndex: 1100 },
+      'data-leaving': menu.leaving ? '' : undefined, style: { ...menu.shownPlace, overflowY: 'auto', zIndex: LAYER.SETTINGS_SELECT },
       onKeyDown: (event) => { if (event.key === 'Tab') menu.close() },
     }, options.map(option => h('button', {
       key: option.id, type: 'button', role: 'menuitemradio', 'aria-checked': option.id === value,

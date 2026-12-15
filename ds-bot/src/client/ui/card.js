@@ -295,8 +295,8 @@ export function CardShell({
 }
 
 // Unified stack container for composer-top interactive cards.
-export function CardDock({ className = '', children }) {
-  return h('div', { className: className ? `bt-card-dock ${className}` : 'bt-card-dock' }, children)
+export function CardDock({ className = '', children, ...props }) {
+  return h('div', { ...props, className: className ? `bt-card-dock ${className}` : 'bt-card-dock' }, children)
 }
 
 export const CARD_CSS = `

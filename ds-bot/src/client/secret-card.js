@@ -11,7 +11,7 @@ import { SPRING_POP, SPRING_SHAPE, Segmented, reducedMotion, spring } from './mo
 import { useDockHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
-import { ViewCard } from './ui/card.js'
+import { CardDock, ViewCard } from './ui/card.js'
 
 const MIN_VALUE = 4
 const MAX_OP_REF_LENGTH = 512
@@ -325,7 +325,7 @@ export function SecretDock({ sessionId, useRoster, useCards, useHeldCards, actio
   const drawn = entry => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey('secret', entry.id)] > 0)
   const waiting = (roster.secretRequests?.[bot.id] ?? []).filter(entry => entry.roomId === undefined && entry.status === 'pending' && !drawn(entry))
   if (waiting.length === 0) return null
-  return h('div', { className: 'bt-q-dock bt-secret-dock' }, waiting.map(request => h(SecretCard, { key: JSON.stringify([sessionId, request.id, request.kind]), sessionId, bot, request, roster, actions })))
+  return h(CardDock, { className: 'bt-secret-dock' }, waiting.map(request => h(SecretCard, { key: JSON.stringify([sessionId, request.id, request.kind]), sessionId, bot, request, roster, actions })))
 }
 
 // -------------------------------------------------------------------------

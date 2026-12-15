@@ -41,15 +41,16 @@ import { HeaderPill } from './header.js'
 import { watchAgentTerminals } from './agent-terminals.js'
 import { ComposerPlus, ComposerVoice, DraftKeeper, menuIcons } from './composer.js'
 import { CHATS_SOURCE, atSources } from './at-menu.js'
-import { BtwDock, BtwTurnTail } from './btw.js'
+import { BtwTurnTail } from './btw.js'
 import { SIDE_CSS, sideSource } from './side-chat.js'
 import { SIDE_APP_CSS } from './side-app-styles.js'
 import { VOICE_BUNDLE, closingReplyText, requestPreparation } from './speech.js'
-import { QuestionCard, QuestionDock } from './questions.js'
-import { AnsweredReply, WidgetDock, WIDGET_CSS } from './widget-cell.js'
+import { AnsweredReply, WIDGET_CSS } from './widget-cell.js'
 import { CHANGES_CSS } from './changes-card.js'
-import { HandoffDock, HANDOFF_CSS } from './handoff-card.js'
-import { AppAccessDock, ComputerHandoffDock, ComputerIndicator, COMPUTER_CSS } from './computer.js'
+import { HANDOFF_CSS } from './handoff-card.js'
+import { PluginTail } from './plugin-tail.js'
+import { isJoinedRemote } from './joined-errors.js'
+import { ComputerIndicator, COMPUTER_CSS } from './computer.js'
 import { installHeaderNavigation } from './header-navigation.js'
 import { AssistantCell, TriggerCell, ProfileUpdateCell, TurnProcessCell, Nothing, CellEmpty, TurnTailCell, ToolCell, WorkTurnTail } from './cells.js'
 
@@ -58,12 +59,12 @@ import { fileMentionSource } from './mention-source.js'
 import { FailureCell, TURN_ERROR_CSS } from './turn-error.js'
 import { coversConversation, Overlays } from './overlays.js'
 import { BROWSER_CSS } from './browser-pane.js'
-import { SECRET_CSS, SecretDock } from './secret-card.js'
-import { ConnectorDock, MailDock, CONNECTOR_CSS } from './connectors.js'
+import { SECRET_CSS } from './secret-card.js'
+import { CONNECTOR_CSS } from './connectors.js'
 import { CONNECTORS_PAGE_CSS } from './connectors-page.js'
 import { PROVIDERS_CSS } from './providers-page.js'
-import { LearningDock, LearningTurnTail, PendingLearning, LEARNING_CSS } from './learning-card.js'
-import { MODEL_CSS, ModelChoiceDock, DeepSeekSignIn } from './model-menu.js'
+import { LearningTurnTail, PendingLearning, LEARNING_CSS } from './learning-card.js'
+import { MODEL_CSS, DeepSeekSignIn } from './model-menu.js'
 import { AGENT_PRESET_CSS } from './agent-preset-menu.js'
 import { BOT_SETTINGS_CSS } from './bot-settings.js'
 import { BOT_MODELS_CSS } from './bot-models-page.js'
@@ -98,7 +99,7 @@ import { ErrorToast, FEEDBACK_CSS } from './feedback.js'
 import { PRIVACY_CSS } from './privacy-page.js'
 import { ABOUT_CSS } from './about.js'
 import { INBOX_CSS } from './inbox.js'
-import { MEMBER_CSS, MemberDock } from './member-status.js'
+import { MEMBER_CSS } from './member-status.js'
 import { APPROVAL_CARD_CSS } from './approval-card.js'
 import { TASK_CSS } from './task-board.js'
 import { DELEGATIONS_CSS } from './group-delegations.js'
@@ -110,7 +111,7 @@ import { BotMention, USER_MESSAGE_CSS, UserMessageCell, canDrawUserMessages, ins
 import { BOT_MENTION_ID, installBotMentionRule } from './user-text-rule.js'
 import { SessionQueueDock, QUEUE_CSS } from './queue-dock.js'
 import { PASTE_CSS } from './paste-card.js'
-import { DSH_PASTE_CSS, PasteDock, PasteGuard } from './paste-card-dsh.js'
+import { DSH_PASTE_CSS, PasteGuard } from './paste-card-dsh.js'
 import { OPENING_CSS, bindOpeningWait } from './opening.js'
 import { noticeApprovals } from './approval-notices.js'
 import { listedOpener } from './open-listed.js'
@@ -127,6 +128,8 @@ import { TextSelectionAction, ANNOTATION_CSS } from './text-annotation.js'
 import { installAgentForks } from './agent-fork.js'
 import { watchBotCompletions } from './bot-completions.js'
 import { callServiceMethod, createSessionStatusSource, hasContextProperty, readServiceMember } from './host-service.js'
+
+const SuppressTakeover = () => h('span', { 'data-bt-suppress-takeover': '', hidden: true })
 
 export const inject = ['sessions', 'uiWorkspace', 'uiConversation', 'uiSession', 'slots', 'theme', 'layout']
 
@@ -1107,11 +1110,25 @@ export function apply(ctx) {
       return () => {}
     }
   }
-  // Enter on an empty composer while the Bot works sends the user's queued
-  // messages into the running turn (the "+" owns the key; #839).
+  // Enter on an empty composer sends the user's queued messages (the "+" owns the key; #839).
   actions.steerQueued = async (sessionId) => {
     const session = ctx.sessions.binding(sessionId)?.session
     if (session === undefined) return
+    if (session.getSnapshot?.()?.running === false) {
+      const snapshot = roster.getSnapshot()
+      if (snapshot.roomsById?.[sessionId] !== undefined || isJoinedRemote(snapshot.byId?.[sessionId])) return
+      const queued = session.projections?.faceOf?.('inbox')?.getSnapshot?.()?.['next-turn'] ?? []
+      const itemIds = queued.filter(item => item?.source?.kind === 'user' && typeof item.id === 'string').map(item => item.id)
+      if (itemIds.length === 0) return
+      const sendError = () => actions.reportError(new Error(t('Couldn’t send the queued message. Try again.')), 'queue')
+      try {
+        const result = await call('session-queue-update', { sessionId, itemIds, action: { kind: 'send-all' } })
+        if (result?.accepted === false && result.code !== 'session/queue-item-not-found') sendError()
+      } catch {
+        sendError()
+      }
+      return
+    }
     const steerBatch = roster.getSnapshot().byId?.[sessionId] !== undefined
       ? async (ids) => {
           try {
@@ -1475,28 +1492,16 @@ export function apply(ctx) {
     () => shadow('conversation.input.model', { priority: BOT_PRIORITY }, Nothing),
     () => shadow('conversation.composer.dock', { id: 'activity', order: 0, priority: BOT_PRIORITY }, Nothing),
     () => shadow('conversation.composer.dock', { id: 'usage', order: 1, priority: BOT_PRIORITY }, Nothing),
-    () => shadow('conversation.composer.dock', { id: 'btw', order: 2, priority: BOT_PRIORITY, inject: face }, BtwDock),
+    () => shadow('conversation.composer.dock', { id: 'btw', order: 2, priority: BOT_PRIORITY }, Nothing),
     () => shadow('conversation.input.left', { id: 'bot-draft', order: -120, inject: face }, DraftKeeper),
     () => shadow('conversation.input.left', { id: 'bot-paste', order: -110, inject: face }, PasteGuard),
     () => shadow('conversation.input.left', { id: 'bot-plus', order: -100, inject: face }, ComposerPlus),
     () => shadow('conversation.input.right', { id: 'bot-voice', order: 100, inject: face }, ComposerVoice),
     () => shadow('conversation.composer', {
       priority: BOT_PRIORITY,
-      inject: face,
-      select: owner => (owner.pendingInteraction?.kind === 'question' ? owner.pendingInteraction : null),
-    }, QuestionCard),
-    () => shadow('conversation.input.dock', { id: 'bot-paste', order: -130, inject: face }, PasteDock),
-    () => shadow('conversation.input.dock', { id: 'bot-members', order: -120, inject: face }, MemberDock),
-    () => shadow('conversation.input.dock', { id: 'bot-model', order: -110, inject: face }, ModelChoiceDock),
-    () => shadow('conversation.input.dock', { id: 'bot-question', order: -100, inject: face }, QuestionDock),
-    () => shadow('conversation.input.dock', { id: 'bot-view', order: -95, inject: face }, WidgetDock),
-    () => shadow('conversation.input.dock', { id: 'bot-secret', order: -90, inject: face }, SecretDock),
-    () => shadow('conversation.input.dock', { id: 'bot-connector', order: -89, inject: face }, ConnectorDock),
-    () => shadow('conversation.input.dock', { id: 'bot-mail', order: -88, inject: face }, MailDock),
-    () => shadow('conversation.input.dock', { id: 'bot-handoff', order: -85, inject: face }, HandoffDock),
-    () => shadow('conversation.input.dock', { id: 'bot-computer-handoff', order: -84, inject: face }, ComputerHandoffDock),
-    () => shadow('conversation.input.dock', { id: 'bot-computer-app', order: -83, inject: face }, AppAccessDock),
-    () => shadow('conversation.input.dock', { id: 'bot-learning', order: 850, priority: BOT_PRIORITY, inject: face }, LearningDock),
+      select: owner => (owner.pendingInteraction?.kind === 'question' || owner.pendingInteraction?.kind === 'approval' ? owner.pendingInteraction : null),
+    }, SuppressTakeover),
+    () => shadow('conversation.input.dock', { id: 'bot-tail', order: -100, priority: BOT_PRIORITY, inject: face }, PluginTail),
     // The shell's own queue dock lists every queued inbox row as the user's
     // drafts — including the team's relayed mail. Reusing its id puts ours in
     // its cell; it lists only the sends the user authored (#663).

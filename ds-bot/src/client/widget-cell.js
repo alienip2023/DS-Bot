@@ -12,6 +12,8 @@ import { asText, checkShownView, choiceValue, inputDefault, resolve, viewInputs,
 import { wrapCellBoundary } from './error-boundary.js'
 import { SettledViewBody, ViewCard, ViewMenuList, WidgetView } from './view-card.js'
 
+import { CardDock } from './ui/card.js'
+
 const Card = ViewCard
 export { ViewCard, ViewMenuList, WidgetView }
 
@@ -192,7 +194,7 @@ export function PendingView({ sessionId, view, actions, inline, bare = false }) 
     })
   }
   const onDismiss = () => run(() => actions.dismissView(sessionId))
-  return h('div', { ref: boxRef, className: bare ? 'bt-q-hold' : (inline ? 'bt-q-inline' : 'bt-q-dock'), onFocusCapture: hold, onPointerDownCapture: hold },
+  return h(bare || inline ? 'div' : CardDock, { ref: boxRef, className: bare ? 'bt-q-hold' : inline ? 'bt-q-inline' : undefined, onFocusCapture: hold, onPointerDownCapture: hold },
     h(Card, { key: view.id, title: view.title ?? '', view: view.view, onSubmit, onDismiss, busy, raised: !inline }))
 }
 
@@ -270,7 +272,7 @@ export function WidgetDock({ sessionId, useRoster, useCards, useHeldCards, actio
   if (!visible) {
     if (view === undefined && exiting) {
       return wrapCellBoundary(
-        h('div', { className: 'bt-q-dock', 'data-leaving': '' },
+        h(CardDock, { 'data-leaving': '' },
           h(Card, { key: exiting.id, title: exiting.title ?? '', view: exiting.view, busy: true, raised: true })),
         { name: 'show_view', resetKey: `${sessionId}:${exiting.id}:leaving`, raised: true, actions },
       )

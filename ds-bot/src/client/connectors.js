@@ -5,6 +5,7 @@ import { createElement as h, useEffect, useRef, useState, useSyncExternalStore }
 import { MaskedInput } from './secret-card.js'
 import { Switch, SwitchRow } from './bot-settings.js'
 import { Segmented, useMorph } from './motion.js'
+import { CardDock } from './ui/card.js'
 import { openPage, reserveWindow } from './open-window.js'
 import { contentText, currentPart } from './text.js'
 import { useDockHold } from './card-hold.js'
@@ -557,7 +558,7 @@ export function ConnectorDock({ sessionId, useRoster, useCards, useHeldCards, ac
   const drawn = entry => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey('connector', entry.id)] > 0)
   const waiting = (roster.connectorRequests?.[bot.id] ?? []).filter(entry => entry.status === 'pending' && !drawn(entry))
   if (waiting.length === 0) return null
-  return h('div', { className: 'bt-q-dock bt-secret-dock' }, waiting.map(request => h(ConnectorCard, { key: request.id, sessionId, bot, request, actions })))
+  return h(CardDock, { className: 'bt-secret-dock' }, waiting.map(request => h(ConnectorCard, { key: request.id, sessionId, bot, request, actions })))
 }
 
 const RULE_LABELS = {
@@ -699,7 +700,7 @@ export function MailDock({ sessionId, useRoster, useCards, useHeldCards, actions
   const drawn = entry => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey('mail', entry.id)] > 0)
   const waiting = (roster.mailRequests?.[bot.id] ?? []).filter(entry => entry.status === 'pending' && !drawn(entry))
   if (waiting.length === 0) return null
-  return h('div', { className: 'bt-q-dock bt-secret-dock' }, waiting.map(request => h(MailSendCard, { key: request.id, sessionId, bot, request, roster, actions })))
+  return h(CardDock, { className: 'bt-secret-dock' }, waiting.map(request => h(MailSendCard, { key: request.id, sessionId, bot, request, roster, actions })))
 }
 
 export const CONNECTOR_CSS = `

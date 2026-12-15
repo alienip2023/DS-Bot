@@ -64,16 +64,9 @@
       "cubic-bezier(.22,1,.36,1)": 1
     }
   },
+  "deepViewImports": {},
+  "dialogCarrierEscapes": {},
   "dialogs": {
-    "app/ui/src/engine-settings.js": {
-      "role:'alertdialog'": 1
-    },
-    "app/ui/src/image-lightbox.js": {
-      "role:'dialog'": 1
-    },
-    "app/ui/src/settings-entry-lazy.js": {
-      "role:'dialog'": 1
-    },
     "ds-bot/src/client/bot-settings.js": {
       "role:'dialog'": 1
     },
@@ -110,9 +103,6 @@
     "ds-bot/src/client/reload-recovery.js": {
       "role:'alertdialog'": 1
     },
-    "ds-bot/src/client/settings-palette.js": {
-      "role:'dialog'": 1
-    },
     "ds-bot/src/client/settings-tour.js": {
       "role:'dialog'": 1
     },
@@ -133,10 +123,8 @@
       "role:'dialog'": 1
     }
   },
+  "layerSpecks": {},
   "selects": {
-    "app/ui/src/classic-session-ui.js": {
-      "h('select')": 2
-    },
     "ds-bot/src/client/bot-connect-page.js": {
       "h('select')": 1
     },

@@ -12,6 +12,8 @@ import { SPRING_SHAPE, spring } from '../motion.js'
 import { ESCAPE_PRIORITY, useCloseLayer, useEscape, useModalFocusTrap } from '../overlay-hooks.js'
 import { t } from '../i18n.js'
 
+const MASK_LAYERS = { privacy: 'bt-priv-layer', releaseNotes: 'bt-rn-layer' }
+
 export function Dialog({
   open = true,
   leaving = false,
@@ -25,8 +27,8 @@ export function Dialog({
   closeOnBackdrop = true,
   escapePriority = ESCAPE_PRIORITY.DIALOG,
   className = '',
-  maskClassName = '',
-  scrimClassName = '',
+  layer,
+  scrim,
   scrimStyle = undefined,
   onKeyDownCapture = undefined,
   dialogRef: externalRef = null,
@@ -63,7 +65,8 @@ export function Dialog({
 
   const sizeClass = size === 'sm' ? 'bt-ui-dialog-sm' : size === 'lg' ? 'bt-ui-dialog-lg' : ''
   const dialogClasses = ['bt-ui-dialog', sizeClass, className].filter(Boolean).join(' ')
-  const maskClasses = ['bt-ui-dialog-mask', maskClassName].filter(Boolean).join(' ')
+  const maskClasses = ['bt-ui-dialog-mask', MASK_LAYERS[layer]].filter(Boolean).join(' ')
+  const hasScrim = scrim === 'blur'
   const handleBackdrop = () => {
     if (closeOnBackdrop && !leaving) onClose?.()
   }
@@ -72,18 +75,18 @@ export function Dialog({
     ref: setMaskRef,
     className: maskClasses,
     'data-bt-dialog-mask': '',
-    'data-has-scrim': scrimClassName ? '' : undefined,
+    'data-has-scrim': hasScrim ? '' : undefined,
     'data-leaving': leaving ? '' : undefined,
     onKeyDownCapture,
-    onMouseDown: !scrimClassName ? (event) => {
+    onMouseDown: !hasScrim ? (event) => {
       if (event.button === 0 && event.target === event.currentTarget) handleBackdrop()
     } : undefined,
-    onClick: !scrimClassName ? (event) => {
+    onClick: !hasScrim ? (event) => {
       if (event.target === event.currentTarget && event.detail === 0) handleBackdrop()
     } : undefined,
   },
-  scrimClassName ? h('div', {
-    className: scrimClassName,
+  hasScrim ? h('div', {
+    className: 'bt-scrim',
     style: scrimStyle,
     'data-bt-dialog-scrim': '',
     'aria-hidden': true,
@@ -125,7 +128,7 @@ export function Dialog({
 }
 
 export const DIALOG_CSS = `
-:where(.bt-ui-dialog-mask){position:fixed;inset:0;z-index:65;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(0,0,0,.32);box-sizing:border-box;animation:bt-veil-in .18s ease-out backwards}
+:where(.bt-ui-dialog-mask){position:fixed;inset:0;z-index:var(--bt-z-popover);display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(0,0,0,.32);box-sizing:border-box;animation:bt-veil-in .18s ease-out backwards}
 :where(.bt-ui-dialog-mask[data-has-scrim]){background:transparent}
 :where(.bt-ui-dialog-mask[data-leaving]){opacity:0;pointer-events:none;transition:opacity .16s ease}
 :where(:is(html[data-windows-titlebar],html[data-platform=darwin]):not([data-fullscreen]) .bt-ui-dialog-mask){padding-top:max(20px,var(--bt-titlebar-h,var(--dsb-band,40px)))}

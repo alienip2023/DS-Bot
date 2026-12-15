@@ -150,8 +150,8 @@ export function TelemetryNotice({ actions, leaving = false, onDone }) {
     ariaLabelledBy: 'bt-priv-title',
     closeOnBackdrop: false,
     onClose: () => { if (!leaving) finish(false, false) },
-    maskClassName: 'bt-priv-layer',
-    scrimClassName: 'bt-scrim',
+    layer: 'privacy',
+    scrim: 'blur',
     className: 'bt-priv-dialog',
   },
   h('div', { className: 'bt-priv-head' },
@@ -183,7 +183,7 @@ export function TelemetryNotice({ actions, leaving = false, onDone }) {
 
 export const PRIVACY_CSS = `
 .bt-priv-banner{margin:0 4px 12px;color:var(--bt-warn)}
-.bt-priv-layer{position:fixed;inset:0;z-index:65;display:flex;align-items:center;justify-content:center;padding:16px}
+.bt-priv-layer{position:fixed;inset:0;z-index:var(--bt-z-popover);display:flex;align-items:center;justify-content:center;padding:16px}
 .bt-priv-layer[data-leaving] .bt-scrim{opacity:0;transition:opacity .16s ease-out}
 .bt-priv-layer[data-leaving] .bt-priv-dialog{animation:bt-dialog-sink .16s ease-in forwards}
 .bt-priv-dialog{position:relative;z-index:1;width:min(460px,100%);background:var(--bt-main);color:var(--bt-ink);border:.5px solid var(--bt-line-2);border-radius:16px;box-shadow:0 24px 80px rgba(0,0,0,.24);padding:20px;display:flex;flex-direction:column;gap:14px;animation:bt-dialog-rise ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
