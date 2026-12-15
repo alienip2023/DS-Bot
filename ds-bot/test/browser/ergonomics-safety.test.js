@@ -9,7 +9,14 @@ import { openBotBrowser } from '../../src/host/browser/session.js'
 
 test('type() fallback refuses write/payment buttons, wrapped/dynamic/iframe credit-card fields, and off-target focus redirects', { timeout: 25_000 }, async (t) => {
   const profileRoot = mkdtempSync(join(tmpdir(), 'ds-bot-type-safety-'))
-  t.after(() => rmSync(profileRoot, { recursive: true, force: true }))
+  let session
+  t.after(async () => {
+    try {
+      await session?.close()
+    } finally {
+      rmSync(profileRoot, { recursive: true, force: true, maxRetries: 5 })
+    }
+  })
   const clicks = { pay: 0, del: 0, pub: 0 }
   const server = createServer((req, res) => {
     if (req.url === '/hit/pay') { clicks.pay += 1; res.end('ok'); return }
@@ -39,8 +46,7 @@ test('type() fallback refuses write/payment buttons, wrapped/dynamic/iframe cred
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(() => server.close())
   const { port } = server.address()
-  const session = await openBotBrowser({ botId: 'b1', profileRoot, headless: true, downloadGraceMs: 10 })
-  t.after(() => session.close())
+  session = await openBotBrowser({ botId: 'b1', profileRoot, headless: true, downloadGraceMs: 10 })
 
   const snap = await session.open(`http://127.0.0.1:${port}/`)
   const refOf = label => {
@@ -66,7 +72,14 @@ test('type() fallback refuses write/payment buttons, wrapped/dynamic/iframe cred
 
 test('runScript no-done fallback and items/findRef preserve unobserved unknown-write lock', { timeout: 25_000 }, async (t) => {
   const profileRoot = mkdtempSync(join(tmpdir(), 'ds-bot-script-unknown-'))
-  t.after(() => rmSync(profileRoot, { recursive: true, force: true }))
+  let session
+  t.after(async () => {
+    try {
+      await session?.close()
+    } finally {
+      rmSync(profileRoot, { recursive: true, force: true, maxRetries: 5 })
+    }
+  })
   const pendingResponses = []
   let posts = 0
   const server = createServer((req, res) => {
@@ -86,8 +99,7 @@ test('runScript no-done fallback and items/findRef preserve unobserved unknown-w
     server.close()
   })
   const { port } = server.address()
-  const session = await openBotBrowser({ botId: 'b1', profileRoot, headless: true, actionTimeout: 600, downloadGraceMs: 10 })
-  t.after(() => session.close())
+  session = await openBotBrowser({ botId: 'b1', profileRoot, headless: true, actionTimeout: 600, downloadGraceMs: 10 })
 
   const url = `http://127.0.0.1:${port}/`
   const fallback = await gateScope.run(async () => {}, () => session.runScript(`
@@ -110,7 +122,14 @@ test('runScript no-done fallback and items/findRef preserve unobserved unknown-w
 
 test('type() with submit=true presses Enter on the inner editable for wrapped inputs without regressing direct inputs', { timeout: 25_000 }, async (t) => {
   const profileRoot = mkdtempSync(join(tmpdir(), 'ds-bot-type-submit-'))
-  t.after(() => rmSync(profileRoot, { recursive: true, force: true }))
+  let session
+  t.after(async () => {
+    try {
+      await session?.close()
+    } finally {
+      rmSync(profileRoot, { recursive: true, force: true, maxRetries: 5 })
+    }
+  })
   const events = {
     searchSubmits: [],
     directSubmits: [],
@@ -190,8 +209,7 @@ test('type() with submit=true presses Enter on the inner editable for wrapped in
   t.after(() => server.close())
   const { port } = server.address()
   const baseUrl = `http://127.0.0.1:${port}/`
-  const session = await openBotBrowser({ botId: 'b1', profileRoot, headless: true, downloadGraceMs: 10 })
-  t.after(() => session.close())
+  session = await openBotBrowser({ botId: 'b1', profileRoot, headless: true, downloadGraceMs: 10 })
 
   const refOf = (snap, label) => {
     const match = new RegExp(`"${label}"[^\\n]*\\[ref=((?:f\\d+)?e\\d+)\\]`).exec(snap)
@@ -240,7 +258,14 @@ test('type() with submit=true presses Enter on the inner editable for wrapped in
 
 test('type() with submit=true refuses cross-form focus hijacks instead of approving one form and submitting another', { timeout: 25_000 }, async (t) => {
   const profileRoot = mkdtempSync(join(tmpdir(), 'ds-bot-type-focus-hijack-'))
-  t.after(() => rmSync(profileRoot, { recursive: true, force: true }))
+  let session
+  t.after(async () => {
+    try {
+      await session?.close()
+    } finally {
+      rmSync(profileRoot, { recursive: true, force: true, maxRetries: 5 })
+    }
+  })
   const hits = { publishA: 0, deleteB: 0, searchC: 0, shared: 0, pay: 0 }
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1')
@@ -288,8 +313,7 @@ test('type() with submit=true refuses cross-form focus hijacks instead of approv
   t.after(() => server.close())
   const { port } = server.address()
   const baseUrl = `http://127.0.0.1:${port}/`
-  const session = await openBotBrowser({ botId: 'b1', profileRoot, headless: true, downloadGraceMs: 10 })
-  t.after(() => session.close())
+  session = await openBotBrowser({ botId: 'b1', profileRoot, headless: true, downloadGraceMs: 10 })
 
   const refOf = (snap, label) => {
     const match = new RegExp(`"${label}"[^\\n]*\\[ref=((?:f\\d+)?e\\d+)\\]`).exec(snap)

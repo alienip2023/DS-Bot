@@ -1,9 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { runInNewContext } from 'node:vm'
 import { chromium } from 'playwright-core'
 import { allThemes, themeCss } from '../../src/client/themes.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS, dshThemeCss } from '../../src/client/styles-dsh.js'
@@ -13,29 +12,17 @@ import { QUEUE_CSS } from '../../src/client/queue-dock.js'
 import { FONT_DIR } from '../../src/host/fonts.js'
 import { REPLY_FAMILY } from '../../src/shared/reply-fonts.js'
 
-// DSH's own style sheets, from the DSH this checkout tests against: the Web front end
-// (the Markdown rules) and the theme package's token sheets, which it ships as strings.
+// Use the Markdown sheet injected by DSH 0.3 with its generated class names.
 const packageDir = name => dirname(fileURLToPath(import.meta.resolve(`@deepseek-ai/${name}/package.json`)))
-const assets = join(packageDir('dsh-web-frontend'), 'dist', 'assets')
-const frontendCss = readdirSync(assets).filter(file => file.endsWith('.css')).map(file => readFileSync(join(assets, file), 'utf8')).join('\n')
-const themeSource = readFileSync(join(packageDir('dsh-client-ui-theme'), 'lib', 'client.js'), 'utf8')
-// The bundle keeps each sheet in a `var <name>_css_default` string; builds differ in quotes
-// and spacing. The literal is evaluated alone, as a string, after checking it interpolates nothing.
-const tokenSheet = (name) => {
-  const literal = themeSource.match(new RegExp(`var ${name}\\s*=\\s*(\`(?:[^\`\\\\]|\\\\.)*\`|"(?:[^"\\\\]|\\\\.)*")`))?.[1]
-  assert.ok(literal, `DSH theme sheet ${name}`)
-  assert.ok(!literal.includes('${'), `DSH theme sheet ${name} is a plain string`)
-  const css = runInNewContext(literal)
-  assert.equal(typeof css, 'string')
-  return css
-}
-const tokensCss = [tokenSheet('base_css_default'), tokenSheet('gradient_shadow_text_css_default')].join('\n')
+const primitives = readFileSync(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-client-ui-primitives/client')), 'utf8')
+const frontendCss = primitives.match(/=>`(\.[\w-]+_markdown\{[^`]+)`/)?.[1]
+assert.ok(frontendCss && !frontendCss.includes('${'), 'DSH ships the Markdown rules as a static CSS sheet')
+const themeStyles = join(packageDir('dsh-client-ui-theme'), 'src', 'styles')
+const tokensCss = ['base.css', 'gradient-shadow-text.css']
+  .map(file => readFileSync(join(themeStyles, file), 'utf8')).join('\n')
 assert.match(tokensCss, /--dsw-font-markdown-base:/)
-// The hashed class names of this DSH build, found by the rules that define them: the
-// Markdown renderer draws its text with the base token (another `_markdown_` class only
-// colors a file icon).
-const markdown = frontendCss.match(/\.(_markdown_\w+?_\d+)\{[^}]*font:var\(--dsw-font-markdown-base\)/)?.[1]
-const tableScroll = frontendCss.match(/\.(_tableScroll_[\w]+?_\d+) td\{/)?.[1]
+const markdown = frontendCss.match(/^\.([\w-]+_markdown)\{[^}]*font:var\(--dsw-font-markdown-base\)/)?.[1]
+const tableScroll = frontendCss.match(/\.([\w-]+_tableScroll) td\{/)?.[1]
 
 const reply = `<div class="${markdown}">
   <p id="p">Hello 你好，世界 <strong id="strong">粗体 bold</strong> <em id="em">italic 斜体</em> <code id="code">inline()</code></p>

@@ -301,9 +301,24 @@ export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, onNav
     const layer = layerRef.current
     if (!doc?.body || !card || !layer) return undefined
     const held = new Set()
+    const raised = new Set()
     let interactive = [card]
     let disposed = false
+    const syncRaised = popups => {
+      const current = new Set(popups)
+      for (const element of raised) {
+        if (current.has(element)) continue
+        element.classList.remove('bt-tour-popup')
+        raised.delete(element)
+      }
+      for (const element of current) {
+        if (raised.has(element)) continue
+        element.classList.add('bt-tour-popup')
+        raised.add(element)
+      }
+    }
     const restore = () => {
+      syncRaised([])
       for (const element of held) releaseInert(element)
       held.clear()
     }
@@ -319,7 +334,9 @@ export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, onNav
       }
       const target = !step.page || step.page === currentPage ? resolveStep(dialog, step).targetEl : null
       interactive = [target, card].filter(Boolean)
-      interactive.push(...ownedPopups(interactive))
+      const popups = ownedPopups(interactive)
+      syncRaised(popups.filter(element => !dialog.contains(element)))
+      interactive.push(...popups)
       const roots = [layer, ...interactive]
       const nextHeld = new Set()
       const isolate = element => {

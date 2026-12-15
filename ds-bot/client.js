@@ -43988,6 +43988,7 @@ body[data-ds-dark-theme] .bt-set-palette{border-color:var(--bt-line-2)}
 .bt-bm-offer{background:var(--bt-accent-soft)}
 /* Interactive step-by-step spotlight walkthrough inside Settings. */
 .bt-tour-layer{position:absolute;inset:0;z-index:30;pointer-events:none;border-radius:inherit;overflow:hidden}
+.bt-tour-popup{z-index:var(--bt-z-palette)!important}
 .bt-tour-backdrop{position:absolute;inset:0;pointer-events:auto;background:transparent}
 .bt-tour-backdrop-dim{background:rgba(0,0,0,.36)}
 body[data-ds-dark-theme] .bt-tour-backdrop-dim{background:rgba(0,0,0,.56)}
@@ -71917,9 +71918,24 @@ function SettingsTour({ tour, currentPage, dialogRef, hasProviders, onNavigate, 
     const layer = layerRef.current;
     if (!doc?.body || !card || !layer) return void 0;
     const held = /* @__PURE__ */ new Set();
+    const raised = /* @__PURE__ */ new Set();
     let interactive = [card];
     let disposed = false;
+    const syncRaised = (popups) => {
+      const current2 = new Set(popups);
+      for (const element of raised) {
+        if (current2.has(element)) continue;
+        element.classList.remove("bt-tour-popup");
+        raised.delete(element);
+      }
+      for (const element of current2) {
+        if (raised.has(element)) continue;
+        element.classList.add("bt-tour-popup");
+        raised.add(element);
+      }
+    };
     const restore = () => {
+      syncRaised([]);
       for (const element of held) releaseInert(element);
       held.clear();
     };
@@ -71933,7 +71949,9 @@ function SettingsTour({ tour, currentPage, dialogRef, hasProviders, onNavigate, 
       }
       const target = !step.page || step.page === currentPage ? resolveStep(dialog, step).targetEl : null;
       interactive = [target, card].filter(Boolean);
-      interactive.push(...ownedPopups(interactive));
+      const popups = ownedPopups(interactive);
+      syncRaised(popups.filter((element) => !dialog.contains(element)));
+      interactive.push(...popups);
       const roots = [layer, ...interactive];
       const nextHeld = /* @__PURE__ */ new Set();
       const isolate = (element) => {
