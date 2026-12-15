@@ -442,9 +442,11 @@ export function menuIcons(roster) {
 // menu, whose plan, permission, model and compact rows reach past what DS Bot keeps
 // for its Bots; "/" still opens that menu. Files go through the shell's own file
 // input beside it.
-export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, actions }) {
+export function ComposerPlus({ sessionId, inputActions, useInput, useSession, useRoster, actions }) {
   const roster = useRoster(value => value)
   const enterToSend = sendsOnEnter(roster.prefs)
+  const isRoom = Boolean(roster.roomsById?.[sessionId])
+  const running = (useSession?.(s => s.running) ?? true) === true
   const [open, setOpen] = useState(null)
   const [shown, leaving] = useLinger(open, 120)
   const button = useRef(null)
@@ -456,7 +458,9 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, act
   const ready = useInput?.((state) => { inputNow.current = state; return steerable(state) }) === true && enterToSend
   const bot = roster.byId?.[sessionId]
   const target = bot?.id ?? roster.roomsById?.[sessionId]?.id
-  const placeholder = ready ? t('Press Enter to steer queued messages') : bot?.name ? t('Message {name}', { name: bot.name }) : undefined
+  const canUseQueueShortcut = ready && (running || !isRoom)
+  const queueHint = running ? t('Press Enter to steer queued messages') : t('Press Enter to send queued messages')
+  const placeholder = canUseQueueShortcut ? queueHint : bot?.name ? t('Message {name}', { name: bot.name }) : undefined
   useEffect(() => {
     if (!open) return undefined
     const onDown = (event) => { if (![button.current, menu.current].some(node => node?.contains(event.target))) setOpen(null) }

@@ -86,7 +86,7 @@ import {
   isSessionNavigationBlocked,
 } from './session-history.js'
 import { STORAGE } from './storage.js'
-import { freePriority, groupsFor, surfaceGroups, writeMode } from './surface.js'
+import { freePriority, groupsFor, surfaceGroups, watchPluginSurface, writeMode } from './surface.js'
 import './locales/all.js'
 import { installLocale, t } from './i18n.js'
 import { noteClientError, quietly } from './diagnostics.js'
@@ -1029,7 +1029,18 @@ export function apply(ctx) {
     ...face(),
     sessionId,
     hooks: { roster, sessionQueues },
-    updateQueue: async (itemId, action) => (await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action)) ?? { ok: false },
+    updateQueue: async (itemId, action) => {
+      if (action?.kind === 'send') {
+        try {
+          const res = await call('session-queue-update', { sessionId, itemId, action })
+          if (res?.accepted === false) return { ok: false, error: { code: res.code ?? 'session/queue-item-not-found' } }
+          return { ok: true, accepted: res?.accepted !== false }
+        } catch (error) {
+          return { ok: false, error }
+        }
+      }
+      return (await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action)) ?? { ok: false }
+    },
     loadImage: (attachment) => ctx.uiConversation.imageUrl(sessionId, attachment),
   })
   // Move unsubmitted question-card text back to the main composer when a pending
@@ -1686,6 +1697,7 @@ export function apply(ctx) {
   }, 'ds-bot: mouse navigation history')
 
   ctx.effect(() => {
+    const offPluginSurface = watchPluginSurface(surface, call, error => actions.reportError(error, 'surface'))
     const groups = surfaceGroups({ shell: installShell, conversation: installConversation }, {
       onError: (_group, error) => actions.reportError(new Error(t('Bot mode could not be set up here: {error}', { error: error?.message ?? String(error) })), 'surface'),
     })
@@ -1736,6 +1748,7 @@ export function apply(ctx) {
     if (surface.getSnapshot().mode === 'bot') ensureBotHome()
     const unsub = surface.subscribe(reconcile)
     return () => {
+      offPluginSurface()
       unsub()
       clearTimeout(verifyTimer)
       groups.dispose()

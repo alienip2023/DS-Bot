@@ -227,7 +227,12 @@ export function WidgetCell({ sessionId, callId, args, done, isError, roster, act
     return h('div', { ref: cellRef, className: 'bt-q-inline' },
       h(SettledView, { title: shown.title, view: shown.view, closed }))
   }
-  return h('div', { ref: cellRef, className: 'bt-q-inline' }, h(Card, { title: shown.title, view: shown.view }))
+  return h(TranscriptView, { cellRef, title: shown.title, view: shown.view, sessionId })
+}
+
+export function TranscriptView({ cellRef, title, view, sessionId }) {
+  if (view === null || typeof view !== 'object' || Array.isArray(view)) return h(CellEmpty)
+  return h('div', { ref: cellRef, className: 'bt-q-inline' }, h(Card, { title, view, sessionId }))
 }
 
 // A view closed without an answer on it: compact like a closed question card, its
@@ -331,7 +336,7 @@ export function AnsweredView({ node }) {
   if (view === null || typeof view !== 'object' || view.view === undefined) return h(CellEmpty)
   const answers = Array.isArray(payload.answers) ? payload.answers : []
   const answer = answers.find(entry => entry?.id === view.id) ?? answers[0] ?? null
-  return h('div', { className: 'bt-q-inline' }, h(SettledView, { id: view.id, title: view.title ?? '', view: view.view, answer }))
+  return h('div', { className: 'bt-q-inline' }, h(SettledView, { id: view.id, title: view.title ?? '', view: view.view, answer, sessionId: data.sessionId }))
 }
 
 // A question reply node carries either questions (data.questions), a view answer or

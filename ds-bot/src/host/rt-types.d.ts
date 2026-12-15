@@ -250,6 +250,8 @@ export interface HostRuntime {
   cancelEffortReplay: any
   /** @owner src/host/secrets.js */
   cancelGroupSecretRequests: any
+  /** @owner src/host/parts.js */
+  cancelIdleCompaction: any
   /** @owner src/host/tasks.js */
   cancelMemberTasks: any
   /** @owner src/host/secrets.js */
@@ -500,6 +502,8 @@ export interface HostRuntime {
   deleteSection: any
   /** @owner src/host/store.js */
   deleteSegmentNotes: any
+  /** @owner src/host/roster.js */
+  deletingBots: any
   /** @owner src/host/roster.js */
   deletingRooms: any
   /** @owner src/host/delivery.js */
@@ -866,6 +870,8 @@ export interface HostRuntime {
   imagesForGroup: any
   /** @owner src/host/im/index.js */
   imEndpoint: any
+  /** @owner src/host/im/index.js */
+  imPromptAttribution: any
   /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   imReplyOrigin: any
   /** @owner src/host/im/index.js */
@@ -1570,6 +1576,8 @@ export interface HostRuntime {
   remoteTasks: any
   /** @owner src/host/agents.js */
   removeAgent: any
+  /** @owner src/host/parts.js */
+  removeInboxMessageForMove: any
   /** @owner src/host/providers.js */
   removeProvider: any
   /** @owner src/host/roster.js */
