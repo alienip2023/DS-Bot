@@ -4,6 +4,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { Context } from "@deepseek-ai/cordis"
+import { createStoreSession } from './session-test-plugins.js'
 import { SessionId } from "@deepseek-ai/dsh-session"
 import { mountAgentLoopTestDependencies } from "@deepseek-ai/dsh-agent-loop-testkit"
 import { mirrorTurn } from "../src/host/mirror.js"
@@ -11,7 +12,7 @@ import { mirrorTurn } from "../src/host/mirror.js"
 test("error path: assistant append throws → turn/end has {kind:'error'}", async () => {
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
-  const session = ctx.sessions.create(SessionId("err-path-1"), {})
+  const session = await createStoreSession(ctx, SessionId("err-path-1"))
   await new Promise(r => setImmediate(r))
 
   // Make assistant/message append throw by replacing append with a failing one after 3 calls
@@ -50,7 +51,7 @@ test("error path: assistant append throws → turn/end has {kind:'error'}", asyn
   // (botId, nodeSeq) must be marked closed
   assert.ok(closedKeys.has("b1:1"), "closedKeys must contain b1:1 after error")
 
-  await ctx[Symbol.asyncDispose]?.() ?? ctx.dispose?.()
+  await ctx.fiber.dispose()
 })
 
 // NOTE: This test simulates a retry by pre-populating closedKeys (as if a previous error run closed
@@ -59,7 +60,7 @@ test("error path: assistant append throws → turn/end has {kind:'error'}", asyn
 test("error path: retry after error returns {skipped:true, reason:'already-closed'}", async () => {
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
-  const session = ctx.sessions.create(SessionId("err-path-2"), {})
+  const session = await createStoreSession(ctx, SessionId("err-path-2"))
   await new Promise(r => setImmediate(r))
 
   const seenKeys = new Set()
@@ -80,13 +81,13 @@ test("error path: retry after error returns {skipped:true, reason:'already-close
   // Log must be empty — nothing was written
   assert.equal(session.log.length, 0, "no events written on already-closed skip")
 
-  await ctx[Symbol.asyncDispose]?.() ?? ctx.dispose?.()
+  await ctx.fiber.dispose()
 })
 
 test("success path: turn/end has {kind:'completed'}", async () => {
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
-  const session = ctx.sessions.create(SessionId("success-path-1"), {})
+  const session = await createStoreSession(ctx, SessionId("success-path-1"))
   await new Promise(r => setImmediate(r))
 
   const seenKeys = new Set()
@@ -102,5 +103,5 @@ test("success path: turn/end has {kind:'completed'}", async () => {
   const turnEnd = Array.from(session.log).find(e => e.type === "turn/end")
   assert.equal(turnEnd?.data?.reason?.kind, "completed", "success turn/end must be {kind:'completed'}")
 
-  await ctx[Symbol.asyncDispose]?.() ?? ctx.dispose?.()
+  await ctx.fiber.dispose()
 })

@@ -69534,7 +69534,7 @@ var modelScroll = (picker, pick2, unsetLabel, close) => {
     models2.length > 0 ? (0, import_react45.createElement)(ModelRows, { roster: { ...roster, models: models2 }, current: current2, onPick: pick2, query, opening }) : local && !allowEngineSwitch ? null : (0, import_react45.createElement)("div", { className: "bt-model-none" }, t("No models are set up in DeepSeek Harness yet.")),
     picker.notice ? (0, import_react45.createElement)("div", { className: "bt-model-notice", role: "note" }, picker.notice) : null,
     picker.unavailable?.length ? (0, import_react45.createElement)("div", { className: "bt-model-group", role: "presentation" }, t("Not synced to the node yet")) : null,
-    (picker.unavailable ?? []).map((model) => (0, import_react45.createElement)("button", { key: `off:${model.ref}`, type: "button", role: "menuitem", className: "bt-model-off", disabled: true, title: model.reason }, (0, import_react45.createElement)("span", { className: "bt-menu-label" }, model.name), (0, import_react45.createElement)("span", { className: "bt-menu-hint" }, model.reason))),
+    (picker.unavailable ?? []).map((model) => (0, import_react45.createElement)("button", { key: `off:${model.ref}`, type: "button", role: "menuitem", className: "bt-model-off", disabled: true, "aria-disabled": true, title: model.reason }, (0, import_react45.createElement)("span", { className: "bt-menu-label" }, model.name), (0, import_react45.createElement)("span", { className: "bt-menu-hint" }, model.reason))),
     reading && !allowEngineSwitch ? (0, import_react45.createElement)("div", { className: "bt-model-none" }, t("Reading models…")) : null
   );
 };

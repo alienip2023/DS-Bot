@@ -5,13 +5,14 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite'
 import { apply } from '../index.js'
 import { foldCalls, install as installUsage, sqliteLedger } from '../src/host/usage.js'
 import { fakeContext } from './fake-ctx.js'
 import { Session } from './session-fixture.js'
-import { SessionStore } from './session-test-plugins.js'
+import { isDsh03, PersistedSessionDataService, SessionStore } from './session-test-plugins.js'
 
 const header = (provider, model) => ({ type: 'request/header', data: { header: { config: { provider, model } }, reason: 'change' } })
 const message = (turn, step, usage, time = 0) => ({ type: 'assistant/message', time, data: { turn, step, message: { role: 'assistant', content: [] }, stream: [], usage } })
@@ -213,7 +214,7 @@ function start(home, { listedExtra, logsExtra, subagentsExtra, background = fals
     },
   }
   let route
-  ctx.connection.fetch.register = (options) => { route = options; return () => {} }
+  ctx.connection.fetch.register = (options) => { if (options.path === '/api/bot') route = options; return () => {} }
   apply(ctx, { home })
   const call = async (endpoint, payload) => {
     const response = await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))
@@ -1381,6 +1382,8 @@ test('real DSH zstd persistence + sessionQuery contract: incremental revision ca
     rmSync(root, { recursive: true, force: true, maxRetries: 5 })
   })
   await host.plugin(SessionStore)
+  if (isDsh03) await host.plugin(PersistedSessionDataService)
+  await host.plugin(SessionProjectionRegistry)
   await host.plugin(SessionPersistence, { root: sessionsRoot })
   await host.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'never' })
   await new Promise((resolve, reject) => {

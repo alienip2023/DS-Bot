@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
+import { createStoreSession } from './session-test-plugins.js'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { mirrorTurn } from '../src/host/mirror.js'
@@ -19,7 +20,7 @@ test('a failed assistant write closes its open step before closing the mirror tu
 })
 
 async function makeStoreSession(ctx, id) {
-  const session = ctx.sessions.create(SessionId(id), { meta: { title: id } })
+  const session = await createStoreSession(ctx, SessionId(id), { title: id })
   await new Promise(r => setImmediate(r))
   return session
 }
@@ -64,7 +65,7 @@ test('step-3 throw → turn/end still written (finally), retry succeeds', async 
   assert.equal(seenKeys.size, 1, 'seenKeys should record after success')
   assert.equal(seenSteps.size, 1, 'seenSteps should record after success')
 
-  await ctx[Symbol.asyncDispose]?.() ?? ctx.dispose?.()
+  await ctx.fiber.dispose()
 })
 
 test('successful write prevents retry (idempotency holds)', async () => {

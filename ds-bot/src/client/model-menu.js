@@ -482,7 +482,7 @@ const modelScroll = (picker, pick, unsetLabel, close) => {
       : local && !allowEngineSwitch ? null : h('div', { className: 'bt-model-none' }, t('No models are set up in DeepSeek Harness yet.')),
     picker.notice ? h('div', { className: 'bt-model-notice', role: 'note' }, picker.notice) : null,
     picker.unavailable?.length ? h('div', { className: 'bt-model-group', role: 'presentation' }, t('Not synced to the node yet')) : null,
-    (picker.unavailable ?? []).map(model => h('button', { key: `off:${model.ref}`, type: 'button', role: 'menuitem', className: 'bt-model-off', disabled: true, title: model.reason }, h('span', { className: 'bt-menu-label' }, model.name), h('span', { className: 'bt-menu-hint' }, model.reason))),
+    (picker.unavailable ?? []).map(model => h('button', { key: `off:${model.ref}`, type: 'button', role: 'menuitem', className: 'bt-model-off', disabled: true, 'aria-disabled': true, title: model.reason }, h('span', { className: 'bt-menu-label' }, model.name), h('span', { className: 'bt-menu-hint' }, model.reason))),
     reading && !allowEngineSwitch ? h('div', { className: 'bt-model-none' }, t('Reading models…')) : null)
 }
 

@@ -108,7 +108,7 @@ const start = async ({ services = {}, def = shellDef() } = {}) => {
   })
   const origGet = ctx.get
   let apiRoute
-  ctx.connection.fetch.register = (route) => { apiRoute = route; return () => {} }
+  ctx.connection.fetch.register = (route) => { if (route.path === '/api/bot') apiRoute = route; return () => {} }
   Object.assign(ctx, { get: name => (name === 'agents' ? agentMap : origGet(name)) })
   const rt = createRuntime(ctx, { home })
   await rt.load?.()

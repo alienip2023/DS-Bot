@@ -11,3 +11,9 @@ export async function mountPromptDependencies(ctx) {
   await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
 }
+
+export async function createStoreSession(ctx, id, meta) {
+  if (!isDsh03) return ctx.sessions.create(id, { meta })
+  const { createLiveSession } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+  return createLiveSession(ctx, { id, meta })
+}

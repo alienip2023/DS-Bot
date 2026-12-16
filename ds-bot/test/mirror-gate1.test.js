@@ -12,6 +12,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Context } from "@deepseek-ai/cordis"
+import { createStoreSession, isDsh03 } from './session-test-plugins.js'
 import { SessionId } from "@deepseek-ai/dsh-session"
 import { apply as applyJsonl } from "@deepseek-ai/dsh-session-persistence-jsonl"
 import { mountAgentLoopTestDependencies } from "@deepseek-ai/dsh-agent-loop-testkit"
@@ -36,9 +37,9 @@ test("gate1: real jsonl persistence — write 6 events, flush, reload, historyEn
       const id = SessionId("gate1-mirror")
       const header = { version: 4, id, createdAt: Date.now(), isSeeded: false }
       // Create persistence handle FIRST — registers writer so session/event routes to disk
-      const handle = await persistence.create(header)
+      const handle = isDsh03 ? undefined : await persistence.create(header)
 
-      const session = ctx.sessions.create(id, { meta: { title: "gate1-mirror" } })
+      const session = await createStoreSession(ctx, id, { title: "gate1-mirror" })
       await new Promise(r => setImmediate(r))
 
       const seenKeys = new Set()
@@ -56,8 +57,8 @@ test("gate1: real jsonl persistence — write 6 events, flush, reload, historyEn
       assert.equal(flushed, true, "flush must return true (jsonl durability listener participated)")
 
       await new Promise(r => setTimeout(r, 200))
-      await handle.close()
-      await ctx[Symbol.asyncDispose]?.() ?? ctx.dispose?.()
+      await handle?.close()
+      await ctx.fiber.dispose()
     }
 
     // --- READ PHASE: new ctx, same root ---
@@ -83,7 +84,7 @@ test("gate1: real jsonl persistence — write 6 events, flush, reload, historyEn
       assert.equal(botEntry.text, BOT_TEXT, `bot text must be '${BOT_TEXT}'`)
 
       await handle2.close()
-      await ctx2[Symbol.asyncDispose]?.() ?? ctx2.dispose?.()
+      await ctx2.fiber.dispose()
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -93,7 +94,7 @@ test("gate1: real jsonl persistence — write 6 events, flush, reload, historyEn
 test("gate1: (botId, nodeSeq) idempotency — duplicate nodeSeq skipped", async () => {
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
-  const session = ctx.sessions.create(SessionId("gate1-dedup-nodeseq"), {})
+  const session = await createStoreSession(ctx, SessionId("gate1-dedup-nodeseq"))
   await new Promise(r => setImmediate(r))
   const seenKeys = new Set()
   const closedKeys = new Set()
@@ -104,7 +105,7 @@ test("gate1: (botId, nodeSeq) idempotency — duplicate nodeSeq skipped", async 
   assert.equal(r1.skipped, false)
   assert.equal(r2.skipped, true, "same (botId, nodeSeq) must be skipped")
   assert.equal(r2.reason, "already-written:nodeSeq")
-  await ctx[Symbol.asyncDispose]?.() ?? ctx.dispose?.()
+  await ctx.fiber.dispose()
 })
 
 test("gate1: a caller-supplied turn number is not trusted — the turn is allocated from the session log", async () => {
@@ -113,7 +114,7 @@ test("gate1: a caller-supplied turn number is not trusted — the turn is alloca
   // keeps a delivery from being written twice is its (botId, nodeSeq) key, covered above.
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
-  const session = ctx.sessions.create(SessionId("gate1-dedup-step"), {})
+  const session = await createStoreSession(ctx, SessionId("gate1-dedup-step"))
   await new Promise(r => setImmediate(r))
   const seenKeys = new Set()
   const closedKeys = new Set()
@@ -124,5 +125,5 @@ test("gate1: a caller-supplied turn number is not trusted — the turn is alloca
   assert.equal(r1.skipped, false)
   assert.equal(r2.skipped, false, "a new delivery is written even when it names the same turn")
   assert.deepEqual([...seenSteps].sort(), ["1:1", "2:1"], "each write is its own turn")
-  await ctx[Symbol.asyncDispose]?.() ?? ctx.dispose?.()
+  await ctx.fiber.dispose()
 })

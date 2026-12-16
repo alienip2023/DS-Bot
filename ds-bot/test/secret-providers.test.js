@@ -301,7 +301,7 @@ test('readSecretsSync stays synchronous with mixed vault + external entries, and
   ctx.workspaceRegistry = { archiveSession: async () => {} }
   ctx.llm.stream = () => (async function* () {})()
   let route
-  ctx.connection.fetch.register = (options) => { route = options; return () => {} }
+  ctx.connection.fetch.register = (options) => { if (options.path === '/api/bot') route = options; return () => {} }
 
   // Pre-populate mixed vault + external secrets.json BEFORE starting runtime.
   const fs = await import('node:fs')
@@ -700,7 +700,7 @@ test('invalidateExternal keeps redacting previously resolved external values in 
   ctx.sessions = { flush: async () => {} }
   ctx.workspaceRegistry = { archiveSession: async () => {} }
   let route
-  ctx.connection.fetch.register = (options) => { route = options; return () => {} }
+  ctx.connection.fetch.register = (options) => { if (options.path === '/api/bot') route = options; return () => {} }
   const rt = createRuntime(ctx, {
     home,
     github: false,
@@ -810,7 +810,7 @@ test('deleting or rebinding one external alias key keeps sibling alias cache and
   ctx.workspaceRegistry = { archiveSession: async () => {} }
   ctx.llm.stream = () => (async function* () {})()
   let route
-  ctx.connection.fetch.register = (options) => { route = options; return () => {} }
+  ctx.connection.fetch.register = (options) => { if (options.path === '/api/bot') route = options; return () => {} }
   const rt = createRuntime(ctx, {
     home,
     github: false,

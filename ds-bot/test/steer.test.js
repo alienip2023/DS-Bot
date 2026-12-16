@@ -7,7 +7,8 @@ import { Context } from '@deepseek-ai/cordis'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
 import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
-import { mountPromptDependencies } from './session-test-plugins.js'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { mountPromptDependencies, createStoreSession, SessionStore } from './session-test-plugins.js'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as toolBash from '@deepseek-ai/dsh-tool-bash'
 import * as toolExecutorNative from './native-tool-plugin.js'
@@ -121,7 +122,7 @@ const start = async ({ services = {}, def = shellDef() } = {}) => {
   })
   const origGet = ctx.get
   let apiRoute
-  ctx.connection.fetch.register = (route) => { apiRoute = route; return () => {} }
+  ctx.connection.fetch.register = (route) => { if (route.path === '/api/bot') apiRoute = route; return () => {} }
   Object.assign(ctx, { get: name => (name === 'agents' ? agentMap : origGet(name)) })
   const rt = createRuntime(ctx, { home })
   await rt.load?.()
@@ -800,7 +801,10 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
     },
   })
   const notices = []
+  await ctx.plugin(SessionStore)
+  const session = await createStoreSession(ctx, SessionId('dm-a'), { cwd: '/team' })
   const records = []
+  ctx.on('session/event', (owner, event) => { if (owner === session) records.push(event) })
   const inboxNextStep = []
   const inboxNextTurn = []
   const agent = {
@@ -824,16 +828,7 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
     inject: (msg) => { inboxNextStep.push(msg); notices.push({ kind: 'inject', msg }) },
     send() {},
     cancel() {},
-    session: {
-      id: 'dm-a',
-      header: { id: 'dm-a', cwd: '/team' },
-      append(type, data) {
-        const event = { type, data, seq: records.length + 1 }
-        records.push(event)
-        ctx.emit('session/event', agent.session, event)
-        return event
-      },
-    },
+    session,
   }
   const agentScope = createScope(ctx, agent)
   await agentScope.ctx.plugin({ inject: ['tools'], apply(scoped) { agent.ctx = scoped } })
@@ -1327,7 +1322,7 @@ test('real dsh-tool-bash + dsh-tool-jobs contract: steer detach still notifies a
   await new Promise(r => setTimeout(r, 30))
   const steerMsg = userMessage('hey')
   env.agent.inbox.nextStep.push(steerMsg)
-  env.ctx.emit('session/event', env.agent.session, { type: 'agent/inbox/spliced', data: { target: 'next-step', inserted: [steerMsg] } })
+  env.agent.session.append('agent/inbox/spliced', { target: 'next-step', inserted: [steerMsg] })
   const promoted = await pending
   assert.equal(promoted.kind, 'promoted')
 
@@ -1340,13 +1335,13 @@ test('real dsh-tool-bash + dsh-tool-jobs contract: steer detach still notifies a
   assert.equal(partial.job.status, 'running')
   env.agent.session.append('tool/result', {
     message: { toolCallId: 'call-jo-1', isError: false, content: env.jobOutput().output.render({}, partial) },
-  })
+  }, { surfaceOp: 'append' })
 
   // A failed job_kill must not silence the eventual completion notice either.
   env.agent.session.append('tool/call', { callId: 'call-jk-fail', name: 'job_kill', arguments: JSON.stringify({ job_id: promoted.jobId }) })
   env.agent.session.append('tool/result', {
     message: { toolCallId: 'call-jk-fail', isError: true, content: [{ type: 'text', text: 'kill failed' }] },
-  })
+  }, { surfaceOp: 'append' })
 
   // Command settles before the 60s native timeout; fallback notice must fire once and redact secrets.
   env.agent.status = 'idle'
@@ -1489,7 +1484,7 @@ test('real dsh-tool-bash + dsh-tool-jobs contract: in-flight job_output(wait:tru
   await new Promise(r => setTimeout(r, 30))
   const steerMsg = userMessage('hey')
   env.agent.inbox.nextStep.push(steerMsg)
-  env.ctx.emit('session/event', env.agent.session, { type: 'agent/inbox/spliced', data: { target: 'next-step', inserted: [steerMsg] } })
+  env.agent.session.append('agent/inbox/spliced', { target: 'next-step', inserted: [steerMsg] })
   const promoted = await pending
   assert.equal(promoted.kind, 'promoted')
 
