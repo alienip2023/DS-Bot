@@ -1633,9 +1633,11 @@ export function install(rt) {
   // Only liveness updates opt into the bounded window. Existing callers retain
   // their durability contract: awaiting save() still waits for the file replace.
   // `force` also notifies revision-based views of data kept outside state.json.
-  const save = ({ immediate = true, required = false, force = false, stage, commit, lease, beforeCommit, syncRename = false, requireDurable = false } = {}) => {
+  const save = ({ immediate = true, rosterMetadataOnly = false, required = false, force = false, stage, commit, lease, beforeCommit, syncRename = false, requireDurable = false } = {}) => {
     if (stopped) return required || lease !== undefined ? Promise.reject(new Error('The Bot team cannot be saved after this host stopped.')) : writing
-    indexSessions()
+    // Heartbeats and in-place shadow metadata updates never move Sessions.
+    // Ordinary saves and transactional writes must always rebuild ownership.
+    if (!rosterMetadataOnly || required || force || requireDurable || lease !== undefined || stage !== undefined || commit !== undefined || beforeCommit !== undefined) indexSessions()
     if (!immediate && !required && !force && !requireDurable && lease === undefined && stage === undefined && commit === undefined && beforeCommit === undefined) {
       if (!writable()) return writing
       deferred = true

@@ -202,8 +202,7 @@ export function applyRosterReport(state, report, now = Date.now(), onChange) {
     if (!existing || Object.keys(row).some(key => key !== 'worker' && row[key] !== existing[key])
       || Object.keys(row.worker).some(key => key !== 'lastSeen' && row.worker[key] !== existing.worker?.[key])
       || mainThreadOf(state, id) === undefined) changed = true
-    // Session indexes may still hold this row until the batch is saved.
-    // Keep it current even for callers dispatching in the same callback.
+    // Session indexes reference this shadow. Keep its identity on metadata updates.
     const current = existing?.origin === 'joined' ? Object.assign(existing, row) : row
     if (current.type === 'remote-worker') { delete current.type; changed = true }
     state.bots[id] = current
@@ -545,25 +544,6 @@ export function install(rt) {
     }
     if (swept) void rt.save?.()
   }
-  // The store rebuilds every Session index even for a deferred save. Apply
-  // state immediately, then save a burst once, with the strongest requested
-  // durability. The fixed window cannot be extended by more heartbeats.
-  let saveTimer
-  let changedInBatch = false
-  const flushRoster = () => {
-    if (saveTimer === undefined) return
-    clearTimeout(saveTimer)
-    saveTimer = undefined
-    const immediate = changedInBatch
-    changedInBatch = false
-    return rt.save?.({ immediate })?.catch(error => rt.warn?.('ds-bot: joined roster not saved: %s', error))
-  }
-  const scheduleSave = changed => {
-    changedInBatch ||= changed
-    if (saveTimer !== undefined) return
-    saveTimer = setTimeout(flushRoster, 20)
-    saveTimer.unref?.()
-  }
   const onRoster = (report) => {
     if (stopped) return
     const nodeId = typeof report?.nodeId === 'string' ? report.nodeId.trim() : ''
@@ -584,7 +564,10 @@ export function install(rt) {
     if (report.skills !== undefined) {
       void applySharedSkills(rt, `node:${nodeId}`, report.skills, { isActive: () => !stopped }).catch(error => rt.warn?.('ds-bot: skill roster not applied: %s', error?.message))
     }
-    scheduleSave(changed)
+    // The store must see the save synchronously so flush() and shutdown
+    // include this report. Existing shadows retain their indexed identity.
+    const indexed = seen.every(bot => rt.bySessionId?.(bot.sessionId || bot.id) === bot)
+    void rt.save?.({ immediate: changed, rosterMetadataOnly: indexed })?.catch(error => rt.warn?.('ds-bot: joined roster not saved: %s', error))
     // No automatic history rebuild any more (work model W4): a node Bot's page is the copy of its chat, written only
     // by conv-replica.js, and what is already on it stays. Rebuilding swapped the page for an import of the node's
     // history and, with any unanswered turn there, retried every 5 seconds forever. `migrateLegacyJoined` stays for
@@ -600,7 +583,7 @@ export function install(rt) {
     if (typeof nodeId !== 'string' || nodeId === '') return
     reportedNodes.delete(nodeId)
     markNodeOffline(rt.state, nodeId)
-    scheduleSave(true)
+    void rt.save?.({ rosterMetadataOnly: true })?.catch(error => rt.warn?.('ds-bot: offline roster not saved: %s', error))
   }
   let loaded = false
   const adopt = () => {
@@ -669,6 +652,5 @@ export function install(rt) {
     attached?.off?.('roster', onRoster)
     attached?.off?.('nodeOffline', onOffline)
     attached = undefined
-    return flushRoster()
   }, 'ds-bot: joined roster')
 }

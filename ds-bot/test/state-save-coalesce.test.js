@@ -303,3 +303,26 @@ test('a failed flush keeps the pending state for a successful retry', async t =>
   await rt.flush()
   assert.equal(writes(), 1)
 })
+
+test('a fleet burst keeps indexed shadows current without rebuilding unrelated Session indexes', async t => {
+  const { rt, registry, reports, writes, saved, idle } = await runtime(t)
+  let indexes = 0
+  rt.indexAgents = () => { indexes++ }
+  const first = rt.bySessionId('mirror-node000')
+  for (let round = 0; round < 2; round++) {
+    for (const report of reports) {
+      registry.emit('roster', { ...report, bots: [{ ...report.bots[0], name: 'Updated', avatarShape: 'circle' }] })
+    }
+  }
+  assert.equal(rt.bySessionId('mirror-node000'), first)
+  assert.equal(first.name, 'Updated')
+  assert.equal(indexes, 0)
+  await idle()
+  assert.equal(writes(), 1)
+  assert.equal(saved().bots[first.id].name, 'Updated')
+  registry.emit('roster', { nodeId: 'fresh', bots: [{ id: 'new', name: 'Fresh' }] })
+  assert.equal(indexes, 1)
+  assert.equal(rt.bySessionId(shadowId('fresh', 'new'))?.name, 'Fresh')
+  await idle()
+  assert.equal(writes(), 2)
+})
