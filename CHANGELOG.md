@@ -4,6 +4,18 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.4.13-fork.189.rc.7] - 2026-12-17
+
+### Added
+
+- Large multi-Bot directory paging with stable peer identity lookup and isolated page retries.
+- `message_bot` `when=interject` mode for request-scoped questions to a busy Main turn. Replies use `reply_to_exchange` and cannot answer another sender's request.
+
+### Fixed
+
+- Remote directory peers no longer trigger local Session-tail or scheduler scans.
+
+
 ## [0.4.13-fork.189.rc.6] - 2026-12-17
 
 ### Added

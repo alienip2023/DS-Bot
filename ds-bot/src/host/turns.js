@@ -3113,6 +3113,12 @@ export function install(rt) {
           } else if (!opened && !entry.suppressedSubagent && !entry.suppressedToolJobs) {
             markTaken()
             claimTrigger(id, entry, source)
+          } else if (source?.interject === true && source.role === 'request'
+            && entry.userInput === true && !(entry.joined ?? []).some(joined => joined.info?.exchangeId === source.exchangeId)) {
+            // A request-scoped interjection may be answered in this active
+            // turn. If it is not, the ordinary joined handback queues that
+            // exact request for a dedicated follow-up turn.
+            entry.joined = [...(entry.joined ?? []), { info: source, ...extractRelayPayload(event.data.content) }]
           } else if ((source.role === 'reply' || source.role === 'answer' || source.role === 'ask_back')
             && source.work !== undefined && source.work !== rt.workOf?.(entry.info)
             && !(entry.later ?? []).some(item => item.info.exchangeId === source.exchangeId)) {
@@ -3797,6 +3803,7 @@ export function install(rt) {
             ...(item.info.senderPart ? { fromPart: item.info.senderPart } : {}),
             ...coordDeliveryFields(item.info),
             ...(isCoordLater ? { shouldEnqueue: () => isCoordDeliveryActive(item.info) } : {}),
+            interject: item.info.interject === true,
             deferred: true,
           })).catch((error) => {
             if (isCoordLater && error?.delivered !== true && !isDisposedDeliveryError(error) && isCoordDeliveryActive(item.info)) {

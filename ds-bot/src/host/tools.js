@@ -1299,7 +1299,7 @@ export function install(rt) {
   const answeringInline = new Set()
   const messageBot = {
     name: 'message_bot',
-    description: 'Send a message to another Bot on the team. It runs as a new turn in that Bot\'s own chat, after the current turn if the Bot is busy. What it hands back reaches you in one message once everything you handed on in this work is back (end your turn meanwhile); with reply_to "user" it answers the user instead. Do not message a Bot that is waiting for the result of the work you are doing (the Bot that asked you for it, or one above that): your answer reaches it by itself once you end your turn and everything you handed on is back. From a group chat, this calls a member in the group instead, as writing "@Name" there does. With request_id you name the request yourself: a repeat of that name with the same message is not sent again, but gives the receipt of the first call back.',
+    description: 'Send a message to another Bot on the team. Use when=interject for a short, request-scoped question to a busy Main turn; otherwise it runs as a new turn in that Bot\'s own chat, after the current turn if the Bot is busy. What it hands back reaches you in one message once everything you handed on in this work is back (end your turn meanwhile); with reply_to "user" it answers the user instead. Do not message a Bot that is waiting for the result of the work you are doing (the Bot that asked you for it, or one above that): your answer reaches it by itself once you end your turn and everything you handed on is back. From a group chat, this calls a member in the group instead, as writing "@Name" there does. With request_id you name the request yourself: a repeat of that name with the same message is not sent again, but gives the receipt of the first call back.',
     parameters: {
       to: { type: 'string', required: true, description: 'Exact Bot name from list_bots' },
       message: { type: 'string', required: true, description: 'Self-contained message; the other Bot cannot see this conversation' },
@@ -1330,11 +1330,12 @@ export function install(rt) {
         const sessionId = exec.agent.id
         const live = rt.live.get(sessionId)
         const source = live?.joined?.find(item => item.info?.exchangeId === id)?.info
+          ?? (live?.info?.exchangeId === id ? live.info : undefined)
         const work = Object.hasOwn(state.works ?? {}, id) ? state.works[id] : undefined
         if (!id || live?.turn === undefined || source?.interject !== true || source.role !== 'request'
           || source.senderName !== args.to || work?.to !== sender.id || work.from !== source.senderSessionId
           || answeringInline.has(id) || work.link?.pendingResult || rt.isStoppedWork?.(id)
-          || args.reply_to === 'user' || !args.message.trim()) return 'Interjection not active for this sender and turn.'
+          || args.reply_to === 'user' || typeof args.message !== 'string' || args.message.trim() === '') return 'Interjection not active for this sender and turn.'
         answeringInline.add(id)
         try {
           if (work.link) {
