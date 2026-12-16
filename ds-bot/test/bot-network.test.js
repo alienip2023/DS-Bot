@@ -369,3 +369,70 @@ test('fleet: a machine gets its directory once the encrypted session is ready', 
   await w.ctx.dispose()
   assert.equal(w.registry.listenerCount('e2eEstablished'), 0)
 })
+
+test('32 nodes x 16 Bots page the directory only to eligible peers and keep local status scans bounded', async t => {
+  const w = world(t)
+  const nodes = Array.from({ length: 32 }, (_, i) => ({ nodeId: `node${i}`, hello: { caps: ['bot-directory-pages/1'] } }))
+  w.registry.onlineNodes = () => [...nodes, { nodeId: 'legacy' }]
+  w.rt.state.bots = { local: w.local }
+  const reads = []
+  w.rt.statusOf = id => { reads.push(id); return 'idle' }
+  for (const { nodeId } of nodes) for (let i = 0; i < 16; i++) {
+    const id = `joined:${nodeId}:bot${i}`
+    w.rt.state.bots[id] = { id, name: 'Same', origin: 'joined', worker: { nodeId, home: 'remote', online: i !== 1 },
+      nodeCards: i === 2 ? [{ id: 'q' }] : [], nodeTasks: i === 3 ? [{ status: 'running' }] : [] }
+  }
+  await publishDirectory(w.rt)
+  t.diagnostic(`directory status reads=${reads.length}, frames=${w.frames.length}`)
+  assert.deepEqual(reads, ['local'])
+  assert.equal(w.frames.length, 64)
+  assert.equal(w.frames.some(frame => frame.nodeId === 'legacy'), false)
+  assert.ok(w.warnings.some(args => args.includes('legacy')))
+  for (const { nodeId } of nodes) {
+    const parts = w.frames.filter(f => f.nodeId === nodeId).map(f => f.payload)
+    assert.deepEqual(parts.map(part => part.bots.length), [500, 13])
+    assert.equal(parts[0].page.batch, parts[1].page.batch)
+    assert.deepEqual(parts.map(part => part.page.index), [0, 1])
+    const all = parts.flatMap(part => part.bots)
+    assert.equal(new Set(all.map(bot => bot.id)).size, 513)
+    assert.deepEqual(all.slice(1, 5).map(bot => bot.state), ['available', 'offline', 'waiting', 'working'])
+  }
+})
+
+test('same-name peers retain their node identity and only changed rows are replaced', async t => {
+  const { botOfRef } = await import('../src/host/bot-link.js')
+  const network = Object.assign(new EventEmitter(), { nodeId: 'local' })
+  const w = world(t, { network })
+  w.services['remote-agent:registry'] = undefined
+  install(w.rt)
+  const bots = ['a', 'b', 'local'].map(nodeId => ({ nodeId, id: 'same', name: 'Same', state: 'available' }))
+  network.emit('directory', { bots })
+  const [a, b] = bots.map(ref => botOfRef(w.rt, ref))
+  assert.equal(a.homeNodeId, 'a')
+  assert.equal(b.homeNodeId, 'b')
+  network.emit('directory', { bots: [bots[0], { ...bots[1], state: 'working' }] })
+  assert.equal(botOfRef(w.rt, bots[0]), a)
+  assert.equal(botOfRef(w.rt, bots[1]).worker.state, 'working')
+  network.emit('directory', { bots: [bots[1]] })
+  assert.equal(botOfRef(w.rt, bots[0]), undefined)
+})
+
+test('a failed second page retries a fresh snapshot only for the affected node', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] })
+  const w = world(t)
+  w.registry.onlineNodes = () => ['a', 'b'].map(nodeId => ({ nodeId, hello: { caps: ['bot-directory-pages/1'] } }))
+  for (let i = 0; i < 501; i++) w.rt.state.bots[`b${i}`] = { id: `b${i}`, origin: 'joined', worker: { nodeId: `n${i >> 4}` } }
+  let fail = true
+  w.registry.send = (nodeId, type, payload) => {
+    w.frames.push({ nodeId, type, payload })
+    if (nodeId === 'a' && payload.page.index === 1 && fail) { fail = false; return false }
+    return true
+  }
+  install(w.rt)
+  await Promise.resolve()
+  assert.deepEqual(w.frames.map(f => f.nodeId), ['a', 'a', 'b', 'b'])
+  t.mock.timers.tick(5000)
+  await Promise.resolve()
+  assert.deepEqual(w.frames.slice(4).map(f => [f.nodeId, f.payload.page.index]), [['a', 0], ['a', 1]])
+  assert.notEqual(w.frames[0].payload.page.batch, w.frames[4].payload.page.batch)
+})

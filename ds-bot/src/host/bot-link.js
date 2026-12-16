@@ -10,6 +10,7 @@
 // there is one (AC 0.4.40), else the hub stores and forwards them; the two ways keep no common order.
 // Who sent a frame is the link's fact (`msg.from`), never what the frame says.
 import { watchServices } from './services.js'
+import { peerRowId } from './bot-network.js'
 import { randomUUID } from 'node:crypto'
 import { LATE_ANSWER, MESSAGE_INLINE_MAX, WORK_DEPTH_MAX } from './constants.js'
 import { TERMINAL_WORK_STATUSES } from './coordination-db.js'
@@ -101,7 +102,9 @@ export function botOfRef(rt, ref) {
     const bot = Object.hasOwn(bots, ref.id) ? bots[ref.id] : undefined
     found = joinedShadow(bot) && bot.worker.nodeId === ref.nodeId ? bot : undefined
   } else {
-    found = Object.values(bots).find(bot => bot?.origin === 'peer' && bot.homeNodeId === ref.nodeId && bot.remoteBotId === ref.id)
+    const matches = bot => bot?.origin === 'peer' && bot.homeNodeId === ref.nodeId && bot.remoteBotId === ref.id
+    const indexed = bots[peerRowId(HUB, ref.nodeId, ref.id)]
+    found = matches(indexed) ? indexed : Object.values(bots).find(matches)
   }
   if (found !== undefined || typeof ref.identityId !== 'string' || !IDENTITY_ID.test(ref.identityId)) return found
   return Object.values(bots).find(bot => (bot.identityId ?? bot.worker?.identityId) === ref.identityId)

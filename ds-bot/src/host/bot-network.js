@@ -1,7 +1,9 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { unwrapService, watchServices } from './services.js'
 import { hostname as osHostname } from 'node:os'
 // The hub publishes destinations; nodes keep the directory in remote-agent memory.
+const DIRECTORY_PAGE_SIZE = 500
+const DIRECTORY_MAX_BOTS = 4096
 const DIRECTORY_DELAY_MS = 1_000
 const DIRECTORY_BUFFER_LIMIT = 2 * 1024 * 1024
 const NETWORK_ATTACH_MS = 5_000
@@ -46,8 +48,17 @@ export function applyDirectory(rt, payload, source) {
     if (entry.nodeId === own) continue
     const id = peerRowId(HUB_ID, entry.nodeId, entry.id)
     const online = entry.online !== false
+    const name = String(entry.name || entry.id).slice(0, 40)
+    const role = String(entry.role ?? '').slice(0, 24)
+    const previous = rt.state.bots[id]
+    if (isSessionPeer(previous) && previous.name === name && previous.role === role && previous.identityId === entry.identityId
+      && previous.worker?.online === online && previous.worker.hostname === entry.hostname
+      && previous.worker.state === entry.state && previous.worker.model === entry.model) {
+      next[id] = previous
+      continue
+    }
     next[id] = {
-      id, name: String(entry.name || entry.id).slice(0, 40), role: String(entry.role ?? '').slice(0, 24),
+      id, name, role,
       type: 'remote-worker', origin: 'peer', readonly: true, homeNodeId: entry.nodeId, hubId: HUB_ID,
       remoteBotId: entry.id, capabilities: [], createdAt: rt.state.bots[id]?.createdAt ?? Date.now(),
       ...(typeof entry.identityId === 'string' ? { identityId: entry.identityId } : {}),
@@ -67,8 +78,8 @@ export function applyDirectory(rt, payload, source) {
       .slice(0, 64)
       .map(machine => ({ ...machine, self: machine.nodeId === own }))
   }
-  for (const [id, bot] of Object.entries(rt.state.bots)) if (isSessionPeer(bot)) delete rt.state.bots[id]
-  Object.assign(rt.state.bots, next)
+  for (const [id, bot] of Object.entries(rt.state.bots)) if (isSessionPeer(bot) && !Object.hasOwn(next, id)) delete rt.state.bots[id]
+  for (const [id, bot] of Object.entries(next)) if (rt.state.bots[id] !== bot) rt.state.bots[id] = bot
   peerAt.set(rt, Date.now())
   return Object.values(next)
 }
@@ -95,6 +106,13 @@ const IDENTITY_ID = /^[0-9a-f]{16}$/
 export function botStateOf(rt, bot) {
   if (bot.origin === 'joined' && bot.worker?.online === false) return 'offline'
   if (rt.joinedInFlight?.has?.(bot.id)) return 'working'
+  // Joined Bots run on their own node. Do not query the hub's scheduler
+  // and approval lists for every remote shadow on every directory refresh.
+  if (bot.origin === 'joined') {
+    if (bot.nodeCards?.length || bot.nodeTasks?.some(task => task.status === 'waiting_approval')) return 'waiting'
+    if (bot.nodeTasks?.length || rt.joinedSide?.get?.(bot.id)?.size || rt.replicaOpen?.has?.(bot.id) || rt.live?.get?.(bot.sessionId)?.turn !== undefined) return 'working'
+    return 'available'
+  }
   let line = ''
   try { line = String(rt.statusOf?.(bot.id) ?? '') } catch { line = '' }
   if (/waiting for the user|waited for the user's answer/.test(line)) return 'waiting'
@@ -198,18 +216,29 @@ export async function publishDirectory(rt) {
 
 function sendDirectory(rt, registry, { previous, force, deferred, targeted } = {}) {
   const online = registry.onlineNodes()
-  const ids = new Set(online.map(node => node.nodeId))
-  for (const id of previous?.keys() ?? []) if (!ids.has(id)) previous.delete(id)
-  if (!ids.size) return
+  const peers = new Map(online.map(node => [node.nodeId, node]))
+  for (const id of previous?.keys() ?? []) if (!peers.has(id)) previous.delete(id)
+  if (!peers.size) return
   const machines = machinesOf(rt) ?? []
   const bots = directoryOf(rt, machines)
-  const payload = { bots, machines, at: Date.now() }
+  if (bots.length > DIRECTORY_MAX_BOTS) {
+    rt.warn?.('ds-bot: %d Bots exceed the directory limit of %d', bots.length, DIRECTORY_MAX_BOTS)
+    return
+  }
+  const at = Date.now()
+  const pages = []
+  const batch = bots.length > DIRECTORY_PAGE_SIZE ? randomUUID() : undefined
+  if (batch) {
+    for (let start = 0; start < bots.length; start += DIRECTORY_PAGE_SIZE) {
+      pages.push({ at, bots: bots.slice(start, start + DIRECTORY_PAGE_SIZE), page: { batch, index: pages.length, total: bots.length } })
+    }
+  }
   const rooms = roomListsOf(rt, bots)
   // A heartbeat changes lastSeen, but the next lease renewal already carries it.
   // Hash the shared portion once, then compare the room list visible to each node.
   const common = previous && createHash('sha256').update(JSON.stringify({ bots, machines },
     (key, value) => key === 'lastSeen' ? undefined : value)).digest('hex')
-  for (const nodeId of ids) {
+  for (const [nodeId, peer] of peers) {
     if (targeted && !force.has(nodeId)) continue
     const visible = rooms.get(nodeId) ?? []
     const key = previous && common + JSON.stringify(visible)
@@ -223,10 +252,25 @@ function sendDirectory(rt, registry, { previous, force, deferred, targeted } = {
         deferred.add(nodeId)
         continue
       }
-      if (registry.send(nodeId, 'bot/directory', { ...payload, rooms: visible }) !== false) previous?.set(nodeId, key)
-      else previous?.delete(nodeId)
+      if (batch && !peer.hello?.caps?.includes('bot-directory-pages/1')) {
+        rt.warn?.('ds-bot: upgrade AC on %s for directories over 500 Bots', nodeId)
+        previous?.delete(nodeId)
+        continue
+      }
+      const first = { ...(pages[0] ?? { bots, at }), machines, rooms: visible }
+      let sent = registry.send(nodeId, 'bot/directory', first) !== false
+      for (let i = 1; sent && i < pages.length; i++) {
+        if (registry.bufferedBytesOf?.(nodeId) > DIRECTORY_BUFFER_LIMIT) sent = false
+        else sent = registry.send(nodeId, 'bot/directory', pages[i]) !== false
+      }
+      if (sent) previous?.set(nodeId, key)
+      else {
+        previous?.delete(nodeId)
+        if (batch) deferred?.add(nodeId)
+      }
     } catch (error) {
       previous?.delete(nodeId)
+      if (batch) deferred?.add(nodeId)
       rt.warn?.('ds-bot: Bot directory send to %s failed: %s', nodeId, error)
     }
   }
