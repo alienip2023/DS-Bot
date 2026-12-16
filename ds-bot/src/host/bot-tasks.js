@@ -1090,7 +1090,10 @@ export function install(rt) {
           if (!hit.abortedStoppedOnly) noteAdmittedRpc(sid, requestId)
           return { admitted: true, sessionId: sid, durable: false }
         }
-        if (includeClaims && isClaimedInTurn(agent, requestId)) {
+        // IM retries can arrive after the running turn claimed the input but
+        // before its transcript write. Never cache this transient hit or use
+        // cold claims as proof that a cancelled IM input was delivered.
+        if ((includeClaims || isImRequest) && isClaimedInTurn(agent, requestId)) {
           return { admitted: true, sessionId: sid, durable: false }
         }
         if (!includeClaims) continue

@@ -548,11 +548,18 @@ export function install(rt) {
     const known = usable ? await ctx.workspaceRegistry.resolveByPath(dir) : undefined
     const place = known !== undefined ? { workspaceId: known.id } : usable ? { cwd: dir } : { workspaceId: await ensureWorkspace() }
     const { sessionId } = await (rt.createManagedSession ?? ctx.sessionController.create.bind(ctx.sessionController))({ ...place, ...preset, ...(requestedSessionId ? { sessionId: requestedSessionId } : {}) })
-    await (rt.withSessionLease ?? ((_id, fn) => fn()))(sessionId, async () => {
-      const agent = await rt.resolveAgent(sessionId)
-      await ctx.sessionTitle.rename(agent.session, title)
-    })
-    return sessionId
+    try {
+      await (rt.withSessionLease ?? ((_id, fn) => fn()))(sessionId, async () => {
+        const agent = await rt.resolveAgent(sessionId)
+        await ctx.sessionTitle.rename(agent.session, title)
+      })
+      return sessionId
+    } catch (error) {
+      // Callers have not received an id yet and cannot clean up this Session.
+      try { await ctx.workspaceRegistry.archiveSession(sessionId) }
+      catch (archiveError) { rt.warn?.('ds-bot: could not archive unfinished Session %s: %s', sessionId, archiveError?.code ?? 'unknown') }
+      throw error
+    }
   }
 
   function cleanAvatar(input, { previousImage, engine } = {}) {

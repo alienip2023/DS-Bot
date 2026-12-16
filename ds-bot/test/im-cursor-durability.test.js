@@ -506,6 +506,10 @@ async function start({ seed, home, runtimeWriteBarrier } = {}) {
           type: 'user/message',
           data: { content: request.content, source: { kind: 'user', rpcId: request.requestId } },
         })
+        // The prompt recorder completes immediately. Release the real Bot
+        // queue just as a completed Session does before the next IM update.
+        emitEvent(request.sessionId, 'turn/start', { turn: prompts.length })
+        emitEvent(request.sessionId, 'turn/end', { turn: prompts.length, reason: { kind: 'completed' } })
         return { ok: true }
       },
       resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),

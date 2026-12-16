@@ -194,3 +194,17 @@ describe('L2 worker role permissions', () => {
     assert.equal(rt.createRoom.mock.callCount(), 1)
   })
 })
+
+it('a hub refusal never falls back to modifying the worker team', async t => {
+  const { rt, execute } = toolsWorld(t, 'worker')
+  const forwarded = []
+  const network = { nodeId: 'n1', teamAct: async act => { forwarded.push(act); return { ok: false, text: 'refused' } } }
+  rt.ctx.get = key => key === 'remote-agent:role' ? 'worker' : key === 'remote-agent:bot-network' ? network : undefined
+  for (const [tool, args] of [['create_bot', { name: 'Test', role: 'Writer', instructions: 'Write reports.' }], ['update_bot', { bot: 'Other', name: 'Changed' }], ['create_group', { name: 'New', members: ['Other'] }]]) {
+    assert.equal(await execute(tool, args), 'Not done on the hub: refused')
+    assert.equal(forwarded.at(-1).tool, tool)
+    assert.equal(forwarded.at(-1).actor.nodeId, 'n1')
+  }
+  assert.equal(forwarded.length, 3)
+  assert.equal(rt.createBot.mock.callCount() + rt.updateBot.mock.callCount() + rt.createRoom.mock.callCount(), 0)
+})

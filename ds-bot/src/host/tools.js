@@ -2199,6 +2199,10 @@ export function install(rt) {
     output,
     async execute(args, exec) {
       await rt.load()
+      if (onNode(rt)) {
+        if (args.type === 'remote-worker') return 'E_WORKER_READONLY'
+        return forwardTeamAct(rt, exec, 'create_bot', args)
+      }
       if (!rt.isMain(rt.selfOf(exec.agent?.id))) return 'Only the Main Bot can create Bots. Ask the Main Bot instead.'
       const badRole = roleProblem(args.role)
       if (badRole) return `Could not create the Bot: ${badRole}`
@@ -2240,6 +2244,7 @@ export function install(rt) {
       const caller = rt.botOf(self)
       if (caller === undefined) return 'Only Bots on the team can use update_bot.'
       const bot = args.bot ? rt.findBot(args.bot) : caller
+      if (onNode(rt) && bot?.id !== caller.id) return forwardTeamAct(rt, exec, 'update_bot', args)
       if (bot === undefined) return `No Bot named ${args.bot}.`
       if (bot.id !== caller.id && !rt.isMain(self)) return 'Only a Main Bot can change another Bot. Leave out bot to change yourself, or ask a Main Bot with delegate_work.'
       const badRole = roleProblem(args.role)
@@ -2427,6 +2432,7 @@ export function install(rt) {
     output,
     async execute(args, exec) {
       await rt.load()
+      if (onNode(rt)) return forwardTeamAct(rt, exec, 'create_group', args)
       const self = rt.selfOf(exec.agent?.id)
       if (!rt.isMain(self)) return 'Only a Main Bot can create group chats. Ask a Main Bot instead.'
       const { bots, unknown } = resolveBots(args.members)

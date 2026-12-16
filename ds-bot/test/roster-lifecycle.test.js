@@ -77,3 +77,34 @@ test('unloading federation cancels its pending roster push and lets a new runtim
   assert.equal(first.rt.state.federation.seq, 0)
   assert.equal(second.rt.state.federation.seq, 1)
 })
+
+test('fleet reports update shadows immediately but batch saves and flush on unload', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  const registry = new EventEmitter()
+  const w = world(registry)
+  const writes = []
+  w.rt.save = async options => { writes.push(options?.immediate) }
+  installRoster(w.rt)
+  t.after(w.dispose)
+  await Promise.resolve()
+  const wave = name => {
+    for (let i = 0; i < 16; i++) registry.emit('roster', { nodeId: `n${i}`, bots: [{ id: 'r', name, avatarShape: 'circle' }] })
+  }
+  wave('First')
+  const id = shadowId('n15', 'r')
+  assert.equal(w.rt.state.bots[id].name, 'First')
+  const first = w.rt.state.bots[id]
+  t.mock.timers.tick(50)
+  t.diagnostic(`16 reports: ${writes.length} save calls`)
+  assert.deepEqual(writes, [true])
+  wave('First')
+  t.mock.timers.tick(50)
+  assert.deepEqual(writes, [true, false])
+  assert.equal(w.rt.state.bots[id], first)
+  wave('Latest')
+  wave('Latest')
+  w.dispose()
+  t.mock.timers.tick(100)
+  assert.deepEqual(writes, [true, false, true])
+  assert.equal(w.rt.state.bots[id].name, 'Latest')
+})

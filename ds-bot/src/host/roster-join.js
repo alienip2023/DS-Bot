@@ -1,6 +1,6 @@
 // Step 1: a remote DS-Bot roster becomes shadow rows in the controller sidebar.
 // No turn is started here, and no local session is created.
-import { watchServices } from './services.js'
+import { unwrapService, watchServices } from './services.js'
 import { readFileSync } from 'node:fs'
 import { isColor } from './text.js'
 import { ensureMainThread, mainThreadOf } from './bot-store.js'
@@ -163,13 +163,11 @@ export function applyRosterReport(state, report, now = Date.now(), onChange) {
         missingFromReport: false,
       },
     }
-    // Remove legacy type:'remote-worker' from joined rows; origin:'joined' is the discriminator.
-    if (row.type === 'remote-worker') delete row.type
     // No model in this report keeps existing?.model. Do not write null or ''.
     if (reportedModel !== '') row.model = reportedModel
     // The node's own look. Not reported (an older node) keeps what the hub row has.
     if (isColor(bot.color)) row.color = bot.color
-    if (typeof bot.avatarShape === 'string' && /^[a-z][\w-]{0,31}$/.test(bot.avatarShape)) row.avatar = { ...(existing?.avatar ?? {}), shape: bot.avatarShape }
+    if (bot.avatarShape !== existing?.avatar?.shape && typeof bot.avatarShape === 'string' && /^[a-z][\w-]{0,31}$/.test(bot.avatarShape)) row.avatar = { ...(existing?.avatar ?? {}), shape: bot.avatarShape }
     if (typeof bot.effort === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(bot.effort)) row.effort = bot.effort
     // The Bot's portable identity (AC 0.4.33+): 16-hex ed25519 public key fingerprint.
     // Promoted to top-level (Phase 1): the global primary key for cross-machine references.
@@ -204,10 +202,14 @@ export function applyRosterReport(state, report, now = Date.now(), onChange) {
     if (!existing || Object.keys(row).some(key => key !== 'worker' && row[key] !== existing[key])
       || Object.keys(row.worker).some(key => key !== 'lastSeen' && row.worker[key] !== existing.worker?.[key])
       || mainThreadOf(state, id) === undefined) changed = true
-    state.bots[id] = row
+    // Session indexes may still hold this row until the batch is saved.
+    // Keep it current even for callers dispatching in the same callback.
+    const current = existing?.origin === 'joined' ? Object.assign(existing, row) : row
+    if (current.type === 'remote-worker') { delete current.type; changed = true }
+    state.bots[id] = current
     // A shadow row without a Main Thread would route its messages to nowhere.
-    ensureMainThread(state, row)
-    seen.push(row)
+    ensureMainThread(state, current)
+    seen.push(current)
   }
   // Mark joined bots from this node that are no longer in the report as missing.
   // They are NOT auto-deleted (the host-side tombstone is the authoritative delete action);
@@ -543,6 +545,25 @@ export function install(rt) {
     }
     if (swept) void rt.save?.()
   }
+  // The store rebuilds every Session index even for a deferred save. Apply
+  // state immediately, then save a burst once, with the strongest requested
+  // durability. The fixed window cannot be extended by more heartbeats.
+  let saveTimer
+  let changedInBatch = false
+  const flushRoster = () => {
+    if (saveTimer === undefined) return
+    clearTimeout(saveTimer)
+    saveTimer = undefined
+    const immediate = changedInBatch
+    changedInBatch = false
+    return rt.save?.({ immediate })?.catch(error => rt.warn?.('ds-bot: joined roster not saved: %s', error))
+  }
+  const scheduleSave = changed => {
+    changedInBatch ||= changed
+    if (saveTimer !== undefined) return
+    saveTimer = setTimeout(flushRoster, 20)
+    saveTimer.unref?.()
+  }
   const onRoster = (report) => {
     if (stopped) return
     const nodeId = typeof report?.nodeId === 'string' ? report.nodeId.trim() : ''
@@ -560,10 +581,10 @@ export function install(rt) {
         if (!previous?.has(bot.id)) rt.joinedQueue?.resume?.(bot.id)
       }
     }
-    if (typeof report?.nodeId === 'string' && report.nodeId.trim() !== '') {
-      void applySharedSkills(rt, `node:${report.nodeId}`, report.skills, { isActive: () => !stopped }).catch(error => rt.warn?.('ds-bot: skill roster not applied: %s', error?.message))
-      void rt.save?.({ immediate: changed })?.catch(error => rt.warn?.('ds-bot: joined roster not saved: %s', error))
+    if (report.skills !== undefined) {
+      void applySharedSkills(rt, `node:${nodeId}`, report.skills, { isActive: () => !stopped }).catch(error => rt.warn?.('ds-bot: skill roster not applied: %s', error?.message))
     }
+    scheduleSave(changed)
     // No automatic history rebuild any more (work model W4): a node Bot's page is the copy of its chat, written only
     // by conv-replica.js, and what is already on it stays. Rebuilding swapped the page for an import of the node's
     // history and, with any unanswered turn there, retried every 5 seconds forever. `migrateLegacyJoined` stays for
@@ -579,7 +600,7 @@ export function install(rt) {
     if (typeof nodeId !== 'string' || nodeId === '') return
     reportedNodes.delete(nodeId)
     markNodeOffline(rt.state, nodeId)
-    void rt.save?.()
+    scheduleSave(true)
   }
   let loaded = false
   const adopt = () => {
@@ -594,7 +615,7 @@ export function install(rt) {
     if (stopped) return
     let registry
     try { registry = ctx?.get?.('remote-agent:registry') } catch { registry = undefined }
-    if (registry === attached) return
+    if (unwrapService(registry) === unwrapService(attached)) return
     attached?.off?.('roster', onRoster)
     attached?.off?.('nodeOffline', onOffline)
     attached = typeof registry?.on === 'function' ? registry : undefined
@@ -648,5 +669,6 @@ export function install(rt) {
     attached?.off?.('roster', onRoster)
     attached?.off?.('nodeOffline', onOffline)
     attached = undefined
+    return flushRoster()
   }, 'ds-bot: joined roster')
 }
