@@ -1,6 +1,15 @@
 // Korean (ko) localization for DS Bot client and DSH settings namespaces.
 
 export const KO = {
+  'Lost connection while waiting for a response.': '응답을 기다리는 중 연결이 끊겼습니다.',
+  'Delivery unconfirmed — check before retrying': '전송 여부를 확인할 수 없습니다 — 다시 보내기 전에 확인하세요',
+  'Could not save draft — kept in failed sends.': '초안을 저장하지 못해 전송 실패 목록에 유지했습니다.',
+  'Attachments are unavailable here — restore to re-attach before sending': '여기서는 원래 첨부 파일을 사용할 수 없습니다. 입력창으로 복원해 다시 첨부한 뒤 보내세요',
+  "Viewing read-only subagent session": "읽기 전용 서브에이전트 세션 보기",
+  "Approve focused card": "포커스된 승인 허용",
+  "Reject focused card": "포커스된 승인 거부",
+  "Hiding ignored files — click to show": "무시된 파일 숨김 중 — 클릭하여 표시",
+  "Showing ignored files — click to hide": "무시된 파일 표시 중 — 클릭하여 숨기기",
   'Starting': '시작 중',
   'Ended': '종료됨',
   'View {name}’s group activity': '{name}의 그룹 활동 보기',

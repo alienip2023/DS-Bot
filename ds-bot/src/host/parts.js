@@ -2882,7 +2882,7 @@ export function install(rt) {
     } else if (owner?.handoffMeta !== undefined) {
       const meta = owner.handoffMeta
       const hasUnread = meta.runtimeLost === true && meta.runtimeLostHasUnread === true
-      const handoffResume = !hasUnread && (meta.resume === true || (meta.overflow === true && meta.bare !== true) || meta.runtimeLost === true)
+      const handoffResume = !hasUnread && resumesPartSwitch(meta)
       base = handoffResume ? 1 : 2
     } else {
       // When handoffMeta was already cleared (handoff flushed before failure/restart)
@@ -3638,6 +3638,7 @@ export function install(rt) {
       const mergedMeta = {
         resume,
         overflow,
+        ...(entries.every(entry => entry.owner.handoffMeta?.idle === true) ? { idle: true } : {}),
         cutoff,
         runtimeLost,
         ...(toolHistoryRepair ? { toolHistoryRepair: true } : {}),
@@ -4932,6 +4933,7 @@ export function install(rt) {
       switching.handoffMeta = {
         resume,
         overflow: job.overflow === true,
+        ...(job.idle ? { idle: true } : {}),
         cutoff: job.cutoff === true,
         runtimeLost: job.runtimeLost === true,
         ...(job.toolHistoryRepair === true ? { toolHistoryRepair: true } : {}),

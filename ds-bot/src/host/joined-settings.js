@@ -1,3 +1,4 @@
+import { watchServices } from './services.js'
 import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { ownNodeId } from './bot-link.js'
@@ -70,13 +71,16 @@ export function installJoinedSettings(rt) {
   }
   function attach() {
     let current
-    try { current = rt.ctx.get?.('remote-agent:bot-network') } catch { return }
-    if (current === network || typeof current?.onReliable !== 'function') return
+    try { current = rt.ctx.get?.('remote-agent:bot-network') } catch { current = undefined }
+    if (typeof current?.onReliable !== 'function') current = undefined
+    if (current === network) return
     offRequest?.()
     offResult?.()
     offPrivacy?.()
+    offRequest = offResult = offPrivacy = undefined
     network = current
     lastPrivacy.clear()
+    if (!current) return
     offRequest = current.onReliable(REQUEST, async ({ from, rid, data }) => {
       const own = ownNodeId(rt)
       if (from !== 'hub' || own === undefined || own === 'hub') return
@@ -162,6 +166,7 @@ export function installJoinedSettings(rt) {
   rt.joinedSettings = request
   attach()
   const offSaved = rt.onSaved?.(publishPrivacy)
+  watchServices(rt, ['remote-agent:bot-network'], attach)
   const timer = setInterval(() => {
     attach()
     if (rt.hasLoaded?.()) publishPrivacy()

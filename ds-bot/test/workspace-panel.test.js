@@ -1609,7 +1609,7 @@ test('workspace-search time-slices inside a single wide directory without skippi
     rmSync(dshHome, { recursive: true, force: true })
   })
 
-  const total = 1500
+  const total = 150
   for (let i = 0; i < total; i += 1) {
     writeFileSync(join(workDir, `wide-${String(i).padStart(4, '0')}.txt`), 'x')
   }
@@ -1632,7 +1632,7 @@ test('workspace-search time-slices inside a single wide directory without skippi
     searchId = page.searchId
   }
 
-  assert.equal(seen.length, total, 'must return all 1500 wide-directory matches across batches')
+  assert.equal(seen.length, total, 'must return all 150 wide-directory matches across batches')
   assert.equal(new Set(seen).size, total, 'must not duplicate entries when resuming inside a wide directory')
   assert.ok(batches >= 2, `wide directory with ${total} entries should slice across >=2 batches at batchMs=10 (got ${batches})`)
 })

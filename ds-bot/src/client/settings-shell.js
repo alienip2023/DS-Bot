@@ -24,8 +24,16 @@ import { createConnectionFeedback } from './connection-feedback.js'
 import { settingsPreferences } from './settings-preferences.js'
 import { callServiceMethod, readServiceMember } from './host-service.js'
 
-// The child slots of the seat, as ui-settings declares their types.
+// Host plugins locate this row by the triggerRow class fragment.
+export const SETTINGS_ROW_CLASS = 'bt-settings-row triggerRow'
+
+const groupedItems = ['display', 'interaction', 'notifications', 'data', 'updates'].map(group => `settings.general.group.${group}.item`)
+
+// Keep the flat slot for older hosts and third-party plugins.
 export const SETTINGS_CHILDREN = {
+  'settings.notice': { kind: 'single', scope: 'root' },
+  'settings.general.group': { kind: 'list', scope: 'root' },
+  ...Object.fromEntries(groupedItems.map(name => [name, { kind: 'list', scope: 'root' }])),
   'settings.launcher': { kind: 'single', scope: 'root' },
   'settings.trigger': { kind: 'single', scope: 'root' },
   'settings.header': { kind: 'single', scope: 'root' },
@@ -80,6 +88,31 @@ export function ledgerSource(slots, localeOf, name, project) {
       const offs = [slots.subscribe(name, listener)]
       const locale = localeOf()
       if (typeof locale?.subscribe === 'function') offs.push(locale.subscribe(listener))
+      return () => { for (const off of offs) off() }
+    },
+  }
+}
+
+// A plugin may publish the same item in both API generations. Keep one row
+// per id and remember which slot actually owns it when the dialog renders.
+export function generalItemsSource(slots, locale) {
+  const sources = ['settings.general.item', ...groupedItems, 'settings.general.group'].map(name =>
+    ledgerSource(slots, locale, name, entries => itemRows(entries).map(row => ({ ...row, slot: name }))))
+  let last = []
+  let rows = []
+  return {
+    getSnapshot() {
+      const next = sources.map(source => source.getSnapshot())
+      if (next.some((list, i) => list !== last[i])) {
+        last = next
+        const unique = new Map()
+        for (const list of next) for (const row of list) if (!unique.has(row.id)) unique.set(row.id, row)
+        rows = [...unique.values()]
+      }
+      return rows
+    },
+    subscribe(listener) {
+      const offs = sources.map(source => source.subscribe(listener))
       return () => { for (const off of offs) off() }
     },
   }
@@ -245,7 +278,7 @@ export function SettingsShell(props) {
   const open = settings !== null && settings !== undefined
   const openSettings = () => actions?.openSettings?.('overview')
   return h(Fragment, null,
-    h('div', { className: 'bt-settings-row', 'data-rail': wide ? undefined : '' },
+    h('div', { className: SETTINGS_ROW_CLASS, 'data-rail': wide ? undefined : '' },
       renderSlot('settings.launcher', {
         wide, settingsOpen: open, openSettings, openOnboarding,
         ...(shortcut?.keys?.length ? { settingsShortcut: { keys: shortcut.keys, aria: shortcut.aria } } : {}),
@@ -256,6 +289,7 @@ export function SettingsShell(props) {
             'aria-haspopup': 'dialog', 'aria-expanded': open, onClick: openSettings,
           }, renderSlot('settings.trigger', { wide }))),
       }),
+      renderSlot('settings.notice', {}),
       h(ConnectionIndicator, {
         state: wide && !installing ? indicator : undefined,
         disconnectedLabel: t('Connection lost. Refresh to retry'),
@@ -556,7 +590,7 @@ export function installSettingsShell(ctx, { face, actions, ui, held }) {
     subscribe: listener => readServiceMember(ctx, 'shortcuts', 'catalog')?.subscribe(listener) ?? (() => {}),
   }
   const sections = ledgerSource(slots, locale, 'settings.section', sectionRows)
-  const items = ledgerSource(slots, locale, 'settings.general.item', itemRows)
+  const items = generalItemsSource(slots, locale)
   const steps = ledgerSource(slots, locale, 'settings.onboarding', stepRows)
   const seat = seatHold(held)
   const resolveActions = (incoming) => {

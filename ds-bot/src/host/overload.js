@@ -334,6 +334,7 @@ export function normalizeFailureCode(error) {
   const rawCode = typeof error?.code === 'string' && error.code !== '' ? error.code : 'UNKNOWN'
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
   const status = httpStatusOfError(error, raw)
+  if (status === 429 || rawCode === 'HTTP_429') return 'RATE_LIMIT'
   if (rawCode === 'AUTH' || rawCode === 'HTTP_401' || rawCode === 'HTTP_403'
     || (rawCode === 'UNKNOWN' && (status === 401 || status === 403))) {
     if (status === 403 && CONTENT_POLICY.test(raw)) return 'CONTENT_POLICY'

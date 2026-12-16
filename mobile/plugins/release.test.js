@@ -17,6 +17,7 @@ test('the release build signs with the upload key when the build names one, else
   assert.match(release, /debug \{\n\s*signingConfig signingConfigs\.debug\n/)
   assert.match(signed, /withBuildType\("release"\)[\s\S]*variant\.packaging\.jniLibs\.excludes\.addAll\(\["\*\*\/x86\/\*\*", "\*\*\/x86_64\/\*\*"\]\)/)
   assert.equal(sign(signed), signed)
+  assert.equal(sign(gradle.replace(/\r?\n/g, '\r\n')), signed)
 })
 
 test('incremental prebuild upgrades an older v2-only signing block in place', () => {

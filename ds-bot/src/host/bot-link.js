@@ -9,6 +9,7 @@
 // while the other machine is away (no clock runs). Node-to-node frames go over a direct link between the two nodes when
 // there is one (AC 0.4.40), else the hub stores and forwards them; the two ways keep no common order.
 // Who sent a frame is the link's fact (`msg.from`), never what the frame says.
+import { watchServices } from './services.js'
 import { randomUUID } from 'node:crypto'
 import { LATE_ANSWER, MESSAGE_INLINE_MAX, WORK_DEPTH_MAX } from './constants.js'
 import { TERMINAL_WORK_STATUSES } from './coordination-db.js'
@@ -770,6 +771,7 @@ export function install(rt) {
     }
   }
   tick()
+  watchServices(rt, ['remote-agent:bot-network'], () => { if (networkOf(rt) !== attached) tick() })
   const timer = setInterval(tick, ATTACH_MS)
   timer.unref?.()
   rt.link = {

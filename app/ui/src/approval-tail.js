@@ -40,6 +40,9 @@ export function ApprovalTail({ ctx }) {
   return pending.map(entry => h('div', { key: entry.id, className: 'bt-q-inline' },
     h(ToolApprovalCard, {
       approval: entry,
+      botId,
+      sessionId: entry.sessionId === targetSessionId || entry.ownerSessionId === targetSessionId
+        ? targetSessionId : sessionId,
       botName,
       actions,
       readOnly,

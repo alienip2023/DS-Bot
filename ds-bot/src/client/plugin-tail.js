@@ -13,19 +13,18 @@ import {
 } from './approval-match.js'
 import { BtwTail } from './btw.js'
 import { AppAccessTail, ComputerHandoffTail } from './computer.js'
-import { ConnectorDock, MailDock } from './connectors.js'
+import { ConnectorTail, MailTail } from './connectors.js'
 import { HandoffTail } from './handoff-card.js'
-import { LearningDock } from './learning-card.js'
-import { ModelChoiceDock } from './model-menu.js'
-import { PasteDock } from './paste-card-dsh.js'
+import { LearningTail } from './learning-card.js'
+import { ModelChoiceTail } from './model-menu.js'
 import { blockingQuestionId } from './question-draft.js'
-import { QuestionCard, QuestionDock } from './questions.js'
+import { QuestionCard, QuestionTail } from './questions.js'
 import {
   TAIL_ORDER,
   defineRequestKinds,
   makeTailContext,
 } from './request-registry.js'
-import { SecretDock } from './secret-card.js'
+import { SecretTail } from './secret-card.js'
 import { IntoTranscript, RequestTail } from './transcript-tail.js'
 import { ViewTail } from './widget-cell.js'
 
@@ -64,25 +63,12 @@ export function InteractionTail({ ctx }) {
   return null
 }
 
-function renderDock(Component, ctx) {
-  return h(Component, {
-    sessionId: ctx.sessionId,
-    actions: ctx.actions,
-    useRoster: ctx.use.roster,
-    useUi: ctx.use.ui,
-    useCards: ctx.use.cards,
-    useHeldCards: ctx.use.heldCards,
-    useSessionStatus: ctx.use.sessionStatus,
-    useSessions: ctx.use.sessions,
-  })
-}
-
 export const PLUGIN_REQUEST_KINDS = defineRequestKinds([
   {
     kind: 'model-choice',
     order: TAIL_ORDER.MODEL_CHOICE,
     scope: 'any',
-    render: ctx => renderDock(ModelChoiceDock, ctx),
+    render: ctx => h(ModelChoiceTail, { ctx }),
   },
   {
     kind: 'interaction',
@@ -94,7 +80,7 @@ export const PLUGIN_REQUEST_KINDS = defineRequestKinds([
     kind: 'ask_user',
     order: TAIL_ORDER.ASK_USER,
     scope: 'any',
-    render: ctx => renderDock(QuestionDock, ctx),
+    render: ctx => h(QuestionTail, { ctx }),
   },
   {
     kind: 'show_view',
@@ -106,19 +92,19 @@ export const PLUGIN_REQUEST_KINDS = defineRequestKinds([
     kind: 'request_secret',
     order: TAIL_ORDER.REQUEST_SECRET,
     scope: 'dm',
-    render: ctx => renderDock(SecretDock, ctx),
+    render: ctx => h(SecretTail, { ctx }),
   },
   {
     kind: 'request_connector',
     order: TAIL_ORDER.REQUEST_CONNECTOR,
     scope: 'dm',
-    render: ctx => renderDock(ConnectorDock, ctx),
+    render: ctx => h(ConnectorTail, { ctx }),
   },
   {
     kind: 'mail_send',
     order: TAIL_ORDER.MAIL_SEND,
     scope: 'dm',
-    render: ctx => renderDock(MailDock, ctx),
+    render: ctx => h(MailTail, { ctx }),
   },
   {
     kind: 'browser_handoff',
@@ -148,7 +134,7 @@ export const PLUGIN_REQUEST_KINDS = defineRequestKinds([
     kind: 'learning',
     order: TAIL_ORDER.LEARNING,
     scope: 'dm',
-    render: ctx => renderDock(LearningDock, ctx),
+    render: ctx => h(LearningTail, { ctx }),
   },
 ])
 
@@ -161,8 +147,6 @@ const DSH_COLUMN_SELECTORS = Object.freeze({
 export function PluginTail({
   sessionId,
   actions,
-  inputActions,
-  useInput,
   useRoster,
   useCards,
   useHeldCards,
@@ -201,6 +185,5 @@ export function PluginTail({
     },
   })
   return h(IntoTranscript, { key: sessionId, blank: true, selectors: DSH_COLUMN_SELECTORS },
-    h(PasteDock, { sessionId, actions, inputActions, useUi, useInput }),
     h(RequestTail, { ctx, entries: PLUGIN_REQUEST_KINDS }))
 }

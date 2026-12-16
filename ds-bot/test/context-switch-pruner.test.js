@@ -748,7 +748,7 @@ test('a message for a Session that has not run its first turn is not written ahe
     onTurn: () => ({ text: 'ACK', usage: { inputTokens: 500, outputTokens: 20 } }),
   })
   assert.equal(agent.session.snapshotEvents().some(ev => ev.type === 'system/message'), false, 'the Session is fresh')
-  await rt.deliver({ toId: 'm1', role: 'room', text: 'The group says hello', exchangeId: 'fresh-1' })
+  await rt.deliver({ toId: 'm1', sessionId: agent.id, role: 'room', text: 'The group says hello', exchangeId: 'fresh-1' })
   assert.equal(await waitFor(() => calls.some(c => c.kind === 'turn') && agent.status === 'idle'), true, 'the message was answered')
   const events = agent.session.snapshotEvents()
   const firstTurn = events.findIndex(ev => ev.type === 'turn/start')
@@ -758,7 +758,7 @@ test('a message for a Session that has not run its first turn is not written ahe
   assert.doesNotThrow(() => assertStoredLogLoads(agent.session), 'the stored log opens')
   assert.match(JSON.stringify(calls.find(c => c.kind === 'turn').messages), /The group says hello/, 'the model got the message')
   // Once the Session has its head, a message is written to the timeline at once, as before.
-  await rt.deliver({ toId: 'm1', role: 'room', text: 'The group says more', exchangeId: 'fresh-2' })
+  await rt.deliver({ toId: 'm1', sessionId: agent.id, role: 'room', text: 'The group says more', exchangeId: 'fresh-2' })
   assert.equal(await waitFor(() => calls.filter(c => c.kind === 'turn').length >= 2 && agent.status === 'idle'), true)
   assert.doesNotThrow(() => assertStoredLogLoads(agent.session))
 })

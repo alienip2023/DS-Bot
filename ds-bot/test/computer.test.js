@@ -9,7 +9,8 @@ import { BlockAssembler } from '@deepseek-ai/dsh-llm'
 import { restoreReleasedV4Artifact } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import { classify, levelAllows, isComputerTool } from '../src/host/computer/catalog.js'
 import { createLeases } from '../src/host/computer/leases.js'
-import { COMPUTER_SESSION_RESTARTED_INFO, COMPUTER_USER_DENIED_INFO, isProtectedApp } from '../src/host/computer/index.js'
+import { COMPUTER_SESSION_RESTARTED_INFO, COMPUTER_USER_DENIED_INFO, computerProviderPackages, isProtectedApp } from '../src/host/computer/index.js'
+import { findComputerHelperDirectory } from '../src/host/computer/mac-helper.js'
 
 const TEAM = {
   version: 1,
@@ -448,6 +449,31 @@ test('the provider mounts when the switch comes on and reports its status', asyn
   assert.equal(fibers.length, 0)
 })
 
+test('provider package candidates prefer the DSH 0.3 macOS name and retain the 0.2 fallback', () => {
+  assert.deepEqual(computerProviderPackages('darwin'), [
+    '@deepseek-ai/dsh-cua-macos',
+    '@deepseek-ai/dsh-experimental-cua-macos',
+  ])
+  assert.deepEqual(computerProviderPackages('darwin', '0.2.3'), [
+    '@deepseek-ai/dsh-experimental-cua-macos',
+    '@deepseek-ai/dsh-cua-macos',
+  ])
+  assert.deepEqual(computerProviderPackages('darwin', '0.3.0-rc.1'), [
+    '@deepseek-ai/dsh-cua-macos',
+    '@deepseek-ai/dsh-experimental-cua-macos',
+  ])
+  assert.deepEqual(computerProviderPackages('win32'), ['@deepseek-ai/dsh-experimental-computer-use-cua-driver-native'])
+  assert.equal(computerProviderPackages('freebsd').length, 0)
+})
+
+test('macOS helper receipt lookup prefers dsh-cua-macos and falls back to the experimental package', () => {
+  const runtimeDir = '/Applications/DS Bot.app/Contents/Resources'
+  const receipt = value => value.replaceAll('\\', '/').endsWith('/dsh-cua-macos/native/bin/darwin-arm64/current.json')
+  assert.match(findComputerHelperDirectory(runtimeDir, 'arm64', receipt).replaceAll('\\', '/'), /dsh-cua-macos\/native\/bin\/darwin-arm64$/)
+  const legacyReceipt = value => value.replaceAll('\\', '/').endsWith('/dsh-experimental-cua-macos/native/bin/darwin-arm64/current.json')
+  assert.match(findComputerHelperDirectory(runtimeDir, 'arm64', legacyReceipt).replaceAll('\\', '/'), /dsh-experimental-cua-macos\/native\/bin\/darwin-arm64$/)
+})
+
 test('provider status: occupied, missing, unsupported, error and retry', async (t) => {
   const { ctx, home, rt } = setup()
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
@@ -610,18 +636,22 @@ test('a plain Session keeps DSH\'s own computer use while the DS Bot switch is o
   assert.deepEqual(denied, [['w1', ['cua']]])
 })
 
-test('with DSH\'s own provider in place Bots are refused and a plain Session is not', async (t) => {
+test('with DSH\'s official dsh-cua provider in place Bots reuse its tools under per-Bot policy', async (t) => {
   const { ctx, home, rt } = setup()
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
-  const services = { loader: { import: async name => ({ name }) }, agents: { list: () => [] }, computerUse: { providerName: 'dsh-cua' } }
+  const imports = []
+  const services = { loader: { import: async name => { imports.push(name); return { name } } }, agents: { list: () => [] }, computerUse: { providerName: 'dsh-cua' } }
   ctx.get = name => services[name]
   await rt.load()
   await rt.computerEndpoint('set-enabled', { enabled: true })
   await rt.computerEndpoint('provider-retry', {})
-  assert.equal(rt.computerStatus().state, 'occupied')
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua' })
+  assert.deepEqual(imports, [], 'reuse DSH provider without importing or mounting a second provider')
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
   const call = gateOf(ctx)
   assert.equal(await call('plain', 'cua', { method: 'click', params: {} }), 'allowed')
-  assert.equal((await call('w1', 'cua', { method: 'getState', params: {} })).kind, 'deny')
+  assert.equal(await call('w1', 'cua', { method: 'getState', params: {} }), 'allowed')
+  assert.equal((await call('w1', 'cua', { method: 'click', params: {} })).kind, 'deny', 'DS Bot still enforces per-Bot levels')
 })
 
 test('a plain Session is refused on the provider DS Bot mounted', async (t) => {

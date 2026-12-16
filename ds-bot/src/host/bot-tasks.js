@@ -755,13 +755,35 @@ export function install(rt) {
     const canVerifyAdmission = requestId !== undefined && typeof session.snapshotEvents === 'function'
     if (!canVerifyAdmission) {
       if (!await flushOnce()) return hasPersistedRoomLedger()
-      if (requestId !== undefined) {
-        noteSessionRpcDurability(sessionId, requestId, { durable: true })
-        noteLogicalAdmittedRpc(sessionId, requestId, { durable: true })
+      if (requestId === undefined) {
+        return true
       }
+      // A successful flush with no in-memory event API is not proof that this
+      // request was among the bytes written. Read the persisted session and match
+      // the exact request before acknowledging; otherwise a pre-admission flush
+      // can race the prompt and falsely confirm an empty session.
+      if (typeof rt.readSessionEvidence !== 'function') return unproven('persisted-unverified')
+      let read
+      try {
+        read = await rt.readSessionEvidence(sessionId, signal, { preferPersisted: true })
+      } catch (error) {
+        return unproven('persisted-read-threw', { errorCode: safeSendConfirmErrorCode(error) })
+      }
+      if (read?.status !== 'ok' || read.persisted !== true || !Array.isArray(read.events)) {
+        return unproven('persisted-unverified')
+      }
+      const hasUserMessage = read.events.some(ev => ev?.type === 'user/message' && (
+        ev.data?.id === requestId
+        || ev.data?.message?.id === requestId
+        || ev.data?.source?.rpcId === requestId
+        || ev.data?.message?.source?.rpcId === requestId
+      ))
+      const hasPending = pendingStateOf(read.events, requestId).pending
+      if (!hasUserMessage && !hasPending) return unproven('no-evidence')
+      noteSessionRpcDurability(sessionId, requestId, { durable: true, userMessage: hasUserMessage })
+      noteLogicalAdmittedRpc(sessionId, requestId, { durable: true, userMessage: hasUserMessage })
       return true
-    }
-    const hasUserMessageIn = events => events.some(
+    }    const hasUserMessageIn = events => events.some(
       ev => ev?.type === 'user/message' && (
         ev.data?.id === requestId
         || ev.data?.message?.id === requestId

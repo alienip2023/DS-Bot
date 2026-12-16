@@ -5265,13 +5265,17 @@ export function openCoordinationDb({
     if (bounded) args.push(limit)
     return prepareCached(sql).all(...args).map(mapCall)
   }
-  function listInbox(workId, { afterSeq = 0, throughSeq, unreadOnly = false, includeNotes = true, noteGeneration, limit = 200 } = {}) {
+  function listInbox(workId, { afterSeq = 0, throughSeq, idempotencyKey, unreadOnly = false, includeNotes = true, noteGeneration, limit = 200 } = {}) {
     ensureOpen()
     const where = ['work_id = ?', 'seq > ?']
     const args = [workId, Math.max(0, Math.trunc(afterSeq))]
     if (Number.isInteger(throughSeq)) {
       where.push('seq <= ?')
       args.push(Math.max(0, Math.trunc(throughSeq)))
+    }
+    if (typeof idempotencyKey === 'string') {
+      where.push('dsh_idempotency_key = ?')
+      args.push(idempotencyKey)
     }
     if (unreadOnly) where.push('read_at IS NULL')
     if (!includeNotes) where.push("kind <> 'note'")

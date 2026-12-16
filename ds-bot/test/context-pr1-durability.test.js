@@ -942,9 +942,9 @@ test('B2-steer: mid-turn pruning uses turn/start so a mid-turn steer does not ex
   const turn2FirstOutput = `T2_FIRST_HEAD ${'T2_FIRST_KEEP '.repeat(700)} T2_FIRST_TAIL` // ~10k chars (>8192)
   const turn2SecondOutput = `T2_SECOND_HEAD ${'T2_SECOND_KEEP '.repeat(700)} T2_SECOND_TAIL` // ~10k chars (>8192)
   const { rt, agent, calls, runTurn } = await bootRealDshBot(t, {
-    contextWindow: 50_000,
+    contextWindow: 34_000,
     defaultMaxTokens: 4_000,
-    checkRatio: 0.7, // usable=46k, check=32.2k, hard=43.7k
+    checkRatio: 0.95, // measured turns stay below ~28.5k until the third turn crosses the hard line
     withPruner: true,
     toolExecute: async ({ path }) => (path === 'old.log' ? oldHugeOutput : path === 't2-first.log' ? turn2FirstOutput : turn2SecondOutput),
     onTurn: (step) => {

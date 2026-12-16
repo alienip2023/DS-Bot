@@ -34,7 +34,7 @@ androidComponents {
 `
 
 function sign(gradle) {
-  let next = gradle
+  let next = gradle.replace(/\r\n/g, '\n')
   if (!(next.includes("System.getenv('DSBOT_ANDROID_KEYSTORE')") && next.includes('enableV3Signing true'))) {
     const configs = /signingConfigs \{\n(\s*debug \{[^}]*?)(\n\s*\})(?:\n\s*release \{\n\s*if \(System\.getenv\('DSBOT_ANDROID_KEYSTORE'\)\) \{[^}]*\}\n\s*\})?/
     const release = /(buildTypes \{[\s\S]*?release \{[\s\S]*?)signingConfig (?:signingConfigs\.debug|System\.getenv\('DSBOT_ANDROID_KEYSTORE'\) \? signingConfigs\.release : signingConfigs\.debug)/

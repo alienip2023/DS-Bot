@@ -18,6 +18,7 @@ import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { detectDeferral } from './deferral-guard.js'
 import { claimsFor } from './claims.js'
 import {
   GROUP_LINE_READ,
@@ -879,6 +880,7 @@ export function install(rt) {
       case 'paused': return { kind: 'paused', idle: record.idle, ...(record.cause !== undefined ? { cause: record.cause } : {}), ...who, name: bot?.name ?? record.from, count: record.count ?? record.limit, limit: record.limit, names: record.names, time }
       case 'folder': return { kind: 'folder', text: noticeText(record), time }
       // A line the book refused is said in the room; the history draws it as plain text.
+      case 'deferral':
       case 'unsaved': return { kind: 'folder', text: noticeText(record), time }
       case 'goal': {
         const { who: _who, kind: _kind, reason: _reason, seq: _seq, time: _time, about: _about, ...fields } = record
@@ -7620,6 +7622,10 @@ export function install(rt) {
       slot.status = 'posted'
       if ((final !== undefined && final.trim() !== '') || files.length > 0) {
         publish(final !== undefined && final.trim() !== '' ? final : '', liveSession, changes, { presented: files })
+        if (detectDeferral(final) !== null) {
+          say(room, { who: 'DS Bot', kind: 'notice', reason: 'deferral', about: member.id, text: '现在做，或写明等什么。' })
+          saveSoon()
+        }
       } else if (changes !== undefined) {
         say(room, { who: member.name, botId: member.id, kind: 'done', text: '', changes })
       }

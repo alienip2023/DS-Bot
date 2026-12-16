@@ -1,3 +1,4 @@
+import { ComputerIslandPod, computerLeasesOf } from './computer.js'
 import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { currentPart, latestMemoryChange } from './text.js'
@@ -386,32 +387,48 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   const sessionTodos = useSessions(list => list.projectionsBySession?.[sessionId]?.values?.todos ?? list.byId?.[sessionId]?.projectionValues?.todos)
   const resolvedTodos = todos !== undefined ? todos : sessionTodos
   const showTodos = !away && room === undefined && hasActiveTodos(resolvedTodos)
+  const hasComputerLeases = useComputer?.(live => computerLeasesOf(live).total > 0) === true
+  const showComputer = !away && !globalThis.dsBotApp?.computer && hasComputerLeases
   const [openExtraPod, setOpenExtraPod] = useState(null)
-  useEffect(() => { setOpenExtraPod(null) }, [sessionId])
+  const externalPodOpen = goalOpen || goalCompose || approvalOpen || Boolean(taskDeck)
+  const activeExtraPod = !externalPodOpen && openExtraPod?.sessionId === sessionId ? openExtraPod.id : null
   useEffect(() => {
-    if (openExtraPod === 'learning' && !showLearning) setOpenExtraPod(null)
-    else if (openExtraPod === 'todo' && !showTodos) setOpenExtraPod(null)
-  }, [openExtraPod, showLearning, showTodos])
+    if (openExtraPod !== null && openExtraPod.sessionId !== sessionId) setOpenExtraPod(null)
+  }, [openExtraPod, sessionId])
   useEffect(() => {
-    if (goalOpen || goalCompose || approvalOpen || taskDeck) setOpenExtraPod(null)
-  }, [goalOpen, goalCompose, approvalOpen, taskDeck])
+    if (activeExtraPod === 'learning' && !showLearning) setOpenExtraPod(null)
+    else if (activeExtraPod === 'todo' && !showTodos) setOpenExtraPod(null)
+    else if (activeExtraPod === 'computer' && !showComputer) setOpenExtraPod(null)
+  }, [activeExtraPod, showLearning, showTodos, showComputer])
+  useEffect(() => {
+    if (externalPodOpen) setOpenExtraPod(null)
+  }, [externalPodOpen])
   const toggleExtraPod = (id) => {
-    setOpenExtraPod((prev) => {
-      const next = prev === id ? null : id
-      if (next !== null) {
-
-        if (goalCompose) actions.closeGoalCompose?.()
-        if (goalOpen) actions.closeGoal?.()
-        if (approvalOpen) actions.closeApproval?.()
-        if (taskDeck) actions.closeTaskDeck?.()
-      }
-      return next
-    })
+    const next = activeExtraPod === id ? null : id
+    if (next !== null) {
+      if (goalCompose) actions.closeGoalCompose?.()
+      if (goalOpen) actions.closeGoal?.()
+      if (approvalOpen) actions.closeApproval?.()
+      if (taskDeck) actions.closeTaskDeck?.()
+    }
+    setOpenExtraPod(next === null ? null : { sessionId, id: next })
   }
-  const learningOpen = openExtraPod === 'learning' && showLearning
-  const todoOpen = openExtraPod === 'todo' && showTodos
+  const learningOpen = activeExtraPod === 'learning' && showLearning
+  const todoOpen = activeExtraPod === 'todo' && showTodos
+  const computerOpen = activeExtraPod === 'computer' && showComputer
   const extraPods = [
     connStatus ? { id: 'connection', node: h(ConnectionIslandPod, { status: connStatus, onReconnect }), open: false } : null,
+    showComputer ? {
+      id: 'computer',
+      node: h(ComputerIslandPod, {
+        useComputer,
+        useRoster,
+        actions,
+        open: computerOpen,
+        onToggle: () => toggleExtraPod('computer'),
+      }),
+      open: computerOpen,
+    } : null,
     showLearning ? {
       id: 'learning',
       node: h(LearningIslandPod, {
@@ -434,7 +451,7 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
       open: todoOpen,
     } : null,
   ].filter(Boolean)
-  const extraOpen = learningOpen || todoOpen
+  const extraOpen = learningOpen || todoOpen || computerOpen
   const showIsland = showGoal || showApprovals || showTasks || extraPods.length > 0
 
   // Once the last approval is answered, reset approvalOpen so future approvals

@@ -406,7 +406,7 @@ export function install(rt) {
         '## Your extra folders',
         `Besides your working folder, you also work in ${extras.length === 1 ? 'this folder' : 'these folders'}:`,
         ...extras.map(dir => `- ${dir}`),
-        `Use full paths for files there. File tools (${fileTools}) can edit files there directly under workspace-write. On Windows, sandboxed shell commands do not inherit extra folders, so use file tools for changes there. A shell command that writes outside its sandbox asks the user. working_directory can take this conversation into one of these folders.`,
+        `Use full paths for files there. File tools (${fileTools}) can edit files there directly under workspace-write. On Windows, sandboxed shell commands do not inherit extra folders, so use file tools for changes there. A shell command that writes outside its sandbox asks the user.${workingDirHint}`,
       ].join('\n')
     }
     return [

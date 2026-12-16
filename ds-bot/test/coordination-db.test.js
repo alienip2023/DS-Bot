@@ -1860,6 +1860,8 @@ test('verifier regressions: foreground chain isolation, reconcileDeliveryStatus 
   const beforeMixed = db.listInbox(ddMixed.workId)
   assert.equal(beforeMixed[0].dshIdempotencyKey, null, 'recordDirectDeliveryAttempt without throughSeq must NOT stamp earlier seq=1')
   assert.equal(beforeMixed[1].dshIdempotencyKey, 'k-follow')
+  assert.deepEqual(db.listInbox(ddMixed.workId, { idempotencyKey: 'k-follow' }).map(message => message.seq), [beforeMixed[1].seq])
+  assert.deepEqual(db.listInbox(ddMixed.workId, { idempotencyKey: 'unknown' }), [])
   const recMixed = db.reconcileDeliveryStatus({
     workId: ddMixed.workId,
     deliveryStatus: { status: 'completed', consumed: true, idempotencyKey: 'k-follow', assistantText: 'follow-up done' },

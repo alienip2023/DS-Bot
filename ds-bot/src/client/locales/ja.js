@@ -1,6 +1,15 @@
 // Japanese (ja) localization for DS Bot client and DSH settings namespaces.
 
 export const JA = {
+  'Lost connection while waiting for a response.': '応答の待機中に接続が切れました。',
+  'Delivery unconfirmed — check before retrying': '送信状況を確認できませんでした — 再試行前にご確認ください',
+  "Could not save draft — kept in failed sends.": "下書きを保存できなかったため、送信失敗リストに保持しました。",
+  "Attachments are unavailable here — restore to re-attach before sending": "ここでは元の添付ファイルを利用できません。入力欄に復元して再度添付してから送信してください",
+  "Viewing read-only subagent session": "読み取り専用のサブエージェントセッションを表示中",
+  "Approve focused card": "フォーカス中の承認を許可",
+  "Reject focused card": "フォーカス中の承認を拒否",
+  "Hiding ignored files — click to show": "無視されたファイルを非表示中 — クリックで表示",
+  "Showing ignored files — click to hide": "無視されたファイルを表示中 — クリックで非表示",
   'Starting': '開始中',
   'Ended': '終了',
   'View {name}’s group activity': '{name} のグループ活動を表示',

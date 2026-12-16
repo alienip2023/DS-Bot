@@ -1,6 +1,15 @@
 // French (fr) localization for DS Bot client and DSH settings namespaces.
 
 export const FR = {
+  'Lost connection while waiting for a response.': 'Connexion perdue en attendant la réponse.',
+  'Delivery unconfirmed — check before retrying': 'Envoi non confirmé — vérifiez avant de réessayer',
+  "Could not save draft — kept in failed sends.": "Impossible d'enregistrer le brouillon — conservé dans les envois échoués.",
+  "Attachments are unavailable here — restore to re-attach before sending": "Les pièces jointes ne sont pas disponibles ici — restaurez pour les joindre à nouveau avant d'envoyer",
+  "Viewing read-only subagent session": "Consultation d’une session de sous-agent en lecture seule",
+  "Approve focused card": "Approuver la carte sélectionnée",
+  "Reject focused card": "Refuser la carte sélectionnée",
+  "Hiding ignored files — click to show": "Fichiers ignorés masqués — cliquer pour afficher",
+  "Showing ignored files — click to hide": "Fichiers ignorés affichés — cliquer pour masquer",
   'Starting': 'Démarrage',
   'Ended': 'Terminé',
   'View {name}’s group activity': 'Voir l’activité de groupe de {name}',

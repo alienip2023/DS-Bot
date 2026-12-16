@@ -9,7 +9,7 @@ import { build } from 'esbuild'
 // re-rendering drives the same state the real React would keep.
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { AccountLauncher } from './src/client/sidebar.js'",
+    contents: "export { AccountLauncher, ClusterButton } from './src/client/sidebar.js'",
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -272,4 +272,25 @@ test('when signed in to DS Bot, the account menu shows Sign out with account hin
   await tick()
   assert.deepEqual(calls, ['cloudAuthSignOut'])
   assert.equal(walk(side.render(), node => node.props?.className === 'bt-menu').length, 0)
+})
+
+
+test('cluster shortcut follows the optional panel and returns to the conversation', () => {
+  const { ClusterButton } = module.exports
+  const opened = []
+  const actions = { selectPanel: id => opened.push(id) }
+  const button = () => ClusterButton({ actions })
+  assert.equal(button(), null)
+  let current = { id: 'dsh-ai-cluster', label: 'Cluster', active: false }
+  actions.clusterPanel = { getSnapshot: () => current, subscribe: () => () => {} }
+  assert.equal(button().props['aria-label'], 'Cluster')
+  button().props.onClick()
+  current = { ...current, active: true }
+  assert.equal(button().props['aria-pressed'], true)
+  button().props.onClick()
+  const stale = button()
+  current = null
+  assert.equal(button(), null)
+  stale.props.onClick()
+  assert.deepEqual(opened, ['dsh-ai-cluster', null])
 })

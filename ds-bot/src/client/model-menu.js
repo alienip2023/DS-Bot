@@ -702,6 +702,10 @@ export function ModelChoiceDock({ sessionId, useRoster, actions }) {
     error ? h('div', { className: 'bt-secret-error bt-model-error', role: 'alert' }, error) : null)
 }
 
+export function ModelChoiceTail({ ctx }) {
+  return h(ModelChoiceDock, { sessionId: ctx.sessionId, actions: ctx.actions, useRoster: ctx.use.roster })
+}
+
 const DEEPSEEK_KEYS_URL = 'https://platform.deepseek.com/api_keys'
 
 // The provider's API key, saved through the host; once it is set, the provider's

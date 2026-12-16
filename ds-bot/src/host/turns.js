@@ -1,5 +1,6 @@
 // Turns: live Session activity & mascot views, group round waiters/inboxes, failure
 // diagnostics, and normalized turn lifecycle forwarding to `dsh-adapter.js` (`coordDb`).
+import { detectDeferral } from './deferral-guard.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { LlmError } from '@deepseek-ai/dsh-llm'
@@ -3425,7 +3426,7 @@ export function install(rt) {
         const wroteCall = failure === undefined && reason?.kind === 'completed' && lastCalled !== true && writesToolCall(lastText)
         const promisedOnly = !wroteCall && failure === undefined && reason?.kind === 'completed'
           && toolCount === 0 && lastCalled !== true && info?.role === 'room' && !info.resultRef
-          && promisesWork(lastText) && !rt.callsRoomMember?.(id, info, lastText)
+          && promisesWork(lastText) && detectDeferral(lastText) === null && !rt.callsRoomMember?.(id, info, lastText)
         const retry = !suppressed && (wroteCall || promisedOnly) && info?.retried !== true && !(info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))
         const carryRoomSteps = retry && localRoom && info?.exchangeId !== undefined
         const held = rt.groupOwners.has(id) && !carryRoomSteps ? rt.takeRoomSteps?.(id) ?? '' : ''

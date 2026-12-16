@@ -258,6 +258,12 @@ export function LearningDock(props) {
   return h(LearningProposals, { ...props, dock: true })
 }
 
+export function LearningTail({ ctx }) {
+  const { sessionId, actions, use } = ctx
+  if (typeof actions.turnFacts !== 'function' || typeof actions.watchTurns !== 'function') return null
+  return h(LearningDock, { sessionId, useRoster: use.roster, actions })
+}
+
 export const LEARNING_CSS = `
 .bt-learning-pending{pointer-events:auto;position:static;flex:0 1 auto;min-width:0;max-width:45%;margin-left:8px;-webkit-app-region:no-drag}
 .bt-learning-pending-toggle{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-width:0;height:32px;padding:0 12px;border:1px solid var(--bt-line);border-radius:999px;background:var(--bt-card);color:var(--bt-ink);font:inherit;font-size:12px;white-space:nowrap;cursor:pointer}

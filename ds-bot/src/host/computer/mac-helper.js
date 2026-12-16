@@ -9,7 +9,10 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
-const HELPER_PACKAGE = ['node_modules', '@deepseek-ai', 'dsh-experimental-cua-macos']
+const HELPER_PACKAGES = [
+  '@deepseek-ai/dsh-cua-macos',
+  '@deepseek-ai/dsh-experimental-cua-macos',
+]
 const HELPER_APP = 'DSH Computer Use.app'
 const HELPER_EXECUTABLE = join(HELPER_APP, 'Contents', 'MacOS', 'dsh-cua-native')
 
@@ -57,8 +60,16 @@ const pruneOthers = async (home, bundle) => {
   }
 }
 
-export async function prepareComputerHelper({ runtimeDir, home, arch = process.arch, copy = copyApplication, verify = verifyApplication }) {
-  const directory = join(runtimeDir, 'app.asar.unpacked', ...HELPER_PACKAGE, 'native', 'bin', `darwin-${arch}`)
+export function findComputerHelperDirectory(runtimeDir, arch = process.arch, hasReceipt = existsSync, preferredPackage) {
+  const packages = preferredPackage === undefined
+    ? HELPER_PACKAGES
+    : [preferredPackage, ...HELPER_PACKAGES.filter(name => name !== preferredPackage)]
+  const directories = packages.map(name => join(runtimeDir, 'app.asar.unpacked', 'node_modules', ...name.split('/'), 'native', 'bin', `darwin-${arch}`))
+  return directories.find(directory => hasReceipt(join(directory, 'current.json'))) ?? directories[0]
+}
+
+export async function prepareComputerHelper({ runtimeDir, home, arch = process.arch, copy = copyApplication, verify = verifyApplication, hasReceipt = existsSync, packageName }) {
+  const directory = findComputerHelperDirectory(runtimeDir, arch, hasReceipt, packageName)
   const receipt = join(directory, 'current.json')
   const { bundle } = JSON.parse(await readFile(receipt, 'utf8'))
   if (typeof bundle !== 'string' || !/^[a-f0-9]{64}$/u.test(bundle)) throw new Error(`Invalid computer-use helper receipt: ${receipt}`)

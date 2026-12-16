@@ -6,6 +6,7 @@
 // provider without a key is skipped, never pushed half-made. The key travels in the
 // payload (the node writes it to its own credentials file) and never goes into a log
 // line or an error message here: logs name provider ids and counts only.
+import { watchServices } from './services.js'
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { env } from 'node:process'
@@ -275,8 +276,18 @@ export function listGatewayProviders(rt) {
   return result
 }
 
+// Older hubs only accept a function in setSource. Invalidate our callback without
+// overwriting a successor's source or retaining the disposed Bot runtime.
+function sourceSlot(read) {
+  return { source: nodeId => read?.(nodeId) ?? null, release: () => { read = null } }
+}
+
 export function install(rt) {
   const ctx = rt.ctx
+  let disposed = false
+  let binding
+  let timer
+  let unwatchAcks
 
   // ── Gateway startup ──────────────────────────────────────────────────────
   // Priority: settings.describe 'ds-bot' ns → DS_BOT_GATEWAY_HOST/PORT env → defaults
@@ -397,16 +408,21 @@ export function install(rt) {
       }
       gwServer = createGatewayServer({ gatewayHost: gwHost, gatewayPort: gwPort, secrets, store: tokenStore, providers: providersFn, rt })
       actualPort = await gwServer.start()
-      if (actualPort !== null) {
+      if (!disposed && actualPort !== null) {
         rt.warn?.('ds-bot: gateway listening on %s:%d', gwHost, actualPort)
         let svc
         try { svc = ctx?.get?.('remote-agent:config-sync') } catch { svc = undefined }
-        if (attached && svc && typeof svc.setSource === 'function') {
+        if (svc && svc === binding?.service) {
           pushOnline(svc, 'gateway-ready')
         }
       }
     })().catch(err => rt.warn?.('ds-bot: model gateway start failed: %s', err?.message ?? err))
     return () => {
+      disposed = true
+      clearInterval(timer)
+      unwatchAcks?.()
+      binding?.release()
+      binding = undefined
       const s = gwServer; gwServer = null
       return s?.stop?.()
     }
@@ -498,6 +514,7 @@ export function install(rt) {
     // was cleared: that must read again on the next tick, not wait out the TTL.
     const lapsed = defaultModelCheckedAt === 0 || Date.now() - defaultModelCheckedAt >= DEFAULT_MODEL_TTL_MS
     if (hint === undefined || fnMoved || lapsed || `${hint}\n${defaultModel ?? ''}` !== lastHint) await refreshDefault({ force: true })
+    if (disposed) return null
     const settled = hint === undefined ? undefined : `${hint}\n${defaultModel ?? ''}`
     if (settled !== undefined && settled === lastHint && hintedFingerprint !== null) return hintedFingerprint
     // A hint that could not be read, or a build whose settings threw: both are doubts, so
@@ -570,13 +587,12 @@ export function install(rt) {
     })) lastFingerprint = fingerprint
   }
 
-  const compareAndPush = async () => {
-    let service
-    try { service = ctx?.get?.('remote-agent:config-sync') } catch { service = undefined }
+  const compareAndPush = async (current) => {
+    const { service } = current
     // The source reads the cached default model synchronously, so it has to be resolved
     // before any source call, even when there is nothing to push yet.
     const fingerprint = await baseFingerprint()
-    if (!service || typeof service.sendPush !== 'function') return
+    if (current !== binding || service !== syncService() || typeof service.sendPush !== 'function') return
     if (fingerprint === lastFingerprint) return
     withConfigBatch(() => pushRound(service, fingerprint))
   }
@@ -592,15 +608,20 @@ export function install(rt) {
   }
 
   // A node answers every push with a receipt; a refusal moves it back exactly like a frame
-  // that never left. Subscribed once, on the tick the registry first exists.
-  let watchingAcks = false
+  // that never left. Desktop can replace the registry while this Bot stays alive.
+  let watchedRegistry
+  const registryService = () => {
+    try { return ctx?.get?.('remote-agent:registry') } catch { return undefined }
+  }
   const watchAcks = () => {
-    if (watchingAcks) return
-    let registry
-    try { registry = ctx?.get?.('remote-agent:registry') } catch { registry = undefined }
+    const registry = registryService()
+    if (registry === watchedRegistry) return
+    unwatchAcks?.()
+    unwatchAcks = undefined
+    watchedRegistry = registry
     if (!registry || typeof registry.on !== 'function') return
-    watchingAcks = true
-    registry.on('configAck', (ev) => {
+    const onAck = (ev) => {
+      if (disposed || watchedRegistry !== registry) return
       try {
         const nodeId = ev?.nodeId
         if (typeof nodeId !== 'string' || nodeId === '') return
@@ -624,7 +645,9 @@ export function install(rt) {
         entry.lastError = null
         if (Number.isInteger(ev.appliedRevision)) entry.appliedRevision = ev.appliedRevision
       } catch { /* a receipt must never take the tick down */ }
-    })
+    }
+    registry.on('configAck', onAck)
+    unwatchAcks = () => registry.off?.('configAck', onAck)
   }
 
   // schema:2 only for a node whose hello announced `config-sync/2`; an unknown node, a missing registry or a
@@ -636,17 +659,24 @@ export function install(rt) {
       return nodeSpeaksV2(registry?.getNode?.(nodeId)?.hello?.caps) ? 2 : 1
     } catch { return 1 }
   }
-  let attached = false
+  const syncService = () => {
+    try { return ctx?.get?.('remote-agent:config-sync') } catch { return undefined }
+  }
+  let firstAttach = true
   let warnedUnreachable = false
   const attach = () => {
-    if (attached) return
-    let service
-    try { service = ctx?.get?.('remote-agent:config-sync') } catch { service = undefined }
-    if (!service || typeof service.setSource !== 'function') return
-    attached = true
+    const service = syncService()
+    if (binding?.service === service) return
+    if (binding) {
+      binding.release()
+      binding = undefined
+      syncNodes.clear()
+      lastFingerprint = null
+    }
+    if (typeof service?.setSource !== 'function') return
     // setSource receives nodeId per-payload; use it to ensure the node has its own token.
     // MUST remain synchronous — ra rejects a Promise source.
-    service.setSource((nodeId) => {
+    const slot = sourceSlot((nodeId) => {
       if (actualPort === null) {
         rt.warn?.('ds-bot: gateway not ready, providers pushed direct')
       }
@@ -667,16 +697,27 @@ export function install(rt) {
       if (batch.inputs === undefined) batch.inputs = readConfigInputs(rt, readRefs)
       return buildPayload(rt, batch.inputs, { defaultModel, gateway: gw, schema: schemaOf(nodeId) })
     })
+    service.setSource(slot.source)
+    binding = { service, release: slot.release }
     rt.warn?.('ds-bot: config-sync source attached')
-    pushOnline(service, 'attach')
+    // Cold start pushes immediately. On reload the cleared fingerprints already
+    // schedule each online node once, with normal receipt and retry tracking.
+    if (firstAttach) pushOnline(service, 'attach')
+    firstAttach = false
   }
   const tick = () => {
-    attach()
+    if (disposed) return
     watchAcks()
+    attach()
     // A new default model is compared as soon as the source has it, not next tick.
-    if (attached) void compareAndPush()
+    if (binding) void compareAndPush(binding)
   }
   tick()
-  const timer = setInterval(tick, RETRY_MS)
+  // Cordis publishes the two services independently. Reconcile after the current
+  // publication/disposal completes; the interval remains for drift and retries.
+  watchServices(rt, ['remote-agent:config-sync', 'remote-agent:registry'], () => {
+    if (!disposed && (binding?.service !== syncService() || watchedRegistry !== registryService())) tick()
+  })
+  timer = setInterval(tick, RETRY_MS)
   timer.unref?.()
 }

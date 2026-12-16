@@ -291,10 +291,9 @@ test('frameRules keeps marked rules out of the page check and leaves ordinary co
   assert.deepEqual(plain(skipped), [['.lazy-only']], 'the marked rule is reported apart, not checked')
 })
 
-test('check-packed model-choice selector matches real DeepView ModelChoiceTail options and excludes setup/manage actions', async () => {
-  assert.doesNotMatch(source, /\.bt-model-chip/, 'legacy pre-DeepView .bt-model-chip selector must not survive in check-packed.mjs')
-  assert.match(source, /querySelector\('\.bt-model-choice \.bt-q-opt\[aria-label\]'\)/)
-  assert.match(source, /querySelector\('\.bt-model-choice \.bt-q-opt\[aria-label\]:not\(:disabled\)'\)/)
+test('check-packed model-choice selector matches real ModelChoiceTail options and excludes setup/manage actions', async () => {
+  assert.match(source, /querySelector\('\.bt-model-dock \.bt-model-chip\[aria-label\]'\)/)
+  assert.match(source, /querySelector\('\.bt-model-dock \.bt-model-chip\[aria-label\]:not\(:disabled\)'\)/)
 
   // Bundle ModelChoiceTail with app's single React instance so this contract test works both
   // locally and in standalone Desktop app profile CI (where ds-bot/node_modules is absent).
@@ -348,16 +347,16 @@ test('check-packed model-choice selector matches real DeepView ModelChoiceTail o
   const withModels = renderDock([
     { ref: 'mock/test-model', name: 'Test Model', provider: 'mock', providerName: 'Mock Provider', needsKey: false },
   ])
-  assert.match(withModels, /<section[^>]*class="[^"]*\bbt-model-choice\b[^"]*"/)
-  assert.match(withModels, /<button[^>]*class="[^"]*\bbt-q-opt\b[^"]*"[^>]*aria-label="Test Model · Mock Provider"/)
-  const manageBtn = withModels.match(/<button[^>]*bt-model-manage-opt[^>]*>/)?.[0] ?? ''
+  assert.match(withModels, /<div[^>]*class="[^"]*\bbt-model-dock\b[^"]*"/)
+  assert.match(withModels, /<button[^>]*class="[^"]*\bbt-model-chip\b[^"]*"[^>]*aria-label="Test Model · Mock Provider"/)
+  const manageBtn = withModels.match(/<button[^>]*bt-model-chip-quiet[^>]*>/)?.[0] ?? ''
   assert.notEqual(manageBtn, '', 'Manage models button is rendered')
-  assert.doesNotMatch(manageBtn, /\baria-label=/, 'Manage models trailing row must not match the model-option selector')
+  assert.doesNotMatch(manageBtn, /\baria-label=/, 'Manage models action must not match the model-option selector')
 
   const setupOnly = renderDock([])
-  assert.match(setupOnly, /<section[^>]*class="[^"]*\bbt-model-choice\b[^"]*"/)
-  const setupBtns = setupOnly.match(/<button[^>]*class="[^"]*\bbt-q-opt\b[^"]*"[^>]*>/g) ?? []
-  assert.ok(setupBtns.length > 0, 'setup choices render as .bt-q-opt buttons when catalog is empty')
+  assert.match(setupOnly, /<div[^>]*class="[^"]*\bbt-model-dock\b[^"]*"/)
+  const setupBtns = setupOnly.match(/<button[^>]*class="[^"]*\bbt-model-chip\b[^"]*"[^>]*>/g) ?? []
+  assert.ok(setupBtns.length > 0, 'setup choices render as .bt-model-chip buttons when catalog is empty')
   for (const btn of setupBtns) {
     assert.doesNotMatch(btn, /\baria-label=/, 'setup choice buttons must not match [aria-label] model selector')
   }

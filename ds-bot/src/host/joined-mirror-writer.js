@@ -117,6 +117,9 @@ export function closeJoinedMirror(rt, mirror, { text, seq, error, stopped } = {}
   }
   writer.open = null
   drainJoinedMirror(rt, writerId)
+  // If no queued mirror acquired the Session, the durable page queue can proceed
+  // now instead of waiting for its old 250 ms busy-state poll.
+  rt.joinedQueue?.flush?.(writerId)
   wakeOne(writer)
   // A late node answer queued behind this turn may write now. The hook is installed by
   // joined-prompt.js (flushLateReplies in executor.js); the writer never imports the executor.

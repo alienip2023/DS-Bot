@@ -53,6 +53,7 @@ function makeRt({ nodes = [] } = {}) {
   const rt = {
     ctx,
     state,
+    phoneServe: () => {},
     botCreateTimeoutMs: 500,
     save: async () => {},
     refresh: async () => {},

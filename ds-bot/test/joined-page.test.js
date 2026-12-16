@@ -167,6 +167,8 @@ function makeChannelRtForChat({ sessionId } = {}) {
     state,
     botOf(id) { return this.state.bots[id] },
     async load() {},
+    phoneServe() {},
+    resolveAgent: async id => ({ session: { id } }),
     save: async () => {},
     readOnly: () => undefined,
     refresh: async () => {},
@@ -214,7 +216,7 @@ test('9. channel chat route: a joined shadow reads its mirror session, a local b
   const botId = 'joined:n1:session-abc'
   const joined = makeChannelRtForChat({ sessionId: 'mirror-s' })
   const joinedRes = await joined.call('chat', { botId })
-  assert.equal(joinedRes.ok, true)
+  assert.equal(joinedRes.ok, true, JSON.stringify(joinedRes))
   assert.equal(joined.getJoinedChatPageCalls(), 0, 'joinedChatPage must be called zero times for a joined shadow')
   assert.equal(joined.getChatPageCalls(), 1, 'chatPage must be called once for a joined shadow with a mirror session')
   assert.deepEqual(joined.getChatPageArgs()[0], [botId, undefined, false])

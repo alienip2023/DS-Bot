@@ -822,6 +822,8 @@ export interface HostRuntime {
   hasPendingRecovery: any
   /** @owner src/host/resume-scheduler.js, src/host/resume.js (legacy overwrite) */
   hasPendingTaskReport: any
+  /** @owner src/host/resume.js */
+  hasRecoverableDelivery: any
   /** @owner src/host/turns.js */
   hasRoomActivityJobs: any
   /** @owner src/host/room-reports.js */
@@ -1504,6 +1506,10 @@ export interface HostRuntime {
   reconcileCapabilities: any
   /** @owner src/host/bot-tasks.js */
   reconcileEndedTask: any
+  /** @owner src/host/resume.js */
+  reconcileLinkedWorks: any
+  /** @owner src/host/handoffs.js */
+  reconcileLostResumes: any
   /** @owner src/host/handoffs-scheduler.js, src/host/handoffs.js (legacy overwrite) */
   reconcileLostWorks: any
   /** @owner src/host/plugins/index.js */

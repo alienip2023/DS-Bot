@@ -1,7 +1,7 @@
 import { createElement as h, Suspense } from 'react'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
-export { isActiveTask, SidebarTaskPill, taskCountsOf, tasksForChat } from '../../../../ds-bot/src/client/bot-task-summary.js'
+export { isActiveTask, SidebarTaskPill, taskCountsOf, tasksForChat } from '../../../../ds-bot/src/client/team-core/index.js'
 
 const loadTaskIsland = createChunkLoader(
   () => import('../../../../ds-bot/src/client/bot-tasks.js'),

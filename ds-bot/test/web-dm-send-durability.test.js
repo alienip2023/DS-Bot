@@ -548,8 +548,21 @@ test('Issue #3035: confirmed queued Web DM send while Bot is busy survives immed
   const chief2 = state2.body.value.bots.find(b => b.id === chief.id)
   assert.equal(chief2.sessionId, chief.sessionId)
 
-  // Verify the queued message landed durably on disk in the session event log (inbox splice)
-  // and is restored into the live Agent inbox / session history when the restarted Host opens it.
+  // The busy send is durable in the host queue before DSH can splice it into a Session inbox.
+  const persistedQueue = JSON.parse(readFileSync(join(host2.home, 'thread-queue.json'), 'utf8'))
+  assert.equal(
+    persistedQueue.items.filter(item => item.requestId === queuedRequestId && item.text === queuedPrompt).length,
+    1,
+    'queued Web DM message must be durably recorded before HTTP 200',
+  )
+
+  // The restarted Host restores the queue when its Session is first opened.
+  const { agent: recoveredAgent } = await host2.root.sessionController.resolveAgent(chief2.sessionId)
+  await settle(() => (recoveredAgent.inbox?.nextTurn ?? []).some(msg => msg?.source?.rpcId === queuedRequestId && textOf(msg) === queuedPrompt)
+    || (recoveredAgent.session?.snapshotEvents?.() ?? []).some(
+      ev => ev?.type === 'user/message' && ev.data?.source?.rpcId === queuedRequestId && textOf(ev.data) === queuedPrompt,
+    ), 5000, 'restarted Host must keep or deliver the durably queued message')
+
   const evidence = await host2.rt.readSessionEvidence(chief2.sessionId)
   assert.equal(evidence.status, 'ok')
   const queuedInInbox = evidence.events.filter(
@@ -557,18 +570,17 @@ test('Issue #3035: confirmed queued Web DM send while Bot is busy survives immed
       && Array.isArray(ev.data?.inserted)
       && ev.data.inserted.some(msg => msg?.source?.rpcId === queuedRequestId && textOf(msg) === queuedPrompt),
   )
-  assert.equal(queuedInInbox.length, 1, 'queued Web DM message must be durably flushed into session inbox before HTTP 200')
+  const userMessagesBeforeRetry = evidence.events.filter(
+    ev => ev?.type === 'user/message' && ev.data?.source?.rpcId === queuedRequestId && textOf(ev.data) === queuedPrompt,
+  )
+  assert.equal(queuedInInbox.length, 1, 'recovered queue entry must be inserted once into the Session inbox')
+  assert.ok(userMessagesBeforeRetry.length <= 1, 'recovered queue entry must not produce duplicate user messages')
   const coldInbox = await host2.rt.readSessionInbox(chief2.sessionId)
   assert.ok(
-    (coldInbox?.nextTurn ?? []).some(msg => msg?.source?.rpcId === queuedRequestId && textOf(msg) === queuedPrompt),
-    `restarted Host cold inbox must contain the durably queued message, got ${JSON.stringify(coldInbox)}`,
+    (coldInbox?.nextTurn ?? []).some(msg => msg?.source?.rpcId === queuedRequestId && textOf(msg) === queuedPrompt)
+      || userMessagesBeforeRetry.length === 1,
+    'restarted Host must keep or deliver the durably queued message',
   )
-  const { agent: recoveredAgent } = await host2.root.sessionController.resolveAgent(chief2.sessionId)
-  await settle(() => (recoveredAgent.inbox?.nextTurn ?? []).some(msg => msg?.source?.rpcId === queuedRequestId && textOf(msg) === queuedPrompt)
-    || (recoveredAgent.session?.snapshotEvents?.() ?? []).some(
-      ev => ev?.type === 'user/message' && ev.data?.source?.rpcId === queuedRequestId && textOf(ev.data) === queuedPrompt,
-    ), 5000, 'restarted Host must keep or deliver the durably queued message')
-
   // Retrying with the same requestId after restart must deduplicate cleanly without inserting a second copy.
   const retry = await host2.postBot('send', {
     sessionId: chief2.id,
@@ -637,7 +649,7 @@ test('Issue #3035: unconfirmed persistence returns bot/unavailable with client o
 
   // Case 2: server-generated requestId (caller omits requestId) -> failure returns generated requestId for safe retry.
   const serverBot = (await host.postBot('create-bot', { name: 'RetryServer', role: 'Writer' })).body.value
-  const serverSessionId = serverBot.sessionId
+  const serverSessionId = host.rt.chatOf(serverBot.id) ?? serverBot.sessionId ?? serverBot.id
   failFlush = true
   blocked = blockSessionDiskWrites(host.dshDir, serverSessionId, { useRealEacces: false })
   const msg2 = `RETRY-SERVER-${randomUUID()}`
@@ -652,6 +664,11 @@ test('Issue #3035: unconfirmed persistence returns bot/unavailable with client o
 
   failFlush = false
   blocked.unblock()
+  // This retry targets a newly-created Bot, not the main Bot captured by waitForIdle above.
+  const { agent: serverAgent } = await host.root.sessionController.resolveAgent(serverSessionId)
+  await settle(() => serverAgent.status === 'idle'
+    && host.rt.threadQueueLive(serverBot.id).running === null
+    && host.rt.threadQueueLive(serverBot.id).queued.length === 0, 5000, 'server Bot turn and thread queue did not settle')
   const genAttempt2 = await host.postBot('send', { sessionId: serverBot.id, requestId: serverRequestId, text: msg2 })
   assert.deepEqual(genAttempt2.body, { ok: true, value: true })
   assert.equal(promptCalls, 2, 'retry using returned server-generated requestId must not duplicate prompt')
@@ -1394,7 +1411,9 @@ test('Issue #3078: Web DM send must not ack on a retired part whose flush raced 
     assert.deepEqual(warm.body, { ok: true, value: true })
     {
       const { agent } = await host1.root.sessionController.resolveAgent(oldSid)
-      await settle(() => agent.status === 'idle', 5000, 'warmup turn did not settle')
+      await settle(() => agent.status === 'idle'
+        && host1.rt.threadQueueLive(chief.id).running === null
+        && host1.rt.threadQueueLive(chief.id).queued.length === 0, 7000, 'warmup turn and thread queue did not settle')
     }
 
     const createEntered = Promise.withResolvers()
@@ -1456,7 +1475,11 @@ test('Issue #3078: Web DM send must not ack on a retired part whose flush raced 
       await settle(
         () => evidenceIn(host1.root.sessions.get(oldSid), requestId),
         5000,
-        'raced prompt never reached the old part inbox',
+        () => {
+          const live = host1.rt.threadQueueLive(chief.id)
+          const oldEvents = host1.root.sessions.get(oldSid)?.snapshotEvents?.() ?? []
+          return `raced prompt never reached the old part inbox: ${JSON.stringify({ currentSessionId: host1.rt.chatOf(chief.id), oldSid, replacementSid, queue: live, oldEventTypes: oldEvents.slice(-12).map(event => event?.type), sendSettled })}`
+        },
       )
 
       // Let the switch commit: the old part is retired (pastOwners records it) while
@@ -1561,6 +1584,12 @@ test('Issue #3078: Web DM send must not ack on a retired part whose flush raced 
   assert.equal(failRun.res.body.error.details.requestId, failRun.requestId)
 
   failRun.unfail()
+  {
+    const { agent } = await host1.root.sessionController.resolveAgent(failRun.replacementSid)
+    await settle(() => agent.status === 'idle'
+      && host1.rt.threadQueueLive(chief.id).running === null
+      && host1.rt.threadQueueLive(chief.id).queued.length === 0, 7000, 'failed replacement turn and thread queue did not settle before retry')
+  }
   const retryRes = await host1.postBot('send', {
     sessionId: chief.id,
     requestId: failRun.requestId,
@@ -2058,7 +2087,8 @@ const sendDuringHeldHandoff = async (host, chief, { requestId, body }) => {
   let oldGateReleased = false
   let activationSeen = false
   const origCreateSession = host.rt.createSession.bind(host.rt)
-  const origFlush = host.rt.ctx.sessions.flush.bind(host.rt.ctx.sessions)
+  const sessionService = host.rt.ctx.sessions
+  const origFlush = sessionService.flush.bind(sessionService)
   const origEnsure = host.rt.ensureCapabilities.bind(host.rt)
   host.rt.createSession = async (...args) => {
     const created = await origCreateSession(...args)
@@ -2069,7 +2099,7 @@ const sendDuringHeldHandoff = async (host, chief, { requestId, body }) => {
     }
     return created
   }
-  host.rt.ctx.sessions.flush = async (session) => {
+  sessionService.flush = async (session) => {
     if (session?.id === oldSid && !oldGateReleased && evidenceIn(session)) {
       oldFlushInFlight = true
       await releaseOldFlush.promise
@@ -2090,7 +2120,7 @@ const sendDuringHeldHandoff = async (host, chief, { requestId, body }) => {
     releaseOldFlush.resolve()
     releaseActivation.resolve()
     host.rt.createSession = origCreateSession
-    host.rt.ctx.sessions.flush = origFlush
+    sessionService.flush = origFlush
     host.rt.ensureCapabilities = origEnsure
     if (send.result !== undefined) await send.result.catch(() => {})
   }
@@ -2241,9 +2271,14 @@ test('Issue #3442: a send that cannot be proven saved still fails closed and lea
   const sid = chief.sessionId
   const idle = async () => {
     const { agent } = await host.root.sessionController.resolveAgent(sid)
-    await settle(() => agent.status === 'idle'
+    const queueIsIdle = () => agent.status === 'idle'
       && host.rt.threadQueueLive(chief.id).running === null
-      && host.rt.threadQueueLive(chief.id).queued.length === 0, 5000, 'turn and thread queue did not settle')
+      && host.rt.threadQueueLive(chief.id).queued.length === 0
+    await settle(queueIsIdle, 5000, () => {
+      const live = host.rt.threadQueueLive(chief.id)
+      const events = host.root.sessions.get(sid)?.snapshotEvents?.() ?? []
+      return `turn and thread queue did not settle: ${JSON.stringify({ agentStatus: agent.status, running: live.running ? { queueId: live.running.queueId, threadId: live.running.threadId, sessionId: live.running.sessionId, kind: live.running.kind, startedAt: live.running.startedAt } : null, queued: live.queued.map(entry => ({ threadId: entry.threadId, enqueuedAt: entry.enqueuedAt })), recentEvents: events.slice(-12).map(event => ({ type: event?.type, at: event?.at, reason: event?.data?.reason?.kind, errorCode: event?.data?.reason?.error?.code })) })}`
+    })
   }
   const assertCleanEntry = (entry, body, requestId) => {
     assert.equal(entry.level, 'warn')
@@ -2323,58 +2358,52 @@ test('Issue #3442: splices of other inbox messages during the flush no longer vo
   assert.deepEqual(first.body, { ok: true, value: true })
   await host.holdStarted.promise
   const { agent } = await host.root.sessionController.resolveAgent(sid)
-
-  const origFlush = host.rt.ctx.sessions.flush.bind(host.rt.ctx.sessions)
   const pendingWith = rid => [...agent.inbox.nextTurn, ...agent.inbox.nextStep].find(msg => msg?.source?.rpcId === rid)
-  let churn
+  const inject = (rid, body) => agent.inject(createUserMessage({
+    content: [{ type: 'text', text: body }],
+    source: { kind: 'ds-bot-test', rpcId: rid },
+  }))
+  const origFlush = host.rt.ctx.sessions.flush.bind(host.rt.ctx.sessions)
+  let during
   host.rt.ctx.sessions.flush = async (session) => {
-    if (session?.id === sid && churn !== undefined && pendingWith(churn.rid) !== undefined) churn.during(session)
+    if (session?.id === sid) during?.()
     return origFlush(session)
   }
   try {
-    // 1) Every flush of the busy part races an unrelated note into its inbox. The queued
-    //    message stays pending through each one, so its first flush already proves it.
-    const queuedRid = `queued-${randomUUID()}`
+    // Exercise the inbox durability proof directly: this message is pending in DSH's
+    // inbox (not the separate durable thread queue) while an unrelated note is spliced.
+    const unrelatedRid = `queued-${randomUUID()}`
+    inject(unrelatedRid, `UNRELATED-${randomUUID()}`)
     let notes = 0
-    churn = {
-      rid: queuedRid,
-      during: () => {
-        notes += 1
-        agent.inject(createUserMessage({ content: [{ type: 'text', text: `note ${notes}` }], source: { kind: 'ds-bot-test-note' } }))
-      },
+    during = () => {
+      notes += 1
+      agent.inject(createUserMessage({ content: [{ type: 'text', text: `note ${notes}` }], source: { kind: 'ds-bot-test-note' } }))
     }
-    const queued = await host.postBot('send', { sessionId: chief.id, requestId: queuedRid, mode: 'queue', text: `QUEUED-${randomUUID()}` })
-    assert.deepEqual(queued.body, { ok: true, value: true })
+    const unrelatedTrace = {}
+    assert.equal(await host.rt.confirmSessionFlushed(sid, unrelatedRid, { trace: unrelatedTrace }), true)
     assert.ok(notes >= 1, 'an unrelated splice landed during the confirm-flush')
+    assert.equal(pendingWith(unrelatedRid) !== undefined, true)
 
-    // 2) Every flush takes the message itself out of the inbox and puts it back. No state on
-    //    disk can be shown to keep it, so the send fails closed and says why.
+    // Removing and reinserting the target during each flush cannot prove the precise
+    // inbox state that survived a crash, so this must fail closed.
     const churnRid = `self-churn-${randomUUID()}`
-    const churnBody = `SELF-CHURN-${randomUUID()}`
-    churn = {
-      rid: churnRid,
-      during: () => {
-        const message = pendingWith(churnRid)
+    inject(churnRid, `SELF-CHURN-${randomUUID()}`)
+    during = () => {
+      const message = pendingWith(churnRid)
+      if (message !== undefined) {
         agent.inbox.remove(message.id)
         agent.inbox.append('next-turn', message)
-      },
+      }
     }
-    const res = await host.postBot('send', { sessionId: chief.id, requestId: churnRid, mode: 'queue', text: churnBody })
-    assert.equal(res.body.ok, false)
-    assert.equal(res.body.error.code, 'bot/unavailable')
-    const entries = await sendUnconfirmedEntries(host)
-    assert.equal(entries.length, 1)
-    assert.match(entries[0].text, /reason=inbox-churn/)
-    assert.match(entries[0].text, /pending=yes/)
-    assert.equal(entries[0].text.includes(churnBody), false)
+    const churnTrace = {}
+    assert.equal(await host.rt.confirmSessionFlushed(sid, churnRid, { trace: churnTrace }), false)
+    assert.equal(churnTrace.reason, 'inbox-churn')
 
-    // Once the inbox holds still, the retry proves it without a second prompt.
-    churn = undefined
-    const retry = await host.postBot('send', { sessionId: chief.id, requestId: churnRid, mode: 'queue', text: churnBody })
-    assert.deepEqual(retry.body, { ok: true, value: true })
+    during = undefined
+    assert.equal(await host.rt.confirmSessionFlushed(sid, churnRid), true, 'a stable retry must prove the unchanged pending entry')
     assert.equal([...agent.inbox.nextTurn, ...agent.inbox.nextStep].filter(msg => msg?.source?.rpcId === churnRid).length, 1)
   } finally {
-    churn = undefined
+    during = undefined
     host.rt.ctx.sessions.flush = origFlush
   }
 })
@@ -2449,40 +2478,35 @@ test('Issue #3442: an in-place edit of the message during the flush, or a splice
   assert.deepEqual(first.body, { ok: true, value: true })
   await host.holdStarted.promise
   const { agent } = await host.root.sessionController.resolveAgent(sid)
-
-  const origFlush = host.rt.ctx.sessions.flush.bind(host.rt.ctx.sessions)
   const pendingWith = rid => [...agent.inbox.nextTurn, ...agent.inbox.nextStep].find(msg => msg?.source?.rpcId === rid)
-  let during
-  host.rt.ctx.sessions.flush = async (session) => {
-    if (session?.id === sid) during?.()
-    return origFlush(session)
-  }
+  const inject = (rid, body) => agent.inject(createUserMessage({
+    content: [{ type: 'text', text: body }],
+    source: { kind: 'ds-bot-test', rpcId: rid },
+  }))
+  const origFlush = host.rt.ctx.sessions.flush.bind(host.rt.ctx.sessions)
   const session = agent.session
   const ownSnapshot = Object.hasOwn(session, 'snapshotEvents')
   const origSnapshot = session.snapshotEvents
+  let during
+  host.rt.ctx.sessions.flush = async (flushedSession) => {
+    if (flushedSession?.id === sid) during?.()
+    return origFlush(flushedSession)
+  }
   try {
-    // 1) Every flush replaces the message in place (Inbox.replace): it stays pending
-    //    under the same id, but no state on disk can be shown to keep the one sent.
     const editRid = `edit-${randomUUID()}`
-    const editBody = `EDIT-${randomUUID()}`
+    inject(editRid, `EDIT-${randomUUID()}`)
     during = () => {
       const message = pendingWith(editRid)
       if (message !== undefined) agent.inbox.replace(message.id, { ...message, content: [{ type: 'text', text: `${textOf(message)} (edited)` }] })
     }
-    const edited = await host.postBot('send', { sessionId: chief.id, requestId: editRid, mode: 'queue', text: editBody })
-    assert.equal(edited.body.ok, false)
-    assert.equal(edited.body.error.code, 'bot/unavailable')
-    assert.equal(edited.body.error.details.requestId, editRid)
-    const [entry] = await sendUnconfirmedEntries(host)
-    assert.match(entry.text, /reason=inbox-churn/)
+    const editTrace = {}
+    assert.equal(await host.rt.confirmSessionFlushed(sid, editRid, { trace: editTrace }), false)
+    assert.equal(editTrace.reason, 'inbox-churn')
     during = undefined
-    const editRetry = await host.postBot('send', { sessionId: chief.id, requestId: editRid, mode: 'queue', text: editBody })
-    assert.deepEqual(editRetry.body, { ok: true, value: true })
+    assert.equal(await host.rt.confirmSessionFlushed(sid, editRid), true, 'a stable retry can prove the current pending entry')
 
-    // 2) The log read after the flush holds a splice that cannot be replayed
-    //    (out of range): the inbox is unknown from there, so the proof fails closed.
     const oddRid = `odd-splice-${randomUUID()}`
-    const oddBody = `ODD-SPLICE-${randomUUID()}`
+    inject(oddRid, `ODD-SPLICE-${randomUUID()}`)
     let oddTail = false
     session.snapshotEvents = function (...args) {
       const events = origSnapshot.apply(this, args)
@@ -2491,14 +2515,11 @@ test('Issue #3442: an in-place edit of the message during the flush, or a splice
         : events
     }
     during = () => { if (pendingWith(oddRid) !== undefined) oddTail = true }
-    const odd = await host.postBot('send', { sessionId: chief.id, requestId: oddRid, mode: 'queue', text: oddBody })
-    assert.equal(odd.body.ok, false)
-    assert.equal(odd.body.error.code, 'bot/unavailable')
-    assert.equal(odd.body.error.details.requestId, oddRid)
-    during = undefined
+    const oddTrace = {}
+    assert.equal(await host.rt.confirmSessionFlushed(sid, oddRid, { trace: oddTrace }), false)
     oddTail = false
-    const oddRetry = await host.postBot('send', { sessionId: chief.id, requestId: oddRid, mode: 'queue', text: oddBody })
-    assert.deepEqual(oddRetry.body, { ok: true, value: true })
+    during = undefined
+    assert.equal(await host.rt.confirmSessionFlushed(sid, oddRid), true)
     assert.equal([...agent.inbox.nextTurn, ...agent.inbox.nextStep].filter(msg => msg?.source?.rpcId === oddRid).length, 1)
   } finally {
     during = undefined
@@ -2720,6 +2741,7 @@ test('Issue #3442 / PR #3554 P1: aborting a send, disposing the host, or sharing
     // Retry once flush recovers confirms without duplicating the prompt.
     hungAbort.resolve(true)
     host.rt.ctx.sessions.flush = origFlush
+    await idle()
     const retryAbort = await host.postBot('send', { sessionId: chief.id, requestId: abortRid, text: abortBody })
     assert.deepEqual(retryAbort.body, { ok: true, value: true })
     assert.equal(loggedIn(host.root.sessions.get(sid), abortRid), 1)
@@ -2828,6 +2850,11 @@ test('Issue #3442 / PR #3554 P2: diagnostics collapses unknown error codes to Er
     // 1) Arbitrary dependency error.code / error.name collapses to fixed allowlist value 'Error'.
     const leakRid = `leak-err-${randomUUID()}`
     const leakBody = `LEAK-ERR-${randomUUID()}`
+    const leakMessage = createUserMessage({
+      content: [{ type: 'text', text: leakBody }],
+      source: { kind: 'ds-bot-test', rpcId: leakRid },
+    })
+    agent.inbox.append('next-turn', leakMessage)
     host.rt.ctx.sessions.flush = async (s) => {
       if (s?.id === sid && pendingWith(leakRid) !== undefined) {
         const err = new Error('sensitive backend details')
@@ -2837,13 +2864,13 @@ test('Issue #3442 / PR #3554 P2: diagnostics collapses unknown error codes to Er
       }
       return origFlush(s)
     }
-    const leakRes = await host.postBot('send', { sessionId: chief.id, requestId: leakRid, mode: 'queue', text: leakBody })
-    assert.equal(leakRes.body.ok, false)
-    assert.equal(leakRes.body.error.code, 'bot/unavailable')
-    const leakEntry = (await sendUnconfirmedEntries(host)).at(-1)
-    assert.match(leakEntry.text, /reason=flush-threw, stage=primary, error=Error\b/)
-    assert.equal(leakEntry.text.includes('VENDOR_INTERNAL_SECRET_77'), false)
-    assert.equal(leakEntry.text.includes('CustomLeakyDriverError'), false)
+    const leakTrace = {}
+    assert.equal(await host.rt.confirmSessionFlushed(sid, leakRid, { trace: leakTrace }), false)
+    assert.equal(leakTrace.reason, 'flush-threw')
+    assert.equal(leakTrace.errorCode, 'Error')
+    assert.equal(JSON.stringify(leakTrace).includes('VENDOR_INTERNAL_SECRET_77'), false)
+    assert.equal(JSON.stringify(leakTrace).includes('CustomLeakyDriverError'), false)
+    agent.inbox.remove(leakMessage.id)
     host.rt.ctx.sessions.flush = origFlush
 
     // 2) Prototype-key splice target ('toString') never throws TypeError across send/confirm
@@ -2855,29 +2882,39 @@ test('Issue #3442 / PR #3554 P2: diagnostics collapses unknown error codes to Er
       return extraTailEvent !== undefined ? [...events, extraTailEvent] : events
     }
     const protoRid = `proto-target-${randomUUID()}`
+    const protoMessage = createUserMessage({
+      content: [{ type: 'text', text: `PROTO-${randomUUID()}` }],
+      source: { kind: 'ds-bot-test', rpcId: protoRid },
+    })
+    agent.inbox.append('next-turn', protoMessage)
     host.rt.ctx.sessions.flush = async (s) => {
       if (s?.id === sid && pendingWith(protoRid) !== undefined) {
         extraTailEvent = { type: 'agent/inbox/spliced', data: { target: 'toString', start: 0, removedCount: 0, inserted: [] } }
       }
       return origFlush(s)
     }
-    const protoRes = await host.postBot('send', { sessionId: chief.id, requestId: protoRid, mode: 'queue', text: `PROTO-${randomUUID()}` })
+    const protoTrace = {}
+    assert.equal(await host.rt.confirmSessionFlushed(sid, protoRid, { trace: protoTrace }), false)
     host.rt.ctx.sessions.flush = origFlush
-    assert.equal(protoRes.body.ok, false)
-    assert.equal(protoRes.body.error.code, 'bot/unavailable')
-    const protoEntry = (await sendUnconfirmedEntries(host)).at(-1)
-    assert.match(protoEntry.text, /reason=no-evidence/, 'prototype target must fail closed cleanly without throwing TypeError')
-    assert.equal(protoEntry.text.includes('flush-threw'), false)
-    assert.equal(protoEntry.text.includes('TypeError'), false)
-    // Even if a pre-existing prototype-key event stays in the tail, subsequent sends never crash with bot/internal.
-    const protoRetry = await host.postBot('send', { sessionId: chief.id, requestId: `proto-preexisting-${randomUUID()}`, mode: 'queue', text: `PROTO2-${randomUUID()}` })
-    assert.equal(protoRetry.body.ok, false)
-    assert.equal(protoRetry.body.error.code, 'bot/unavailable', 'pre-existing prototype-key event must fail closed, never bot/internal')
+    assert.equal(protoTrace.reason, 'no-evidence', 'prototype target must fail closed cleanly without throwing TypeError')
+    assert.equal(JSON.stringify(protoTrace).includes('TypeError'), false)
+    agent.inbox.remove(protoMessage.id)
+    // Even if a pre-existing prototype-key event stays in the tail, the next check must not throw.
+    const protoRetry = `proto-preexisting-${randomUUID()}`
+    const retryTrace = {}
+    assert.equal(await host.rt.confirmSessionFlushed(sid, protoRetry, { trace: retryTrace }), false)
+    assert.equal(retryTrace.reason, 'no-evidence')
+    assert.equal(JSON.stringify(retryTrace).includes('TypeError'), false)
 
     const noteRid = `note-target-${randomUUID()}`
+    const noteMessage = createUserMessage({
+      content: [{ type: 'text', text: `NOTE-${randomUUID()}` }],
+      source: { kind: 'ds-bot-test', rpcId: noteRid },
+    })
+    agent.inbox.append('next-turn', noteMessage)
     extraTailEvent = { type: 'agent/inbox/spliced', data: { target: 'note', start: 0, removedCount: 0, inserted: [{ id: 'note-1', source: { kind: 'ds-bot-test-note' } }] } }
-    const noteRes = await host.postBot('send', { sessionId: chief.id, requestId: noteRid, mode: 'queue', text: `NOTE-${randomUUID()}` })
-    assert.deepEqual(noteRes.body, { ok: true, value: true }, 'legitimate DSH note target splice must not break durability proof')
+    assert.equal(await host.rt.confirmSessionFlushed(sid, noteRid), true, 'legitimate DSH note target splice must not break durability proof')
+    agent.inbox.remove(noteMessage.id)
     extraTailEvent = undefined
 
     // 3) If user/message lands during the 4th flush (pass === 3), confirmSessionFlushed does one
@@ -2914,6 +2951,41 @@ test('Issue #3442 / PR #3554 P2: diagnostics collapses unknown error codes to Er
   }
 })
 
+test('durability: a successful flush without snapshotEvents still requires persisted request evidence', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const chief = await warmUpChief(host)
+  const sid = host.rt.chatOf(chief.id)
+  const { agent } = await host.root.sessionController.resolveAgent(sid)
+  const session = agent.session
+  const originalSnapshot = session.snapshotEvents
+  const originalReader = host.rt.readSessionEvidence
+  const originalFlush = host.rt.ctx.sessions.flush.bind(host.rt.ctx.sessions)
+  const events = []
+  try {
+    session.snapshotEvents = undefined
+    host.rt.ctx.sessions.flush = async () => true
+    host.rt.readSessionEvidence = async (_sessionId, _signal, options) => ({
+      status: 'ok',
+      persisted: options?.preferPersisted === true,
+      source: 'persisted',
+      events: [...events],
+    })
+
+    const missingRequestId = `no-snapshot-missing-${randomUUID()}`
+    const missingTrace = {}
+    assert.equal(await host.rt.confirmSessionFlushed(sid, missingRequestId, { trace: missingTrace }), false)
+    assert.equal(missingTrace.reason, 'no-evidence')
+
+    const savedRequestId = `no-snapshot-saved-${randomUUID()}`
+    events.push({ type: 'user/message', data: { source: { rpcId: savedRequestId } } })
+    assert.equal(await host.rt.confirmSessionFlushed(sid, savedRequestId), true)
+  } finally {
+    host.rt.ctx.sessions.flush = originalFlush
+    host.rt.readSessionEvidence = originalReader
+    if (originalSnapshot === undefined) delete session.snapshotEvents
+    else session.snapshotEvents = originalSnapshot
+  }
+})
 test('Issue #3442 / PR #3554 R2 P1: flush resolving after absolute deadline before timer fires fails closed, and synchronous flush entry time is deducted from timer', async (t) => {
   const host = await createRealDshWebHost(t)
   const chief = await warmUpChief(host)

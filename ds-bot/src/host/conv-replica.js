@@ -10,6 +10,7 @@
 // write there any more, so the page can no longer disagree with what happened on the node. Turn numbers are the
 // page's own (a node's chat counts its turns per Session from 1); the mapping is kept in state.replicas, and a
 // frame already applied (same node Session and seq) is skipped.
+import { watchServices } from './services.js'
 import { botOfRef, isRemoteBot, ownNodeId, refOf } from './bot-link.js'
 import { joinedShadow, shadowId } from './roster-join.js'
 import { randomUUID } from 'node:crypto'
@@ -466,7 +467,10 @@ export function taskCopyEntry(rt, botId, taskId) {
 
 function noteRunning(rt, bot, running) {
   if (running) (rt.replicaOpen ??= new Set()).add(bot.id)
-  else rt.replicaOpen?.delete(bot.id)
+  else {
+    rt.replicaOpen?.delete(bot.id)
+    rt.joinedQueue?.flush?.(bot.id)
+  }
   rt.joinedRunning?.(bot, running)
 }
 
@@ -491,6 +495,7 @@ export function install(rt) {
     })
   }
   attach()
+  watchServices(rt, ['remote-agent:bot-network'], attach)
   const timer = setInterval(attach, ATTACH_MS)
   timer.unref?.()
   ctx?.on?.('session/event', publishFrom(rt))

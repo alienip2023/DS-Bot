@@ -22,6 +22,7 @@ const { outputFiles } = await build({
     contents: `
       export { ToolCell } from './src/client/cells.js'
       export { InlineToolApprovals } from './src/client/approval-card.js'
+      export { InteractionTail } from './src/client/plugin-tail.js'
     `,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'js',
@@ -339,6 +340,34 @@ test('matchCallApprovals requires exact sessionId and scopes by callId, ownershi
   assert.equal(approvalCallKey('call_0'), 'approval:call:call_0')
 })
 
+test('the DSH interaction tail only answers its own approval callback and respects read-only', () => {
+  const { InteractionTail, mount, all, textOf } = loadToolCellHarness()
+  const decisions = []
+  const ctx = {
+    sessionId: 's1',
+    pendingInteraction: {
+      kind: 'approval', id: 'native-ap', tool: 'bash',
+      answer: decision => decisions.push(decision),
+    },
+    actions: { answerApproval: () => assert.fail('native interactions use their own callback') },
+    use: { sessionStatus: () => undefined, cards: select => select({}), roster: select => select({}) },
+  }
+  const instance = mount(InteractionTail, { ctx: { ...ctx, readOnly: true } })
+  try {
+    const rejectButton = tree => all(tree, node => node.type === 'button' && textOf(node).includes('Reject'))[0]
+    const disabled = rejectButton(instance.render())
+    assert.equal(disabled.props.disabled, true)
+    disabled.props.onClick()
+    assert.deepEqual(decisions, [])
+    const enabled = rejectButton(instance.render({ ctx }))
+    assert.equal(enabled.props.disabled, false)
+    enabled.props.onClick()
+    assert.deepEqual(decisions, ['rejected'])
+  } finally {
+    instance.unmount()
+  }
+})
+
 test('the approval carrier renders a running shell approval and the tool cell has no duplicate', () => {
   const { ToolCell, InlineToolApprovals, mount, all, textOf } = loadToolCellHarness()
   const cards = {}
@@ -355,6 +384,7 @@ test('the approval carrier renders a running shell approval and the tool cell ha
     sessionId: 'b1',
     callId: 'call-bash-1',
     callTurn: 4,
+    fingerprint: 'dm-fingerprint',
     tool: 'bash',
     detail: { code: 'echo ok', text: 'Write outside workspace' },
     alwaysAllow: { kind: 'extra-dir', dirs: ['/tmp/out'], scope: 'bot' },
@@ -377,11 +407,11 @@ test('the approval carrier renders a running shell approval and the tool cell ha
     actions,
   }
 
-  const approvalProps = { approvals: [approval], sessionId: 'b1', botName: 'Chief', actions }
+  const approvalProps = { approvals: [approval], sessionId: 'b1', botId: 'b1', botName: 'Chief', actions }
   const carrier = mount(InlineToolApprovals, approvalProps)
   const runningTree = carrier.render()
   assert.equal(all(runningTree, n => n.props?.['data-approval-card'] === '').length, 1)
-  assert.match(textOf(runningTree), /Waiting for approval/)
+  assert.match(textOf(runningTree), /Allow Chief to run this command\?/)
   assert.match(textOf(runningTree), /Write outside workspace/)
   assert.match(textOf(runningTree), /echo ok/)
   assert.equal(cards.b1[approvalCallKey('call-bash-1')], 1)

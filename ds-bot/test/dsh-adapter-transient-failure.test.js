@@ -10,6 +10,7 @@ import { install as installAdapter } from '../src/host/dsh-adapter.js'
 import { fakeContext } from './fake-ctx.js'
 
 const tempDirs = []
+const retryPrompt = 'The last model response failed after its input was committed. Check the existing session history and continue from the last completed step without repeating completed actions.'
 
 function makeHome() {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-transient-retry-test-'))
@@ -179,7 +180,7 @@ describe('dsh-adapter transient turn failure retry', () => {
         assert.equal(settled.length, 0, name)
 
         await waitUntil(() => agent.followups.length === 2)
-        assert.equal(agent.followups[1].msg.content[0].text, '(continue work)', name)
+        assert.equal(agent.followups[1].msg.content[0].text, retryPrompt, name)
         assert.notEqual(agent.followups[1].opts.idempotencyKey, agent.followups[0].opts.idempotencyKey, name)
 
         completeSentTurn(rt, 'sess-child', 2, agent.followups[1], 'Report ready')
@@ -238,7 +239,7 @@ describe('dsh-adapter transient turn failure retry', () => {
     const second = makeHarness(home, 5)
     try {
       await waitUntil(() => second.agent.followups.length === 1)
-      assert.equal(second.agent.followups[0].msg.content[0].text, '(continue work)')
+      assert.equal(second.agent.followups[0].msg.content[0].text, retryPrompt)
       assert.equal(second.rt.coordDb.getWork(work.workId).status, 'running')
     } finally {
       second.ctx.dispose()
@@ -699,7 +700,7 @@ describe('dsh-adapter transient turn failure retry', () => {
     const second = makeHarness(home, 5)
     try {
       await waitUntil(() => second.agent.followups.length === 1, 2000)
-      assert.equal(second.agent.followups[0].msg.content[0].text, '(continue work)')
+      assert.equal(second.agent.followups[0].msg.content[0].text, retryPrompt)
     } finally {
       second.ctx.dispose()
     }
@@ -1372,7 +1373,7 @@ describe('dsh-adapter transient turn failure retry', () => {
       assert.equal(agent.followups.length, 2)
       assert.match(agent.followups[1].msg.content[0].text, /Child completed/)
 
-      // Committed foreground failure still acks the consumed batch and yields cleanly (to waiting because sibling wait is open).
+      // After commit a permanent error needs review, even with an open sibling wait.
       rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 2 })
       rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 2, source: agent.followups[1].msg.source })
       rt.notifyTurnLifecycle({
@@ -1385,7 +1386,10 @@ describe('dsh-adapter transient turn failure retry', () => {
         hadUserMessage: true,
       })
       assert.equal(rt.coordDb.listInbox(fg.workId, { unreadOnly: true }).length, 0)
-      assert.equal(rt.coordDb.getWork(fg.workId).status, 'waiting')
+      const failed = rt.coordDb.getWork(fg.workId)
+      assert.equal(failed.status, 'needs_verification')
+      assert.equal(failed.pauseReason, 'foreground_delivery_failed')
+      assert.equal(failed.pauseDetail.inputCommitted, true)
     } finally {
       ctx.dispose()
     }
@@ -1996,7 +2000,7 @@ describe('dsh-adapter cross-module production regressions', () => {
       emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 1 } })
       emitSessionEvent('dm-b', { type: 'user/message', data: { source: sent.source, content: sent.content } })
       emitSessionEvent('dm-b', { type: 'tool/call', data: { callId: 'c1', name: 'bash' } })
-      emitSessionEvent('dm-b', { type: 'tool/result', data: { callId: 'c1', message: { content: 'ok' } } })
+      // Missing tool/result leaves the effect of the command unknown.
       emitSessionEvent('dm-b', {
         type: 'turn/end',
         data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'post-tool 503' } } },
@@ -2105,7 +2109,7 @@ describe('dsh-adapter cross-module production regressions', () => {
       emitSessionEvent('dm-c', { type: 'turn/start', data: { turn: 1 } })
       emitSessionEvent('dm-c', { type: 'user/message', data: { source: child1Sent.source, content: child1Sent.content } })
       emitSessionEvent('dm-c', { type: 'tool/call', data: { callId: 'c_child1', name: 'bash' } })
-      emitSessionEvent('dm-c', { type: 'tool/result', data: { callId: 'c_child1', message: { content: 'done' } } })
+      // The child command has no committed result when the transport fails.
       emitSessionEvent('dm-c', {
         type: 'turn/end',
         data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'child post-tool 503' } } },
@@ -2174,6 +2178,7 @@ describe('dsh-adapter cross-module production regressions', () => {
       sessionJobs.set('dm-b', [{ id: 'job-handoff-1', status: 'running' }])
       emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 1 } })
       emitSessionEvent('dm-b', { type: 'user/message', data: { source: sent.source, content: sent.content } })
+      emitSessionEvent('dm-b', { type: 'job/registered', data: { owner: 'dm-b', jobId: 'job-handoff-1' } })
       emitSessionEvent('dm-b', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
       await waitUntil(() => rt.coordDb.getWork(handoffWork.workId).status === 'waiting', 2000)
       assert.equal(rt.live.get('dm-b')?.turn, undefined, 'delegation turn must have ended')
@@ -2229,6 +2234,7 @@ describe('dsh-adapter cross-module production regressions', () => {
       sessionJobs.set('dm-b', [{ id: 'job-cancel-1', status: 'running' }])
       emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 1 } })
       emitSessionEvent('dm-b', { type: 'user/message', data: { source: sent.source, content: sent.content } })
+      emitSessionEvent('dm-b', { type: 'job/registered', data: { owner: 'dm-b', jobId: 'job-cancel-1' } })
       emitSessionEvent('dm-b', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
       await waitUntil(() => rt.coordDb.getWork(work.workId).status === 'waiting', 2000)
       assert.equal(rt.live.get('dm-b')?.turn, undefined)

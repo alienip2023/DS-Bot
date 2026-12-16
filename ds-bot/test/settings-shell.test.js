@@ -97,6 +97,10 @@ function dshShellDeclarations() {
   const ctx = new Proxy({
     slots: {
       inject: (_, fn) => fn(),
+      registerFactory: (options) => {
+        Object.assign(children, options.children ?? {})
+        return () => {}
+      },
       register: (options) => {
         Object.assign(children, options.children ?? {})
         if (options.name === 'sidebar.settings') seat = options
@@ -917,4 +921,21 @@ test('in Agent mode, General offers the way back to Bot mode', () => {
   const [row] = walk(general.type(general.props), node => node.props?.label === 'Bot mode')
   walk(row, node => node.type === 'button' && textOf(node) === 'Switch')[0].props.onClick()
   assert.deepEqual(calls, ['bot'])
+})
+
+
+test('grouped host preferences follow slot changes without duplicating legacy items', () => {
+  const group = 'settings.general.group.display.item'
+  const legacy = 'settings.general.item'
+  let version = 0
+  const source = shell.generalItemsSource({
+    getVersion: name => name === group ? version : 0,
+    entries: name => (name === legacy ? ['language'] : name === group ? (version ? ['language', 'theme'] : ['language']) : []).map(id => ({ options: { id } })),
+  }, () => null)
+  const initial = source.getSnapshot()
+  assert.equal(initial.length, 1)
+  assert.equal(initial[0].slot, legacy)
+  assert.equal(source.getSnapshot(), initial)
+  version++
+  assert.equal(source.getSnapshot()[1].slot, group)
 })

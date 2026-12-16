@@ -8,6 +8,7 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createRuntime } from '../index.js'
+import { toolSchemasOf } from '../src/host/tools.js'
 import { canBotEditCapability, capabilityEditBlocker, capabilityUsedByOthers, expandCapabilityNames, validateCapabilityName } from '../src/host/capabilities.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -87,7 +88,7 @@ async function setup({ state = team(), secret, beforeLoad } = {}) {
     skills,
     mcpPlugin,
     async dispose() {
-      ctx.dispose()
+      await ctx.dispose()
       await rt.scheduleCapabilitiesReconcile()
       await new Promise(resolve => setImmediate(resolve))
       rmSync(home, { recursive: true, force: true, maxRetries: 5 })
@@ -378,7 +379,7 @@ test('queued turns exclude consecutive dropped packs while the first disposal is
   assert.deepEqual(seen[2], [], 'the third turn must not advertise either dropped pack')
   assert.equal(cleanupFinished, false)
   registerLate()
-  assert.deepEqual(root.tools.schemas(agent).map(tool => tool.name).filter(name => name.startsWith('mcp__')), ['mcp__anchor__ping'])
+  assert.deepEqual(toolSchemasOf(root, agent).map(tool => tool.name).filter(name => name.startsWith('mcp__')), ['mcp__anchor__ping'])
   rt.capabilityEnsureTimeoutMs = 5
   let timer
   try {

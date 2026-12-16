@@ -266,13 +266,13 @@ test('ApprovalTail keeps Allow once primary, scopes shortcuts to card focus with
     alwaysAllow: { kind: 'extra-dir', dirs: ['/tmp/shared-notes'], scope: 'bot' },
     answerable: true,
   }]
-  const inst = mount(ApprovalDock, {
+  const inst = mount(ApprovalTail, { ctx: makeTailContext({
     botId: 'b1',
     sessionId: 'b1',
-    useWork: sel => sel({ approvals }),
+    hooks: { useWork: sel => sel({ approvals }) },
     actions: { answerApproval: async (id, choice, binding) => { calls.push({ id, choice, binding: { ...binding } }) } },
     readOnly: false,
-  })
+  }) })
   try {
     const tree = inst.render()
     const text = textOf(tree)
@@ -289,7 +289,7 @@ test('ApprovalTail keeps Allow once primary, scopes shortcuts to card focus with
     assert.equal(buttons[2].props.className, 'bt-q-btn')
     assert.equal(all(buttons[2], n => n.type === 'kbd').length, 0, 'Always allow must not carry a keyboard shortcut keycap')
 
-    // Zero global window keydown listeners registered by ApprovalDock.
+    // Zero global window keydown listeners registered by ApprovalTail.
     assert.equal((winListeners.get('keydown')?.size ?? 0), 0)
 
     // Card itself has tabIndex=0 and handles card-focused Enter/Esc, ignoring Shift+Enter.
@@ -344,8 +344,8 @@ test('ApprovalTail keeps Allow once primary, scopes shortcuts to card focus with
   const Row = ({ label, children }) => ({ type: 'row', props: { children: [label, children] } })
   const page = mount(ShortcutsPage, { roster: { prefs: {} }, actions: {}, Section, Row, store })
   const pageText = textOf(page.render())
-  assert.match(pageText, /Approve focused card/)
-  assert.match(pageText, /Reject focused card/)
+  assert.match(pageText, /Allow approval \(card focused\)\s+Enter/)
+  assert.match(pageText, /Reject approval \(card focused\)\s+Esc/)
   assert.doesNotMatch(pageText, /Always allow approval/)
   page.unmount()
 })
@@ -418,13 +418,13 @@ test('foregroundApprovalsOf and ApprovalTail surface and answer Classic Agent su
   assert.deepEqual(matched.map(entry => entry.id), ['ap-sub-1'])
 
   const calls = []
-  const inst = mount(ApprovalDock, {
+  const inst = mount(ApprovalTail, { ctx: makeTailContext({
     botId: undefined,
     sessionId: 'classic-parent-1',
-    useWork: sel => sel({ approvals }),
+    hooks: { useWork: sel => sel({ approvals }) },
     actions: { answerApproval: async (id, choice, binding) => { calls.push({ id, choice, binding: { ...binding } }) } },
     readOnly: false,
-  })
+  }) })
   try {
     const tree = inst.render()
     const txt = textOf(tree)
@@ -439,15 +439,15 @@ test('foregroundApprovalsOf and ApprovalTail surface and answer Classic Agent su
   }
 })
 
-test('ApprovalDock leaves an unbound approval visible without allowing any answer', () => {
-  const { exports: { ApprovalDock }, mount, all, textOf } = loadHarness()
+test('ApprovalTail leaves an unbound approval visible without allowing any answer', () => {
+  const { exports: { ApprovalTail, makeTailContext }, mount, all, textOf } = loadHarness()
   const approval = { id: 'ap-stale', botId: 'b1', sessionId: 's1', answerable: true, alwaysAllow: { kind: 'extra-dir' } }
-  const inst = mount(ApprovalDock, {
+  const inst = mount(ApprovalTail, { ctx: makeTailContext({
     botId: 'b1',
     sessionId: 's1',
-    useWork: sel => sel({ approvals: [approval] }),
+    hooks: { useWork: sel => sel({ approvals: [approval] }) },
     actions: { answerApproval: () => assert.fail('an unbound approval cannot be answered') },
-  })
+  }) })
   try {
     const tree = inst.render()
     assert.doesNotMatch(textOf(tree), /Always allow/)

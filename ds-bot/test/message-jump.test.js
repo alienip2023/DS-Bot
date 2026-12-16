@@ -642,7 +642,11 @@ test('P1 #2: cancel(), !isCurrent(), openAgentSession, and plugin dispose never 
   // 4. index.js disposes and openAgentSession both call clearEarlierJump()
   const indexSrc = readFileSync(new URL('../src/client/index.js', import.meta.url), 'utf8')
   assert.match(indexSrc, /ctx\.effect\(\(\) => \(\) => \{\s*cancelMessageJump\?\.\(\)\s*cancelMessageJump = null\s*clearEarlierJump\(\)/)
-  assert.match(indexSrc, /openAgentSession: \(sessionId\) => \{\s*nav\.bumpNavSeq\(\)\s*cancelMessageJump\?\.\(\)\s*cancelMessageJump = null\s*clearEarlierJump\(\)/)
+  const openAgentSession = indexSrc.match(/openAgentSession: \(sessionId\) => \{([\s\S]*?)\n\s{6}\/\/ Agent mode hands the surface back to the shell/)
+  assert.ok(openAgentSession, 'openAgentSession is present')
+  assert.match(openAgentSession[1], /cancelMessageJump\?\.\(\)/)
+  assert.match(openAgentSession[1], /cancelMessageJump = null/)
+  assert.match(openAgentSession[1], /clearEarlierJump\(\)/)
 })
 
 test('P1 #4: sessionHistoryPaging uses SessionFace.getSnapshot() and lazy binding resolution waits for async session binding', async () => {

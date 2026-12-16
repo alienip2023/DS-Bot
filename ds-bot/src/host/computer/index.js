@@ -4,6 +4,7 @@
 // indicator, and take-over/hand-back.
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
+import semver from 'semver'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { dshVersion } from '../diagnostics.js'
@@ -16,10 +17,19 @@ import { output, toolNamesOf } from '../tools.js'
 
 const REGISTRY_PACKAGE = '@deepseek-ai/dsh-computer-use'
 const PROVIDER_PACKAGES = {
-  darwin: '@deepseek-ai/dsh-experimental-cua-macos',
-  win32: '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native',
-  linux: '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native',
+  darwin: ['@deepseek-ai/dsh-cua-macos', '@deepseek-ai/dsh-experimental-cua-macos'],
+  win32: ['@deepseek-ai/dsh-experimental-computer-use-cua-driver-native'],
+  linux: ['@deepseek-ai/dsh-experimental-computer-use-cua-driver-native'],
 }
+export const computerProviderPackages = (platform, version = dshVersion()) => {
+  const candidates = PROVIDER_PACKAGES[platform] ?? []
+  if (platform === 'darwin' && candidates.length > 1 && semver.valid(version) && semver.lt(version, '0.3.0-0')) {
+    return [...candidates].reverse()
+  }
+  return candidates
+}
+const preferredProviderPackage = (platform, version = dshVersion()) => computerProviderPackages(platform, version)[0]
+const isMissingPackage = error => /cannot find|not found|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND/i.test(String(error?.code ?? error?.message ?? error))
 // The provider's prompt section, filtered out of Sessions that get no computer tools.
 const PROVIDER_SECTION = /^computer-use:/
 const HANDOFF_TOOL = 'computer_handoff'
@@ -584,8 +594,18 @@ export function install(rt) {
     const where = typeof dir === 'string' ? ` --dir "${dir}"` : ''
     return { packages, command: `pnpm${where} add ${packages.join(' ')}` }
   }
-  const missing = (error, names) => /cannot find|not found|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND/i.test(String(error?.code ?? error?.message ?? error))
+  const missing = (error, names) => isMissingPackage(error)
     ? Object.assign(new Error(`${names[0]} is not installed in this DSH.`), { code: 'bot/missing', install: installOf(names) }) : error
+  const importProvider = async (names) => {
+    let lastMissing
+    for (const name of names) {
+      try { return { provider: await importPackage(name), packageName: name } } catch (error) {
+        if (!isMissingPackage(error)) throw error
+        lastMissing = error
+      }
+    }
+    throw missing(lastMissing, [preferredProviderPackage(process.platform)])
+  }
   async function ensureProvider() {
     ensuring ??= (async () => {
       await rt.load()
@@ -595,8 +615,8 @@ export function install(rt) {
         setProviderStatus({ state: 'off' })
         return
       }
-      const name = PROVIDER_PACKAGES[process.platform]
-      if (name === undefined) {
+      const names = computerProviderPackages(process.platform)
+      if (names.length === 0) {
         setProviderStatus({ state: 'unsupported' })
         return
       }
@@ -604,7 +624,7 @@ export function install(rt) {
       try {
         if (service('computerUse') === undefined) {
           // Without the registry the provider is missing too; install both at once.
-          const registry = await importPackage(REGISTRY_PACKAGE).catch(error => { throw missing(error, [REGISTRY_PACKAGE, name]) })
+          const registry = await importPackage(REGISTRY_PACKAGE).catch(error => { throw missing(error, [REGISTRY_PACKAGE, preferredProviderPackage(process.platform)]) })
           if (stopped || !enabled()) return
           registryFiber = ctx.plugin(registry)
           await registryFiber.await?.()
@@ -612,16 +632,23 @@ export function install(rt) {
         if (stopped || !enabled()) return
         const existing = service('computerUse').providerName
         if (existing !== undefined && !mountedByUs) {
+          if (existing === 'dsh-cua') {
+            // DSH 0.3+ already mounted its official provider for this deployment.
+            // Reuse its registered tools and keep DS Bot's per-Bot permission gate.
+            setProviderStatus({ state: 'ready', name: String(existing) })
+            refreshComputer()
+            return
+          }
           setProviderStatus({ state: 'occupied', name: String(existing) })
           return
         }
-        const provider = await importPackage(name).catch(error => { throw missing(error, [name]) })
+        const { provider, packageName } = await importProvider(names)
         if (stopped || !enabled()) return
         const config = process.platform === 'darwin' ? { agentPreset: false } : {}
         const { DS_BOT_RUNTIME_DIR: runtimeDir, DS_BOT_COMPUTER_HELPER_HOME: home } = process.env
         if (process.platform === 'darwin' && runtimeDir && home) {
           try {
-            config.helperPath = await prepareComputerHelper({ runtimeDir, home })
+            config.helperPath = await prepareComputerHelper({ runtimeDir, home, packageName })
           } catch (error) {
             throw new Error(`Could not prepare the macOS computer-use helper: ${String(error?.message ?? error)}`, { cause: error })
           }

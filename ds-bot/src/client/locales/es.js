@@ -1,6 +1,15 @@
 // Spanish (es) localization for DS Bot client and DSH settings namespaces.
 
 export const ES = {
+  'Lost connection while waiting for a response.': 'Se perdió la conexión al esperar la respuesta.',
+  'Delivery unconfirmed — check before retrying': 'Entrega sin confirmar: comprueba antes de reintentar',
+  'Could not save draft — kept in failed sends.': 'No se pudo guardar el borrador; se conservó en envíos fallidos.',
+  'Attachments are unavailable here — restore to re-attach before sending': 'Los archivos adjuntos no están disponibles aquí; restaura para volver a adjuntarlos antes de enviar',
+  "Viewing read-only subagent session": "Viendo sesión de subagente de solo lectura",
+  "Approve focused card": "Aprobar tarjeta enfocada",
+  "Reject focused card": "Rechazar tarjeta enfocada",
+  "Hiding ignored files — click to show": "Ocultando archivos ignorados — haz clic para mostrar",
+  "Showing ignored files — click to hide": "Mostrando archivos ignorados — haz clic para ocultar",
   'Starting': 'Iniciando',
   'Ended': 'Terminado',
   'View {name}’s group activity': 'Ver la actividad de grupo de {name}',

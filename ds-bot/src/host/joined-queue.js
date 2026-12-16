@@ -15,6 +15,7 @@ export function installJoinedQueue(rt) {
   const callbacks = new Map()
   const retryAt = new Map()
   const retryDelay = new Map()
+  const offlineRetry = new Set()
   const committing = new Set()
   let changes = Promise.resolve()
   let timer
@@ -76,6 +77,7 @@ export function installJoinedQueue(rt) {
     } catch (error) {
       if (closed) return
       if (error?.code === 'E_BUSY' || error?.code === 'E_OFFLINE' || error?.code === 'E_TIMEOUT' || error?.code === undefined) {
+        if (error?.code === 'E_OFFLINE') offlineRetry.add(bot.id)
         deferRetry(bot.id)
         rt.warn?.('ds-bot: queued message for %s will retry: %s', bot.id, error?.message ?? error)
         return
@@ -96,7 +98,7 @@ export function installJoinedQueue(rt) {
     const item = items(botId)[0]
     if (item === undefined || committing.has(item.queueId)) return
     const bot = rt.botOf?.(botId)
-    if (!joinedShadow(bot) || bot.worker.online === false || rt.joinedStopping?.has(botId) || mirrorTurnOpen(rt, botId)) return
+    if (!joinedShadow(bot) || bot.worker.online === false || rt.joinedRosterReady?.(bot) === false || rt.joinedStopping?.has(botId) || mirrorTurnOpen(rt, botId)) return
     if (joinedBusy(rt, botId)) {
       const claim = rt.joinedInFlight?.get(botId)
       const timeout = rt.joinedTurnTimeoutMs ?? JOINED_TURN_TIMEOUT_MS
@@ -104,10 +106,11 @@ export function installJoinedQueue(rt) {
       return
     }
     retryAt.delete(botId)
+    offlineRetry.delete(botId)
     active.set(botId, item.queueId)
     void run(bot, item).finally(() => {
       active.delete(botId)
-      flush(botId)
+      wake()
     })
   }
 
@@ -115,16 +118,39 @@ export function installJoinedQueue(rt) {
     if (closed) return
     clearTimeout(timer)
     timer = undefined
-    const ids = Object.keys(rt.state?.replicas ?? {}).filter(id => items(id).length > 0)
+    const ids = Object.keys(rt.state?.replicas ?? {}).filter(id => !active.has(id) && items(id).length > 0)
     for (const id of ids) flush(id)
-    if (ids.length > 0) {
+    // An active turn wakes the scheduler on settlement; don't poll its saved head.
+    const waiting = ids.filter(id => !active.has(id))
+    if (waiting.length > 0) {
       const now = Date.now()
-      const delay = Math.min(...ids.map(id => {
-        if (rt.botOf?.(id)?.worker?.online === false) return RETRY_MS
-        return Math.max(POLL_MS, (retryAt.get(id) ?? now) - now)
-      }))
-      timer = setTimeout(() => { timer = undefined; wake() }, delay)
-      timer.unref?.()
+      const delays = []
+      for (const id of waiting) {
+        const bot = rt.botOf?.(id)
+        // Tracked turns and mirror writes have explicit completion wakeups. A
+        // queued prompt may still need one deadline wake to abort a stale page turn.
+        if (joinedBusy(rt, id)) {
+          const item = items(id)[0]
+          const claim = rt.joinedInFlight?.get(id)
+          if (item?.abortStale === true && claim) {
+            const timeout = rt.joinedTurnTimeoutMs ?? JOINED_TURN_TIMEOUT_MS
+            delays.push(Math.max(1, timeout - (now - claim.startedAt)))
+          }
+          continue
+        }
+        if (mirrorTurnOpen(rt, id) || rt.joinedStopping?.has(id)) continue
+        if (!bot || bot.worker?.online === false || (joinedShadow(bot) && rt.joinedRosterReady?.(bot) === false)) {
+          delays.push(RETRY_MS)
+          continue
+        }
+        // Read-only mode has no completion event; retain a small safety poll for it.
+        if (rt.readOnly?.() !== undefined) delays.push(POLL_MS)
+        else if ((retryAt.get(id) ?? 0) > now) delays.push(retryAt.get(id) - now)
+      }
+      if (delays.length > 0) {
+        timer = setTimeout(() => { timer = undefined; wake() }, Math.min(...delays))
+        timer.unref?.()
+      }
     }
   }
 
@@ -162,13 +188,25 @@ export function installJoinedQueue(rt) {
       if (items(botId).length === 0) {
         retryAt.delete(botId)
         retryDelay.delete(botId)
+        offlineRetry.delete(botId)
       }
       settled(item, { ok: false, aborted: true })
       return { cancelled: true, remaining: pending(botId).length }
     })
   }
 
-  rt.joinedQueue = { has, hasWork: botId => items(botId).length > 0, list, enqueue, cancel, flush }
+  // Only a definite offline refusal may skip its backoff. Busy, timeouts and
+  // ambiguous failures keep their original deadlines and exchange IDs.
+  function resume(botId) {
+    if (closed || items(botId).length === 0) return
+    if (offlineRetry.delete(botId)) {
+      retryAt.delete(botId)
+      retryDelay.delete(botId)
+    }
+    flush(botId)
+  }
+
+  rt.joinedQueue = { has, resume, hasWork: botId => items(botId).length > 0, list, enqueue, cancel, flush }
   void Promise.resolve().then(() => rt.load()).then(wake).catch(error => rt.warn?.('ds-bot: loading the joined queue failed: %s', error?.message ?? error))
   rt.ctx?.effect?.(() => () => {
     closed = true

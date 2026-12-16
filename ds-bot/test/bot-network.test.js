@@ -219,3 +219,42 @@ test('older remote-agent versions leave network support absent and preserve miss
   const tool = w.rt.teamTools.find(tool => tool.name === 'message_bot')
   assert.match(await tool.execute({ to: 'Scout', message: 'Hello' }, { agent: { id: 'local-chat' } }), /^No Bot named Scout\./)
 })
+
+
+test('Desktop service replacement immediately restores directory, federation and replica listeners', async t => {
+  const { install: installFederation } = await import('../src/host/federation.js')
+  const { install: installReplica } = await import('../src/host/conv-replica.js')
+  const { install: installLink } = await import('../src/host/bot-link.js')
+  const w = world(t)
+  const subscriptions = []
+  w.ctx.inject = (names, fn) => { subscriptions.push(fn) }
+  install(w.rt)
+  installFederation(w.rt)
+  installReplica(w.rt)
+  installLink(w.rt)
+  const next = w.services['remote-agent:registry'] = new EventEmitter()
+  const network = w.services['remote-agent:bot-network'] = new EventEmitter()
+  network.onReliable = (type, callback) => {
+    network.on(type, callback)
+    return () => network.off(type, callback)
+  }
+  const publish = async () => {
+    for (const fn of subscriptions) fn(w.ctx)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  await publish(); await publish()
+  assert.equal(w.registry.listenerCount('roster'), 0)
+  assert.equal(next.listenerCount('roster'), 2)
+  assert.equal(next.listenerCount('nodeOnline'), 1)
+  assert.equal(network.listenerCount('directory'), 1)
+  assert.equal(network.listenerCount('team/conv'), 1)
+  assert.equal(network.listenerCount('work/handoff'), 1)
+  assert.equal(network.listenerCount('work/result'), 1)
+  await w.ctx.dispose()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(next.listenerCount('roster'), 0)
+  assert.equal(network.listenerCount('directory'), 0)
+  assert.equal(network.listenerCount('team/conv'), 0)
+  assert.equal(network.listenerCount('work/handoff'), 0)
+  assert.equal(network.listenerCount('work/result'), 0)
+})

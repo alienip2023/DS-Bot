@@ -1,5 +1,6 @@
 // Step 1: a remote DS-Bot roster becomes shadow rows in the controller sidebar.
 // No turn is started here, and no local session is created.
+import { watchServices } from './services.js'
 import { readFileSync } from 'node:fs'
 import { isColor } from './text.js'
 import { ensureMainThread, mainThreadOf } from './bot-store.js'
@@ -520,7 +521,12 @@ export function install(rt) {
   }
   // Nodes that reported since this process started. A shadow row loaded from disk keeps the
   // `online: true` it was saved with; until its node reports again that is only a memory.
-  const reportedNodes = new Set()
+  const reportedNodes = new Map()
+  // A connected transport can take reliable work. Replaying a saved prompt
+  // additionally requires this Bot to be present, even for partial reports.
+  rt.joinedRosterReady = bot => !stopped && !bot.worker.missingFromReport &&
+    (reportedNodes.get(bot.worker.nodeId)?.has(bot.id) === true ||
+      (loaded && rt.hasExistingTeamData?.() === false && typeof attached?.liveRosterReports !== 'function' && !reportedNodes.has(bot.worker.nodeId)))
   let sweptStale = false
   const sweepStale = () => {
     if (sweptStale) return
@@ -528,7 +534,10 @@ export function install(rt) {
     let swept = false
     for (const bot of Object.values(rt.state?.bots ?? {})) {
       if (bot?.origin !== 'joined' || bot.worker?.home !== 'remote') continue
-      if (reportedNodes.has(bot.worker.nodeId) || bot.worker.online === false) continue
+      if (reportedNodes.get(bot.worker.nodeId)?.has(bot.id) || bot.worker.online === false) continue
+      try {
+        if (attached?.getNode?.(bot.worker.nodeId)?.online === true) continue
+      } catch { /* registry is being replaced */ }
       bot.worker.online = false
       swept = true
     }
@@ -536,9 +545,21 @@ export function install(rt) {
   }
   const onRoster = (report) => {
     if (stopped) return
-    if (typeof report?.nodeId === 'string') reportedNodes.add(report.nodeId)
+    const nodeId = typeof report?.nodeId === 'string' ? report.nodeId.trim() : ''
+    if (!nodeId) return
+    const previous = reportedNodes.get(nodeId)
     let changed = false
-    applyRosterReport(rt.state, report, Date.now(), value => { changed = value })
+    const seen = applyRosterReport(rt.state, report, Date.now(), value => { changed = value })
+    if (report.online === false) reportedNodes.delete(nodeId)
+    else {
+      const current = new Set(report.partial === true ? previous : undefined)
+      reportedNodes.set(nodeId, current)
+      for (const bot of seen) {
+        if (current.has(bot.id)) continue
+        current.add(bot.id)
+        if (!previous?.has(bot.id)) rt.joinedQueue?.resume?.(bot.id)
+      }
+    }
     if (typeof report?.nodeId === 'string' && report.nodeId.trim() !== '') {
       void applySharedSkills(rt, `node:${report.nodeId}`, report.skills, { isActive: () => !stopped }).catch(error => rt.warn?.('ds-bot: skill roster not applied: %s', error?.message))
       void rt.save?.({ immediate: changed })?.catch(error => rt.warn?.('ds-bot: joined roster not saved: %s', error))
@@ -556,28 +577,47 @@ export function install(rt) {
   }
   const onOffline = ({ nodeId } = {}) => {
     if (typeof nodeId !== 'string' || nodeId === '') return
+    reportedNodes.delete(nodeId)
     markNodeOffline(rt.state, nodeId)
     void rt.save?.()
   }
+  let loaded = false
+  const adopt = () => {
+    if (!loaded || stopped) return
+    try {
+      for (const report of attached?.liveRosterReports?.() ?? []) {
+        if (report.online === true && !reportedNodes.has(report.nodeId)) onRoster(report)
+      }
+    } catch (error) { rt.warn?.('ds-bot: current roster unavailable: %s', error?.message) }
+  }
   const attach = () => {
+    if (stopped) return
     let registry
     try { registry = ctx?.get?.('remote-agent:registry') } catch { registry = undefined }
     if (registry === attached) return
     attached?.off?.('roster', onRoster)
     attached?.off?.('nodeOffline', onOffline)
-    attached = undefined
-    if (!registry || typeof registry.on !== 'function') return
-    attached = registry
-    registry.on('roster', onRoster)
-    registry.on('nodeOffline', onOffline)
+    attached = typeof registry?.on === 'function' ? registry : undefined
+    reportedNodes.clear()
+    sweptStale = false
+    attached?.on('roster', onRoster)
+    attached?.on('nodeOffline', onOffline)
+    adopt()
+    if (loaded) sweepStale()
   }
   const publish = async () => {
     let report
     try { report = ctx?.get?.('remote-agent:roster-report') } catch { report = undefined }
-    if (typeof report !== 'function') return
+    if (loaded && typeof report !== 'function') return
     await rt.load?.()
     if (stopped) return
-    sweepStale()
+    if (!loaded) {
+      loaded = true
+      adopt()
+      // A newly created team has no on-disk shadows to invalidate.
+      if (rt.hasExistingTeamData?.() !== false) sweepStale()
+    }
+    if (typeof report !== 'function') return
     await rt.loadSecrets?.()
     if (stopped) return
     report({ dsBotVersion, bots: reportableBots(rt.state?.bots, rt.taskViewOf, rt.nodeCardsOf), skills: sharedSkillSnapshot(rt) })
@@ -594,6 +634,10 @@ export function install(rt) {
   if (backfilled > 0) void rt.save?.()
   attach()
   const publishSafe = () => { void Promise.resolve().then(publish).catch(error => rt.warn?.('ds-bot: skill roster publish failed: %s', error?.message)) }
+  // A registry is independent of the worker's publisher (hub-only Desktop).
+  // Subscribe before taking its snapshot so a live report cannot fall in a gap.
+  watchServices(rt, ['remote-agent:registry'], attach)
+  watchServices(rt, ['remote-agent:roster-report'], () => { if (loaded && !stopped) publishSafe() })
   publishSafe()
   const timer = setInterval(() => { attach(); publishSafe() }, 5_000)
   timer.unref?.()

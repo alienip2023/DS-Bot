@@ -8,6 +8,7 @@
 //
 // A call is not queued for a hub that is away: `team/act` fails at once when the hub is not connected, and times out
 // after 120 s, so a tool call is never run hours later.
+import { watchServices } from './services.js'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -283,6 +284,7 @@ export function install(rt) {
     if (rev !== lastRev) { lastRev = rev; if (onHubSide(rt)) rt.markPeerRosterDirty?.() }
   }
   attach()
+  watchServices(rt, ['remote-agent:bot-network'], attach)
   const timer = setInterval(attach, 5_000)
   timer.unref?.()
   // A shared MCP came or went (it connected, its tools changed): every node hears of it.

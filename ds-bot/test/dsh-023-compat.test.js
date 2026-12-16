@@ -296,8 +296,12 @@ test('INVALID_TOOL_ARGUMENTS is included in retry fallback, triggers single-tool
   ctx.dispose()
 })
 
-test('extra-folders omits working_directory prose when 0.2.3 tool registry does not serve it', () => {
+for (const writableRoots of [false, true]) test(`extra-folders follows the available working_directory tool (writable roots: ${writableRoots})`, () => {
   const ctx = fakeContext()
+  if (writableRoots) {
+    const get = ctx.get?.bind(ctx)
+    ctx.get = name => name === 'sandboxPolicy' ? { registerWritableRoot() {} } : get?.(name)
+  }
   ctx.tools.getAll = () => [{ name: 'read' }, { name: 'edit' }, { name: 'apply_patch' }]
   delete ctx.tools.schemas
   const rt = {
@@ -321,7 +325,7 @@ test('extra-folders omits working_directory prose when 0.2.3 tool registry does 
 
   ctx.tools.getAll = () => [{ name: 'read' }, { name: 'working_directory' }]
   const textWith = section.text({ agent: { id: 'bot-1' } })
-  assert.match(textWith, /working_directory can take this conversation/)
+  assert.match(textWith, /\bworking_directory\b/)
   ctx.dispose()
 })
 

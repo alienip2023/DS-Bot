@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { isComputerHandoff } from '../../../ds-bot/src/shared/mark-states.js'
 import type { Bot, TeamState } from '../connection.ts'
+import { getLang, setLang } from '../ui/i18n.ts'
 import { runningActivityOf, workPhrase } from '../ui/phrases.ts'
 import { botMarkState, botPreviewKind, botRunning, directChatBlock, hasUnreadBotReply, isTopBlockInView, mergeTeamState, ownWorkOf, shouldCelebrateSettle, workMarkState } from './mark-state.ts'
 
@@ -138,7 +139,10 @@ test('hasUnreadBotReply only fires for unread Bot replies, never a newer user me
   assert.equal(hasUnreadBotReply({ lastAt: 250 }, true), false)
 })
 
-test('runningActivityOf, ownWorkOf, and workPhrase separate DM foreground work from group work', () => {
+test('runningActivityOf, ownWorkOf, and workPhrase separate DM foreground work from group work', (t) => {
+  const lang = getLang()
+  t.after(() => setLang(lang))
+  setLang('en')
   assert.equal(runningActivityOf(undefined, 'waiting'), undefined)
   assert.equal(runningActivityOf(undefined, 'alert'), undefined)
   assert.equal(runningActivityOf(undefined, 'thinking'), 'thinking')

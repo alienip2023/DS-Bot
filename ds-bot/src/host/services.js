@@ -107,3 +107,27 @@ export async function ensureSessionInboxFlushed(ctx, session, { markDirty = fals
   }
   return true
 }
+
+// Cordis may replace an optional plugin in place. Re-read after the service
+// transaction, coalescing removal/publication and ignoring queued work on exit.
+// Keep each caller's idempotent attach and timer for older hosts without inject.
+export function watchServices(rt, names, reconcile) {
+  const { ctx } = rt
+  if (typeof ctx?.inject !== 'function') return
+  let queued = false
+  let stopped = false
+  const request = () => {
+    if (stopped || queued) return
+    queued = true
+    queueMicrotask(() => {
+      queued = false
+      if (stopped) return
+      try { reconcile() } catch (error) { rt.warn?.('ds-bot: service rebind failed for %s: %s', names.join(', '), error?.code ?? 'unavailable') }
+    })
+  }
+  ctx.effect?.(() => () => { stopped = true }, 'ds-bot: stop watching ' + names.join(', '))
+  ctx.inject(names, scope => {
+    request()
+    scope?.effect?.(() => request, 'ds-bot: service removed')
+  })
+}

@@ -271,6 +271,9 @@ export function install(rt) {
         if (result?.durable === true || await rt.confirmSessionFlushed?.(result?.sessionId ?? entry.sessionId, saved.requestId) === true) removePending(entry)
         else rt.warn?.('ds-bot: could not confirm durable Session admission; keeping the queued send for %s', entry.sessionId)
       }
+      // An idempotent retry may be admitted without submitting another prompt, so no
+      // turn/end event will arrive to release this queue slot.
+      if (result?.alreadyAdmitted === true) release(entry)
     } catch (error) {
       if (typeof error?.code === 'string' && slot.running?.queueId === entry.queueId) {
         slot.state = 'failed'

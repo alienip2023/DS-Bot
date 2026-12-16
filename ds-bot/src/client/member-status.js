@@ -9,6 +9,7 @@ import { t } from './i18n.js'
 import { rowBinding } from './approval-card-model.js'
 
 export const approvalBinding = rowBinding
+export { memberWorkCount } from './member-model.js'
 import { OPEN, STATUS_KEY, taskUrgency } from './task-board.js'
 
 // -------------------------------------------------------------------------

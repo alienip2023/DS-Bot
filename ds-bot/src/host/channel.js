@@ -38,6 +38,12 @@ import { scheduleScriptRoutes } from './script-schedules.js'
 import { inboxRoutes } from './inbox.js'
 import { taskCopyEntry } from './conv-replica.js'
 
+export function mapDefaultModel(model) {
+  if (typeof model === 'string') return model
+  if (model?.provider && model?.model) return `${model.provider}/${model.model}`
+  return null
+}
+
 // Remaining inline `switch (endpoint)` cases in `handle()` below. Kept in exact parity with
 // the AST of `switch (endpoint)` (guarded by `test/channel-registry.test.js`) and ratcheted
 // down as domains migrate to `registerChannelRoutes`.
@@ -446,14 +452,46 @@ export function createSendUser(rt, { ctx, ownThreadTarget, markOwnerPrompt, forg
     const owner = ownerBotId !== undefined && !rt.groupOwners.has(sessionId) && !rt.taskOwners?.has(sessionId) ? rt.botOf(ownerBotId) : undefined
     const shouldMove = !keepForeground && owner !== undefined
       && (rt.mustIsolateHiddenWork?.(owner, sessionId) === true || rt.steerHandsOff?.(owner, sessionId) === true)
-    const findAdmission = async () => {
-      const found = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
+    const wakePendingAdmission = async (sid, rid) => {
+      if (typeof sid !== 'string' || sid === '' || typeof rid !== 'string' || rid === '' || rt.roomOf?.(sid) === undefined) return
+      let agent = _ctx.get?.('agents')?.get?.(sid)
+      if (agent === undefined && typeof rt.resolveAgent === 'function') {
+        try { agent = await rt.resolveAgent(sid) } catch { return }
+      }
+      if (resolveTarget() !== sid || agent?.status !== 'idle' || typeof agent.send !== 'function' || typeof agent.inbox?.remove !== 'function') return
+      for (const lane of ['nextTurn', 'nextStep']) {
+        const target = lane === 'nextTurn' ? 'next-turn' : 'next-step'
+        const message = (agent.inbox[lane] ?? []).find(item => (
+          item?.source?.kind === 'user' && item?.source?.rpcId === rid
+        ))
+        if (message !== undefined && agent.inbox.remove(message.id) === true) {
+          agent.send(message, target, true)
+          return
+        }
+      }
+    }
+    const findAdmission = async (seenSessions = new Set()) => {
+      const lookupSessionId = sessionId
+      const found = await rt.findAdmittedForSend?.({ ref, sessionId: lookupSessionId, requestId, callerSupplied })
       if (found !== undefined) {
         if (found.admitted !== true) return undefined
-        return { sessionId: found.sessionId ?? sessionId, requestId, alreadyAdmitted: true, durable: found.durable === true, userMessage: found.userMessage === true }
+        const admittedSessionId = found.sessionId ?? lookupSessionId
+        if (found.userMessage !== true) {
+          if (admittedSessionId === lookupSessionId) await wakePendingAdmission(admittedSessionId, requestId)
+          const currentSessionId = resolveTarget()
+          if (currentSessionId !== undefined && currentSessionId !== admittedSessionId
+            && !seenSessions.has(currentSessionId) && seenSessions.size < 4) {
+            seenSessions.add(admittedSessionId)
+            seenSessions.add(currentSessionId)
+            sessionId = currentSessionId
+            const currentAdmission = await findAdmission(seenSessions)
+            if (currentAdmission !== undefined) return currentAdmission
+          }
+        }
+        return { sessionId: admittedSessionId, requestId, alreadyAdmitted: true, durable: found.durable === true, userMessage: found.userMessage === true }
       }
-      if (await rt.isAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied, durable: queueReceipt })) {
-        return { sessionId, requestId, alreadyAdmitted: true, durable: queueReceipt }
+      if (await rt.isAdmittedForSend?.({ ref, sessionId: lookupSessionId, requestId, callerSupplied, durable: queueReceipt })) {
+        return { sessionId: lookupSessionId, requestId, alreadyAdmitted: true, durable: queueReceipt }
       }
     }
     const admittedBefore = await findAdmission()
@@ -979,6 +1017,7 @@ export function install(rt) {
     browser: rt.browserEnabled,
     // False when config.memory turns memory off: no Memory row or panel.
     memory: rt.memoryEnabled !== false,
+    memoryFederation: rt.memoryFederationView?.() ?? { nodeId: null, canFederate: false, hub: false },
     memoryReview: rt.memoryReviewEnabled?.() === true,
     memoryReviewAvailable: rt.memoryEnabled === true && rt.config?.memoryReview !== false,
     learningEnabled: rt.learningEnabled?.() === true,
@@ -1124,6 +1163,18 @@ export function install(rt) {
   registerChannelRoutes('xai-plan', xaiPlanRoutes(rt))
   registerChannelRoutes('script-schedules', scheduleScriptRoutes(rt))
   registerChannelRoutes('inbox', inboxRoutes(rt))
+  registerChannelRoutes('memory-hub', Object.fromEntries([
+    ['memory-hub-scopes', true],
+    ['memory-hub-view', true],
+    ['memory-hub-add', false],
+    ['memory-hub-forget', false],
+  ].map(([endpoint, readOnly]) => [endpoint, {
+    readOnly,
+    handler: async ({ body }) => {
+      await rt.load()
+      return rt.memoryHubEndpoint(endpoint, body)
+    },
+  }])))
   registerChannelRoutes('phone', phoneRoutes(rt))
   registerChannelRoutes('local-agent-accounts', localAgentAccountRoutes(rt))
   registerChannelRoutes('providers', providerRoutes(rt))
@@ -1189,6 +1240,31 @@ export function install(rt) {
     } },
   })
   registerChannelRoutes('joined-settings', {
+    'bot-create-targets': { readOnly: true, handler: async () => {
+      await rt.load()
+      let nodeRegistry
+      try { nodeRegistry = rt.ctx?.get?.('remote-agent:registry') } catch { return [] }
+      return (nodeRegistry?.onlineNodes?.() ?? []).map(node => {
+        const sync = rt.configSyncStatus?.(node.nodeId)
+        const caps = node.hello?.caps ?? node.caps
+        return {
+          nodeId: node.nodeId,
+          hostname: node.hostname ?? node.nodeId,
+          online: true,
+          configStale: sync?.configStale === true,
+          appliedRevision: Number.isInteger(sync?.appliedRevision) ? sync.appliedRevision : null,
+          models: Array.isArray(node.models) ? node.models.map(model => ({
+            ref: model.ref ?? `${model.provider ?? ''}/${model.id ?? ''}`,
+            provider: model.provider,
+            id: model.id,
+            name: model.name,
+            efforts: Array.isArray(model.efforts) ? model.efforts.map(effort => ({ id: effort.id, name: effort.name ?? effort.id })) : [],
+          })) : [],
+          defaultModel: mapDefaultModel(node.defaultModel),
+          federates: Array.isArray(caps) && caps.includes('memory-sync/1'),
+        }
+      })
+    } },
     'joined-ensure': { handler: async ({ body }) => {
       const botId = String(body?.botId ?? '')
       await rt.load()
@@ -1712,8 +1788,23 @@ export function install(rt) {
           await rt.load()
           return ok(rt.groupRelayReplies(body.sessionId, body.preview))
         case 'create-bot': {
+          if (body.nodeId) {
+            await rt.load()
+            if (typeof rt.createBotOnNode !== 'function') return fail('bot-create-unavailable', 'bot/refused')
+            const result = await rt.createBotOnNode({
+              nodeId: body.nodeId,
+              name: body.name,
+              role: body.role,
+              modelRef: body.model ?? null,
+              effort: body.effort ?? null,
+              workDir: body.workDir ?? null,
+              instructions: body.instructions ?? null,
+              memoryConfig: body.memoryConfig ?? null,
+            })
+            return result.ok ? ok(result) : fail(result.error, 'bot/refused')
+          }
           await rt.bootstrap()
-          const bot = await rt.createBot({ name: body.name, role: body.role, color: body.color, instructions: body.instructions, brief: body.brief, avatar: body.avatar, model: body.model, effort: body.effort, workDir: body.workDir, agentPreset: body.agentPreset, section: body.section, sectionId: body.sectionId })
+          const bot = await rt.createBot({ name: body.name, role: body.role, color: body.color, instructions: body.instructions, brief: body.brief, avatar: body.avatar, model: body.model, effort: body.effort, workDir: body.workDir, agentPreset: body.agentPreset, memoryConfig: body.memoryConfig, section: body.section, sectionId: body.sectionId })
           return ok(bot)
         }
         case 'update-bot': {
@@ -2281,7 +2372,7 @@ export function install(rt) {
           const steerRunning = mode === 'steer' && owner?.botId !== undefined
             && rt.threadQueueLive?.(owner.botId)?.running?.sessionId === targetSessionId
           const run = async (threadQueueAdmitted = false) => {
-            delivered = await rt.sendUser({
+            return delivered = await rt.sendUser({
               sessionId: targetRef,
               requestId,
               callerSupplied: callerRequestId !== undefined,

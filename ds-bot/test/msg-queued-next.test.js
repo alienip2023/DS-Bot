@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { makeWorld, textRequest, types } from './joined-world.js'
 import { createSendUser } from '../src/host/channel.js'
+import { handleJoinedTurn } from '../src/host/joined-turn.js'
 
 const MIRROR = 'mirror-1'
 // How the n-th bot/turn frame's message ended (its tracker entry).
@@ -12,7 +13,7 @@ const outcome = (w, index) => { const entry = w.rt.turnTracker.get(w.frames[inde
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 describe('msg-s2: a second message queues behind the running joined turn', () => {
-  it('reschedules polling when another busy Bot joins an offline queue', async (t) => {
+  it('wakes another Bot queue immediately when its known busy turn ends', async (t) => {
     const w = makeWorld({ otherBots: [{}] })
     t.after(() => { for (const dispose of w.disposers.toReversed()) dispose() })
     const other = w.bots[1]
@@ -21,10 +22,29 @@ describe('msg-s2: a second message queues behind the running joined turn', () =>
     w.rt.replicaOpen = new Set([other.id])
     await w.rt.joinedQueue.enqueue(other.id, { requestId: 'busy', text: 'busy' })
     w.rt.replicaOpen.delete(other.id)
-    for (let i = 0; i < 100 && w.frames.length === 0; i += 1) await sleep(10)
+    w.rt.joinedQueue.flush(other.id)
+    await new Promise(resolve => setImmediate(resolve))
     assert.equal(w.frames.length, 1)
     assert.equal(w.frames[0].payload.text, 'busy')
     w.reply(0)
+  })
+
+  it('starts the saved page queue as soon as a Bot-to-Bot mirror turn closes', async (t) => {
+    const w = makeWorld()
+    t.after(() => { for (const dispose of w.disposers.toReversed()) dispose() })
+    const exchange = handleJoinedTurn(w.rt, {
+      fromId: 'local', toId: w.bot.id, text: 'bot-to-bot work', exchangeId: 'mirror-queue-wakeup', timeoutMs: 60_000,
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    const queued = await w.rt.joinedQueue.enqueue(w.bot.id, { requestId: 'page-after-mirror', text: 'page next' })
+    assert.equal(w.frames.filter(frame => frame.type === 'bot/turn').length, 1)
+
+    w.reply(0)
+    await exchange
+    assert.equal(w.frames.filter(frame => frame.type === 'bot/turn').length, 2, 'mirror close wakes the durable queue without a poll')
+    assert.equal(w.frames.filter(frame => frame.type === 'bot/turn')[1].payload.text, 'page next')
+    w.reply(1)
+    await queued.done
   })
 
   it('waits while offline and delivers the saved message after the node returns', async (t) => {
@@ -169,4 +189,24 @@ describe('msg-s2: a second message queues behind the running joined turn', () =>
     assert.equal(w.rt.joinedInFlight.has(w.bot.id), false)
     assert.deepEqual(types(w.sessionOf(MIRROR)), [])
   })
+})
+
+
+it('a new roster drains just the returning Bot immediately, without resending in-flight work', async t => {
+  const { install } = await import('../src/host/roster-join.js')
+  const w = makeWorld({ otherBots: [{}] })
+  t.after(() => { for (const dispose of w.disposers.toReversed()) dispose() })
+  w.rt.botOf = id => w.rt.state.bots[id]
+  for (const bot of w.bots) bot.worker.online = false
+  install(w.rt)
+  const queued = await w.rt.joinedQueue.enqueue(w.bot.id, { requestId: 'resume', text: 'first' })
+  await w.rt.joinedQueue.enqueue(w.bots[1].id, { requestId: 'wait', text: 'still offline' })
+  const report = { nodeId: 'n1', bots: [{ id: 'rb1', name: 'Joined' }] }
+  w.emitter.emit('roster', report)
+  w.emitter.emit('roster', report)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(w.frames.map(f => f.payload.text), ['first'])
+  w.reply(0)
+  await queued.done
+  assert.equal(w.rt.joinedQueue.hasWork(w.bots[1].id), true)
 })

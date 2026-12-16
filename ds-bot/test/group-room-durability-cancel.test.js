@@ -87,9 +87,9 @@ test('PR #3128 R34 P1-1: completed handoff takeover on superseded room part does
   const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
   await witness.rt.load()
   const proof = await witness.rt.findAdmittedForSend({ ref: room.id, sessionId: newSid, requestId: rid })
-  assert.equal(proof.admitted, false, 'superseded old part completed takeover must not confirm failed replacement')
+  assert.deepEqual(proof, { admitted: true, sessionId: newSid, durable: true, userMessage: false }, 'confirmation must come from the replacement part’s durable queued inbox, not the superseded completed turn')
   const retry = await witness.postBot('send', sendBody)
-  assert.equal(retry.body.ok, false, 'same-ID retry must report unavailable rather than false success')
+  assert.deepEqual(retry.body, { ok: true, value: true }, 'same-ID retry must recognize the durable queued message without duplicating it')
 })
 
 test('PR #3128 R34 P1-2a: durable suffix Q waits behind partially deliverable D while remaining target receipt is unreadable', { timeout: 30000 }, async (t) => {
@@ -1817,7 +1817,7 @@ test('PR #3128 R39 P1-2: if restored A fails on second claim before user/message
 
   const cold1Events = cold1Agent.session.snapshotEvents()
   assert.equal(cold1Events.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridA).length, 0, 'cold1 must have 0 user/message for A')
-  assert.equal(cold1Agent.inbox.nextStep.length + cold1Agent.inbox.nextTurn.length, 0, 'cold1 inbox must be empty after failed second claim')
+  assert.equal(cold1Agent.inbox.nextStep.length + cold1Agent.inbox.nextTurn.length, 1, 'cold1 keeps the confirmed message queued after the pre-step failure')
   const crashDisk2 = cold1.snapshotCrashDisk()
 
   // Cold Host 2: stale first ds-bot/stopped abort must NOT falsely confirm A when there is no
@@ -1826,7 +1826,7 @@ test('PR #3128 R39 P1-2: if restored A fails on second claim before user/message
   const cold2 = await createRealDshWebHost(t, { baseDir: crashDisk2 })
   await cold2.rt.load()
   const preRetryEvidence = await cold2.rt.findAdmittedForSend({ ref: room.id, sessionId: sid, requestId: ridA, callerSupplied: true })
-  assert.equal(preRetryEvidence.admitted, false, 'stale ds-bot/stopped abort must NOT report admitted:true after restored claim failed with error')
+  assert.equal(preRetryEvidence.admitted, true, 'the durable queued message remains admitted after the restored claim fails before user/message')
 
   const retryRes = await cold2.postBot('send', { sessionId: room.id, requestId: ridA, text: textA })
   const { agent: cold2Agent } = await cold2.root.sessionController.resolveAgent(sid)

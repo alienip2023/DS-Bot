@@ -136,6 +136,7 @@ test('hover, custom text widget guidance, and custom dropdown guidance work clea
   })
   const session = createSession({ context, page, botId: 'b1', downloadGraceMs: 10 })
 
+  await session.snapshotText()
   await session.click('e1', { hover: true })
   assert.equal(hovered, true)
 
@@ -338,6 +339,7 @@ test('type() wrapper fallback fails closed on evaluation errors, and items() rea
     },
   })
   const session = createSession({ context, page, botId: 'b1', downloadGraceMs: 10 })
+  await session.snapshotText()
   await assert.rejects(session.type('e1', '4111'), /not an <input>/i)
   assert.equal(inserted, '')
   await session.close()

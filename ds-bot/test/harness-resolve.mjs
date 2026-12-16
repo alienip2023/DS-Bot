@@ -14,7 +14,7 @@ const plugin = resolve(import.meta.dirname, '..')
 // Isolate test gateways from the user's host and other test processes.
 process.env.DS_BOT_GATEWAY_PORT ??= '0'
 
-// A Bot's portable state (skills, journal) lives under botsRoot() = DSH_BOTS_DIR or ~/.dsh/bots.
+// A Bot's portable state (skills, journal) lives under botsRoot() = DSH_BOTS_DIR or <DSH_HOME>/bots.
 // Tests never touch ~/.dsh (AGENTS.md): point it at a temp dir for this run unless set.
 if (!process.env.DSH_BOTS_DIR) {
   const { mkdtempSync } = await import('node:fs')
@@ -92,6 +92,12 @@ registerHooks({
     if (specifier.startsWith('@deepseek-ai/')) {
       const pkg = packageNameOf(specifier)
       if (context.parentURL?.startsWith(pluginUrl)) {
+        // Desktop omits test-only packages. Keep production peers (including the
+        // testkit's own peers) on the selected harness, never on a fallback.
+        if (pkg === '@deepseek-ai/dsh-agent-loop-testkit' && context.parentURL.startsWith(`${pluginUrl}test/`)
+          && !workspacePackages.has(pkg) && !existsSync(join(harness, 'node_modules', pkg))) {
+          return nextResolve(specifier, { ...context, parentURL: pathToFileURL(join(installed, 'package.json')).href })
+        }
         const parentURL = workspacePackages.get(pkg) ?? anchor
         return nextResolve(specifier, { ...context, parentURL })
       }

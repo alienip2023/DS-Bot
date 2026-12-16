@@ -1,3 +1,4 @@
+import { watchServices } from './services.js'
 import { hostname as osHostname } from 'node:os'
 // The hub publishes destinations; nodes keep the directory in remote-agent memory.
 const DIRECTORY_DELAY_MS = 1_000
@@ -262,6 +263,12 @@ export function install(rt) {
     && peerAt.has(rt) && Date.now() - peerAt.get(rt) < STALE_MS
   attach()
   publish()
+  watchServices(rt, ['remote-agent:registry'], () => {
+    const previous = attached
+    attach()
+    if (attached && previous !== attached) publish()
+  })
+  watchServices(rt, ['remote-agent:bot-network'], attachDirectory)
   const attachTimer = setInterval(attachDirectory, NETWORK_ATTACH_MS)
   attachTimer.unref?.()
   const timer = setInterval(() => { attach(); reapStalePeers(rt); publish() }, REFRESH_MS)

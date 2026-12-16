@@ -804,7 +804,7 @@ export function install(rt) {
           if (visibleTurns.get(agent) === pending) visibleTurns.delete(agent)
         })
       } else {
-        if (shouldEnqueue?.() === false) return
+        if (shouldEnqueue?.(currentAgent) === false) return
         try {
           // Bot relays do not trigger the user-only interruption path.
           const task = role === 'request' && steer ? rt.taskBySession?.(targetSessionId)?.task : undefined

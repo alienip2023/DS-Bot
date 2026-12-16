@@ -1,6 +1,15 @@
 // Simplified Chinese (zh) localization for DS Bot client and host messages.
 
 export const ZH = {
+  'Lost connection while waiting for a response.': '等待响应时连接中断。',
+  'Delivery unconfirmed — check before retrying': '尚未确认是否送达，重试前请先核对',
+  'Could not save draft — kept in failed sends.': '输入内容未能保存，已保留在发送失败列表中。',
+  'Attachments are unavailable here — restore to re-attach before sending': '此处无法获取原附件，请先恢复到输入框并重新添加附件后再发送',
+  "Viewing read-only subagent session": "正在查看只读子智能体会话",
+  "Approve focused card": "允许当前聚焦的审批",
+  "Reject focused card": "拒绝当前聚焦的审批",
+  'Hiding ignored files — click to show': '已隐藏被忽略的文件，点击显示',
+  'Showing ignored files — click to hide': '已显示被忽略的文件，点击隐藏',
   "Reusable by the team, including connected nodes": "团队可复用（包括已连接节点）",
   "Managed on its source host": "由来源主机管理",
   "Running on {host}": "运行于 {host}",

@@ -459,7 +459,7 @@ async function chat(cdp) {
   }
   const main = await evaluate("fetch('api/bot', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: 'state', payload: {} }) }).then(r => r.json()).then(r => r.value.mainBotId)")
   await evaluate(`document.querySelector(${JSON.stringify(`[data-bot-id="${main}"]`)}).click()`)
-  await until("document.querySelector('.bt-model-choice .bt-q-opt[aria-label]')", 'the model choice')
+  await until("document.querySelector('.bt-model-dock .bt-model-chip[aria-label]')", 'the model choice')
   // Wait for a real model option inside the DeepView model-choice card: setup actions and
   // Manage models share `.bt-q-opt` while the catalog is loading, but only real model options
   // carry an aria-label. The card rebinds while the first team state arrives, so retry while
@@ -471,7 +471,7 @@ async function chat(cdp) {
   for (;;) {
     if (await evaluate(`(async () => Boolean(await (${greeting})))()`)) break
     if (Date.now() >= greetingDeadline) throw new Error(`timed out waiting for the greeting after ${modelClicks} model-choice click(s)`)
-    if (Date.now() >= nextModelClick && await evaluate("(() => { const option = document.querySelector('.bt-model-choice .bt-q-opt[aria-label]:not(:disabled)'); if (option === null || option.disabled) return false; option.click(); return true })()")) {
+    if (Date.now() >= nextModelClick && await evaluate("(() => { const option = document.querySelector('.bt-model-dock .bt-model-chip[aria-label]:not(:disabled)'); if (option === null || option.disabled) return false; option.click(); return true })()")) {
       modelClicks += 1
       nextModelClick = Date.now() + 5_000
     }

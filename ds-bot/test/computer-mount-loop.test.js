@@ -11,7 +11,7 @@ import { output } from '../src/host/tools.js'
 
 const tick = (ms = 10) => new Promise(resolve => setTimeout(resolve, ms))
 
-async function bootHarness({ enabled = true, externalProvider = false, delayedTool = false } = {}) {
+async function bootHarness({ enabled = true, externalProvider = false, delayedTool = false, missingProviderPackages = [] } = {}) {
   const root = new Context()
   await mountAgentLoopTestDependencies(root)
 
@@ -41,6 +41,7 @@ async function bootHarness({ enabled = true, externalProvider = false, delayedTo
 
   const mountGate = Promise.withResolvers()
   const toolGate = Promise.withResolvers()
+  const loaderImports = []
   if (!delayedTool) toolGate.resolve()
 
   const makeRegistry = () => (ctx) => {
@@ -96,8 +97,12 @@ async function bootHarness({ enabled = true, externalProvider = false, delayedTo
 
   root.provide('loader', {
     async import(name) {
+      loaderImports.push(name)
       if (name === '@deepseek-ai/dsh-computer-use') return makeRegistry()
       await mountGate.promise
+      if (missingProviderPackages.includes(name)) {
+        throw Object.assign(new Error(`Cannot find package ${name}`), { code: 'ERR_MODULE_NOT_FOUND' })
+      }
       return makeProvider(delayedTool)
     },
   })
@@ -158,8 +163,34 @@ async function bootHarness({ enabled = true, externalProvider = false, delayedTo
     }
   }
 
-  return { root, rt, state, mountGate, toolGate, runTurn }
+  return { root, rt, state, mountGate, toolGate, loaderImports, runTurn }
 }
+
+
+test('DSH 0.2 macOS package fallback mounts the experimental provider after the 0.3 name is missing', async (t) => {
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { ...descriptor, value: 'darwin' })
+  t.after(() => Object.defineProperty(process, 'platform', descriptor))
+  const { root, rt, state, mountGate, loaderImports, runTurn } = await bootHarness({
+    enabled: true,
+    missingProviderPackages: ['@deepseek-ai/dsh-cua-macos'],
+  })
+  t.after(async () => root.fiber.dispose())
+
+  mountGate.resolve()
+  await tick(30)
+  assert.deepEqual(loaderImports, [
+    '@deepseek-ai/dsh-computer-use',
+    '@deepseek-ai/dsh-cua-macos',
+    '@deepseek-ai/dsh-experimental-cua-macos',
+  ])
+  assert.equal(rt.computerStatus().state, 'ready')
+  const agent = await root.agentLoop.create(SessionId('legacy-mac-bot'), { provider: 'mock', model: 'm' })
+  state.bots['legacy-mac-bot'] = { id: 'legacy-mac-bot', name: 'LegacyMacBot' }
+  await rt.save()
+  const turn = await runTurn(agent)
+  assert.deepEqual(turn.tools, ['computer_handoff', 'cua'])
+})
 
 test('bot created while provider mounts receives cua tools once ready, even if state saves after mount', async (t) => {
   const { root, rt, state, mountGate, runTurn } = await bootHarness({ enabled: true })

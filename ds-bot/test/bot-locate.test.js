@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
@@ -12,6 +12,25 @@ import { applyRosterReport, shadowId } from '../src/host/roster-join.js'
 import { TEAM_TOOLS } from '../src/host/constants.js'
 
 const ADA_ID = '0123456789abcdef'
+
+test('portable Bot state follows the active DSH home unless explicitly shared', (t) => {
+  const previous = { DSH_HOME: process.env.DSH_HOME, DSH_BOTS_DIR: process.env.DSH_BOTS_DIR }
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  process.env.DSH_HOME = join(tmpdir(), 'isolated desktop')
+  process.env.DSH_BOTS_DIR = join(tmpdir(), 'shared bots')
+  assert.equal(botsRoot(), process.env.DSH_BOTS_DIR)
+  delete process.env.DSH_BOTS_DIR
+  assert.equal(botsRoot(), join(tmpdir(), 'isolated desktop', 'bots'))
+  process.env.DSH_HOME = '~/other-home'
+  assert.equal(botsRoot(), join(homedir(), 'other-home', 'bots'))
+  process.env.DSH_HOME = '   '
+  assert.equal(botsRoot(), join(homedir(), '.dsh', 'bots'))
+})
 
 test('preload keeps Bot state out of ~/.dsh', () => {
   assert.ok(process.env.DSH_BOTS_DIR, 'harness-resolve.mjs sets DSH_BOTS_DIR')

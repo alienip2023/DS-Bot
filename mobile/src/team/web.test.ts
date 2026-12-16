@@ -172,8 +172,8 @@ test('web photo sharing uses platform-split imports, decodes base64 or cached bl
   // Platform-split modules must be imported without `.ts` so Metro resolves `.web.ts` for /web.
   const nativeSave = readFileSync(new URL('./save-image.ts', import.meta.url), 'utf8')
   const photoActions = readFileSync(new URL('../screens/chat/photo-actions.tsx', import.meta.url), 'utf8')
-  assert.match(nativeSave, /from '\.\/share-file'\n/, 'save-image.ts must import ./share-file without extension')
-  assert.match(photoActions, /from '\.\.\/\.\.\/team\/save-image'\n/, 'photo-actions.tsx must import save-image without extension')
+  assert.match(nativeSave, /from '\.\/share-file'\r?\n/, 'save-image.ts must import ./share-file without extension')
+  assert.match(photoActions, /from '\.\.\/\.\.\/team\/save-image'\r?\n/, 'photo-actions.tsx must import save-image without extension')
 
   assert.equal(canSaveToGallery(), false)
   await assert.rejects(

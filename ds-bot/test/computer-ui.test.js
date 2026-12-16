@@ -47,7 +47,7 @@ const run = (code, sandbox) => {
 const mod = run(outputFiles[0].text)
 const unwrapCard = (tree) => {
   if (!tree || typeof tree !== 'object') return tree
-  if (typeof tree.type === 'function' && ['AppAccessCard', 'DeepView', 'PendingFrame', 'SettledFrame', 'IslandPod', 'IslandPanel'].includes(tree.type.name)) {
+  if (typeof tree.type === 'function' && ['AppAccessCard', 'ViewCard', 'CardFrame', 'DeepView', 'PendingFrame', 'SettledFrame', 'IslandPod', 'IslandPanel'].includes(tree.type.name)) {
     return unwrapCard(tree.type(tree.props))
   }
   return tree

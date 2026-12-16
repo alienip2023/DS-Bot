@@ -85,6 +85,7 @@ const FAILURES = {
   EMPTY_RESPONSE: 'The model returned an empty reply',
   STREAM_CLOSED: 'The connection closed before the model finished',
   MALFORMED_RESPONSE: 'The model returned an unreadable reply',
+  INVALID_TOOL_ARGUMENTS: 'The model returned an unreadable reply',
   INVALID_REPLAY_STATE: 'The conversation history could not be replayed',
   INVALID_CONFIG: 'The model configuration is invalid',
   CLIENT_UPGRADE_REQUIRED: 'DS Bot needs to be updated to use this model service',

@@ -10,7 +10,7 @@ import { isImeComposing } from './enter-key.js'
 import { hostText, t } from './i18n.js'
 import { hasEscapeLayer } from './overlay-hooks.js'
 import { ViewCard } from './ui/card.js'
-import { planAnswer } from './approval-card-model.js'
+import { planAnswer, planClassicAnswer } from './approval-card-model.js'
 
 function isEditableElement(node) {
   if (!node || typeof node !== 'object') return false
@@ -106,7 +106,6 @@ const SHELL_TOOLS = new Set(['bash', 'pwsh', 'vault_shell', 'shell'])
 const FILE_EDIT_TOOLS = new Set(['write', 'edit', 'apply_patch'])
 
 // Kept as a small public helper for the classic transcript and older integrations.
-// The card itself now uses ViewCard and does not need the title to render.
 export function approvalQuestionTitle(approval, botName = '') {
   const tool = textOf(approval?.tool) || textOf(approval?.toolName)
   const name = textOf(botName)
@@ -115,17 +114,9 @@ export function approvalQuestionTitle(approval, botName = '') {
   if (tool) return name ? t('Allow {name} to use {tool}?', { name, tool }) : t('Allow using {tool}?', { tool })
   return name ? t('Allow {name} to continue?', { name }) : t('Waiting for approval')
 }
-const planClassicApproval = (approval, sessionId, choice) => {
-  const binding = typeof approval.sessionId === 'string' && approval.sessionId && typeof approval.fingerprint === 'string' && approval.fingerprint
-    ? { sessionId: approval.sessionId, fingerprint: approval.fingerprint } : null
-  if (!binding || (approval.sessionId !== sessionId && approval.ownerSessionId !== sessionId) || approval.botId || approval.roomId || approval.taskId) return { kind: 'block' }
-  if (choice === 'always' && !approval.alwaysAllow) return { kind: 'block' }
-  return { kind: 'send', id: approval.id, binding }
-}
-
 /**
- * A pending tool approval. `raised` docks it above the composer with the Enter /
- * Esc shortcuts; `icon` and `headMeta` name the Bot where the surface mixes Bots.
+ * A pending tool approval. `raised` docks it above the composer.
+ * `icon` and `headMeta` name the Bot where the surface mixes Bots.
  * An approval the user cannot answer here offers `onOpenChat` instead.
  */
 export function ToolApprovalCard({
@@ -134,8 +125,11 @@ export function ToolApprovalCard({
   roomId = undefined,
   sessionId = null,
   actions,
+  onAnswer = null,
+  botName,
   readOnly = false,
   raised = false,
+  shortcuts = raised,
   title = null,
   icon = null,
   headMeta = null,
@@ -149,20 +143,22 @@ export function ToolApprovalCard({
   const compositionEndedRef = useRef(false)
   const plan = useCallback(choice => botId
     ? planAnswer(approval, { botId, roomId }, choice)
-    : sessionId ? planClassicApproval(approval, sessionId, choice) : null, [approval, botId, roomId, sessionId])
-  const bound = plan('allow')?.kind === 'send'
-  const canAlways = Boolean(approval.alwaysAllow) && !readOnly && (!plan || plan('always')?.kind === 'send')
+    : planClassicAnswer(approval, sessionId, choice), [approval, botId, roomId, sessionId])
+  const nativeAnswer = typeof onAnswer === 'function'
   const answerable = approval.answerable !== false
+  const canAnswer = answerable && (nativeAnswer || (typeof actions?.answerApproval === 'function' && plan('allow').kind === 'send'))
+  const canAlways = canAnswer && !readOnly && Boolean(approval.alwaysAllow)
   const send = useCallback((choice) => {
+    if (!canAnswer || (choice === 'always' && !canAlways)) return
+    if (nativeAnswer) return onAnswer(choice)
     const answer = plan(choice)
-    if (plan && answer?.kind !== 'send') return undefined
-    if (choice === 'always' && !canAlways) return undefined
-    return actions?.answerApproval?.(answer?.id ?? approval.id, choice, answer?.binding)
-  }, [actions, approval.id, canAlways, plan])
+    if (answer.kind === 'send') return actions.answerApproval(answer.id, choice, answer.binding)
+  }, [actions, canAlways, canAnswer, nativeAnswer, onAnswer, plan])
   const { busy, error, answer } = useAnswer(send, readOnly)
 
+  const keys = shortcuts && !readOnly && canAnswer
   const onKeyDown = useCallback((event) => {
-    if (!raised || busy || readOnly || !answerable || (plan && !bound)) return
+    if (!keys || busy) return
     const choice = matchApprovalShortcut(event, {
       cardEl: cardRef.current ?? event.currentTarget,
       composing: composingRef.current,
@@ -172,7 +168,7 @@ export function ToolApprovalCard({
     event.preventDefault()
     event.stopPropagation()
     void answer(choice)
-  }, [raised, busy, readOnly, answerable, plan, bound, answer])
+  }, [keys, busy, answer])
 
   const code = textOf(approval.detail?.code)
   const detailText = textOf(approval.detail?.text)
@@ -182,9 +178,8 @@ export function ToolApprovalCard({
     ? (approval.review.status === 'reviewing' ? t('Reviewing this action…') : (approval.review.reason || ''))
     : ''
   const tool = approval.taskTitle && approval.tool ? `${approval.taskTitle} · ${approval.tool}` : (approval.tool || approval.taskTitle || '')
-  const shownTitle = title ?? t('Waiting for approval')
-  const keys = raised && !readOnly
-  const off = busy || readOnly
+  const shownTitle = title ?? (botName === undefined ? t('Waiting for approval') : approvalQuestionTitle(approval, botName))
+  const off = busy || readOnly || !canAnswer
 
   return h(ViewCard, {
     raised,
@@ -194,7 +189,7 @@ export function ToolApprovalCard({
     className: ['bt-approval', className].filter(Boolean).join(' '),
     dataAttrs: { 'data-approval-card': '' },
     role: raised ? 'region' : 'group',
-    tabIndex: raised && !readOnly && (!plan || bound) ? 0 : undefined,
+    tabIndex: keys ? 0 : undefined,
     dotTone: icon ? null : 'star',
     icon,
     title: shownTitle,
@@ -209,8 +204,8 @@ export function ToolApprovalCard({
     onCompositionEndCapture: () => { composingRef.current = false; compositionEndedRef.current = true },
     buttons: answerable
       ? [
-          { key: 'reject', label: t('Reject'), variant: 'secondary', kbd: keys ? 'Esc' : undefined, disabled: off || (plan && !bound), onClick: () => { void answer('reject') } },
-          { key: 'allow', label: t('Allow once'), variant: 'primary', kbd: keys ? '↵' : undefined, disabled: off || (plan && !bound), onClick: () => { void answer('allow') } },
+          { key: 'reject', label: t('Reject'), variant: 'secondary', kbd: keys ? 'Esc' : undefined, disabled: off, onClick: () => { void answer('reject') } },
+          { key: 'allow', label: t('Allow once'), variant: 'primary', kbd: keys ? '↵' : undefined, disabled: off, onClick: () => { void answer('allow') } },
           canAlways ? { key: 'always', label: t('Always allow'), variant: 'secondary', disabled: off, onClick: () => { void answer('always') } } : null,
         ]
       : onOpenChat
@@ -229,7 +224,7 @@ export function ToolApprovalCard({
  * holds, `titleId`) pass through to ViewCard, so the inline, docked and island
  * forms are the same card.
  */
-export function InlineToolApprovals({ approvals, sessionId, botName = '', actions, readOnly = false }) {
+export function InlineToolApprovals({ approvals, sessionId, botId, botName = '', actions, readOnly = false }) {
   const list = Array.isArray(approvals) ? approvals : []
   const noteKeys = [...new Set(list.flatMap(approvalNoteKeys))].join('\0')
   useLayoutEffect(() => {
@@ -240,7 +235,7 @@ export function InlineToolApprovals({ approvals, sessionId, botName = '', action
   }, [actions, sessionId, noteKeys])
   if (list.length === 0) return null
   return list.map(approval => h('div', { key: approval.id, className: 'bt-q-inline' },
-    h(ToolApprovalCard, { approval, botName, actions, readOnly, shortcuts: !readOnly })))
+    h(ToolApprovalCard, { approval, botId, sessionId, botName, actions, readOnly, shortcuts: true })))
 }
 
 export function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswer = null, icon = null, headMeta = null, className = '', ...frame }) {

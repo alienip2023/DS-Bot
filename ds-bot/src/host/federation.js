@@ -8,6 +8,7 @@
 //
 // Likewise, the hub pushes its own roster down the other way as `peer/roster`, so a
 // node can show the hub's Bots read-only (see lib/protocol.js on the node side).
+import { watchServices } from './services.js'
 import { randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync } from 'node:fs'
 import { hostname as osHostname } from 'node:os'
@@ -474,6 +475,7 @@ export function federationView(rt) {
 
 export function install(rt) {
   ensureRegistrySubscription(rt)
+  watchServices(rt, ['remote-agent:registry'], () => ensureRegistrySubscription(rt))
   rt.ctx?.effect?.(() => () => {
     closed.add(rt)
     const subscription = subscriptions.get(rt)

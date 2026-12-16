@@ -1,5 +1,6 @@
 // Team tools: the roster, bot-to-bot delegations & notes, group chat settings and posts,
 // and question/view cards. Backed by `rt.coordDb` + `rt.kickScheduler()` + D1/D4 adapter.
+import { skillShareStatus } from './skill-share.js'
 import { isRemoteBot, validateClarification } from './bot-link.js'
 import { canManage as teamCanManage, forwardTeamAct, onNode } from './team-act.js'
 import { deleteBotTool } from './node-bot-tools.js'
@@ -4377,18 +4378,31 @@ export function install(rt) {
       const bot = rt.botOf(self)
       if (!bot) return 'Only Bots on the team can use list_capabilities.'
       const items = rt.capabilityLibraryView()
-      if (items.length === 0) return 'No shared capabilities are saved yet.'
+      const keysOut = rt.sharedSecretNames?.() ?? []
+      const keysIn = rt.hubSecretNames?.() ?? []
+      const keyLines = [
+        keysOut.length > 0 ? (rt.isMain(bot.id) ? `Keys shared with the nodes (the user's choice): ${keysOut.join(', ')}.` : `${keysOut.length} key(s) are shared with the nodes by the user.`) : '',
+        keysIn.length > 0 ? (rt.isMain(bot.id) ? `Keys the hub shares with this node: ${keysIn.join(', ')}; use them as $DSH_SECRET_<NAME>.` : `${keysIn.length} key(s) from the hub are available on this node.`) : '',
+      ].filter(Boolean)
+      if (items.length === 0) return ['No shared capabilities are saved yet.', ...keyLines].join('\n')
       const statuses = rt.capabilityStatusesView()[bot.id] ?? {}
+      const sharing = new Map(skillShareStatus(rt).map(entry => [entry.name, entry]))
       const lines = items.map((item) => {
         const extra = item.kind === 'pack' ? `; includes ${(item.items ?? []).join(', ') || 'nothing'}`
           : item.kind === 'mcp' && item.transport === 'stdio' ? `; ${item.approved ? 'allowed' : 'needs user approval'}` : ''
         const itemStatus = statuses[item.name]
         const st = itemStatus ? ` (${itemStatus.state}${itemStatus.error ? `: ${itemStatus.error}` : ''})` : ''
+        const shared = item.sharedFrom?.startsWith('hub:') ? '; shared by the hub' : ''
+        const mcpToNodes = item.kind === 'mcp' && !item.sharedFrom && typeof rt.sharedMcp?.sync === 'function'
+          ? (item.share === false ? '; not shared with the nodes (turned off)' : item.transport === 'stdio' && !item.approved ? '; not shared with the nodes (not approved yet)' : '; shared with every node, called through the hub')
+          : ''
+        const toNodes = sharing.has(item.name) ? (sharing.get(item.name).shared ? '; goes to every node' : `; not shared with the nodes: ${sharing.get(item.name).reason}`) : ''
+        const on = shared !== '' && !(bot.capabilityOff ?? []).includes(item.name) ? '; on for you' : ''
         const status = bot.capabilities?.includes(item.name) ? `; attached to you${st}` : bot.packs?.includes(item.name) ? '; in your catalog' : ''
         const builtin = item.builtin ? '; built in, catalog only' : ''
-        return `- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${builtin}${status}`
+        return `- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${builtin}${shared}${mcpToNodes}${toNodes}${on}${status}`
       })
-      return ['Shared capabilities:', ...lines].join('\n')
+      return ['Shared capabilities:', ...lines, ...keyLines].join('\n')
     },
   }))
   rt.teamTools.push(defineTool({
@@ -4398,6 +4412,7 @@ export function install(rt) {
       name: { type: 'string', required: true, description: 'Lowercase letters, digits, and single hyphens, up to 32 characters; "github" is reserved' },
       kind: { type: 'string', required: true, enum: ['mcp', 'skill', 'pack'] },
       description: { type: 'string', description: 'What this capability provides' },
+      share_with_nodes: { type: 'boolean', description: 'Share this MCP with the nodes through the hub. Set false to keep it on the hub.' },
       transport: { type: 'string', enum: ['stdio', 'streamable-http'], description: 'How to reach an MCP server: a local command or an HTTP URL' },
       command: { type: 'string', description: 'Program that starts a local MCP server' },
       args: { type: 'array', items: { type: 'string' }, description: 'Arguments for command; write $DSH_SECRET_<NAME> or a one-time secret-ref:<32hex> handle instead of a raw key' },
@@ -4413,7 +4428,9 @@ export function install(rt) {
       const self = rt.selfOf(exec.agent?.id)
       if (!rt.botOf(self)) return 'Only Bots on the team can use save_capability.'
       try {
-        const item = await rt.capabilitySave(args, { botId: self })
+        const { share_with_nodes, ...body } = args
+        if (body.kind === 'mcp' && share_with_nodes !== undefined) body.share = share_with_nodes
+        const item = await rt.capabilitySave(body, { botId: self })
         const approval = item.kind === 'mcp' && item.transport === 'stdio' && !item.approved
           ? ' The user must allow this MCP server in DS Bot settings before it can work.'
           : ''

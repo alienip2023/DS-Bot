@@ -1,6 +1,15 @@
 // German (de) localization for DS Bot client and DSH settings namespaces.
 
 export const DE = {
+  'Lost connection while waiting for a response.': 'Verbindung beim Warten auf die Antwort unterbrochen.',
+  'Delivery unconfirmed — check before retrying': 'Zustellung unbestätigt — vor dem erneuten Senden prüfen',
+  'Could not save draft — kept in failed sends.': 'Entwurf konnte nicht gespeichert werden — bleibt in fehlgeschlagenen Sendungen.',
+  'Attachments are unavailable here — restore to re-attach before sending': 'Anhänge sind hier nicht verfügbar — zum erneuten Anhängen vor dem Senden wiederherstellen',
+  "Viewing read-only subagent session": "Schreibgeschützte Subagent-Sitzung wird angezeigt",
+  "Approve focused card": "Fokussierte Freigabe erlauben",
+  "Reject focused card": "Fokussierte Freigabe ablehnen",
+  "Hiding ignored files — click to show": "Ignorierte Dateien ausgeblendet — zum Anzeigen klicken",
+  "Showing ignored files — click to hide": "Ignorierte Dateien angezeigt — zum Ausblenden klicken",
   'Starting': 'Wird gestartet',
   'Ended': 'Beendet',
   'View {name}’s group activity': 'Gruppenaktivität von {name} ansehen',

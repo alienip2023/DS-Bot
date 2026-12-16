@@ -272,6 +272,7 @@ function ToolCallBranch({
       actions,
     }, h(InlineToolApprovals, {
       approvals: matchedApprovals,
+      botId,
       sessionId,
       botName: botId ? (roster?.byId?.[botId]?.name ?? roster?.byId?.[sessionId]?.name ?? '') : '',
       actions,
