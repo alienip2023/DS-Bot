@@ -519,6 +519,7 @@ export function install(rt) {
     untilSent = false,
     requireDurable = false,
     steer = false,
+    interject = false,
     wake = true,
     deferred = false,
     resumed = false,
@@ -658,7 +659,16 @@ export function install(rt) {
       ? [...new Set(roomMessageIdentities.filter(key => typeof key === 'string' && key.trim() !== '').map(key => key.trim()))]
       : []
     // Session events reject undefined members, so optional fields are omitted.
+    const canJoin = () => {
+      const active = rt.live?.get(targetSessionId)
+      return interject && steer && role === 'request' && address?.foreground === true && !deferred && !roomId
+        && audience !== 'user' && active?.turn !== undefined && active.userInput === true
+        && !active.info && !rt.captureImOrigin?.(targetSessionId) && !rt.hasApiChatTurn?.(targetSessionId)
+        && targetSessionId === rt.chatOf(toId)
+    }
+    const inline = canJoin()
     const source = {
+      ...(inline ? { interject: true } : {}),
       kind: SOURCE_KIND,
       form: 'relay',
       role,
@@ -714,7 +724,8 @@ export function install(rt) {
       rt.isStoppedWork?.(exchangeId) !== true && rt.closedWorkOf?.(exchangeId)?.status !== 'cancelled'
     ))
     const fileHint = returningFiles ? WORK_FILE_HINT : ''
-    const renderedText = `${headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, abandonedReason, asker, workRef: resolvedWorkRef, moreResultsPending })}\n${text}${fileHint}`
+    const hint = inline ? `If reading this during another turn, reply separately with message_bot(to=${JSON.stringify(fromName)}, reply_to_exchange=${JSON.stringify(exchangeId)}, message=your answer). Do not include unrelated conversation.\n` : ''
+    const renderedText = `${hint}${headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, abandonedReason, asker, workRef: resolvedWorkRef, moreResultsPending })}\n${text}${fileHint}`
     const message = createUserMessage({
       content: [
         { type: 'text', text: renderedText },
@@ -809,7 +820,8 @@ export function install(rt) {
           // Bot relays do not trigger the user-only interruption path.
           const task = role === 'request' && steer ? rt.taskBySession?.(targetSessionId)?.task : undefined
           const samePair = task?.origin === 'bot-work' && task.workFor?.botId === fromId && task.workFor?.part === rt.partKeyOf?.(fromPart)
-          if (steer && !mainRequest && (role !== 'request' || samePair || !isBusyAgent(currentAgent, targetSessionId))) currentAgent.steer(message, { idempotencyKey: idemKey })
+          if (inline && canJoin() && typeof currentAgent.steer === 'function') currentAgent.steer(message, { idempotencyKey: idemKey })
+          else if (steer && !mainRequest && (role !== 'request' || samePair || !isBusyAgent(currentAgent, targetSessionId))) currentAgent.steer(message, { idempotencyKey: idemKey })
           else currentAgent.followup(message, { idempotencyKey: idemKey })
         } catch (error) {
           throw withAdmission(error, error?.delivered ?? false)

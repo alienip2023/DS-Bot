@@ -1,3 +1,4 @@
+import { answerSender } from './turns.js'
 // Team tools: the roster, bot-to-bot delegations & notes, group chat settings and posts,
 // and question/view cards. Backed by `rt.coordDb` + `rt.kickScheduler()` + D1/D4 adapter.
 import { skillShareStatus } from './skill-share.js'
@@ -1295,6 +1296,7 @@ export function install(rt) {
     return { text: first.slice(first.indexOf('\n') + 1), files: content.filter(block => block?.type === 'file' && block.attachment !== undefined).map(block => block.attachment) }
   }
 
+  const answeringInline = new Set()
   const messageBot = {
     name: 'message_bot',
     description: 'Send a message to another Bot on the team. It runs as a new turn in that Bot\'s own chat, after the current turn if the Bot is busy. What it hands back reaches you in one message once everything you handed on in this work is back (end your turn meanwhile); with reply_to "user" it answers the user instead. Do not message a Bot that is waiting for the result of the work you are doing (the Bot that asked you for it, or one above that): your answer reaches it by itself once you end your turn and everything you handed on is back. From a group chat, this calls a member in the group instead, as writing "@Name" there does. With request_id you name the request yourself: a repeat of that name with the same message is not sent again, but gives the receipt of the first call back.',
@@ -1309,9 +1311,10 @@ export function install(rt) {
       },
       when: {
         type: 'string',
-        enum: ['now', 'queue'],
-        description: "'now' (default): admit promptly. For a node Bot, admit directly into its Main for the next turn. 'queue': wait for the current turn or use background priority.",
+        enum: ['now', 'queue', 'interject'],
+        description: "'now' (default): admit promptly. For a node Bot, admit directly into its Main for the next turn. 'queue': wait for the current turn. 'interject': offer a short independent question to an active Main chat at its next step, otherwise queue it.",
       },
+      reply_to_exchange: { type: 'string', description: 'Answer one interjection in this active turn. Copy its exact exchange ID and sender name. Never reuse a reply for another request.' },
       request_id: {
         type: 'string',
         description: `Your own name for this request, up to ${NAME_MAX} characters, so that a repeat of it is not sent twice. Send the same request_id with the same message when you repeat a call: the receipt of the first call comes back and nothing is sent again. A request_id names one request: with other content it is refused.`,
@@ -1322,6 +1325,25 @@ export function install(rt) {
       await rt.load()
       const sender = callerBot(exec)
       if (sender === undefined) return 'Only Bots on the team can use message_bot.'
+      if (args.reply_to_exchange !== undefined) {
+        const id = args.reply_to_exchange
+        const sessionId = exec.agent.id
+        const live = rt.live.get(sessionId)
+        const source = live?.joined?.find(item => item.info?.exchangeId === id)?.info
+        const work = Object.hasOwn(state.works ?? {}, id) ? state.works[id] : undefined
+        if (!id || live?.turn === undefined || source?.interject !== true || source.role !== 'request'
+          || source.senderName !== args.to || work?.to !== sender.id || work.from !== source.senderSessionId
+          || answeringInline.has(id) || work.link?.pendingResult || rt.isStoppedWork?.(id)
+          || args.reply_to === 'user' || !args.message.trim()) return 'Interjection not active for this sender and turn.'
+        answeringInline.add(id)
+        try {
+          if (work.link) {
+            const sent = await rt.link.answer({ id, text: args.message })
+            if (!sent) return 'Reply not confirmed. Check the work before retrying.'
+          } else if (!answerSender(rt, sessionId, source, args.message)) return 'Interjection not active for this sender and turn.'
+          return `Replied to ${source.senderName}.`
+        } finally { answeringInline.delete(id) }
+      }
       const target = rt.findBot(args.to)
       if (target === undefined) return `No Bot named ${args.to}. Team: ${Object.values(state.bots).map(bot => bot.name).join(', ')}`
       if (target.id === sender.id) return 'You cannot message yourself.'
@@ -1340,7 +1362,7 @@ export function install(rt) {
         refuse('Group background task sessions have been retired. Use delegate_work from the active group chat to assign work to a member.')
       }
       const room = rt.roomOf(rt.groupOwners.get(exec.agent?.id)?.roomId)
-      const when = args.when === 'queue' ? 'queue' : 'now'
+      const when = args.when === 'interject' && !room && args.reply_to !== 'user' ? 'interject' : args.when === 'queue' ? 'queue' : 'now'
       const trigger = rt.live.get(exec.agent?.id)?.info
       const resultRef = trigger?.resultRef ?? (trigger?.role === 'reply' ? trigger.workRef ?? rt.workRefOf?.(trigger.replyTo) ?? trigger.replyTo : undefined)
       const followUp = String(args.follow_up_to ?? '').trim().replace(/^#/, '').toUpperCase()
@@ -1352,7 +1374,7 @@ export function install(rt) {
           to: target.id,
           message: String(args.message ?? '').replace(/\r\n?/g, '\n').trim(),
           reply_to: args.reply_to === 'user' ? 'user' : 'me',
-          when: args.when === 'queue' ? 'queue' : 'now',
+          when,
           ...(followUp ? { followUp } : {}),
         },
       })
@@ -1549,7 +1571,7 @@ export function install(rt) {
         // sender's own chat are two conversations, though: one answer could come back to
         // only one of them, so their requests are sent and answered apart.
         const earlier = unreadRequest(agent, sender.id, toUser)
-        const joinable = !explicit && earlier !== undefined
+        const joinable = when !== 'interject' && !explicit && earlier !== undefined
           && (toUser || ((earlier.message.source.senderPart ?? undefined) === fromPart && rt.sameWork(earlier.message.source.exchangeId, work)))
         const before = joinable ? bodyOf(earlier.message) : undefined
         let long = await rt.attachLong(before ? `${before.text}\n\n${text}` : text, `Message from ${sender.name}.txt`)
@@ -1566,7 +1588,7 @@ export function install(rt) {
         } else if (!toUser) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work, goal: text, fromPart, imOrigin })
         const workRef = !toUser ? rt.workRefOf?.(exchangeId) : undefined
         try {
-          await rt.deliver({ fromId: sender.id, toId: target.id, address: { foreground: true }, steer: when !== 'queue' && !toUser, ...(fromPart ? { fromPart } : {}), text: long.text, files: [...long.files, ...(joins ? before.files : [])], length: long.length, role: 'request', exchangeId, ...(workRef ? { workRef } : {}), ...(followUp ? { follows: followUp } : {}), ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
+          await rt.deliver({ fromId: sender.id, toId: target.id, address: { foreground: true }, steer: when !== 'queue' && !toUser, interject: when === 'interject', ...(fromPart ? { fromPart } : {}), text: long.text, files: [...long.files, ...(joins ? before.files : [])], length: long.length, role: 'request', exchangeId, ...(workRef ? { workRef } : {}), ...(followUp ? { follows: followUp } : {}), ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
         } catch (error) {
           // A new request that never entered the inbox can be rolled back. A merged
           // request or an uncertain delivery still needs the durable receipt.

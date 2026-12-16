@@ -4,6 +4,18 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.4.13-fork.189.rc.6] - 2026-12-17
+
+### Added
+
+- Multi-Bot directory paging for large node fleets, stable peer identity lookup and lower remote status polling cost.
+- Optional `message_bot` interjection mode for a busy Main Bot. Interjections carry their own exchange id and can be answered independently in the active turn.
+
+### Fixed
+
+- Avoided treating directory peers as local Sessions during state and live panel reads.
+
+
 
 ## [0.4.13] - 2026-12-15
 

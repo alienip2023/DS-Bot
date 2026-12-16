@@ -153,7 +153,7 @@ export async function handoff(rt, { sender, target, text, parent, fromPart, when
   const remote = { nodeId: machine, ...(returnFiles ? { returnFiles: true } : {}),
     ...(coordParent ? { coordParentId: coordParent.workId, ...(foregroundReport ? { foregroundReport } : {}) } : {}),
     pendingHandoff: { rid: id, frame: { id, from: fromRef, to: toRef, part, text: body, chain,
-      when: when === 'queue' ? 'queue' : 'now', ...(returnFiles ? { returnFiles: true } : {}) } } }
+      when: when === 'interject' ? 'interject' : when === 'queue' ? 'queue' : 'now', ...(returnFiles ? { returnFiles: true } : {}) } } }
   const work = rt.openWork(id, { from: sender.id, to: target.id, parent, fromPart, remote, imOrigin }) ?? rt.state.works[id]
   try {
     await rt.save({ required: true })
@@ -403,7 +403,7 @@ async function onHandoff(rt, msg) {
     text: String(data.text ?? '').slice(0, TEXT_MAX),
     sessionId: rt.chatOf?.(to.id) ?? to.id,
     // Older senders did not opt into next-step delivery.
-    when: data.when === 'now' ? 'now' : 'queue',
+    when: data.when === 'interject' ? 'interject' : data.when === 'now' ? 'now' : 'queue',
   }
   const link = { nodeId: msg.from, from: data.from, foreground: true, pendingRequest,
     ...(msg.from === HUB && data.returnFiles === true ? { returnFiles: true } : {}) }
@@ -420,7 +420,7 @@ async function admitPendingHandoff(rt, id, work, recovering) {
   const admit = (async () => {
     await rt.save({ required: true })
     if (!wanted()) return
-    const args = { fromId: work.from, toId: work.to, text: pending.text, role: 'request', exchangeId: id, address: { foreground: true }, steer: pending.when === 'now', requireDurable: true, untilSent: true, stillWanted: wanted }
+    const args = { fromId: work.from, toId: work.to, text: pending.text, role: 'request', exchangeId: id, address: { foreground: true }, steer: pending.when === 'now' || pending.when === 'interject', interject: pending.when === 'interject', requireDurable: true, untilSent: true, stillWanted: wanted }
     const known = recovering && await rt.hasRecoverableDelivery?.(pending.sessionId, args, { requireAdmission: true })
     if (!wanted()) return
     if (!known) {

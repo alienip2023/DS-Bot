@@ -1558,3 +1558,52 @@ test('W3-E2E-13 depth: work that passed through too many hands is not taken, and
   runTurn(n10.w, 'e10', delivered(n10.w).find(d => textOf(d.message).endsWith('at the limit')).message)
   assert.match(String(await messageBot(n10.w.rt, 'e10', 'Chief', 'one more hand')), /^Not sent: this work has already passed through 4 Bots/)
 })
+
+for (const deferLast of [false, true]) test(`concurrent interjections share a busy Main and route separate answers (defer last: ${deferLast})`, { skip }, async t => {
+  const { hub, n10, n11 } = await cluster(t)
+  const receiver = n10.w
+  const busy = userTurn(receiver, 'e10', 'keep working on my own edit')
+  const a = userTurn(hub, 'chief', 'request A')
+  const b = userTurn(n11.w, 'e11', 'request B')
+  const start = performance.now()
+  await Promise.all([
+    messageBot(hub.rt, 'chief', 'Exec10', 'check alpha', 'a1', 'interject'),
+    messageBot(n11.w.rt, 'e11', 'Exec10', 'check beta', 'b1', 'interject'),
+  ])
+  a.end('asked A')
+  b.end('asked B')
+  await until(() => receiver.steers.length === 2, 'two requests reach the active step')
+  const ids = new Map()
+  for (const { sessionId, message } of receiver.steers) {
+    assert.equal(sessionId, 'e10')
+    assert.ok(textOf(message).includes(message.source.exchangeId))
+    ids.set(message.source.senderName, message.source.exchangeId)
+    busy.take(message)
+  }
+  assert.equal(ids.size, 2)
+  const admitted = performance.now()
+  const reply = (to, id, message) => receiver.rt.teamTools.find(tool => tool.name === 'message_bot')
+    .execute({ to, message, reply_to_exchange: id }, { agent: { id: 'e10' }, callId: 'reply', signal: new AbortController().signal })
+  assert.match(await reply('Chief', ids.get('Exec11'), 'wrong destination'), /not active/i)
+  assert.match(await reply('Exec11', ids.get('Exec11'), 'beta-only'), /replied/i)
+  assert.match(await reply('Exec11', ids.get('Exec11'), 'duplicate'), /not active/i)
+  if (!deferLast) assert.match(await reply('Chief', ids.get('Chief'), 'alpha-only'), /replied/i)
+  await until(() => delivered(n11.w).some(d => textOf(d.message).includes('beta-only')), 'beta before turn end')
+  if (!deferLast) await until(() => delivered(hub).some(d => textOf(d.message).includes('alpha-only')), 'alpha before turn end')
+  busy.end('private unrelated response')
+  if (deferLast) {
+    await until(() => receiver.followups.length === 1, 'only the unanswered request gets its own turn')
+    const job = receiver.followups[0]
+    assert.equal(job.message.source.exchangeId, ids.get('Chief'))
+    runTurn(receiver, job.sessionId, job.message, 'alpha-only')
+    await until(() => delivered(hub).some(d => textOf(d.message).includes('alpha-only')), 'deferred alpha')
+  }
+  await settle()
+  assert.equal(receiver.followups.length, deferLast ? 1 : 0)
+  for (const [w, expected, wrong] of [[hub, 'alpha-only', 'beta-only'], [n11.w, 'beta-only', 'alpha-only']]) {
+    const texts = delivered(w).map(d => textOf(d.message))
+    assert.equal(texts.filter(text => text.includes(expected)).length, 1)
+    assert.equal(texts.some(text => [wrong, 'duplicate', 'private unrelated response', 'wrong destination'].some(word => text.includes(word))), false)
+  }
+  t.diagnostic(`admitMs=${Math.round(admitted - start)} completeMs=${Math.round(performance.now() - start)}`)
+})
