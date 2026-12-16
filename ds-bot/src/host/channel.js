@@ -1851,6 +1851,7 @@ export function install(rt) {
         // The repair card's Retry, once the user fixed what failed the Bot's turn.
         case 'resume': {
           await rt.load()
+          if (rt.readOnly?.() !== undefined) return fail(rt.readOnly(), 'bot/read-only')
           const bot = rt.botOf(String(body.botId ?? ''))
           if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
           await rt.resumeBot(bot, {

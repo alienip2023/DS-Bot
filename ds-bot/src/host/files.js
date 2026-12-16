@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { closeSync, fsyncSync, openSync, renameSync, writeFileSync } from 'node:fs'
-import { open, rename, stat, writeFile } from 'node:fs/promises'
+import { open, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -333,6 +333,24 @@ export function replaceFileSync(temp, path) {
     } catch (error) {
       if (process.platform !== 'win32' || attempt >= 5 || !BUSY.has(error?.code)) throw error
       Atomics.wait(SYNC_WAIT, 0, 0, 20 * attempt)
+    }
+  }
+}
+
+
+/**
+ * Unlinks a file, retrying briefly when Windows holds a transient file handle
+ * (`EBUSY` / `EPERM` / `EACCES`). Missing files (`ENOENT`) succeed cleanly.
+ */
+export async function removeFileWithRetry(path, { unlinkFn = unlink } = {}) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await unlinkFn(path)
+      return
+    } catch (error) {
+      if (error?.code === 'ENOENT') return
+      if (process.platform !== 'win32' || attempt >= TRIES || !BUSY.has(error?.code)) throw error
+      await delay(WAIT_MS * attempt)
     }
   }
 }
