@@ -2,6 +2,7 @@
 // there, else a Bot works in its own folder, else in the team workspace. A Session's
 // folder is fixed when it is made, so a change moves the conversation on to a fresh
 // part (parts.js).
+import { installWorkspaceGitBoundary } from './workspace-git-boundary.js'
 import { ownChatSessions } from './threads.js'
 import { mkdir, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -51,6 +52,7 @@ export const dshHomeOf = value => resolve(expandHome(value?.trim() ? value : joi
 
 export function install(rt) {
   const { ctx, state } = rt
+  installWorkspaceGitBoundary(rt)
 
   const teamFolder = () => ctx.workspaceRegistry?.get?.(state.workspaceId)?.path
   // The desktop app names the folder the user chose for the Bots' files.

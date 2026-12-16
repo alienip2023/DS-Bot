@@ -96,6 +96,12 @@ Options go in the profile's `cordis.patch.yml`, under the `bot` entry. All of th
 
 The same card can carry DSH itself: a DS Bot release may name the DSH release it was verified against (`dsBot.verifiedDsh` in its `package.json`), and only that version is offered — running something newer is a downgrade offer too. A release that names no version offers no DSH update. A DSH installed from npm is swapped by `npm install -g @deepseek-ai/dsh@<version>`. DSH Desktop installs the newest release its own updater finds, so the card shows DSH there only when that release is the verified one, and **Open updates** opens the app's update panel. A release may raise the floor with `dsBot.minBot`: until the bot itself is that new, the DSH row waits.
 
+### Git discovery for the default Bot workspace
+
+If the user home is a Git repository, a tool call in the default Bot workspace may trigger a snapshot of the entire home. For the default `~/.dsh/bot/workspace`, DS Bot sets the host process's `GIT_CEILING_DIRECTORIES` to the Bot data directory while the plugin is active. This limits parent discovery for child Git processes below that directory. Projects with their own repository still work. Outside a repository, the changes panel can report file-tool edits but may miss shell-only edits.
+
+Set `features.workspaceGitBoundary` to `false` to opt out, or `true` to request the same behavior for a custom `DSH_HOME`. The plugin leaves explicit Git settings, custom workspace paths and existing workspace repositories alone. Unloading the plugin restores the previous environment if no other component changed it.
+
 ## Models
 
 Model Bots use DSH's model service and agent loop. Local-agent Bots delegate model access, tools and context to an installed CLI. Auxiliary calls (memory review, handoffs, the context steward, image readings, side chats and `browser_task`) use the model service outside the agent loop. Web search/fetch and the independent DeepSeek services make direct service requests; not every request goes through DSH model routing.
