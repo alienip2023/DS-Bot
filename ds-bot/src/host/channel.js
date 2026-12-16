@@ -924,6 +924,8 @@ export function install(rt) {
     // `waiting`: the Bot holds its greeting until the user picks its model or fixes
     // what failed it. `blocked`: the facts of a failure only the user can fix (turns.js).
     bots: Object.values(state.bots).map(({ segments, kickoff, agentPresetDefault, agentPresetDefaultPending, tasks: _rawTasks, ...bot }) => {
+      // Directory peers have no local Session. Only joined mirrors can have a local chat.
+      if (bot.origin === 'peer') return { ...bot, sessionId: null, parts: [] }
       const partId = rt.chatOf(bot.id)
       const botTasks = readOnlyTasksForBot(state.bots[bot.id])
       return {
@@ -1088,6 +1090,7 @@ export function install(rt) {
       // for unchanged-revision mobile polls. Empty sessions stay omitted so cold fillTail
       // resolving `{ lastAt: 0, preview: '' }` never churns liveKey.
       botTails: Object.fromEntries(Object.values(state.bots).flatMap((bot) => {
+        if (bot.origin === 'peer') return []
         const entry = botTailOf(bot.id)
         const hasData = (entry.lastAt ?? 0) > 0
           || (entry.preview ?? '') !== ''

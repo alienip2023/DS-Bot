@@ -169,3 +169,22 @@ test('A local Bot is still listed as a local Bot next to a shadow', async () => 
   assert.equal(Object.hasOwn(w.rt.state.bots, bot.id), true)
   assert.equal(w.rt.state.bots[peerId('hub-a', 'b1')].origin, 'peer')
 })
+
+test('directory peers never trigger a local Session tail read', async () => {
+  const w = threadWorld()
+  const local = await makeBot(w, 'Alpha')
+  await applyPeerRoster(w.rt, report())
+  const reads = []
+  w.rt.chatTail = id => { reads.push(id); return { lastAt: 42, preview: 'local tail' } }
+  const { value } = await w.call('state')
+  assert.equal(value.bots.find(bot => bot.id === local.id).preview, 'local tail')
+  assert.ok(reads.includes(w.rt.chatOf(local.id)))
+  assert.deepEqual(reads.filter(id => id.startsWith('peer:')), [])
+  const peers = value.bots.filter(bot => bot.origin === 'peer')
+  assert.equal(peers.length, 2)
+  for (const peer of peers) {
+    assert.equal(peer.sessionId, null)
+    assert.deepEqual(peer.parts, [])
+    assert.equal(peer.preview, undefined)
+  }
+})
