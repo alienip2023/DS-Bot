@@ -29,6 +29,32 @@ export const RELEASE_NOTES = [
     }
   },
   {
+    "version": "0.4.13-fork.189.rc.7",
+    "date": "2026-12-17",
+    "notes": {
+      "en": {
+        "items": [
+          "Large multi-Bot directory paging with stable peer identity lookup and isolated page retries.",
+          "message_bot when=interject mode for request-scoped questions to a busy Main turn. Replies use reply_to_exchange and cannot answer another sender's request.",
+          "Remote directory peers no longer trigger local Session-tail or scheduler scans."
+        ]
+      }
+    }
+  },
+  {
+    "version": "0.4.13-fork.189.rc.6",
+    "date": "2026-12-17",
+    "notes": {
+      "en": {
+        "items": [
+          "Multi-Bot directory paging for large node fleets, stable peer identity lookup and lower remote status polling cost.",
+          "Optional message_bot interjection mode for a busy Main Bot. Interjections carry their own exchange id and can be answered independently in the active turn.",
+          "Avoided treating directory peers as local Sessions during state and live panel reads."
+        ]
+      }
+    }
+  },
+  {
     "version": "0.4.12",
     "date": "2026-12-12",
     "notes": {
