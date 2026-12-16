@@ -1,6 +1,6 @@
 {
   "name": "ds-bot",
-"version": "0.4.13-fork.189.rc.1",
+  "version": "0.4.13-fork.189.rc.1",
   "description": "DS Bot: a team of long-lived Bots for DeepSeek Harness, with Main Bots, Bot-to-Bot messages and group chats",
   "keywords": [
     "dsh-plugin",
@@ -139,10 +139,14 @@
     "saxes": "6.0.0",
     "semver": "^7.8.6",
     "undici": "8.11.2",
-    "ws": "8.18.3"
+    "ws": "8.18.3",
+    "yaml": "2.9.1"
   },
   "bin": {
     "ds-bot": "./bin/ds-bot-cli.mjs",
     "ds-bot-mcp": "./bin/ds-bot-mcp.mjs"
+  },
+  "optionalDependencies": {
+    "koffi": "3.1.1"
   }
 }

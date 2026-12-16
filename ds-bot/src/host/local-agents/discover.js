@@ -3,7 +3,7 @@
 // keeps their own sign-in but leaks nothing of ours.
 import { spawn } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { readdir } from 'node:fs/promises'
+import { readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join, posix, win32 } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -505,7 +505,7 @@ export function refreshSearchDirs({ force = false, platform = process.platform, 
 }
 
 // Every folder a CLI may hide in, in lookup order.
-function searchDirs() {
+function searchDirs(checkExists = true) {
   const home = homedir()
   const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
   for (const extra of [
@@ -525,14 +525,14 @@ function searchDirs() {
     '/opt/homebrew/bin',
     '/usr/local/bin',
   ]) {
-    if (extra !== '' && !dirs.includes(extra) && existsSync(extra)) dirs.push(extra)
+    if (extra !== '' && !dirs.includes(extra) && (!checkExists || existsSync(extra))) dirs.push(extra)
   }
   return dirs
 }
 
 // The executable's full path, or undefined when the CLI is not installed. Only
 // file checks: the folders from refreshSearchDirs() join once it has run.
-export function findExecutable(name, { platform = process.platform, env = process.env, isFile: fileExists = isFile } = {}) {
+function* executableCandidates(name, { platform = process.platform, env = process.env } = {}) {
   const windows = platform === 'win32'
   const pathJoin = windows ? win32.join : join
   const allowedExt = ['.cmd', '.exe', '.bat', '.com']
@@ -540,12 +540,13 @@ export function findExecutable(name, { platform = process.platform, env = proces
   if (name.includes('/') || name.includes('\\')) {
     if (windows && !hasExtension) return undefined
     const path = name.startsWith('~') ? join(homedir(), name.slice(1)) : name
-    return fileExists(path) ? path : undefined
+    yield path
+    return
   }
   const pathExt = env.PATHEXT === undefined ? allowedExt : env.PATHEXT.split(';').map(ext => ext.toLowerCase()).filter(ext => allowedExt.includes(ext))
   const extensions = windows && !hasExtension ? pathExt : ['']
   const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
-  const dirs = windows ? [...(env[pathKey] ?? '').split(';').filter(Boolean), ...(platform === process.platform ? searchDirs() : [])] : searchDirs()
+  const dirs = windows ? [...(env[pathKey] ?? '').split(';').filter(Boolean), ...(platform === process.platform ? searchDirs(false) : [])] : searchDirs(false)
   const seen = windows ? new Set() : undefined
   for (const dir of dirs) {
     if (seen !== undefined) {
@@ -556,13 +557,34 @@ export function findExecutable(name, { platform = process.platform, env = proces
     }
     for (const ext of extensions) {
       const path = pathJoin(dir, `${name}${ext}`)
-      if (fileExists(path)) return path
+      yield path
     }
   }
   // A desktop application's private tools must not join the general command PATH.
   if (windows && extensions.includes('.exe') && Object.hasOwn(found.bundled, name)) {
     const executable = found.bundled[name]
-    if (executable && fileExists(executable)) return executable
+    if (executable) yield executable
+  }
+  return undefined
+}
+
+export function findExecutable(name, options = {}) {
+  const check = options.isFile ?? isFile
+  for (const path of executableCandidates(name, options)) if (check(path)) return path
+  return undefined
+}
+
+// A PATH may include network drives. Scan one candidate at a time per engine so
+// discovery never blocks the event loop or queues the whole PATH on the I/O pool.
+export async function scanEngineExecutable(spec, options = {}) {
+  const check = options.isFile ?? (async path => (await stat(path, { throwIfNoEntry: false }))?.isFile())
+  for (const command of spec.commands ?? [spec.command]) {
+    for (const path of executableCandidates(command, options)) {
+      if (options.signal?.aborted) return undefined
+      try { if (await check(path)) return path } catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'EACCES' && error.code !== 'ENOTDIR' && error.code !== 'EPERM') throw error
+      }
+    }
   }
   return undefined
 }

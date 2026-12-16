@@ -221,7 +221,7 @@ test('LocalAgentAdapter automatically fails over across Antigravity accounts on 
     spawnEngine: (_kind, route) => {
       const eng = fakeEngine(route, async (session) => {
         if (quotaState[route] === 'quota') {
-          session.push({ type: 'error', error: { message: '⚠ Individual quota reached. Resets in 20m.' } })
+          session.push({ type: 'error', error: new Error('⚠ Individual quota reached. Resets in 20m.') })
           return
         }
         session.push({ type: 'text', text: `reply-from-${route}` })
@@ -385,7 +385,7 @@ test('LocalAgentAdapter does NOT replay mid-stream after partial output on LOCAL
       if (route === 'local-antigravity') {
         session.push({ type: 'text', text: 'partial answer ' })
         await sleep(5)
-        session.push({ type: 'error', error: { message: '429 Too Many Requests. Resets in 10m.' } })
+        session.push({ type: 'error', error: new Error('429 Too Many Requests. Resets in 10m.') })
         return
       }
       backupPrompts += 1
@@ -610,7 +610,7 @@ test('a late healthy stream completion does not erase a fresher cooldown written
     handler: async (session) => {
       sessions.set(session.acpSessionId, true)
       if (session.quotaBehavior === 'fail') {
-        session.push({ type: 'error', error: { message: '429 Too Many Requests. Resets in 20m.' } })
+        session.push({ type: 'error', error: new Error('429 Too Many Requests. Resets in 20m.') })
         return
       }
       session.push({ type: 'text', text: 'half reply ' })
@@ -690,7 +690,7 @@ test('a late healthy auxiliary ask does not erase a fresher cooldown written by 
         return
       }
       // Second ask (bot B) hits quota immediately.
-      session.push({ type: 'error', error: { message: 'Individual quota reached. Resets in 20m.' } })
+      session.push({ type: 'error', error: new Error('Individual quota reached. Resets in 20m.') })
     },
   })
   try {

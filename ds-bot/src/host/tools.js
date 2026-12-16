@@ -107,8 +107,8 @@ function rawToolEntriesOf(ctx, agent, { preferDefinitions = false } = {}) {
   const enumerate = preferDefinitions && typeof tools?.getAll !== 'function' && typeof tools?.definitions === 'function'
     && (typeof tools?.schemas !== 'function' || !Object.hasOwn(tools, 'schemas'))
     ? () => tools.definitions(agent)
-    : typeof tools?.schemas === 'function' ? () => tools.schemas(agent)
-      : typeof tools?.getAll === 'function' ? () => tools.getAll(agent)
+    : typeof tools?.getAll === 'function' ? () => tools.getAll(agent)
+      : typeof tools?.schemas === 'function' ? () => tools.schemas(agent)
         : typeof tools?.definitions === 'function' ? () => tools.definitions(agent)
           : undefined
   if (enumerate === undefined) return undefined

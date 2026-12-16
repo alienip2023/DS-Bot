@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, join, win32 } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { agentEnv, cleanEnv, findEngineExecutable, findExecutable, launchOf, refreshSearchDirs, spawnAgent, windowsBundledClis } from '../src/host/local-agents/discover.js'
+import { agentEnv, cleanEnv, findEngineExecutable, findExecutable, scanEngineExecutable, launchOf, refreshSearchDirs, spawnAgent, windowsBundledClis } from '../src/host/local-agents/discover.js'
 import { ENGINES, signInFor } from '../src/host/local-agents/engines.js'
 
 test('Windows desktop bundles resolve only the Codex package and the newest verified Claude CLI', async () => {
@@ -374,4 +374,25 @@ test('cleanEnv strips DEEPSEEK_ variables along with agent tokens', () => {
     if (prev.DSB_KEEP_CHECK === undefined) delete process.env.DSB_KEEP_CHECK
     else process.env.DSB_KEEP_CHECK = prev.DSB_KEEP_CHECK
   }
+})
+
+test('background discovery preserves PATH, extension and command priority and stops on disposal', async () => {
+  const env = { PATH: 'relative;C:\\first;C:\\second', PATHEXT: '.EXE;.CMD' }
+  const checked = []
+  const options = { platform: 'win32', env, isFile: async path => {
+    checked.push(path)
+    return path.endsWith('.cmd') || path.startsWith('C:\\second')
+  } }
+  const spec = { commands: ['agent', 'fallback'] }
+  assert.equal(await scanEngineExecutable(spec, options), 'C:\\first\\agent.cmd')
+  assert.deepEqual(checked, ['C:\\first\\agent.exe', 'C:\\first\\agent.cmd'])
+  const controller = new AbortController()
+  let probes = 0
+  const result = await scanEngineExecutable(spec, { ...options, signal: controller.signal, isFile: async () => {
+    probes++
+    controller.abort()
+    return false
+  } })
+  assert.equal(result, undefined)
+  assert.equal(probes, 1)
 })

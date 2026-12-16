@@ -399,3 +399,33 @@ test('removing a member or deleting a Bot cancels its open group tasks and task-
   assert.equal(taskOf('Task before deleteBot').status, 'cancelled')
   assert.match(taskOf('Task before deleteBot').reason, /deleted/i)
 })
+
+test('import_team preserves nested lists, quoted names and group boundaries', async () => {
+  const { rt, calls } = fakeHost()
+  const groups = []
+  rt.findBot = name => Object.values(rt.state.bots).find(bot => bot.name === name)
+  rt.createRoom = async group => groups.push(group)
+  const run = (text, dry_run = false, id = 'a') => rt.teamTools.find(tool => tool.name === 'import_team').execute({ text, dry_run }, { agent: { id } })
+  const text = `---
+groups:
+  - name: 'Review: A'
+    members:
+      - Chief
+      - Writer
+  - name: Backup
+    members: [Writer, Chief] # same team, reverse order
+  - name: Incomplete
+    members: [Writer, Missing]
+---
+ignored`
+  assert.match(await run(text, false, 'b'), /Only a Main Bot/)
+  assert.match(await run(text, true), /Review: A.*Chief, Writer/)
+  assert.match(await run('groups: [{name: Invalid, members: Chief}]'), /Could not parse/)
+  assert.equal(calls.save, 0)
+  assert.equal(groups.length, 0)
+  assert.match(await run(text), /Unknown Bots: Missing/)
+  assert.deepEqual(groups, [
+    { name: 'Review: A', members: ['a', 'b'], createdBy: 'a' },
+    { name: 'Backup', members: ['b', 'a'], createdBy: 'a' },
+  ])
+})

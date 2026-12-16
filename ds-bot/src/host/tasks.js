@@ -453,11 +453,21 @@ export function install(rt) {
       const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/)
       if (fmMatch) yamlText = fmMatch[1]
 
-      // Minimal inline YAML parser (same approach as talent-catalog.js)
-      // but supports nested lists via indentation.
       let spec
       try {
-        spec = parseTeamYaml(yamlText)
+        const { parse } = await import('yaml')
+        spec = parse(yamlText, { schema: 'failsafe', maxAliasCount: 0, prettyErrors: false }) ?? {}
+        for (const key of ['bots', 'groups']) {
+          if (spec[key] !== undefined && (!Array.isArray(spec[key]) || spec[key].some(item => !item || typeof item !== 'object' || Array.isArray(item)))) {
+            throw new Error(key + ' must be a list of entries')
+          }
+        }
+        for (const group of spec.groups ?? []) {
+          if (!Array.isArray(group.members) || group.members.some(name => typeof name !== 'string' || !name.trim())) {
+            throw new Error('Group members must be a list of Bot names')
+          }
+          group.members = [...new Set(group.members.map(name => name.trim()))]
+        }
       } catch (err) {
         return `Could not parse team definition: ${err.message}`
       }
@@ -466,7 +476,7 @@ export function install(rt) {
       const groups = Array.isArray(spec.groups) ? spec.groups : []
       if (bots.length === 0 && groups.length === 0) return 'No bots or groups found in the team definition.'
 
-      const talents = loadTalentCatalog(rt.dshHome)
+      const talents = bots.some(bot => bot.talent) ? loadTalentCatalog(rt.dshHome) : []
       const results = []
       const created = []
 
@@ -523,12 +533,16 @@ export function install(rt) {
         if (!name) { results.push('⚠ Skipped: group entry has no name'); continue }
         const memberNames = Array.isArray(g.members) ? g.members.map(m => String(m).trim()).filter(Boolean) : []
         try {
-          if (typeof rt.createGroup === 'function') {
-            await rt.createGroup({ name, memberNames })
-            results.push(`✓ Created group "${name}" with [${memberNames.join(', ')}]`)
-          } else {
-            results.push(`→ Skipped group "${name}": group creation not available via tool`)
+          const ids = new Set()
+          const missing = []
+          for (const member of memberNames) {
+            const bot = rt.findBot(member)
+            if (bot?.id) ids.add(bot.id)
+            else missing.push(member)
           }
+          if (missing.length) throw new Error('Unknown Bots: ' + missing.join(', '))
+          await rt.createRoom({ name, members: [...ids], createdBy: self })
+          results.push(`✓ Created group "${name}" with [${memberNames.join(', ')}]`)
         } catch (err) {
           results.push(`✗ Failed to create group "${name}": ${err.message}`)
         }
@@ -840,83 +854,6 @@ export function installCredentialBroker(rt) {
       }
     },
   }))
-}
-
-function parseTeamYaml(text) {
-  const lines = String(text).split(/\r?\n/)
-  const root = {}
-  let currentList = null
-  let currentListItem = null
-  let listIndent = -1
-
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i]
-    if (raw.trim() === '' || raw.trim().startsWith('#')) continue
-    const indent = raw.match(/^(\s*)/)[1].length
-    const content = raw.trim()
-
-    // List item
-    if (content.startsWith('- ')) {
-      const val = content.slice(2).trim()
-      // top-level list key
-      if (currentList !== null && indent >= listIndent) {
-        if (val.includes(':')) {
-          // object item — start accumulating
-          currentListItem = {}
-          currentList.push(currentListItem)
-          const colonIdx = val.indexOf(':')
-          const k = val.slice(0, colonIdx).trim()
-          const v = val.slice(colonIdx + 1).trim()
-          if (v) currentListItem[k] = v.replace(/^\|$/, '').trim() || v
-        } else {
-          currentList.push(val)
-          currentListItem = null
-        }
-        continue
-      }
-      continue
-    }
-
-    // Key: value
-    if (content.includes(':')) {
-      const colonIdx = content.indexOf(':')
-      const k = content.slice(0, colonIdx).trim()
-      const v = content.slice(colonIdx + 1).trim()
-
-      if (v === '' || v === '|') {
-        // Start of a list or multi-line block
-        if (i + 1 < lines.length && lines[i + 1].trim().startsWith('-')) {
-          currentList = []
-          listIndent = indent + 2
-          root[k] = currentList
-          currentListItem = null
-        } else {
-          // Multi-line string — collect indented lines
-          let block = ''
-          while (i + 1 < lines.length) {
-            const next = lines[i + 1]
-            if (next.trim() === '') { i++; block += '\n'; continue }
-            if (next.match(/^(\s*)/)[1].length <= indent) break
-            i++
-            block += (block ? '\n' : '') + next.trim()
-          }
-          if (currentListItem) currentListItem[k] = block
-          else root[k] = block
-        }
-      } else {
-        const parsed = v.replace(/^['"]|['"]$/g, '')
-        if (currentListItem && indent > listIndent) {
-          currentListItem[k] = parsed
-        } else {
-          root[k] = parsed
-          currentList = null
-          currentListItem = null
-        }
-      }
-      continue
-    }
-  }
-  return root
 }
 
 // ── list_templates + create_from_template 工具 ───────────────────────────────

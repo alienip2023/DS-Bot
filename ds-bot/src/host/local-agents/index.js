@@ -38,7 +38,7 @@ import {
   validateProfile,
   validateProfileDirUnique,
 } from './engines.js'
-import { findEngineExecutable, findExecutable, probeEnv, probeSignIn, probeVersion, refreshSearchDirs } from './discover.js'
+import { findEngineExecutable, findExecutable, scanEngineExecutable, probeEnv, probeSignIn, probeVersion, refreshSearchDirs } from './discover.js'
 import { QuotaFailoverPool, baseRouteOf, formatCooldownRemaining } from './failover.js'
 import { QuotaProbes, parseClaudeRateLimitEvent, parseCodexRateLimits, unsupportedQuota } from './quota.js'
 
@@ -197,12 +197,20 @@ export function install(rt, {
       if (splitProfileRoute(route)?.baseRoute === baseRoute) clearProfileProbe(route)
     }
   }
+  let scanning
   async function scan(options) {
+    scanning?.abort()
+    const controller = scanning = new AbortController()
     await refreshDirs(options)
-    if (disposed) return []
-    for (const route of Object.keys(ENGINES)) {
+    if (disposed || controller.signal.aborted) return []
+    const routes = Object.keys(ENGINES)
+    const paths = await Promise.all(routes.map(route => locateExecutable === findExecutable
+      ? scanEngineExecutable(ENGINES[route], { signal: controller.signal })
+      : findEngineExecutable(ENGINES[route], locateExecutable)))
+    if (disposed || controller.signal.aborted) return []
+    for (const [index, route] of routes.entries()) {
       const spec = ENGINES[route]
-      const path = findEngineExecutable(spec, locateExecutable)
+      const path = paths[index]
       const prev = found.get(route)
       if (prev?.path === path) continue
       quotaProbes.invalidate(route)
@@ -643,6 +651,7 @@ export function install(rt, {
   // setup would leave the adapter disposed from the moment it installs.
   ctx.effect(() => async () => {
     disposed = true
+    scanning?.abort()
     offAdopted?.()
     for (const entry of found.values()) {
       entry.versionAbort?.abort()
