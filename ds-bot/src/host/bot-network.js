@@ -1,7 +1,9 @@
-import { watchServices } from './services.js'
+import { createHash } from 'node:crypto'
+import { unwrapService, watchServices } from './services.js'
 import { hostname as osHostname } from 'node:os'
 // The hub publishes destinations; nodes keep the directory in remote-agent memory.
 const DIRECTORY_DELAY_MS = 1_000
+const DIRECTORY_BUFFER_LIMIT = 2 * 1024 * 1024
 const NETWORK_ATTACH_MS = 5_000
 const REFRESH_MS = 60_000
 export const HUB_NODE = 'hub'
@@ -113,8 +115,8 @@ function identityIdOf(rt, bot) {
   return IDENTITY_ID.test(id ?? '') ? id : undefined
 }
 
-export function directoryOf(rt) {
-  const hosts = new Map((machinesOf(rt) ?? []).map(machine => [machine.nodeId, machine.hostname]))
+export function directoryOf(rt, machines = machinesOf(rt)) {
+  const hosts = new Map((machines ?? []).map(machine => [machine.nodeId, machine.hostname]))
   return Object.values(rt.state.bots ?? {}).filter(bot => bot && bot.origin !== 'peer' && bot.private !== true).map(bot => {
     const nodeId = bot.origin === 'joined' ? bot.worker?.nodeId ?? HUB_NODE : HUB_NODE
     const entry = { id: bot.id, name: bot.name || bot.id, role: bot.role ?? '', nodeId }
@@ -134,9 +136,9 @@ export function directoryOf(rt) {
 // Null when this is not a hub (no registry).
 export function machinesOf(rt) {
   const registry = serviceOf(rt, 'remote-agent:registry')
-  if (typeof registry?.list !== 'function') return null
+  if (typeof registry?.directoryMachines !== 'function' && typeof registry?.list !== 'function') return null
   let nodes = []
-  try { nodes = registry.list() } catch { nodes = [] }
+  try { nodes = registry.directoryMachines?.() ?? registry.list() } catch { nodes = [] }
   const hub = { nodeId: HUB_NODE, hostname: osHostname(), os: process.platform, online: true, role: 'hub' }
   return [hub, ...nodes.filter(node => node && typeof node.nodeId === 'string' && node.nodeId !== HUB_NODE).map(node => ({
     nodeId: node.nodeId,
@@ -191,55 +193,118 @@ export async function publishDirectory(rt) {
   const registry = serviceOf(rt, 'remote-agent:registry')
   if (typeof registry?.send !== 'function' || typeof registry.onlineNodes !== 'function') return
   await rt.load?.()
-  const payload = { bots: directoryOf(rt), machines: machinesOf(rt) ?? [], at: Date.now() }
-  const rooms = roomListsOf(rt, payload.bots)
-  for (const { nodeId } of registry.onlineNodes()) {
-    try { registry.send(nodeId, 'bot/directory', { ...payload, rooms: rooms.get(nodeId) ?? [] }) } catch (error) {
+  sendDirectory(rt, registry)
+}
+
+function sendDirectory(rt, registry, { previous, force, deferred, targeted } = {}) {
+  const online = registry.onlineNodes()
+  const ids = new Set(online.map(node => node.nodeId))
+  for (const id of previous?.keys() ?? []) if (!ids.has(id)) previous.delete(id)
+  if (!ids.size) return
+  const machines = machinesOf(rt) ?? []
+  const bots = directoryOf(rt, machines)
+  const payload = { bots, machines, at: Date.now() }
+  const rooms = roomListsOf(rt, bots)
+  // A heartbeat changes lastSeen, but the next lease renewal already carries it.
+  // Hash the shared portion once, then compare the room list visible to each node.
+  const common = previous && createHash('sha256').update(JSON.stringify({ bots, machines },
+    (key, value) => key === 'lastSeen' ? undefined : value)).digest('hex')
+  for (const nodeId of ids) {
+    if (targeted && !force.has(nodeId)) continue
+    const visible = rooms.get(nodeId) ?? []
+    const key = previous && common + JSON.stringify(visible)
+    if (previous && !force.has(nodeId) && previous.get(nodeId) === key) continue
+    try {
+      if (registry.e2eReady?.(nodeId) === false) {
+        previous?.delete(nodeId)
+        continue
+      }
+      if (deferred && registry.bufferedBytesOf?.(nodeId) > DIRECTORY_BUFFER_LIMIT) {
+        deferred.add(nodeId)
+        continue
+      }
+      if (registry.send(nodeId, 'bot/directory', { ...payload, rooms: visible }) !== false) previous?.set(nodeId, key)
+      else previous?.delete(nodeId)
+    } catch (error) {
+      previous?.delete(nodeId)
       rt.warn?.('ds-bot: Bot directory send to %s failed: %s', nodeId, error)
     }
   }
 }
-
 
 export function install(rt) {
   const { ctx } = rt
   let stopped = false
   let attached
   let dirtyTimer
-  const snapshot = () => JSON.stringify({ bots: directoryOf(rt), rooms: [...roomListsOf(rt)] })
-  let lastDirectory = snapshot()
-  const publish = () => {
-    if (stopped) return
-    void publishDirectory(rt).catch(error => rt.warn?.('ds-bot: Bot directory publish failed: %s', error))
+  let retryTimer
+  let loading = false
+  let fullRefresh = false
+  const previous = new Map()
+  const force = new Set()
+  const publish = async (targeted = false) => {
+    if (!targeted) fullRefresh = true
+    const registry = attached
+    if (stopped || loading || typeof registry?.send !== 'function' || typeof registry.onlineNodes !== 'function') return
+    loading = true
+    try {
+      await rt.load?.()
+      if (stopped || registry !== attached) return
+      const targets = new Set(force)
+      force.clear()
+      const onlyTargets = !fullRefresh
+      fullRefresh = false
+      sendDirectory(rt, registry, { previous, force: targets, deferred: force, targeted: onlyTargets })
+      if (force.size && retryTimer === undefined) {
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined
+          if (force.size) void publish(true)
+        }, NETWORK_ATTACH_MS)
+        retryTimer.unref?.()
+      }
+    } catch (error) {
+      rt.warn?.('ds-bot: Bot directory publish failed: %s', error)
+    } finally {
+      loading = false
+      if (!stopped && registry !== attached) void publish()
+    }
   }
   const dirty = () => {
-    if (stopped || dirtyTimer !== undefined) return
-    dirtyTimer = setTimeout(() => { dirtyTimer = undefined; publish() }, DIRECTORY_DELAY_MS)
+    if (stopped || !attached || dirtyTimer !== undefined) return
+    dirtyTimer = setTimeout(() => { dirtyTimer = undefined; void publish() }, DIRECTORY_DELAY_MS)
     dirtyTimer.unref?.()
   }
+  const online = ({ nodeId } = {}) => {
+    if (typeof nodeId === 'string') force.add(nodeId)
+    // The joining machine gets a directory immediately. Other nodes share a
+    // single refresh even when the handshakes span multiple event loop turns.
+    void publish(typeof nodeId === 'string')
+    dirty()
+  }
   const detach = () => {
-    attached?.off?.('nodeOnline', publish)
+    attached?.off?.('nodeOnline', online)
+    attached?.off?.('e2eEstablished', online)
+    attached?.off?.('nodeOffline', dirty)
     attached?.off?.('roster', dirty)
   }
   const attach = () => {
     const registry = serviceOf(rt, 'remote-agent:registry')
-    if (registry === attached) return
+    if (unwrapService(registry) === unwrapService(attached)) return
     detach()
+    previous.clear()
+    force.clear()
     attached = registry
-    attached?.on?.('nodeOnline', publish)
+    attached?.on?.('nodeOnline', online)
+    attached?.on?.('e2eEstablished', online)
+    attached?.on?.('nodeOffline', dirty)
     attached?.on?.('roster', dirty)
   }
-  const offSaved = rt.onSaved?.(() => {
-    const next = snapshot()
-    if (next === lastDirectory) return
-    lastDirectory = next
-    dirty()
-  })
+  const offSaved = rt.onSaved?.(dirty)
 
   let offDirectory
   function attachDirectory() {
     const network = serviceOf(rt, 'remote-agent:bot-network')
-    if (network === rt.botNetwork) return
+    if (unwrapService(network) === unwrapService(rt.botNetwork)) return
     offDirectory?.()
     offDirectory = undefined
     if (rt.botNetwork !== undefined) reapStalePeers(rt, Infinity)
@@ -271,11 +336,12 @@ export function install(rt) {
   watchServices(rt, ['remote-agent:bot-network'], attachDirectory)
   const attachTimer = setInterval(attachDirectory, NETWORK_ATTACH_MS)
   attachTimer.unref?.()
-  const timer = setInterval(() => { attach(); reapStalePeers(rt); publish() }, REFRESH_MS)
+  const timer = setInterval(() => { attach(); reapStalePeers(rt); previous.clear(); void publish() }, REFRESH_MS)
   timer.unref?.()
   ctx?.effect?.(() => () => {
     stopped = true
     clearTimeout(dirtyTimer)
+    clearTimeout(retryTimer)
     clearInterval(attachTimer)
     clearInterval(timer)
     detach()

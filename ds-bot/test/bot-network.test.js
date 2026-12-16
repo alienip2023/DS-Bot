@@ -258,3 +258,114 @@ test('Desktop service replacement immediately restores directory, federation and
   assert.equal(network.listenerCount('work/handoff'), 0)
   assert.equal(network.listenerCount('work/result'), 0)
 })
+
+for (const size of [2, 4, 8, 16]) {
+  test(`fleet ${size}: coalesce simultaneous joins, saves and roster refreshes`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] })
+    const w = world(t)
+    const nodes = Array.from({ length: size }, (_, i) => ({ nodeId: `n${i}`, online: true }))
+    let scans = 0
+    let statuses = 0
+    w.registry.list = () => { scans++; return nodes }
+    w.registry.onlineNodes = () => nodes
+    w.rt.statusOf = () => { statuses++; return 'idle' }
+    for (const { nodeId } of nodes) w.rt.state.bots[nodeId] = { id: nodeId, origin: 'joined', worker: { nodeId } }
+    install(w.rt)
+    await Promise.resolve()
+    scans = statuses = w.frames.length = 0
+    const start = performance.now()
+    for (const node of nodes) {
+      w.registry.emit('nodeOnline', node)
+      w.registry.emit('roster', node)
+      for (const save of w.saved) save()
+    }
+    await Promise.resolve()
+    t.mock.timers.tick(1000)
+    await Promise.resolve()
+    t.diagnostic(`nodes=${size} frames=${w.frames.length} scans=${scans} states=${statuses} workMs=${(performance.now() - start).toFixed(2)}`)
+    assert.deepEqual(w.frames.map(f => f.nodeId), nodes.map(n => n.nodeId))
+    assert.ok(scans <= 2)
+    assert.ok(statuses <= 2 * (size + 2))
+  })
+}
+
+test('fleet: defer a congested peer only and send its newest directory after drain', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] })
+  const w = world(t)
+  let blocked = true
+  w.registry.bufferedBytesOf = id => blocked && id === 'n1' ? 4 * 1024 * 1024 : 0
+  install(w.rt)
+  await Promise.resolve()
+  assert.deepEqual(w.frames.map(f => f.nodeId), ['n2'])
+  w.local.name = 'Fresh'
+  for (const save of w.saved) save()
+  t.mock.timers.tick(1000)
+  await Promise.resolve()
+  blocked = false
+  t.mock.timers.tick(5000)
+  await Promise.resolve()
+  assert.deepEqual(w.frames.map(f => f.nodeId), ['n2', 'n2', 'n1'])
+  assert.equal(w.frames.at(-1).payload.bots[0].name, 'Fresh')
+})
+
+test('fleet: staggered arrivals update existing machines once and ignore heartbeat churn', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] })
+  const w = world(t)
+  const nodes = []
+  w.registry.directoryMachines = () => nodes
+  w.registry.list = () => assert.fail('full registry snapshot')
+  w.registry.onlineNodes = () => nodes
+  install(w.rt)
+  await Promise.resolve()
+  for (let i = 0; i < 16; i++) {
+    const node = { nodeId: `n${i}`, online: true, lastSeen: i }
+    nodes.push(node)
+    w.registry.emit('nodeOnline', node)
+    await Promise.resolve()
+  }
+  assert.equal(w.frames.length, 16)
+  t.mock.timers.tick(1000)
+  await Promise.resolve()
+  assert.equal(w.frames.length, 31)
+  for (const node of nodes) {
+    assert.equal(w.frames.findLast(frame => frame.nodeId === node.nodeId).payload.machines.length, 17)
+    node.lastSeen++
+    w.registry.emit('roster', node)
+  }
+  t.mock.timers.tick(1000)
+  await Promise.resolve()
+  assert.equal(w.frames.length, 31)
+  nodes.pop()
+  w.registry.emit('nodeOffline', { nodeId: 'n15' })
+  t.mock.timers.tick(1000)
+  await Promise.resolve()
+  assert.equal(w.frames.length, 46)
+  assert.equal(w.frames.at(-1).payload.machines.length, 16)
+})
+
+test('fleet: disposing while load is pending cancels publication', async t => {
+  const w = world(t)
+  let resolve
+  w.rt.load = () => new Promise(done => { resolve = done })
+  install(w.rt)
+  await w.ctx.dispose()
+  resolve()
+  await Promise.resolve()
+  assert.deepEqual(w.frames, [])
+})
+
+test('fleet: a machine gets its directory once the encrypted session is ready', async t => {
+  const w = world(t)
+  let ready = false
+  w.registry.e2eReady = id => id === 'n2' || ready
+  install(w.rt)
+  w.registry.emit('nodeOnline', { nodeId: 'n1' })
+  await Promise.resolve()
+  assert.deepEqual(w.frames.map(frame => frame.nodeId), ['n2'])
+  ready = true
+  w.registry.emit('e2eEstablished', { nodeId: 'n1' })
+  await Promise.resolve()
+  assert.deepEqual(w.frames.map(frame => frame.nodeId), ['n2', 'n1'])
+  await w.ctx.dispose()
+  assert.equal(w.registry.listenerCount('e2eEstablished'), 0)
+})

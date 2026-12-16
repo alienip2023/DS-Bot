@@ -3,7 +3,6 @@ import assert from 'node:assert/strict'
 import { shadowId } from '../src/host/roster-join.js'
 import { handleJoinedTurn, createBotTurnReceiver } from '../src/host/joined-turn.js'
 import { install as installDelivery } from '../src/host/delivery.js'
-import { install as installTurns } from '../src/host/turns.js'
 import { createSendUser } from '../src/host/channel.js'
 import { makeWorld } from './joined-world.js'
 
@@ -66,7 +65,10 @@ test('a joined shadow sends bot/turn and does not start an agent task', async ()
     routedCalls.push(msg)
     return 'routed'
   }
-  installTurns(rt)
+  const receiveReply = rt.deliver
+  rt.ledger = { importer() {}, records: () => [], append() {}, written: async () => {} }
+  rt.chatOf = id => id
+  installDelivery(rt)
   const routed = await rt.deliver({
     fromId: 'local',
     toId: shadow.id,
@@ -74,6 +76,7 @@ test('a joined shadow sends bot/turn and does not start an agent task', async ()
     role: 'request',
     exchangeId: 'ex-1',
   })
+  rt.deliver = receiveReply
   assert.equal(routed, 'routed')
   assert.equal(routedCalls.length, 1)
   assert.equal(routedCalls[0].toId, shadow.id)

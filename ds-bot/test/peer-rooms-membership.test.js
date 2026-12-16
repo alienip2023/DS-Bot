@@ -114,7 +114,7 @@ test('replacing a member from another node republishes even when the member coun
   assert.equal(w.frames.length, 0)
   t.mock.timers.tick(1)
   await Promise.resolve()
-  assert.equal(w.frames.length, 4)
+  assert.deepEqual(w.frames.map(frame => frame.nodeId), ['node009', 'node010'])
   assert.deepEqual(w.payload('node009').rooms, [])
   assert.deepEqual(w.payload('node010').rooms, [summary(room)])
 })

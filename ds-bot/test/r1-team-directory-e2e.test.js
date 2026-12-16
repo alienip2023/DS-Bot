@@ -61,7 +61,7 @@ async function hubWorld(t) {
   ]
   const registry = {
     on() {}, off() {}, list: () => nodes, onlineNodes: () => nodes.filter(node => node.online),
-    getNode: () => undefined, send: (nodeId, type, payload) => { frames.push({ nodeId, type, payload }); return true },
+    getNode: id => nodes.find(node => node.nodeId === id), send: (nodeId, type, payload) => { frames.push({ nodeId, type, payload }); return true },
   }
   const identity = { identityOf: (id, meta) => book.identityOf(id) ?? book.decorate([{ id, ...meta }])[0]?.identityId }
   const hub = await runtime(t, HUB_TEAM, { 'remote-agent:registry': registry, 'remote-agent:bot-identity': identity })
