@@ -25,7 +25,7 @@ export function threadWorld({ home: givenHome, services } = {}) {
   const agentOf = (sessionId) => {
     if (!agents.has(sessionId)) {
       agents.set(sessionId, {
-        session: { id: sessionId, seq: 0, log: [] },
+        session: { id: sessionId, seq: 0, log: [], snapshotEvents() { return this.log } },
         status: 'idle',
         followup(message) { followups.push({ sessionId, message }) },
         steer(message) { steers.push({ sessionId, message }) },
@@ -42,7 +42,14 @@ export function threadWorld({ home: givenHome, services } = {}) {
       return { selected: { provider: request.provider, model: request.model, ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }) } }
     },
     async prompt(request, signal) {
-      agentOf(request.sessionId)
+      const session = agentOf(request.sessionId).session
+      const event = {
+        type: 'user/message',
+        seq: ++session.seq,
+        time: Date.now(),
+        data: { id: request.requestId, content: request.content, source: { kind: 'user', rpcId: request.requestId } },
+      }
+      session.log.push(event)
       prompts.push({ request, signal })
       return { accepted: true }
     },

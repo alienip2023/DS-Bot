@@ -66,6 +66,8 @@ test('T2-prompt rejection frees the Bot for the next message', async () => {
     calls += 1
     w.prompts.push({ request })
     if (calls === 1) throw new Error('provider refused')
+    const session = w.ctx.sessions.get(request.sessionId)
+    session.log.push({ type: 'user/message', seq: ++session.seq, time: Date.now(), data: { id: request.requestId, content: request.content, source: { kind: 'user', rpcId: request.requestId } } })
     return { accepted: true }
   }
   const first = await w.call('send', { sessionId: bot.id, text: 'first' })
