@@ -224,11 +224,19 @@ export async function joinedUpdateBot(rt, botId, patch) {
     return { ok: false, error: 'bot-update-agent-preset-invalid' }
   }
   const nodeTakesMemory = caps.includes('bot-memory-update/1')
+  const modelChanged = (patch.model !== undefined && patch.model !== null)
+    || patch.effort !== undefined
+  const modelSync = typeof registry.syncBotModel === 'function' ? registry.syncBotModel.bind(registry) : null
+  const sendModelSync = modelChanged && modelSync !== null
   const nodeTakesProfile = caps.includes('bot-profile-update/1')
   const requestedProfile = PROFILE_FIELDS.some(key => patch[key] !== undefined
     && (patch[key] !== null || key === 'color' || key === 'avatar'))
   const sentProfile = requestedProfile && nodeTakesProfile
   const sentMemory = requestedMemory !== null && nodeTakesMemory
+  const needsBotUpdate = !sendModelSync
+    || (patch.instructions !== undefined && patch.instructions !== null)
+    || (patch.workDir !== undefined && patch.workDir !== null)
+    || listAgentPresets || setAgentPreset || sentProfile || sentMemory
   const otherPatch = ['model', 'effort', 'instructions', 'workDir']
     .some(key => patch[key] !== undefined && patch[key] !== null)
   if (requestedProfile && !nodeTakesProfile && !otherPatch && !sentMemory) {
@@ -238,42 +246,55 @@ export async function joinedUpdateBot(rt, botId, patch) {
     return { ok: false, error: 'bot-update-memory-unsupported' }
   }
 
-  const requestId = crypto.randomUUID?.() ?? Math.random().toString(36).slice(2)
-  const timeoutMs = rt.botUpdateTimeoutMs ?? BOT_UPDATE_TIMEOUT_MS
-  const waiter = listenBotUpdateResult(registry, requestId, nodeId, timeoutMs)
+  let result = { ok: true }
+  if (needsBotUpdate) {
+    const requestId = crypto.randomUUID?.() ?? Math.random().toString(36).slice(2)
+    const timeoutMs = rt.botUpdateTimeoutMs ?? BOT_UPDATE_TIMEOUT_MS
+    const waiter = listenBotUpdateResult(registry, requestId, nodeId, timeoutMs)
 
-  const frame = {
-    nodeId, requestId, remoteBotId,
-    model: patch.model ?? null,
-    effort: patch.effort ?? null,
-    instructions: patch.instructions ?? null,
-    workDir: patch.workDir ?? null,
-    ...(listAgentPresets ? { listAgentPresets: true } : {}),
-    ...(setAgentPreset ? { agentPreset: patch.agentPreset?.trim() ?? '' } : {}),
-  }
-  if (sentMemory) frame.memoryConfig = requestedMemory
-  if (sentProfile) {
-    for (const key of PROFILE_FIELDS) {
-      if (patch[key] !== undefined && patch[key] !== null) frame[key] = patch[key]
+    const frame = {
+      nodeId, requestId, remoteBotId,
+      model: sendModelSync ? null : patch.model ?? null,
+      effort: sendModelSync ? null : patch.effort ?? null,
+      instructions: patch.instructions ?? null,
+      workDir: patch.workDir ?? null,
+      ...(listAgentPresets ? { listAgentPresets: true } : {}),
+      ...(setAgentPreset ? { agentPreset: patch.agentPreset?.trim() ?? '' } : {}),
     }
-    // null is a no-op in bot/update. These values carry the UI's explicit Reset.
-    if (patch.color === null) frame.color = ''
-    if (patch.avatar === null) frame.avatar = {}
-  }
-  let sent
-  try {
-    sent = registry.send(nodeId, 'bot/update', frame)
-  } catch {
-    waiter.cancel()
-    return { ok: false, error: 'bridge-down' }
-  }
-  if (sent !== true) {
-    waiter.cancel()
-    return { ok: false, error: 'bridge-down' }
+    if (sentMemory) frame.memoryConfig = requestedMemory
+    if (sentProfile) {
+      for (const key of PROFILE_FIELDS) {
+        if (patch[key] !== undefined && patch[key] !== null) frame[key] = patch[key]
+      }
+      // null is a no-op in bot/update. These values carry the UI's explicit Reset.
+      if (patch.color === null) frame.color = ''
+      if (patch.avatar === null) frame.avatar = {}
+    }
+    let sent
+    try {
+      sent = registry.send(nodeId, 'bot/update', frame)
+    } catch {
+      waiter.cancel()
+      return { ok: false, error: 'bridge-down' }
+    }
+    if (sent !== true) {
+      waiter.cancel()
+      return { ok: false, error: 'bridge-down' }
+    }
+
+    result = await waiter.pending
+    if (!result?.ok) return { ok: false, error: result?.error ?? 'bot-update-failed' }
   }
 
-  const result = await waiter.pending
-  if (!result?.ok) return { ok: false, error: result?.error ?? 'bot-update-failed' }
+  let modelResult
+  if (sendModelSync) {
+    modelResult = await modelSync(nodeId, {
+      botId: remoteBotId,
+      modelRef: patch.model ?? bot.model ?? bot.appliedModel,
+      ...(patch.effort !== undefined && patch.effort !== null ? { effort: patch.effort } : {}),
+    })
+    if (!modelResult?.ok) return { ok: false, error: modelResult?.error ?? 'model-sync-failed' }
+  }
   if (listAgentPresets) {
     if (!Array.isArray(result.agentPresets)) return { ok: false, error: 'bot-agent-preset-unsupported' }
     return {
@@ -291,6 +312,15 @@ export async function joinedUpdateBot(rt, botId, patch) {
     bot.appliedModel = result.model
   }
   if (result.effort !== undefined) bot.effort = result.effort
+  if (sendModelSync) {
+    if (patch.model !== undefined && patch.model !== null) {
+      if (!bot.worker) bot.worker = {}
+      bot.worker.model = patch.model
+      bot.model = patch.model
+      bot.appliedModel = patch.model
+    }
+    if (patch.effort !== undefined && patch.effort !== null) bot.effort = patch.effort
+  }
   if (typeof result.instructions === 'string') bot.instructions = result.instructions
   if (typeof result.workDir === 'string') bot.workDir = result.workDir
   if (setAgentPreset) {

@@ -650,6 +650,7 @@ export function install(rt) {
   // run on is served.
   async function createBot(options, actorId) {
     if (actorId === API_ACTOR) options = { ...options, createdBy: 'api:external', main: false }
+    if (options?.main === true && rt.nodeTeam?.isNodeRole?.()) throw rt.nodeTeam.refusal()
     const cleanName = String(options.name ?? '').trim().slice(0, 40)
     const problem = nameProblem(cleanName)
     if (problem !== undefined) throw new Error(problem)
@@ -2226,6 +2227,7 @@ export function install(rt) {
   // another Bot in one step, so the team never has none; `primary` moves a Bot to the
   // front and keeps the others.
   async function setMain(id, main, { primary = false, replace } = {}) {
+    if (main && rt.nodeTeam?.isNodeRole?.()) throw rt.nodeTeam.refusal()
     const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
     if (main && bot.private === true) throw new Error(`${bot.name} is private, so it cannot be a Main Bot`)

@@ -54,22 +54,8 @@ export async function demoteNodeMains(rt) {
 
 export function install(rt) {
   const { ctx } = rt
+  rt.nodeTeam = { isNodeRole: () => isNodeRole(rt), refusal }
   rt.demoteNodeMains = () => demoteNodeMains(rt)
-
-  const setMain = rt.setMain
-  if (typeof setMain === 'function') {
-    rt.setMain = function (id, main, ...rest) {
-      if (main !== false && isNodeRole(rt)) return Promise.reject(refusal())
-      return setMain.call(this, id, main, ...rest)
-    }
-  }
-  const createBot = rt.createBot
-  if (typeof createBot === 'function') {
-    rt.createBot = function (options, ...rest) {
-      if (options?.main === true && isNodeRole(rt)) return Promise.reject(refusal())
-      return createBot.call(this, options, ...rest)
-    }
-  }
 
   let busy = false
   const tick = () => {

@@ -1653,13 +1653,10 @@ export function install(rt) {
     const turnRunning = parentTarget !== undefined
     const stoppedReplay = rt.cancelEffortReplay?.(sessionId)
     const subRunning = hasSubagents?.(sessionId) === true
-    if (!turnRunning && !subRunning) return (rt.stopWaitingIn?.(sessionId) ?? 0) > 0 || (await stoppedReplay) === true
-    await stopSubagents(sessionId)
-    if (turnRunning) {
-      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
-      agent?.cancel?.({ kind: 'user' })
-    }
+    const active = turnRunning || subRunning
+    const stoppedWaiting = !active && (rt.stopWaitingIn?.(sessionId) ?? 0) > 0
     const errors = []
+    let replayStopped = false
     let parentSession = liveAgentInMemory(sessionId)?.session
     if (parentTarget !== undefined) {
       let agent = liveAgentInMemory(sessionId)
@@ -1677,12 +1674,13 @@ export function install(rt) {
       }
     }
     try {
-      await stopSubagents(sessionId)
+      if (active) await stopSubagents(sessionId)
+      else await flushPendingSubagentInboxes(sessionId)
     } catch (error) {
       errors.push(error)
     }
     try {
-      await stoppedReplay
+      replayStopped = (await stoppedReplay) === true
     } catch (error) {
       errors.push(error)
     }
@@ -1698,7 +1696,7 @@ export function install(rt) {
       }
     }
     if (errors.length > 0) throw errors[0]
-    return true
+    return active || stoppedWaiting || replayStopped
   }
 
   const handingBack = new Map()

@@ -1620,7 +1620,7 @@ for (const mode of ['room-stop-hang', 'member-stop-hang', 'room-stop-eio-retry',
   })
 }
 
-test('PR #3128 R47 P2: synchronous throws from sessions.flush and rt.save preserve original error without TDZ ReferenceError and recover on retry', async () => {
+test('PR #3128 R47 P2: synchronous throws from sessions.flush and rt.save preserve original error without TDZ ReferenceError and recover on retry', async (t) => {
   const { ensureSessionInboxFlushed } = await import('../src/host/services.js')
   const { install: installGoals } = await import('../src/host/goals.js')
 
@@ -1653,7 +1653,7 @@ test('PR #3128 R47 P2: synchronous throws from sessions.flush and rt.save preser
   const syncSaveErr = Object.assign(new Error('R47 P2 sync save EIO'), { code: 'EIO' })
   const room = { id: 'r-sync', name: 'SyncRoom', members: ['b1'], goal: { id: 'g1', status: 'active', revision: 1 } }
   const fakeRt = {
-    ctx: { get: () => undefined },
+    ctx: { get: () => undefined, effect: setup => t.after(setup()) },
     teamTools: [],
     roomOf: id => (id === room.id ? room : undefined),
     save() {

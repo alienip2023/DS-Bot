@@ -26,7 +26,20 @@ test('1. joinedUpdateBot: routes through registry.send with correct payload', { 
   registry.nodes.set('n1', { nodeId: 'n1', online: true, lastSeen: 0, e2e: null })
 
   const sent = []
-  registry.send = (nid, type, data) => { sent.push({ nid, type, data }); return true }
+  registry.send = (nid, type, data) => {
+    sent.push({ nid, type, data })
+    if (type === 'bot/update') {
+      setImmediate(() => registry.emit('botUpdateResult', {
+        requestId: data.requestId, nodeId: nid, ok: true, model: null, effort: null,
+        instructions: null, workDir: null,
+      }))
+    }
+    return true
+  }
+  registry.syncBotModel = async (nodeId, spec) => {
+    sent.push({ nid: nodeId, type: 'node/model-sync', data: spec })
+    return { ok: true, applied: ['session-a'] }
+  }
 
   const bot = makeJoinedBot()
   const rt = makeRt({
@@ -45,8 +58,98 @@ test('1. joinedUpdateBot: routes through registry.send with correct payload', { 
   }
   const result = await p
   assert.equal(result.ok, true, 'joinedUpdateBot must succeed (knife: remove registry.send call → sent.length=0 → timeout → fail)')
-  assert.equal(sent.length, 1, 'registry.send must be called once')
-  assert.equal(sent[0].data.model, 'prov/model-x')
+  assert.equal(sent.length, 1, 'a model-only change must use the model-sync RPC')
+  assert.equal(sent[0].type, 'node/model-sync')
+  assert.equal(sent[0].data.modelRef, 'prov/model-x')
+})
+
+test('joinedUpdateBot uses the Hub model-sync RPC for a targeted model change when available', { skip: skipRegistry }, async () => {
+  const registry = new NodeRegistry({ log() {}, relay: { ready: true, send: () => true } })
+  registry.nodes.set('n1', { nodeId: 'n1', online: true, lastSeen: 0, e2e: null })
+  registry.onlineNodes = () => [{ nodeId: 'n1' }]
+  const sent = []
+  const syncs = []
+  registry.send = (nodeId, type, data) => {
+    sent.push({ nodeId, type, data })
+    setImmediate(() => registry.emit('botUpdateResult', {
+      requestId: data.requestId, nodeId, ok: true, model: null, effort: null,
+      instructions: null, workDir: null,
+    }))
+    return true
+  }
+  registry.syncBotModel = async (nodeId, spec) => {
+    syncs.push({ nodeId, spec })
+    return { ok: true, applied: ['session-a'] }
+  }
+  const bot = makeJoinedBot()
+  const rt = makeRt({
+    botOf: id => id === bot.id ? bot : undefined,
+    ctx: { get: name => name === 'remote-agent:registry' ? registry : undefined },
+    save() {},
+  })
+
+  const result = await joinedUpdateBot(rt, bot.id, { model: 'prov/model-x', effort: 'high' })
+
+  assert.equal(result.ok, true)
+  assert.deepEqual(syncs, [{ nodeId: 'n1', spec: { botId: 'session-a', modelRef: 'prov/model-x', effort: 'high' } }])
+  assert.equal(sent.length, 0, 'model-only changes must not send an empty bot/update frame')
+  assert.equal(bot.model, 'prov/model-x')
+  assert.equal(bot.effort, 'high')
+})
+
+test('a model-only edit skips the empty bot/update RPC and reports the model-sync result', { skip: skipRegistry }, async () => {
+  const registry = new NodeRegistry({ log() {}, relay: { ready: true, send: () => true } })
+  registry.nodes.set('n1', { nodeId: 'n1', online: true, lastSeen: 0, e2e: null })
+  registry.onlineNodes = () => [{ nodeId: 'n1' }]
+  const sent = []
+  registry.send = (nodeId, type, data) => {
+    sent.push({ nodeId, type, data })
+    return true
+  }
+  registry.syncBotModel = async (nodeId, spec) => ({ ok: true, applied: [spec.botId] })
+
+  const bot = makeJoinedBot()
+  const rt = makeRt({
+    botOf: id => id === bot.id ? bot : undefined,
+    ctx: { get: name => name === 'remote-agent:registry' ? registry : undefined },
+    save() {},
+  })
+
+  const result = await joinedUpdateBot(rt, bot.id, { model: 'prov/model-x' })
+
+  assert.equal(result.ok, true)
+  assert.equal(sent.length, 0, 'model changes must use the acknowledged model-sync RPC only')
+  assert.equal(bot.model, 'prov/model-x')
+})
+
+test('a refused non-model update prevents the follow-up model sync', { skip: skipRegistry }, async () => {
+  const registry = new NodeRegistry({ log() {}, relay: { ready: true, send: () => true } })
+  registry.nodes.set('n1', { nodeId: 'n1', online: true, lastSeen: 0, e2e: null })
+  registry.onlineNodes = () => [{ nodeId: 'n1' }]
+  let syncCalls = 0
+  registry.send = (nodeId, type, data) => {
+    if (type === 'bot/update') {
+      setImmediate(() => registry.emit('botUpdateResult', {
+        requestId: data.requestId, nodeId, ok: false, error: 'bot-update-refused',
+      }))
+    }
+    return true
+  }
+  registry.syncBotModel = async () => {
+    syncCalls += 1
+    return { ok: true, applied: ['session-a'] }
+  }
+
+  const bot = makeJoinedBot()
+  const rt = makeRt({
+    botOf: id => id === bot.id ? bot : undefined,
+    ctx: { get: name => name === 'remote-agent:registry' ? registry : undefined },
+  })
+
+  const result = await joinedUpdateBot(rt, bot.id, { model: 'prov/model-x', instructions: 'new instructions' })
+
+  assert.deepEqual(result, { ok: false, error: 'bot-update-refused' })
+  assert.equal(syncCalls, 0)
 })
 
 // ── 2. node catalog validation: unknown model → bot-create-model-unknown ───────

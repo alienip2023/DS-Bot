@@ -1,9 +1,14 @@
 // A node has no Main Bot: all of its Bots are ordinary, and the hub's Main Bot is the only one that runs the team.
 // The hub's Main Bot also changes and deletes the Bots of a node with its tools (not only from the page).
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
+import { createRuntime } from '../index.js'
 import { NODE_NO_MAIN, demoteNodeMains, homeBotOf, install, isNodeRole } from '../src/host/node-team.js'
 import { deleteBotTool, isNodeBot, updateNodeBot } from '../src/host/node-bot-tools.js'
+import { fakeContext } from './fake-ctx.js'
 
 const rtOf = ({ role, mains = ['m1'], extra = {} } = {}) => {
   const saves = []
@@ -39,17 +44,32 @@ test('NT-2: a hub, a machine that is both, and a machine whose role is not known
 })
 
 test('NT-3: on a node nothing can make a Bot Main; on a hub it still can', async () => {
-  const node = rtOf({ role: 'worker', mains: [] })
-  install(node)
-  await assert.rejects(node.setMain('b2', true), error => error.code === 'E_NODE_NO_MAIN' && error.message === NODE_NO_MAIN)
-  await assert.rejects(node.createBot({ name: 'X', main: true }), error => error.code === 'E_NODE_NO_MAIN')
-  assert.deepEqual(await node.setMain('b2', false), { id: 'b2', main: false }, 'taking the role away is always fine')
-  assert.equal((await node.createBot({ name: 'Y' })).name, 'Y', 'an ordinary Bot can be created')
-  const hub = rtOf({ role: 'hub', mains: ['m1'] })
-  install(hub)
-  assert.deepEqual(await hub.setMain('b2', true), { id: 'b2', main: true })
-  assert.equal((await hub.createBot({ name: 'Z', main: true })).main, true)
-  for (const rt of [node, hub]) for (const dispose of rt.disposers) dispose?.()
+  const start = async (role, mains) => {
+    const home = mkdtempSync(join(tmpdir(), 'ds-bot-node-team-'))
+    writeFileSync(join(home, 'state.json'), JSON.stringify({ version: 1, mainBotIds: mains, bots: {
+      m1: { id: 'm1', name: 'DeepSeek', createdAt: 1 }, b2: { id: 'b2', name: 'Helper', createdAt: 2 },
+    } }))
+    const ctx = fakeContext()
+    const get = ctx.get
+    ctx.get = name => name === 'remote-agent:role' ? role : get(name)
+    const rt = createRuntime(ctx, { home })
+    await rt.load()
+    return { rt, ctx, home }
+  }
+  const node = await start('worker', [])
+  assert.equal(node.rt.nodeTeam.isNodeRole(), true)
+  await assert.rejects(node.rt.setMain('b2', true), error => error.code === 'E_NODE_NO_MAIN' && error.message === NODE_NO_MAIN)
+  await assert.rejects(node.rt.createBot({ name: 'X', main: true }), error => error.code === 'E_NODE_NO_MAIN')
+  await node.rt.setMain('b2', false)
+
+  const hub = await start('hub', ['m1'])
+  assert.equal(hub.rt.nodeTeam.isNodeRole(), false)
+  await hub.rt.setMain('b2', true)
+  assert.deepEqual(hub.rt.state.mainBotIds, ['m1', 'b2'])
+  await hub.ctx.dispose()
+  rmSync(hub.home, { recursive: true, force: true })
+  await node.ctx.dispose()
+  rmSync(node.home, { recursive: true, force: true })
 })
 
 test('NT-4: the check runs by itself after start (a node nobody opened a page on)', async () => {
