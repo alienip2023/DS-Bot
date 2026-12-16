@@ -67,7 +67,7 @@ async function world(t) {
     worker: { nodeId: 'n1', remoteBotId: 'remote', online: true, home: 'remote' },
   }
   const rt = {
-    ctx, home, config: {},
+    ctx, home, config: {}, resolveAgent: async id => (await ctx.sessionController.resolveAgent(id)).agent,
     state: { bots: { [sender.id]: sender, [node.id]: node }, exchanges: [], exchangeTurns: {}, closedCards: {} },
     botOf(id) { return this.state.bots[id] },
     chatOf(id) { return this.botOf(id)?.sessionId ?? id },

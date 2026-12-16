@@ -741,7 +741,7 @@ test('channel.js forwards AbortSignal to computerEndpoint and bounds staged imag
   let receivedSignal
   let route
   const origRegister = ctx.connection.fetch.register
-  ctx.connection.fetch.register = (options) => { route = options; return origRegister(options) }
+  ctx.connection.fetch.register = (options) => { if (options.path === '/api/bot') route = { ...options }; return origRegister(options) }
   const rt = {
     ctx,
     home: tempDir(t, 'ds-bot-perf-channel-'),

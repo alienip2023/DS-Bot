@@ -132,11 +132,11 @@ test('the settings endpoint reads the node list and refuses a bad limit', async 
     set() {},
     tools: { register: () => () => {}, guard: () => () => {}, schemas: () => [] },
     systemPrompt: { section: () => () => {} },
-    connection: { fetch: { register(r) { route = r; return () => {} } } },
+    connection: { fetch: { register(r) { if (r.path === '/api/bot') route = r; return () => {} } } },
     llm: { listProviders: () => [] },
   }
   const rt = {
-    ctx, state, cachedCatalog: () => [], cachedDefault: () => undefined,
+    ctx, state, phoneServe: () => {}, cachedCatalog: () => [], cachedDefault: () => undefined,
     secretsView: () => ({}), archivesView: () => ({}),
     load: async () => {}, bootstrap: async () => {}, loadSecrets: async () => {}, save: async () => {},
     refresh: async () => {}, readOnly: () => undefined, noteFailure: () => {},
@@ -154,6 +154,11 @@ test('the settings endpoint reads the node list and refuses a bad limit', async 
   const bad = await call('node-config', { nodeId: 'n1', maxConcurrent: 99 })
   assert.equal(bad.ok, false)
   assert.equal(bad.error.code, 'bot/invalid')
+  rt.readOnly = () => 'Another window owns the team'
+  assert.equal((await call('node-config', {})).ok, true)
+  const blocked = await call('node-config', { nodeId: 'n1', maxConcurrent: 6 })
+  assert.equal(blocked.error.code, 'bot/read-only')
+  assert.deepEqual(state.nodeLimits, {})
   assert.equal(registry.sent.length, 0, 'an invalid limit never reaches the node')
 })
 

@@ -10,6 +10,8 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { createRuntime } from '../index.js'
 import { RESUME_DELAY_MS } from '../src/host/resume.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
+import { isDsh03, PersistedSessionDataService, SessionStore } from './session-test-plugins.js'
+import * as nativeTools from './native-tool-plugin.js'
 import { fakeContext } from './fake-ctx.js'
 
 // Node's t.after hooks run in FIFO order, so per-test rmSync registered before
@@ -57,10 +59,14 @@ function seedTeam(over = {}) {
 
 async function mountRealDsh(t, base) {
   const root = new Context()
-  for (const name of ['dsh-llm', 'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent']) {
+  await root.plugin((await import('@deepseek-ai/dsh-llm')).default)
+  await root.plugin(SessionStore)
+  if (isDsh03) await root.plugin(PersistedSessionDataService)
+  for (const name of ['dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', 'dsh-agent']) {
     const mod = await import(`@deepseek-ai/${name}`)
     await root.plugin(mod.default ?? mod, {})
   }
+  await root.plugin(nativeTools)
   const persistence = await import('@deepseek-ai/dsh-session-persistence-jsonl')
   await root.plugin(persistence, { root: join(base, 'sessions') })
   const sessionQueryMod = await import('@deepseek-ai/dsh-session-query')
@@ -82,7 +88,7 @@ async function mountRealDsh(t, base) {
   }
   root.llm.registerAdapter(['coord'], new ScriptedAdapter())
   const agentLoopMod = await import('@deepseek-ai/dsh-agent-loop')
-  await root.plugin(agentLoopMod.default, { agents: [] })
+  await root.plugin(agentLoopMod.default, isDsh03 ? {} : { agents: [] })
   t.after(async () => { await root.fiber.dispose() })
 
   const agentOptions = { provider: 'coord', model: 'mock', cwd: base }

@@ -30,7 +30,7 @@ test('M-pack-identity: the package is still this fork\'s — name ds-bot, reposi
   assert.equal(pkg.repository.directory, 'ds-bot')
   assert.match(pkg.homepage, /github\.com\/alienip2023\/DS-Bot/)
   assert.match(pkg.bugs.url, /github\.com\/alienip2023\/DS-Bot/)
-  assert.match(pkg.version, /^\d+\.\d+\.\d+-fork\.\d+$/)
+  assert.match(pkg.version, /^\d+\.\d+\.\d+-fork\.\d+(?:\.rc\.\d+)?$/)
   assert.equal(pack.version, pkg.version)
 })
 

@@ -1240,6 +1240,14 @@ export function install(rt) {
     } },
   })
   registerChannelRoutes('joined-settings', {
+    'node-config': { readOnly: true, handler: async ({ body, remote, readOnly }) => {
+      if (remote) throw Object.assign(new Error('This setting is only available on the computer'), { code: 'bot/refused' })
+      if (body.nodeId === undefined && body.maxConcurrent === undefined) return rt.nodeConcurrencyView()
+      if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
+      await rt.load()
+      if (rt.readOnly() !== undefined) throw Object.assign(new Error('This team is read-only'), { code: 'bot/read-only' })
+      return rt.setNodeConcurrency(body.nodeId, body.maxConcurrent)
+    } },
     'bot-create-targets': { readOnly: true, handler: async () => {
       await rt.load()
       let nodeRegistry
