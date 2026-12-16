@@ -5,7 +5,9 @@ import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
 import { cleanVersion, defaultUpdateChannel, IN_PLACE_IDLE_TIMEOUT_MS, install, isEligiblePluginUpdate, newer, ROLLBACK_REPAIR_TIMEOUT_MS, sourceOf } from '../src/host/update.js'
 
-const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+// Run registry rollback contracts against a registry build, independently of the checkout's release channel.
+const PKG = { ...manifest, version: manifest.version.split('-')[0] }
 const flush = async () => { for (let index = 0; index < 14; index += 1) await Promise.resolve() }
 // Longer chains than `flush` covers: wait until the update leaves 'installing', yielding
 // to I/O callbacks so async atomic rollback writes and repairs always settle.
@@ -45,7 +47,7 @@ test('startup update checks wait 90 seconds, but manual checks run immediately',
 })
 
 // The update module alone, on a stub plugin manager and a scripted fetch.
-function start({ source, registries, answers = {}, result = { application: 'restart-required' }, remove = { application: 'applied' }, enable = { application: 'applied', changed: true }, config = {}, profileDir, profile, loader, runPluginCommand, home, pnpmCommand }) {
+function start({ version = PKG.version, source, registries, answers = {}, result = { application: 'restart-required' }, remove = { application: 'applied' }, enable = { application: 'applied', changed: true }, config = {}, profileDir, profile, loader, runPluginCommand, home, pnpmCommand }) {
   const fetched = []
   const installs = []
   const removes = []
@@ -84,7 +86,7 @@ function start({ source, registries, answers = {}, result = { application: 'rest
     ...(runPluginCommand ? { runPluginCommand } : {}),
     warn: (...args) => warnings.push(args),
   }
-  install(rt)
+  install(rt, { version })
   return { rt, fetched, installs, removes, enables, warnings, dispose: () => dispose?.() }
 }
 
@@ -130,7 +132,7 @@ test('a registry install finds the newest version on the next registry and insta
   assert.equal(view.latest, '9.0.0')
   assert.equal(view.current, PKG.version)
   assert.equal(view.source, 'registry')
-  assert.equal(view.notesUrl, 'https://github.com/Fei-Craft/DS-Bot/releases')
+  assert.equal(view.notesUrl, 'https://github.com/alienip2023/DS-Bot/releases')
   assert.equal(rt.updateStart().phase, 'installing')
   await flush()
   assert.deepEqual(installs, [[`${PKG.name}@9.0.0`, { registry: 'https://registry.npmmirror.com/' }]])
@@ -211,10 +213,10 @@ test('in the desktop app, which updates as a whole, it never asks the network an
 })
 
 test('the star count comes from the repository, is kept for an hour, and survives a failed answer', async () => {
-  const repo = 'https://api.github.com/repos/Fei-Craft/DS-Bot'
+  const repo = 'https://api.github.com/repos/alienip2023/DS-Bot'
   const answers = { [repo]: new Error('offline') }
   const { rt, fetched } = start({ source: `${PKG.name}@^${PKG.version}`, answers })
-  assert.equal(rt.updateView().repoUrl, 'https://github.com/Fei-Craft/DS-Bot')
+  assert.equal(rt.updateView().repoUrl, 'https://github.com/alienip2023/DS-Bot')
   assert.equal(await rt.repoStars(), null)
   answers[repo] = { stargazers_count: 42 }
   assert.equal(await rt.repoStars(), 42)
@@ -1510,4 +1512,24 @@ test('plugin update channel supports alpha dist-tag and allows same-core stable 
   assert.equal(ghAlphaView.available, true)
   assert.equal(ghAlphaView.latest, '9.2.0-alpha.1')
   assert.deepEqual(ghAlphaFetched, ['https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100'])
+})
+
+test('numbered fork upgrades stay on the fork and promote a candidate to its numbered release', async () => {
+  const url = 'https://api.github.com/repos/alienip2023/DS-Bot/releases/latest'
+  const source = 'ds-bot@0.4.13-fork.188'
+  assert.equal(defaultUpdateChannel('0.4.13-fork.188'), 'stable')
+  assert.equal(isEligiblePluginUpdate('0.4.13-fork.189', '0.4.13-fork.189.rc.1', 'stable'), true)
+  assert.equal(isEligiblePluginUpdate('0.4.13-fork.189.rc.1', '0.4.13-fork.189', 'alpha'), false)
+  for (const tag of ['v0.4.13-fork.189', 'v0.4.13-fork.190.rc.1', 'v0.4.14', 'v0.4.13-fork.187', undefined]) {
+    const { rt, fetched, installs, dispose } = start({ version: '0.4.13-fork.188', source, answers: tag ? { [url]: { tag_name: tag } } : {} })
+    const view = await rt.updateCheck({ fresh: true })
+    assert.deepEqual(fetched, [url])
+    assert.equal(view.available, tag === 'v0.4.13-fork.189')
+    if (view.available) {
+      rt.updateStart()
+      await settle(rt)
+      assert.deepEqual(installs, [['github:alienip2023/DS-Bot#v0.4.13-fork.189&path:/ds-bot', {}]])
+    }
+    await dispose()
+  }
 })

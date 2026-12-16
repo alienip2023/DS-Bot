@@ -35,10 +35,14 @@ export function normalizeUpdateChannel(value) {
   return normalized === 'stable' || normalized === 'alpha' ? normalized : null
 }
 
+// The fork publishes numbered releases and optional candidate suffixes on GitHub.
+const forkRelease = /-fork\.\d+$/
+const forkBuild = /-fork\.\d+(?:\.|$)/
+
 /** Derive the default update channel from a package version (`-alpha.` -> `'alpha'`, else `'stable'`). */
 export function defaultUpdateChannel(version) {
   const cleaned = cleanVersion(version)
-  return cleaned !== null && cleaned.includes('-') ? 'alpha' : 'stable'
+  return cleaned !== null && cleaned.includes('-') && !forkRelease.test(cleaned) ? 'alpha' : 'stable'
 }
 
 /** Whether version `a` is newer than `b` (semver order, prereleases before their release). */
@@ -51,6 +55,8 @@ export function newer(a, b) {
   const y = parse(b)
   for (let index = 0; index < 3; index++) if (x.nums[index] !== y.nums[index]) return x.nums[index] > y.nums[index]
   if (x.pre === y.pre) return false
+  if (forkRelease.test(cleanVersion(a)) && y.pre?.startsWith(x.pre + '.')) return true
+  if (forkRelease.test(cleanVersion(b)) && x.pre?.startsWith(y.pre + '.')) return false
   if (x.pre === null) return true
   if (y.pre === null) return false
   return x.pre.localeCompare(y.pre, 'en', { numeric: true }) > 0
@@ -68,7 +74,8 @@ export function isEligiblePluginUpdate(candidate, current, channel) {
   if (cleanCand === null || cleanCur === null) return false
   const candPre = cleanCand.split(/-(.*)/s)[1] ?? null
   const resolved = normalizeUpdateChannel(channel) ?? defaultUpdateChannel(current)
-  if (resolved === 'stable' && candPre !== null) return false
+  if (forkBuild.test(cleanCur) !== forkBuild.test(cleanCand)) return false
+  if (resolved === 'stable' && candPre !== null && !forkRelease.test(cleanCand)) return false
   return newer(cleanCand, cleanCur)
 }
 
@@ -351,15 +358,15 @@ function rollbackRepairArgs(snapshot, chosen) {
   ]
 }
 
-export function install(rt) {
+export function install(rt, { version = PKG.version } = {}) {
   const { ctx, config } = rt
   const enabled = config.updateCheck !== false
-  const channel = normalizeUpdateChannel(config.updateChannel) ?? defaultUpdateChannel(PKG.version)
+  const channel = normalizeUpdateChannel(config.updateChannel) ?? defaultUpdateChannel(version)
   const manager = () => ctx.get?.('pluginManager')
   const lifetime = new AbortController()
 
   const status = {
-    name: PKG.name, current: PKG.version, latest: null, source: 'unknown', notesUrl: releasesUrl(),
+    name: PKG.name, current: version, latest: null, source: 'unknown', notesUrl: releasesUrl(),
     checkedAt: 0, phase: 'idle', installed: null, error: null,
   }
   // Where the newest version was found, and the spec that installs it.
@@ -381,10 +388,10 @@ export function install(rt) {
     }
     if (marker === null) {
       try { unlinkSync(markerPath) } catch { /* gone is what we want */ }
-    } else if (marker.to === PKG.version) {
-      Object.assign(status, { phase: 'updated', installed: PKG.version })
+    } else if (marker.to === version) {
+      Object.assign(status, { phase: 'updated', installed: version })
       try { unlinkSync(markerPath) } catch { /* gone is what we want */ }
-    } else if (typeof marker.error === 'string' || marker.from !== PKG.version) {
+    } else if (typeof marker.error === 'string' || marker.from !== version) {
       rt.warn('ds-bot: the update to %s did not finish: %s', marker.to ?? 'a newer version', typeof marker.error === 'string' ? marker.error.slice(0, 600) : 'the install did not complete')
       try { unlinkSync(markerPath) } catch { /* gone is what we want */ }
     }
@@ -475,16 +482,17 @@ export function install(rt) {
     status.source = source.kind
     let found = null
     try {
-      // Fork-priority branch: for registry installs with pre-release versions,
+      // Fork-priority branch: for registry installs of numbered forks,
       // ONLY check GitHub releases — never fall back to registry.
       // A fork build must not be offered the upstream npm release.
       const slug = repoSlug()
-      const isForkBuild = typeof PKG.version === 'string' && PKG.version.includes('-')
-      if (source.kind === 'registry' && isForkBuild && slug) {
+      const isForkBuild = forkBuild.test(status.current)
+      if (source.kind === 'registry' && isForkBuild) {
+        if (!slug) throw new Error('Missing fork repository')
         const parts = slug.split('/')
         const forkSource = { kind: 'git', owner: parts[0], repo: parts[1], ref: '', rest: [`path:/${PKG.repository?.directory ?? 'ds-bot'}`] }
         const ghFound = await newestFromGitHub(forkSource)
-        if (ghFound !== null && newer(ghFound.version, PKG.version)) found = ghFound
+        if (ghFound !== null && isEligiblePluginUpdate(ghFound.version, status.current, channel)) found = ghFound
         // No registry fallback: found stays null if GitHub has nothing newer
       } else if (source.kind === 'registry') {
         found = await newestFromRegistry()
@@ -534,7 +542,7 @@ export function install(rt) {
       if (markerPath === null) return
       try {
         await writeFileAtomically(markerPath, JSON.stringify({
-          from: PKG.version, to: chosen.version, spec: chosen.spec, startedAt: new Date().toISOString(),
+          from: version, to: chosen.version, spec: chosen.spec, startedAt: new Date().toISOString(),
           ...(error === undefined ? {} : { error: String(error).slice(0, 600) }),
         }), null)
       } catch { /* a note that cannot be written just is not there */ }
