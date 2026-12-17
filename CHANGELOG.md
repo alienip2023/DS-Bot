@@ -6,6 +6,10 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 
 ## [0.4.13-fork.189.rc.7] - 2026-12-17
 
+### Fixed
+
+- Accepted request-scoped Main-chat interjections during an active user turn while preserving independently addressed replies and queued follow-ups.
+
 ### Added
 
 - Large multi-Bot directory paging with stable peer identity lookup and isolated page retries.
