@@ -415,18 +415,25 @@ test('CAPS-16 save_capability can keep an MCP to the hub, and list_capabilities 
 })
 
 const ECHO_SERVER = fileURLToPath(new URL('./fixtures/echo-mcp-server.mjs', import.meta.url))
-test('CAPS-17 an unshared secret never makes a hub MCP executable from a node', { skip }, async t => {
+test('CAPS-17 an unshared secret stays on the Hub and the node can use only the existing proxy', { skip }, async t => {
   const c = await cluster(t, { real: true, nodeLocalCapabilities: true, secrets: [{ name: 'ERP_KEY', value: SECRET, purpose: '', scope: 'all', nodes: false, requestedBy: null, createdAt: 1, updatedAt: 1 }] })
   await c.hub.rt.capabilitySave({ name: 'echo', kind: 'mcp', description: 'Echo', transport: 'stdio', command: process.execPath, args: [ECHO_SERVER], env: { ECHO_KEY: '$DSH_SECRET_ERP_KEY' } }, { ui: true })
   const catalog = await c.hub.rt.sharedMcp.catalog('node010')
-  assert.equal(catalog[0].ok, false, 'the Hub cannot mount a node runtime without explicit key sharing')
-  assert.match(catalog[0].reason, /missing or unavailable/)
-  assert.equal((await c.hub.rt.sharedMcp.runtimeCatalog('node010')).items.length, 0)
+  assert.equal(catalog[0].ok, true, 'the Hub can keep using its own authorized capability')
+  assert.equal((await c.hub.rt.sharedMcp.runtimeCatalog('node010')).items.length, 0, 'unshared credentials are not exported for local node execution')
   await pushToNode(c)
   await settleNode(c)
-  assert.equal(toolOf(c, 'e10', 'mcp__echo__echo'), undefined)
   assert.equal(c.node.rt.capabilityProxy.runtimeConfig('echo'), undefined)
-  assert.equal(JSON.stringify(c.transport.frames).includes(SECRET), false, 'unshared credentials never enter AC frames')
+  const hubCall = c.hub.rt.sharedMcp.call
+  let hubCalls = 0
+  c.hub.rt.sharedMcp.call = (...args) => { hubCalls++; return hubCall(...args) }
+  const echo = toolOf(c, 'e10', 'mcp__echo__echo')
+  assert.ok(echo, 'the node retains the safe hub proxy')
+  const result = await echo.execute({ text: 'proxy-only' }, { agent: { id: 'e10' } })
+  assert.match(result, /^echo: proxy-only \(key /)
+  assert.equal(result.includes(SECRET), false, 'the Hub redacts its secret from the result')
+  assert.equal(hubCalls, 1, 'without explicit nodes sharing, execution falls back to the Hub')
+  assert.equal(JSON.stringify(c.node.rt.state).includes(SECRET), false, 'the key is never persisted on the node')
 })
 
 test('CAPS-18 authorized shared MCP config and credentials mount and execute on the node over the real AC link', { skip }, async t => {

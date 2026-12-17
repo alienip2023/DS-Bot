@@ -2630,10 +2630,8 @@ export function install(rt) {
     // `forNodes`: the hub runs something for a node Bot (a shared MCP): a key the user shared with the nodes is usable.
     canUseSecret: (name, botId, { forNodes = false } = {}) => {
       const secret = secrets.get(name)
-      // A node's own scope must never implicitly authorize export from the hub.
-      // The user has to enable the dedicated nodes-sharing grant for this key.
-      if (forNodes) return secret?.kind !== 'external' && secret?.nodes === true
-      return canUse(secret, botId)
+      if (forNodes && secret?.kind === 'external') return false
+      return canUse(secret, botId) || (forNodes && secret?.nodes === true)
     },
     sharedSecretNames: () => [...secrets.values()].filter(secret => secret.nodes === true).map(secret => secret.name).sort(),
     hubSecretNames: () => [...secrets.values()].filter(secret => secret.sharedFrom === 'hub').map(secret => secret.name).sort(),

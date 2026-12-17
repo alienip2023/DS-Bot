@@ -11,7 +11,7 @@ A user can configure a shared MCP server or connector once on the hub and let jo
 - A credential value is sent to a node only if the user explicitly enabled that secret's “Share with node Bots” permission. Secret references in the MCP/connector config do not grant this permission by themselves.
 - The node holds resolved runtime configs in memory and passes them to that node's MCP client. Do not persist those configs or resolved values to `state.json`, durable AC frames, logs, audit records, or error text. The node's ordinary secret store remains the existing encrypted-at-rest boundary for separately shared secrets.
 - Revoking the share switch, deleting/changing the secret, or removing the capability changes the runtime fingerprint. The node refreshes its in-memory snapshot, drops stale configs, and reconciles affected mounts. A node-local same-name secret/capability keeps its established precedence.
-- A shared capability may keep the hub-proxy path as a compatibility/failure fallback only when its catalog remains usable; an unshared or revoked secret must not make a capability available by inheriting the hub Bot's unrelated scope.
+- A shared capability may keep the hub-proxy path as a compatibility/failure fallback. That path continues to enforce the Hub shadow Bot's existing secret scope; unshared/revoked values are never exported for local node execution.
 
 ## Runtime behavior
 
