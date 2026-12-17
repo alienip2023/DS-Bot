@@ -107499,7 +107499,7 @@ var RELEASE_NOTES = [
     }
   },
   {
-    "version": "0.4.13-fork.189.rc.10",
+    "version": "0.4.13-fork.189.rc.11",
     "date": "2026-12-17",
     "notes": {
       "zh": {
