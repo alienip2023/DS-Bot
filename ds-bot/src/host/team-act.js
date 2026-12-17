@@ -11,7 +11,7 @@
 import { randomUUID } from 'node:crypto'
 import { joinedShadow } from './roster-join.js'
 import { botOfRef, ownNodeId, refOf } from './bot-link.js'
-import { CAP_CALL, SECRET_SYNC, runCapabilityCall, runSecretSync } from './capability-share.js'
+import { CAP_CALL, CAP_RUNTIME_SYNC, SECRET_SYNC, runCapabilityCall, runCapabilityRuntimeSync, runSecretSync } from './capability-share.js'
 
 export const FORWARDED_TOOLS = Object.freeze(['create_bot', 'update_bot', 'delete_bot', 'stop_bot', 'create_group', 'update_group', 'delete_group'])
 
@@ -62,6 +62,7 @@ export async function runTeamAct(rt, act) {
   if (act.tool === CAP_CALL) return runCapabilityCall(rt, shadow, act)
   // A node takes the keys the user shared with the nodes (not team management either).
   if (act.tool === SECRET_SYNC) return runSecretSync(rt, shadow)
+  if (act.tool === CAP_RUNTIME_SYNC) return runCapabilityRuntimeSync(rt, shadow)
   if (!FORWARDED_TOOLS.includes(act.tool)) return { ok: false, text: `${act.tool} cannot be run from another machine.` }
   if (!canManage(rt, shadow.id)) return { ok: false, text: `${shadow.name} may not manage the team: the hub's settings do not make it a node manager.` }
   const tool = rt.teamTools?.find(def => def.name === act.tool)

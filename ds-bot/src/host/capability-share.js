@@ -16,6 +16,7 @@ import { isRemoteBot, postFrame, refOf } from './bot-link.js'
 
 export const CAP_CALL = 'cap_call'
 export const SECRET_SYNC = 'secret_sync'
+export const CAP_RUNTIME_SYNC = 'capability_runtime_sync'
 const NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
 const HUB_ID = /^[A-Za-z0-9._-]{1,64}$/
 const MAX_ITEMS = 64
@@ -24,6 +25,7 @@ const ARGS_MAX = 30 * 1024        // AC's team/act carries 32 KiB of arguments
 const PER_BOT_CONCURRENT = 4
 const PER_BOT_PER_MINUTE = 120
 const SECRET_SYNC_MAX = 60 * 1024    // AC's team/act answer carries 64 KiB
+const RUNTIME_SYNC_MAX = 60 * 1024
 const SECRET_PULL_MIN_MS = 3_000
 // A hub that said "too soon" (or could not answer) is asked again soon at first, so a key taken back is gone within seconds.
 const SECRET_PULL_RETRY_MS = [4_000, 10_000, 30_000, 30_000, 60_000, 60_000]
@@ -49,7 +51,7 @@ function entryOf(raw) {
       inputSchema: tool.inputSchema !== null && typeof tool.inputSchema === 'object' && !Array.isArray(tool.inputSchema) ? tool.inputSchema : { type: 'object', properties: {} },
     })
   }
-  return { name: raw.name, description: typeof raw.description === 'string' ? raw.description.slice(0, 500) : '', ok: raw.ok === true, ...(typeof raw.reason === 'string' ? { reason: raw.reason.slice(0, 300) } : {}), tools }
+  return { name: raw.name, description: typeof raw.description === 'string' ? raw.description.slice(0, 500) : '', ok: raw.ok === true, ...(typeof raw.reason === 'string' ? { reason: raw.reason.slice(0, 300) } : {}), tools, ...(raw.disabledTools && typeof raw.disabledTools === 'object' && !Array.isArray(raw.disabledTools) ? { disabledTools: raw.disabledTools } : {}) }
 }
 
 /**
@@ -80,7 +82,7 @@ export async function applyCatalog(rt, hubId, items) {
     if (existing && !(existing.kind === 'mcp' && existing.sharedFrom?.startsWith('hub:'))) continue   // the node's own wins
     if (rt.connectorConnected?.(entry.name) === true) continue   // so does a connector this node is signed in to itself
     const next = {
-      name: entry.name, kind: 'mcp', transport: 'hub-proxy', description: entry.description, tools: entry.tools,
+      name: entry.name, kind: 'mcp', transport: 'hub-proxy', description: entry.description, tools: entry.tools, ...(entry.disabledTools ? { disabledTools: entry.disabledTools } : {}),
       ok: entry.ok, ...(entry.reason === undefined ? {} : { reason: entry.reason }),
       sharedFrom: source, createdBy: null, createdAt: existing?.createdAt ?? Date.now(), updatedAt: Date.now(),
     }
@@ -129,16 +131,17 @@ export function definitionsFor(rt, item) {
 /** On the hub: tell `nodeId` what is shared with it, when that is not what it was last told. */
 export async function pushCatalog(rt, nodeId) {
   if (!onHubSide(rt) || typeof rt.sharedMcp?.catalog !== 'function') return false
-  const items = await rt.sharedMcp.catalog()
+  const items = await rt.sharedMcp.catalog(nodeId)
   const sent = (rt.capsSent ??= new Map())
   // Which keys the user shared with the nodes, as a fingerprint of their names and times: no value is in it. The node
   // asks the hub for the keys (`secret_sync`) when it is not the one it last took.
   const secretsRev = rt.secretsRev?.()
-  const hash = JSON.stringify([items, secretsRev])
+  const runtimeRev = rt.sharedMcp?.runtimeRevision?.()
+  const hash = JSON.stringify([items, secretsRev, runtimeRev])
   if (sent.get(nodeId) === hash) return false
   const hubId = rt.state.federation?.hubId
   if (!HUB_ID.test(hubId ?? '')) return false
-  if (!postFrame(rt, nodeId, 'team/caps', { hubId, items, ...(REV.test(secretsRev ?? '') ? { secretsRev } : {}) })) return false
+  if (!postFrame(rt, nodeId, 'team/caps', { hubId, items, ...(REV.test(secretsRev ?? '') ? { secretsRev } : {}), ...(REV.test(runtimeRev ?? '') ? { runtimeRev } : {}) })) return false
   sent.set(nodeId, hash)
   return true
 }
@@ -195,6 +198,19 @@ export async function runCapabilityCall(rt, shadow, act) {
   }
 }
 
+export async function runCapabilityRuntimeSync(rt, shadow) {
+  const nodeId = shadow.worker?.nodeId
+  if (typeof nodeId !== 'string' || nodeId === '') return { ok: false, text: 'The requesting Bot is not attached to a node.' }
+  let list
+  try { list = await rt.sharedMcp?.runtimeCatalog?.(nodeId) ?? [] } catch (error) {
+    return { ok: false, text: String(error?.message ?? error).slice(0, 300) }
+  }
+  const text = JSON.stringify(list)
+  if (Buffer.byteLength(text, 'utf8') > RUNTIME_SYNC_MAX) return { ok: false, text: 'The shared runtime configuration exceeds the secure reply limit.' }
+  audit(rt, { event: 'capability_runtime_sync', nodeId, bot: shadow.name, count: list.length })
+  return { ok: true, text }
+}
+
 const pullTimes = new WeakMap()
 /** On the hub: answer a node's `secret_sync`: the keys the user shared with the nodes. Returns { ok, text }. */
 export async function runSecretSync(rt, shadow) {
@@ -231,6 +247,7 @@ export function install(rt) {
         if (msg.from !== 'hub') return
         await applyCatalog(rt, msg.data?.hubId, msg.data?.items)
         void takeSecrets(msg.data?.secretsRev)
+        void takeRuntime(msg.data?.runtimeRev)
       })
       : undefined
   }
@@ -241,6 +258,61 @@ export function install(rt) {
   let retryTimer
   let tries = 0
   let wanted
+  let runtimeLoadedRev
+  let wantedRuntimeRev
+  let runtimePulling = false
+  let runtimeRetryTimer
+  let runtimeTries = 0
+  const runtimeConfigs = new Map()
+  async function takeRuntime(rev) {
+    if (stopped || !REV.test(rev ?? '')) return
+    wantedRuntimeRev = rev
+    if (runtimePulling || runtimeLoadedRev === rev) return
+    runtimePulling = true
+    clearTimeout(runtimeRetryTimer)
+    let done = false
+    try {
+      const network = networkOf(rt)
+      const caller = Object.values(rt.state.bots ?? {}).find(bot => !isRemoteBot(bot) && refOf(rt, bot) !== undefined)
+      if (typeof network?.teamAct !== 'function' || caller === undefined) return
+      while (!stopped && wantedRuntimeRev && runtimeLoadedRev !== wantedRuntimeRev) {
+        const requestedRev = wantedRuntimeRev
+        const out = await network.teamAct({ requestId: randomUUID(), actor: refOf(rt, caller), tool: CAP_RUNTIME_SYNC, args: '{}' })
+        if (out?.ok !== true) throw new Error(out?.text || 'no answer')
+        const snapshot = JSON.parse(out.text)
+        if (!snapshot || !Array.isArray(snapshot.items) || snapshot.items.length > MAX_ITEMS || !REV.test(snapshot.rev ?? '')) throw new Error('invalid shared runtime configuration')
+        if (snapshot.rev !== requestedRev) {
+          if (wantedRuntimeRev === requestedRev) break
+          continue
+        }
+        const next = new Map()
+        for (const entry of snapshot.items) {
+          if (!entry || typeof entry.name !== 'string' || !NAME.test(entry.name) || !entry.config || typeof entry.config !== 'object'
+            || !['stdio', 'streamable-http'].includes(entry.config.transport) || entry.config.serverName !== entry.name) continue
+          const proxy = rt.state.capabilities?.items?.[entry.name]
+          if (proxy?.kind !== 'mcp' || proxy.transport !== 'hub-proxy' || proxy.sharedFrom?.startsWith('hub:') !== true) continue
+          next.set(entry.name, entry.config)
+        }
+        runtimeConfigs.clear()
+        for (const [name, config] of next) runtimeConfigs.set(name, config)
+        runtimeLoadedRev = requestedRev
+        await rt.reconcileCapabilities?.()
+        done = true
+      }
+    } catch (error) {
+      runtimeConfigs.clear()
+      runtimeLoadedRev = undefined
+      await rt.reconcileCapabilities?.().catch?.(() => {})
+      rt.warn?.('ds-bot: shared local runtime configuration was not loaded: %s', String(error?.message ?? error).slice(0, 200))
+    } finally {
+      runtimePulling = false
+      if (done) runtimeTries = 0
+      else if (!stopped && wantedRuntimeRev && runtimeTries < SECRET_PULL_RETRY_MS.length) {
+        runtimeRetryTimer = setTimeout(() => void takeRuntime(wantedRuntimeRev), SECRET_PULL_RETRY_MS[Math.min(runtimeTries++, SECRET_PULL_RETRY_MS.length - 1)])
+        runtimeRetryTimer.unref?.()
+      }
+    }
+  }
   async function takeSecrets(rev) {
     if (stopped || !REV.test(rev ?? '')) return
     wanted = rev   // the newest fingerprint heard of: a frame that comes while a pull runs is taken right after it
@@ -289,12 +361,17 @@ export function install(rt) {
   timer.unref?.()
   // A shared MCP came or went (it connected, its tools changed): every node hears of it.
   const unlisten = rt.sharedMcp?.onChange?.(() => rt.markPeerRosterDirty?.())
-  rt.capabilityProxy = { definitionsFor: item => definitionsFor(rt, item) }
+  rt.capabilityProxy = {
+    definitionsFor: item => definitionsFor(rt, item),
+    runtimeConfig: name => runtimeConfigs.get(name),
+  }
   rt.pushSharedCatalog = nodeId => pushCatalog(rt, nodeId)
   ctx?.effect?.(() => () => {
     stopped = true
     clearInterval(timer)
     clearTimeout(retryTimer)
+    clearTimeout(runtimeRetryTimer)
+    runtimeConfigs.clear()
     off?.()
     unlisten?.()
     rt.secretsChanged = secretsChanged

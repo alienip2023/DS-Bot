@@ -133,10 +133,13 @@ export function MarketPage({ actions }) {
   const [openId, setOpenId] = useState(null)
   const [busyId, setBusyId] = useState(null)
   const [result, setResult] = useState(null)
+  const [reloadSeq, setReloadSeq] = useState(0)
 
   useEffect(() => {
     let cancelled = false
-    if (typeof actions.marketBrowse !== 'function') { setLoading(false); return undefined }
+    setLoading(true)
+    setError('')
+    if (typeof actions.marketBrowse !== 'function') { setLoading(false); setError('Market endpoint is unavailable.'); return undefined }
     actions.marketBrowse('', '').then((res) => {
       if (cancelled) return
       setTemplates(Array.isArray(res?.templates) ? res.templates : [])
@@ -145,7 +148,7 @@ export function MarketPage({ actions }) {
       if (!cancelled) setError(err?.message ?? String(err))
     }).then(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [])
+  }, [reloadSeq])
 
   const create = async (tmpl, name) => {
     setBusyId(tmpl.id)
@@ -193,8 +196,10 @@ export function MarketPage({ actions }) {
         style: { '--mk': inkFill(categoryInk(key)) }, onClick: () => setCategory(category === key ? '' : key),
       }, key || t('Other'), h('span', { className: 'bt-market-chip-n' }, items.length)))) : null,
     result ? h('div', { className: result.ok ? 'bt-market-note' : 'bt-market-note bt-market-note-error', role: 'status' }, result.ok ? h(CheckIcon) : null, result.text) : null,
-    error ? h('div', { className: 'bt-error', role: 'alert' }, t('Could not load templates: {error}', { error })) : null,
+    error && !loading ? h('div', { className: 'bt-error', role: 'alert' }, t('Could not load templates: {error}', { error }),
+      h('button', { type: 'button', className: 'bt-btn', onClick: () => setReloadSeq(value => value + 1) }, t('Retry'))) : null,
     loading ? h('div', { className: 'bt-market-loading' }, t('Loading templates…'))
+      : error ? null
       : shown.length === 0 ? h('div', { className: 'bt-market-empty' }, t('No templates found. Try a different search.'))
       : overview ? h('div', { className: 'bt-market-shelves' },
           featured.length > 0 ? h('section', { className: 'bt-market-shelf' },

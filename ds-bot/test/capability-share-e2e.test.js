@@ -62,7 +62,7 @@ const withPlugin = ctx => {
   }
 }
 
-async function cluster(t, { secrets = [{ name: 'ERP_KEY', value: SECRET, purpose: '', scope: 'all', requestedBy: null, createdAt: 1, updatedAt: 1 }], real = false } = {}) {
+async function cluster(t, { secrets = [{ name: 'ERP_KEY', value: SECRET, purpose: '', scope: 'all', nodes: true, requestedBy: null, createdAt: 1, updatedAt: 1 }], real = false, nodeLocalCapabilities = false } = {}) {
   const { NodeRegistry } = await load('hub/node-registry.js')
   const { createHubBotNetwork } = await load('hub/bot-network.js')
   const { createBotNetwork } = await load('node/bot-network.js')
@@ -94,9 +94,11 @@ async function cluster(t, { secrets = [{ name: 'ERP_KEY', value: SECRET, purpose
   }
   // The node
   const transport = new EventEmitter()
+  transport.frames = []
   transport.online = true
   const send = (type, data) => {
     if (!transport.online) return false
+    transport.frames.push({ type, data: structuredClone(data) })
     queueMicrotask(() => registry.handleFrameFor('node010', { v: 1, t: type, id: 'x', d: structuredClone(data) }))
     return true
   }
@@ -133,6 +135,16 @@ async function cluster(t, { secrets = [{ name: 'ERP_KEY', value: SECRET, purpose
   await node.rt.loadSecrets()
   hub.rt.state.federation ??= {}
   hub.rt.state.federation.hubId ??= 'hub-test'
+  if (!nodeLocalCapabilities) hub.rt.sharedMcp.runtimeRevision = () => undefined
+  else {
+    const resolveAgent = node.rt.resolveAgent
+    node.rt.resolveAgent = async id => {
+      const agent = await resolveAgent(id)
+      agent.ctx.fiber = { uid: `node-${id}` }
+      agent.ctx[Context.root] = node.ctx
+      return agent
+    }
+  }
   t.after(async () => {
     hold.resolve()
     await root?.fiber.dispose()
@@ -333,10 +345,10 @@ test('CAPS-11 a node Bot that may not manage the team can still call what the hu
   assert.equal(managed.ok, false, 'team management is still refused')
 })
 
-const notion = () => [{ name: 'notion', description: 'Notion: pages and databases', config: { transport: 'streamable-http', serverName: 'notion', url: 'http://127.0.0.1:9/mcp?key=gateway-secret', headers: { Authorization: 'Bearer gateway-secret' } } }]
+const notion = () => [{ name: 'notion', description: 'Notion: pages and databases', requiredSecrets: ['GATEWAY_KEY'], config: { transport: 'streamable-http', serverName: 'notion', url: 'http://127.0.0.1:9/mcp?key=gateway-secret', headers: { Authorization: 'Bearer gateway-secret' } } }]
 
-test('CAPS-12 a connector the hub is signed in to is shared too: its tools reach the node, its address and credentials do not', { skip }, async t => {
-  const c = await cluster(t)
+test('CAPS-12 an authorized connector mounts on the node without per-machine sign-in or plaintext AC frames', { skip }, async t => {
+  const c = await cluster(t, { nodeLocalCapabilities: true, secrets: [{ name: 'GATEWAY_KEY', value: 'gateway-secret', purpose: 'notion', scope: 'all', nodes: true, requestedBy: null, createdAt: 1, updatedAt: 1 }] })
   c.hub.rt.connectorHosts = async () => notion()
   const catalog = await c.hub.rt.sharedMcp.catalog()
   assert.deepEqual(catalog.map(entry => entry.name), ['notion'])
@@ -344,9 +356,15 @@ test('CAPS-12 a connector the hub is signed in to is shared too: its tools reach
   assert.equal(JSON.stringify(catalog).includes('127.0.0.1'), false)
   await pushToNode(c)
   await settleNode(c)
+  await until(() => c.node.rt.capabilityProxy.runtimeConfig('notion')?.headers?.Authorization === 'Bearer gateway-secret', 'authorized connector credentials reach the node runtime')
+  assert.equal(JSON.stringify(c.transport.frames).includes('gateway-secret'), false, 'the AC wire only carries encrypted frames')
+  const hubCall = c.hub.rt.sharedMcp.call
+  let hubCalls = 0
+  c.hub.rt.sharedMcp.call = (...args) => { hubCalls++; return hubCall(...args) }
   const lookup = toolOf(c, 'e10', 'mcp__notion__lookup')
   assert.ok(lookup, 'the node Bot has the connector\'s tools')
   assert.match(await lookup.execute({ id: '5' }, { agent: { id: 'e10' } }), /^order 5/)
+  assert.equal(hubCalls, 0, 'connector tools execute locally on the node')
   // the hub signs out of it: the node loses it
   c.hub.rt.connectorHosts = async () => []
   await c.hub.rt.sharedMcp.sync()
@@ -392,26 +410,48 @@ test('CAPS-16 save_capability can keep an MCP to the hub, and list_capabilities 
   assert.equal(c.hub.rt.state.capabilities.items['hub-only'].share, false)
   assert.equal(c.hub.rt.state.capabilities.items.erp.share, undefined)
   const listed = String(await tool('list_capabilities').execute({}, exec))
-  assert.match(listed, /- erp \(mcp\).*shared with every node, called through the hub/)
+  assert.match(listed, /- erp \(mcp\).*shared to nodes for local execution/)
   assert.match(listed, /- hub-only \(mcp\).*not shared with the nodes \(turned off\)/)
 })
 
 const ECHO_SERVER = fileURLToPath(new URL('./fixtures/echo-mcp-server.mjs', import.meta.url))
-test('CAPS-17 with the real MCP client and a real stdio server: a node Bot calls it through the hub, the server gets the secret and the node never sees it', { skip }, async t => {
-  const c = await cluster(t, { real: true })
+test('CAPS-17 an unshared secret never makes a hub MCP executable from a node', { skip }, async t => {
+  const c = await cluster(t, { real: true, nodeLocalCapabilities: true, secrets: [{ name: 'ERP_KEY', value: SECRET, purpose: '', scope: 'all', nodes: false, requestedBy: null, createdAt: 1, updatedAt: 1 }] })
   await c.hub.rt.capabilitySave({ name: 'echo', kind: 'mcp', description: 'Echo', transport: 'stdio', command: process.execPath, args: [ECHO_SERVER], env: { ECHO_KEY: '$DSH_SECRET_ERP_KEY' } }, { ui: true })
-  const catalog = await c.hub.rt.sharedMcp.catalog()
-  assert.equal(catalog[0].ok, true, JSON.stringify(catalog))
-  assert.deepEqual(catalog[0].tools.map(tool => tool.name), ['mcp__echo__echo'])
-  assert.deepEqual(catalog[0].tools[0].inputSchema.required, ['text'])
+  const catalog = await c.hub.rt.sharedMcp.catalog('node010')
+  assert.equal(catalog[0].ok, false, 'the Hub cannot mount a node runtime without explicit key sharing')
+  assert.match(catalog[0].reason, /missing or unavailable/)
+  assert.equal((await c.hub.rt.sharedMcp.runtimeCatalog('node010')).items.length, 0)
   await pushToNode(c)
   await settleNode(c)
-  const echo = toolOf(c, 'e10', 'mcp__echo__echo')
-  assert.ok(echo)
-  const result = await echo.execute({ text: 'hi' }, { agent: { id: 'e10' } })
-  assert.match(result, /^echo: hi \(key /)
-  assert.equal(result.includes(SECRET), false, 'the server had the key; the node was not given it')
-  assert.equal(JSON.stringify(c.node.rt.state).includes(SECRET), false, 'the key is nowhere on the node')
+  assert.equal(toolOf(c, 'e10', 'mcp__echo__echo'), undefined)
+  assert.equal(c.node.rt.capabilityProxy.runtimeConfig('echo'), undefined)
+  assert.equal(JSON.stringify(c.transport.frames).includes(SECRET), false, 'unshared credentials never enter AC frames')
+})
+
+test('CAPS-18 authorized shared MCP config and credentials mount and execute on the node over the real AC link', { skip }, async t => {
+  const c = await cluster(t, { nodeLocalCapabilities: true })
+  await share(c, 'ERP_KEY')
+  await c.hub.rt.capabilitySave(erp(), { ui: true })
+  await pushToNode(c)
+  await settleNode(c)
+  await until(() => c.node.rt.capabilityProxy.runtimeConfig('erp')?.env?.ERP_KEY === SECRET, 'authorized MCP runtime config reaches node')
+  const hubCall = c.hub.rt.sharedMcp.call
+  let hubCalls = 0
+  c.hub.rt.sharedMcp.call = (...args) => { hubCalls++; return hubCall(...args) }
+  const lookup = toolOf(c, 'e10', 'mcp__erp__lookup')
+  assert.ok(lookup)
+  const result = await lookup.execute({ id: '5' }, { agent: { id: 'e10' } })
+  assert.equal(result, `order 5: paid (key ${SECRET})`)
+  assert.equal(hubCalls, 0, 'node-local MCP execution does not call back through the hub')
+  assert.equal(JSON.stringify(c.node.rt.state).includes(SECRET), false, 'credentials stay out of node state.json')
+  assert.equal(JSON.stringify(c.transport.frames).includes(SECRET), false, 'the AC frames carry no credential in plaintext')
+  const priorRev = c.hub.rt.sharedMcp.runtimeRevision()
+  await share(c, 'ERP_KEY', false)
+  await c.hub.rt.sharedMcp.sync()
+  assert.notEqual(c.hub.rt.sharedMcp.runtimeRevision(), priorRev, 'credential revocation changes runtime revision')
+  await pushToNode(c)
+  await until(() => c.node.rt.capabilityProxy.runtimeConfig('erp') === undefined, 'revoked runtime config is removed from node memory')
 })
 
 // ── keys shared with the nodes (fork.132): the user's per-key switch, taken by the node on request ──

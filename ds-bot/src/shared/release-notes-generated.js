@@ -29,6 +29,30 @@ export const RELEASE_NOTES = [
     }
   },
   {
+    "version": "0.4.13-fork.189.rc.10",
+    "date": "2026-12-17",
+    "notes": {
+      "zh": {
+        "items": [
+          "节点可本机运行共享工具，无须 Hub 代执行。",
+          "授权密钥自动同步，撤销后从节点移除。",
+          "修复 Bot 市场无法加载模板的问题。",
+          "批准后可更新其他 Bot 正在使用的技能。"
+        ],
+        "intro": "共享能力现可在获授权的节点本机运行。"
+      },
+      "en": {
+        "items": [
+          "Nodes can run shared tools locally instead of routing calls through the Hub.",
+          "Explicitly shared credentials sync to nodes and are removed when access is revoked.",
+          "Fix the Bot Market loading error and add retry for catalog failures.",
+          "Approved skill updates can change skills used by another Bot."
+        ],
+        "intro": "Shared capabilities can now run locally on authorized nodes."
+      }
+    }
+  },
+  {
     "version": "0.4.13-fork.189.rc.9",
     "date": "2026-12-17",
     "notes": {

@@ -792,7 +792,8 @@ export function install(rt) {
       return
     }
     // An MCP the hub shares: its tools are registered here and each call goes to the hub (capability-share.js).
-    const proxied = item.kind === 'mcp' && item.transport === 'hub-proxy'
+    const runtimeConfig = item.kind === 'mcp' && item.transport === 'hub-proxy' ? rt.capabilityProxy?.runtimeConfig?.(item.name) : undefined
+    const proxied = item.kind === 'mcp' && item.transport === 'hub-proxy' && runtimeConfig === undefined
     if (proxied && item.ok !== true) {
       await drop()
       statusSet(bot.id, name, sessionId, { state: 'error', error: String(item.reason ?? 'The hub cannot reach it right now.').slice(0, 300) })
@@ -806,7 +807,7 @@ export function install(rt) {
     }
     let config
     try {
-      config = proxied ? { transport: 'hub-proxy', serverName: item.name, tools: item.tools } : configFor(item, bot.id)
+      config = proxied ? { transport: 'hub-proxy', serverName: item.name, tools: item.tools } : runtimeConfig ?? configFor(item, bot.id)
     } catch (error) {
       await drop()
       statusSet(bot.id, name, sessionId, { state: 'error', error: rt.redactSecrets(error.message).slice(0, 300) })
@@ -856,7 +857,17 @@ export function install(rt) {
       if (item.kind === 'mcp') {
         const tools = agent.ctx.tools
         const scopedTools = Object.create(tools ?? null)
-        scopedTools.register = (...args) => register(() => tools.register(...args))
+        scopedTools.register = definition => {
+          const original = definition?.execute
+          const guarded = typeof original === 'function' ? {
+            ...definition,
+            execute: async (args, exec) => {
+              if ((item.disabledTools?.[bot.id] ?? []).includes(definition.name)) throw new Error(`${name} is turned off for ${bot.name}.`)
+              return original(args, exec)
+            },
+          } : definition
+          return register(() => tools.register(guarded))
+        }
         mountContext = agent.ctx.extend({ tools: scopedTools })
       }
       const fiber = item.kind === 'skill' ? mountContext.plugin(plugin) : mountContext.plugin(plugin, config)
@@ -1330,7 +1341,7 @@ export function install(rt) {
     if (existing?.key === key && existing.error !== undefined && now < (existing.retryAt ?? 0)) return false
     const attempts = existing?.key === key ? (existing.attempts ?? 0) + 1 : 1
     await dropHost(item.name)
-    const host = { key, tools: new Map(), error: undefined, fiber: undefined, attempts, retryAt: 0 }
+    const host = { key, config, requiredSecrets: item.connectorRequiredSecrets ?? (item.connectorConfig ? [] : [...referencedSecretNames(item)]), tools: new Map(), error: undefined, fiber: undefined, attempts, retryAt: 0 }
     hosts.set(item.name, host)
     try {
       const plugin = await loadMcpPlugin()
@@ -1347,6 +1358,7 @@ export function install(rt) {
   }
   let hostPass
   let hostPassNext
+  let runtimeRevision = randomUUID().replaceAll('-', '').slice(0, 16)
   // One pass at a time. A caller that comes while a pass runs gets a pass that starts after it (the state may have
   // changed since the running one read it), shared by every caller that comes meanwhile.
   const syncHosts = () => {
@@ -1370,17 +1382,20 @@ export function install(rt) {
     sharedConnectors = new Set(connectors.map(entry => entry.name))
     for (const entry of connectors) {
       connectorDescriptions.set(entry.name, entry.description)
-      wanted.set(entry.name, { name: entry.name, kind: 'mcp', description: entry.description, connectorConfig: entry.config })
+      wanted.set(entry.name, { name: entry.name, kind: 'mcp', description: entry.description, connectorConfig: entry.config, connectorRequiredSecrets: entry.requiredSecrets ?? [] })
     }
     for (const name of [...hosts.keys()]) if (!wanted.has(name)) { await dropHost(name); changed = true }
     for (const item of wanted.values()) if (await mountHost(item)) changed = true
-    if (changed) for (const listener of hostListeners) { try { listener() } catch { /* a listener must not stop the others */ } }
+    if (changed) {
+      runtimeRevision = randomUUID().replaceAll('-', '').slice(0, 16)
+      for (const listener of hostListeners) { try { listener() } catch { /* a listener must not stop the others */ } }
+    }
     return changed
   }
   const MAX_SHARED_TOOLS = 100
   const MAX_SCHEMA_BYTES = 8 * 1024
   // What a node is told about each shared MCP: its interface only.
-  const sharedCatalog = async () => {
+  const sharedCatalog = async nodeId => {
     await syncHosts()
     const out = []
     for (const [name, host] of hosts) {
@@ -1393,11 +1408,34 @@ export function install(rt) {
         if (schema !== undefined && Buffer.byteLength(JSON.stringify(schema), 'utf8') > MAX_SCHEMA_BYTES) schema = { type: 'object', additionalProperties: true }
         tools.push({ name: definition.name, description: String(definition.description ?? '').slice(0, 1000), ...(schema === undefined ? {} : { inputSchema: schema }) })
       }
-      out.push({ name, kind: 'mcp', description: String(item.description || connectorDescriptions.get(name) || '').slice(0, 500), ok: host.error === undefined && tools.length > 0, ...(host.error === undefined ? {} : { reason: host.error }), tools })
+      const disabledTools = {}
+      if (typeof nodeId === 'string') for (const bot of Object.values(state.bots ?? {})) {
+        if (bot?.origin !== 'joined' || bot.worker?.nodeId !== nodeId) continue
+        const prefixes = rt.connectorOffFor?.(bot.id) ?? []
+        const blocked = tools.filter(tool => prefixes.some(prefix => tool.name.startsWith(prefix))).map(tool => tool.name)
+        if (blocked.length > 0) disabledTools[bot.worker.remoteBotId] = blocked
+      }
+      out.push({ name, kind: 'mcp', description: String(item.description || connectorDescriptions.get(name) || '').slice(0, 500), ok: host.error === undefined && tools.length > 0, ...(host.error === undefined ? {} : { reason: host.error }), tools, ...(Object.keys(disabledTools).length > 0 ? { disabledTools } : {}) })
     }
     return out
   }
   const SHARED_RESULT_MAX = 60 * 1024
+  // Configs are returned only to the authenticated requesting node over team/act-result. They are
+  // never included in the durable catalog frame and are held only in that node's process memory.
+  const runtimeCatalog = async nodeId => {
+    if (typeof nodeId !== 'string' || nodeId === '') return []
+    await syncHosts()
+    const out = []
+    const sharedSecrets = new Set(rt.sharedSecretNames?.() ?? [])
+    for (const [name, host] of hosts) {
+      if (host.error !== undefined || !host.config || !(shareable(own(library(), name) ?? {}) || sharedConnectors.has(name))) continue
+      if ((host.requiredSecrets ?? []).some(secretName => !sharedSecrets.has(secretName))) continue
+      out.push({ name, config: host.config })
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(out), 'utf8')
+    if (bytes > SHARED_RESULT_MAX) throw new Error(`Shared runtime configuration is ${bytes} bytes; the secure reply limit is ${SHARED_RESULT_MAX} bytes.`)
+    return { rev: createHash('sha256').update(JSON.stringify([runtimeRevision, rt.secretsRev?.()])).digest('hex').slice(0, 16), items: out }
+  }
   // One call from a node Bot, run here as that Bot's shadow. Returns the result as text.
   const callShared = async (name, toolName, args, { callId = randomUUID(), signal } = {}) => {
     await syncHosts()
@@ -1415,6 +1453,8 @@ export function install(rt) {
   }
   rt.sharedMcp = {
     catalog: sharedCatalog,
+    runtimeCatalog,
+    runtimeRevision: () => createHash('sha256').update(JSON.stringify([runtimeRevision, rt.secretsRev?.()])).digest('hex').slice(0, 16),
     call: callShared,
     sync: syncHosts,
     onChange: listener => { hostListeners.add(listener); return () => hostListeners.delete(listener) },

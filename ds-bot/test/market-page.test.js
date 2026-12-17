@@ -258,8 +258,18 @@ test('a creation that fails says why, as an error', async () => {
   assert.match(textOf(note), /Could not create: No model is set/)
 })
 
-test('a catalog that cannot be read shows the error and no shelves', async () => {
-  const page = await mount({ actions: { marketBrowse: async () => { throw new Error('offline') } } })
+test('a catalog error is not shown as an empty result and can be retried', async () => {
+  let attempts = 0
+  const page = await mount({ actions: { marketBrowse: async () => {
+    attempts++
+    if (attempts === 1) throw new Error('offline')
+    return { templates: CATALOG }
+  } } })
   assert.match(textOf(byClass(page.tree, 'bt-error')[0]), /Could not load templates: offline/)
+  assert.equal(byClass(page.tree, 'bt-market-empty').length, 0)
   assert.equal(byClass(page.tree, 'bt-market-shelf').length, 0)
+  await page.settle(() => byClass(page.tree, 'bt-error')[0].children.find(node => node?.type === 'button').props.onClick())
+  assert.equal(attempts, 2)
+  assert.equal(byClass(page.tree, 'bt-error').length, 0)
+  assert.equal(byClass(page.tree, 'bt-market-featured').length, 1)
 })

@@ -85653,10 +85653,14 @@ function MarketPage({ actions }) {
   const [openId, setOpenId] = (0, import_react76.useState)(null);
   const [busyId, setBusyId] = (0, import_react76.useState)(null);
   const [result, setResult] = (0, import_react76.useState)(null);
+  const [reloadSeq, setReloadSeq] = (0, import_react76.useState)(0);
   (0, import_react76.useEffect)(() => {
     let cancelled = false;
+    setLoading(true);
+    setError("");
     if (typeof actions.marketBrowse !== "function") {
       setLoading(false);
+      setError("Market endpoint is unavailable.");
       return void 0;
     }
     actions.marketBrowse("", "").then((res) => {
@@ -85671,7 +85675,7 @@ function MarketPage({ actions }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadSeq]);
   const create = async (tmpl, name) => {
     setBusyId(tmpl.id);
     setResult(null);
@@ -85734,8 +85738,13 @@ function MarketPage({ actions }) {
       }, key || t("Other"), (0, import_react76.createElement)("span", { className: "bt-market-chip-n" }, items.length)))
     ) : null,
     result ? (0, import_react76.createElement)("div", { className: result.ok ? "bt-market-note" : "bt-market-note bt-market-note-error", role: "status" }, result.ok ? (0, import_react76.createElement)(CheckIcon) : null, result.text) : null,
-    error ? (0, import_react76.createElement)("div", { className: "bt-error", role: "alert" }, t("Could not load templates: {error}", { error })) : null,
-    loading ? (0, import_react76.createElement)("div", { className: "bt-market-loading" }, t("Loading templates…")) : shown.length === 0 ? (0, import_react76.createElement)("div", { className: "bt-market-empty" }, t("No templates found. Try a different search.")) : overview ? (0, import_react76.createElement)(
+    error && !loading ? (0, import_react76.createElement)(
+      "div",
+      { className: "bt-error", role: "alert" },
+      t("Could not load templates: {error}", { error }),
+      (0, import_react76.createElement)("button", { type: "button", className: "bt-btn", onClick: () => setReloadSeq((value) => value + 1) }, t("Retry"))
+    ) : null,
+    loading ? (0, import_react76.createElement)("div", { className: "bt-market-loading" }, t("Loading templates…")) : error ? null : shown.length === 0 ? (0, import_react76.createElement)("div", { className: "bt-market-empty" }, t("No templates found. Try a different search.")) : overview ? (0, import_react76.createElement)(
       "div",
       { className: "bt-market-shelves" },
       featured.length > 0 ? (0, import_react76.createElement)(
@@ -107486,6 +107495,30 @@ var RELEASE_NOTES = [
           "Improved cloud sign-in token refresh to reduce transient login errors"
         ],
         "intro": "Smarter Settings search, clearer IM tables, and stability fixes."
+      }
+    }
+  },
+  {
+    "version": "0.4.13-fork.189.rc.10",
+    "date": "2026-12-17",
+    "notes": {
+      "zh": {
+        "items": [
+          "节点可本机运行共享工具，无须 Hub 代执行。",
+          "授权密钥自动同步，撤销后从节点移除。",
+          "修复 Bot 市场无法加载模板的问题。",
+          "批准后可更新其他 Bot 正在使用的技能。"
+        ],
+        "intro": "共享能力现可在获授权的节点本机运行。"
+      },
+      "en": {
+        "items": [
+          "Nodes can run shared tools locally instead of routing calls through the Hub.",
+          "Explicitly shared credentials sync to nodes and are removed when access is revoked.",
+          "Fix the Bot Market loading error and add retry for catalog failures.",
+          "Approved skill updates can change skills used by another Bot."
+        ],
+        "intro": "Shared capabilities can now run locally on authorized nodes."
       }
     }
   },

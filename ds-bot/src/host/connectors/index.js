@@ -1645,7 +1645,19 @@ export function install(rt) {
       const out = []
       for (const entry of entries()) {
         if (entry.id === 'mail' || !hasCredential(entry.id)) continue
-        try { out.push({ name: entry.id, description: `${entry.name}: ${entry.about ?? ''}`.slice(0, 500), config: { ...(await configFor(entry.id)), failOnStartupError: true } }) } catch { /* not connected right now */ }
+        try {
+          const custom = entry.custom
+          const requiredSecrets = [tokenSecretOf(entry.id), keySecretOf(entry.id), refreshSecretOf(entry.id), clientSecretOf(entry.id)]
+          for (const header of Object.keys(custom?.headers ?? {})) requiredSecrets.push(envSecretOf(entry.id, `HEAD_${header}`))
+          for (const name of Object.keys(custom?.env ?? {})) requiredSecrets.push(envSecretOf(entry.id, name))
+          const presentSecrets = [...new Set(requiredSecrets)].filter(name => rt.secretValue(name) !== undefined)
+          out.push({
+            name: entry.id,
+            description: `${entry.name}: ${entry.about ?? ''}`.slice(0, 500),
+            requiredSecrets: presentSecrets,
+            config: { ...(await configFor(entry.id)), failOnStartupError: true },
+          })
+        } catch { /* not connected right now */ }
       }
       return out
     },

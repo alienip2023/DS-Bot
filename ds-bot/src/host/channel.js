@@ -37,6 +37,7 @@ import { xaiPlanRoutes } from './xai-plan.js'
 import { scheduleScriptRoutes } from './script-schedules.js'
 import { inboxRoutes } from './inbox.js'
 import { taskCopyEntry } from './conv-replica.js'
+import { botMarketRoutes } from './bot-market.js'
 
 export function mapDefaultModel(model) {
   if (typeof model === 'string') return model
@@ -1144,6 +1145,7 @@ export function install(rt) {
     if (res?.error?.details !== undefined) err.details = res.error.details
     throw err
   }
+  registerChannelRoutes('bot-market', botMarketRoutes(rt))
   registerChannelRoutes('diagnostics', diagnosticsRoutes(rt))
   registerChannelRoutes('telemetry', telemetryRoutes(rt))
   registerChannelRoutes('sidebar', {

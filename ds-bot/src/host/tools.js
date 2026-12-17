@@ -4424,7 +4424,7 @@ export function install(rt) {
         const st = itemStatus ? ` (${itemStatus.state}${itemStatus.error ? `: ${itemStatus.error}` : ''})` : ''
         const shared = item.sharedFrom?.startsWith('hub:') ? '; shared by the hub' : ''
         const mcpToNodes = item.kind === 'mcp' && !item.sharedFrom && typeof rt.sharedMcp?.sync === 'function'
-          ? (item.share === false ? '; not shared with the nodes (turned off)' : item.transport === 'stdio' && !item.approved ? '; not shared with the nodes (not approved yet)' : '; shared with every node, called through the hub')
+          ? (item.share === false ? '; not shared with the nodes (turned off)' : item.transport === 'stdio' && !item.approved ? '; not shared with the nodes (not approved yet)' : '; shared to nodes for local execution')
           : ''
         const toNodes = sharing.has(item.name) ? (sharing.get(item.name).shared ? '; goes to every node' : `; not shared with the nodes: ${sharing.get(item.name).reason}`) : ''
         const on = shared !== '' && !(bot.capabilityOff ?? []).includes(item.name) ? '; on for you' : ''
@@ -4442,7 +4442,7 @@ export function install(rt) {
       name: { type: 'string', required: true, description: 'Lowercase letters, digits, and single hyphens, up to 32 characters; "github" is reserved' },
       kind: { type: 'string', required: true, enum: ['mcp', 'skill', 'pack'] },
       description: { type: 'string', description: 'What this capability provides' },
-      share_with_nodes: { type: 'boolean', description: 'Share this MCP with the nodes through the hub. Set false to keep it on the hub.' },
+      share_with_nodes: { type: 'boolean', description: 'Share this MCP configuration with connected nodes for local execution. Referenced secrets require their own Share with node Bots permission. Set false to keep it private to the hub.' },
       transport: { type: 'string', enum: ['stdio', 'streamable-http'], description: 'How to reach an MCP server: a local command or an HTTP URL' },
       command: { type: 'string', description: 'Program that starts a local MCP server' },
       args: { type: 'array', items: { type: 'string' }, description: 'Arguments for command; write $DSH_SECRET_<NAME> or a one-time secret-ref:<32hex> handle instead of a raw key' },

@@ -1022,7 +1022,9 @@ export function install(rt) {
       }
     } else if (proposal.action === 'update') {
       if (current === undefined || hashOf(`${current.description}\n${current.content}`) !== proposal.base) throw new Error(`${proposal.name} changed since this was proposed`)
-      const item = await rt.capabilitySave({ name: proposal.name, kind: 'skill', description: proposal.description, content: proposal.content }, { botId: bot.id, ui: false })
+      // A user-approved proposal is an explicit authorization to update this exact version,
+      // even when another Bot already has the skill mounted. The base hash above prevents stale writes.
+      const item = await rt.capabilitySave({ name: proposal.name, kind: 'skill', description: proposal.description, content: proposal.content }, { botId: bot.id, ui: true })
       store.learned[bot.id] = [...new Set([...(store.learned[bot.id] ?? []), item.name])]
       await persist()
     }
