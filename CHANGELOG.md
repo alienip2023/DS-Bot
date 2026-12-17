@@ -4,6 +4,19 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.4.13-fork.189.rc.9] - 2026-12-17
+
+### Fixed
+
+- Break the static host import cycle by moving the shared tool output descriptor to a dependency-free leaf module.
+- Await runtime disposal before removing browser-plugin test homes; retry transient Windows directory cleanup races.
+
+### Validation
+
+- Host static import graph and schedule/secrets smoke tests pass after the cycle fix.
+- Browser plugin suite passed six consecutive runs after deterministic async teardown.
+- The earlier `im-cursor-durability` failure did not reproduce in six consecutive reruns; no production logic change was made for it.
+
 ## [0.4.13-fork.189.rc.7] - 2026-12-17
 
 ### Fixed

@@ -1,4 +1,5 @@
 import { answerSender } from './turns.js'
+import { output } from './output.js'
 // Team tools: the roster, bot-to-bot delegations & notes, group chat settings and posts,
 // and question/view cards. Backed by `rt.coordDb` + `rt.kickScheduler()` + D1/D4 adapter.
 import { skillShareStatus } from './skill-share.js'
@@ -49,7 +50,7 @@ import { BUILTIN_PACKS, install as installBuiltinPacks } from './builtin-packs.j
 const networkDirectoryOf = rt =>
   typeof rt.botNetwork?.directory === 'function' ? rt.botNetwork.directory() : []
 
-export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
+export { output }
 export const GROUP_REF = { type: 'string', required: true, description: 'Exact group chat name from list_bots' }
 
 function clonePlainJson(value, seen = new WeakSet()) {

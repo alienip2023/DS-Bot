@@ -50,8 +50,9 @@ function start(config, { services = {}, team = TEAM } = {}) {
       }))
       return response.json()
     },
-    stop: () => {
-      rmSync(home, { recursive: true, force: true })
+    stop: async () => {
+      await ctx.dispose()
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     },
   }
 }
@@ -332,8 +333,7 @@ test('browserDownloadGraceMs from the config reaches the browser session', async
       clearTimeout(timer)
       t.mock.timers.reset()
     }
-    await ctx.dispose()
-    stop()
+    await stop()
     delete globalThis[key]
     rmSync(stub, { recursive: true, force: true })
   })

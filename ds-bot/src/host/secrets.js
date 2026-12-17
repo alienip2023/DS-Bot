@@ -18,7 +18,7 @@ import { createDefaultProviderRegistry } from './secret-providers/registry.js'
 import { createSecretResolver } from './secret-providers/resolver.js'
 import { serviceOf } from './services.js'
 import { replaceFile, syncDir, syncDirRequired, writeFileFlushed } from './files.js'
-import { output } from './tools.js'
+import { output } from './output.js'
 
 export const GROUP_SCHEDULE_LOCKED = 'The vault is locked or unavailable. Open Settings → Secrets before scheduling a group message.'
 

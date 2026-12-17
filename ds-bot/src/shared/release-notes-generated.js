@@ -29,6 +29,28 @@ export const RELEASE_NOTES = [
     }
   },
   {
+    "version": "0.4.13-fork.189.rc.9",
+    "date": "2026-12-17",
+    "notes": {
+      "zh": {
+        "items": [
+          "修复宿主调度、密钥与工具模块之间的循环依赖",
+          "关闭浏览器测试运行时后再清理临时目录，减少 Windows 偶发失败",
+          "保留 DSH 0.3 官方 Computer use 集成与多 Bot 通信优化"
+        ],
+        "intro": "修复调度模块依赖并提升浏览器测试稳定性。"
+      },
+      "en": {
+        "items": [
+          "Break a circular import across scheduling, secrets and tool modules",
+          "Dispose browser test runtimes before removing temporary directories",
+          "Retain DSH 0.3 Computer use integration and multi-Bot messaging improvements"
+        ],
+        "intro": "Fixes host scheduling imports and improves browser test cleanup."
+      }
+    }
+  },
+  {
     "version": "0.4.13-fork.189.rc.8",
     "date": "2026-12-17",
     "notes": {
