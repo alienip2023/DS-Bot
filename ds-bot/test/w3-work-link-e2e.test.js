@@ -1642,3 +1642,71 @@ test('W3 multi-source interjections cross the hub both ways and keep each reply 
   for(const [world,own,otherA,otherB] of checks){const texts=delivered(world).map(d=>textOf(d.message));assert.equal(texts.filter(x=>x.includes(own)).length,1);assert.equal(texts.some(x=>x.includes(otherA)||x.includes(otherB)||x.includes('private ')||x.includes('duplicate')),false)}
   await settle()
 })
+
+
+test('W3 three Bot endpoints exchange simultaneous message streams across Hub and both nodes without crossing replies', { skip }, async t => {
+  const { hub, n10, n11 } = await cluster(t)
+  const { botOfRef, postFrame, refOf } = await import('../src/host/bot-link.js')
+  const hubNet = hub.ctx.get('remote-agent:bot-network')
+  const endpoints = [
+    { id: 'hub', world: hub, network: hubNet, botId: 'chief' },
+    { id: 'node010', world: n10.w, network: n10.network, botId: 'e10' },
+    { id: 'node011', world: n11.w, network: n11.network, botId: 'e11' },
+  ]
+  const requests = new Set(), replies = new Set(), failures = []
+  const paths = [[0, 1], [0, 2], [1, 0], [2, 0], [1, 2], [2, 1]]
+  const batch = 8
+  let start
+  const dispose = []
+  for (const endpoint of endpoints) {
+    for (const [i] of paths.entries()) {
+      const type = `test/bot-burst/${i}`
+      dispose.push(endpoint.network.onReliable(type, message => {
+        const data = message.data
+        const sender = botOfRef(endpoint.world.rt, data.from)
+        const target = botOfRef(endpoint.world.rt, data.to)
+        if (message.from !== data.from.nodeId || data.to.nodeId !== endpoint.id || !sender || !target
+          || JSON.stringify(refOf(endpoint.world.rt, target)) !== JSON.stringify(data.to)) {
+          failures.push(`bad request route ${data.id}`)
+          return
+        }
+        if (requests.has(data.id)) { failures.push(`duplicate request ${data.id}`); return }
+        requests.add(data.id)
+        postFrame(endpoint.world.rt, message.from, `${type}/reply`, {
+          id: data.id, from: data.to, to: data.from, text: `reply:${data.id}`,
+        })
+      }))
+      dispose.push(endpoint.network.onReliable(`${type}/reply`, message => {
+        const data = message.data
+        const sender = botOfRef(endpoint.world.rt, data.from)
+        const target = botOfRef(endpoint.world.rt, data.to)
+        if (message.from !== data.from.nodeId || data.to.nodeId !== endpoint.id || !sender || !target
+          || JSON.stringify(refOf(endpoint.world.rt, target)) !== JSON.stringify(data.to)
+          || data.text !== `reply:${data.id}`) {
+          failures.push(`misrouted reply ${data.id}`)
+          return
+        }
+        if (replies.has(data.id)) { failures.push(`duplicate reply ${data.id}`); return }
+        replies.add(data.id)
+      }))
+    }
+  }
+  t.after(() => { for (const off of dispose.reverse()) off?.() })
+  const refs = endpoints.map(endpoint => refOf(endpoint.world.rt, endpoint.world.rt.botOf(endpoint.botId)))
+  const messages = paths.flatMap(([from, to], path) => Array.from({ length: batch }, (_, seq) => ({
+    id: `burst-${path}-${seq}`, path, seq, from: refs[from], to: refs[to], text: `message-${path}-${seq}`,
+  })))
+  assert.equal(messages.length, 48)
+  const pending = () => hubNet.reliablePending().length + n10.network.reliablePending().length + n11.network.reliablePending().length
+  start = performance.now()
+  for (const message of messages) {
+    const endpoint = endpoints.find(entry => entry.id === message.from.nodeId)
+    if (!postFrame(endpoint.world.rt, message.to.nodeId, `test/bot-burst/${message.path}`, message)) failures.push(`send rejected ${message.id}`)
+  }
+  await until(() => requests.size === messages.length && replies.size === messages.length && pending() === 0, 'all parallel Bot messages and replies')
+  const elapsed = performance.now() - start
+  assert.deepEqual([...requests].sort(), messages.map(message => message.id).sort())
+  assert.deepEqual([...replies].sort(), messages.map(message => message.id).sort())
+  assert.deepEqual(failures, [])
+  t.diagnostic(`48 parallel Bot messages across six Hub/node directions: ${Math.round(elapsed)} ms, zero duplicates, zero cross-routed replies`)
+})
