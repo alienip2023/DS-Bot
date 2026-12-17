@@ -34,8 +34,9 @@ export const RELEASE_NOTES = [
     "notes": {
       "en": {
         "items": [
+          "Accepted request-scoped Main-chat interjections during an active user turn while preserving independently addressed replies and queued follow-ups.",
           "Large multi-Bot directory paging with stable peer identity lookup and isolated page retries.",
-          "message_bot when=interject mode for request-scoped questions to a busy Main turn. Replies use reply_to_exchange and cannot answer another sender's request.",
+          "message_bot when=interject mode for request-scoped questions to a busy Main turn. Replies use reply_to_exchange, remain isolated by sender, and unanswered requests continue on the next turn.",
           "Remote directory peers no longer trigger local Session-tail or scheduler scans."
         ]
       }

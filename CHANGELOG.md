@@ -13,7 +13,7 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 ### Added
 
 - Large multi-Bot directory paging with stable peer identity lookup and isolated page retries.
-- `message_bot` `when=interject` mode for request-scoped questions to a busy Main turn. Replies use `reply_to_exchange` and cannot answer another sender's request.
+- `message_bot` `when=interject` mode for request-scoped questions to a busy Main turn. Replies use `reply_to_exchange`, remain isolated by sender, and unanswered requests continue on the next turn.
 
 ### Fixed
 

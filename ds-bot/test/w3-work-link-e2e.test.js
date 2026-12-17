@@ -1607,3 +1607,38 @@ for (const deferLast of [false, true]) test(`concurrent interjections share a bu
   }
   t.diagnostic(`admitMs=${Math.round(admitted - start)} completeMs=${Math.round(performance.now() - start)}`)
 })
+
+test('W3 multi-source interjections cross the hub both ways and keep each reply in its sender chat', { skip }, async t => {
+  const { hub, n10, n11 } = await cluster(t)
+  const turnsOpen = [userTurn(hub, 'chief', 'keep reviewing'), userTurn(n10.w, 'e10', 'keep coding'), userTurn(n11.w, 'e11', 'keep researching')]
+  await Promise.all([
+    messageBot(n10.w.rt, 'e10', 'Chief', 'urgent from e10', 'multi-e10', 'interject'),
+    messageBot(n11.w.rt, 'e11', 'Chief', 'urgent from e11', 'multi-e11', 'interject'),
+    messageBot(hub.rt, 'chief', 'Exec10', 'urgent from chief', 'multi-chief', 'interject'),
+  ])
+  await until(()=>hub.steers.filter(d=>d.sessionId==='chief').length===2 && n10.w.steers.filter(d=>d.sessionId==='e10').length===1,'all cross-node interjections entered active Main turns')
+  const requests=new Map()
+  for(const [world,sessionId,running] of [[hub,'chief',turnsOpen[0]],[n10.w,'e10',turnsOpen[1]]]) {
+    for(const item of world.steers.filter(d=>d.sessionId===sessionId)) {
+      const id=item.message.source.exchangeId
+      assert.equal(item.message.source.interject,true)
+      requests.set(id,{to:item.message.source.senderName,receiver:world,sessionId,entry:item})
+      running.take(item.message)
+    }
+  }
+  assert.equal(requests.size,3)
+  const requestFor=name=>{const found=[...requests.entries()].find(([,request])=>request.to===name);assert.ok(found,`request from ${name}`);return found[0]}
+  const fromE10=requestFor('Exec10'),fromE11=requestFor('Exec11'),fromChief=requestFor('Chief')
+  const reply=(to,id,text)=>(to.rt??to).teamTools.find(tool=>tool.name==='message_bot').execute({to:requests.get(id).to,reply_to_exchange:id,message:text},{agent:{id:to===hub?'chief':'e10'},callId:'multi-reply',signal:new AbortController().signal})
+  assert.match(await reply(hub,fromE11,'reply-e11'),/Replied to/)
+  assert.match(await reply(n10.w.rt,fromChief,'reply-chief'),/Replied to/)
+  assert.match(await reply(hub,fromE10,'reply-e10'),/Replied to/)
+  assert.match(await reply(hub,fromE10,'duplicate'),/not active/i)
+  // Finish the receiver turns with unrelated private text; only each addressed result may return.
+  const chiefBusy=turnsOpen[0],e10Busy=turnsOpen[1],e11Busy=turnsOpen[2]
+  chiefBusy.end('private chief continuation');e10Busy.end('private e10 continuation');e11Busy.end('private e11 continuation')
+  await until(()=>delivered(n10.w).some(d=>textOf(d.message).includes('reply-e10')) && delivered(n11.w).some(d=>textOf(d.message).includes('reply-e11')) && delivered(hub).some(d=>textOf(d.message).includes('reply-chief')),'all three addressed replies returned')
+  const checks=[[n10.w,'reply-e10','reply-e11','reply-chief'],[n11.w,'reply-e11','reply-e10','reply-chief'],[hub,'reply-chief','reply-e10','reply-e11']]
+  for(const [world,own,otherA,otherB] of checks){const texts=delivered(world).map(d=>textOf(d.message));assert.equal(texts.filter(x=>x.includes(own)).length,1);assert.equal(texts.some(x=>x.includes(otherA)||x.includes(otherB)||x.includes('private ')||x.includes('duplicate')),false)}
+  await settle()
+})

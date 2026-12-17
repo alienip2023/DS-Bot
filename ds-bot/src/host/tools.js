@@ -1533,7 +1533,7 @@ export function install(rt) {
         // one here fails with `session "…" not found` before delivery.js can route it. Hand
         // the request straight to deliver(), whose joined / remote-worker branches own the
         // wire; the read-only peer list keeps its refusal above and never reaches this path.
-        if (target.origin === 'joined' || (target.type === 'remote-worker' && target.origin !== 'joined')) {
+        if (when !== 'interject' && (target.origin === 'joined' || (target.type === 'remote-worker' && target.origin !== 'joined'))) {
           const exchangeId = randomUUID()
           const { fromPart } = callerPart(exec)
           if (!toUser) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work, fromPart, imOrigin })
