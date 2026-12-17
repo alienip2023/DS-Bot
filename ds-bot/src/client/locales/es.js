@@ -1468,7 +1468,7 @@ export const ES = {
   'Share {name} with node Bots': 'Compartir {name} con los Bots de los nodos',
   'Shared: every Bot on the joined nodes can use it': 'Compartida: todos los Bots de los nodos unidos pueden usarla',
   'Not shared: it stays on this machine': 'No compartida: se queda en esta máquina',
-  'A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.': 'Cada nodo guarda una copia, cifrada como sus propias claves. Si lo desactivas o borras la clave, los nodos la descartan en unos segundos.',
+  'A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.': 'La clave compartida solo queda en la memoria del nodo, no en un archivo local, y se solicita de nuevo al reiniciar. Desactiva el uso compartido o elimínala para retirarla en unos segundos.',
   'This key comes from the hub. Change or delete it there; every Bot of this node can use it.': 'Esta clave viene del hub. Cámbiala o bórrala allí; todos los Bots de este nodo pueden usarla.',
   'From the hub': 'Del hub',
   'Shared with nodes': 'Compartida con nodos',

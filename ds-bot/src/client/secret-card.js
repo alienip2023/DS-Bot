@@ -325,7 +325,7 @@ function NodesEditor({ secret, onSave, disabled = false }) {
     h('label', { className: 'bt-secret-radio' },
       h('input', { type: 'checkbox', checked: on, disabled, 'aria-label': t('Share {name} with node Bots', { name: secret.name }), onChange: event => { if (!disabled) onSave(event.target.checked) } }),
       on ? t('Shared: every Bot on the joined nodes can use it') : t('Not shared: it stays on this machine')),
-    on ? h('div', { className: 'bt-set-hint' }, t('A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.')) : null)
+    on ? h('div', { className: 'bt-set-hint' }, t('The key stays in node memory and is not written to disk. Nodes request it again after restart. Turn this off or delete the key and nodes drop it within seconds.')) : null)
 }
 
 function PurposeEditor({ secret, onSave, disabled = false }) {

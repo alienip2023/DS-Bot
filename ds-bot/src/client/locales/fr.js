@@ -1450,7 +1450,7 @@ export const FR = {
   "Share {name} with node Bots": "Partager {name} avec les Bots des nœuds",
   "Shared: every Bot on the joined nodes can use it": "Partagée : tous les Bots des nœuds rattachés peuvent l'utiliser",
   "Not shared: it stays on this machine": "Non partagée : elle reste sur cette machine",
-  "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "Chaque nœud en garde une copie, chiffrée comme ses propres clés. Si vous désactivez l'option ou supprimez la clé, les nœuds l'abandonnent en quelques secondes.",
+  "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "La clé reste uniquement en mémoire du nœud, sans fichier local, et est redemandée au redémarrage. Désactivez le partage ou supprimez-la pour la retirer sous quelques secondes.",
   "This key comes from the hub. Change or delete it there; every Bot of this node can use it.": "Cette clé vient du hub. Modifiez-la ou supprimez-la là-bas ; tous les Bots de ce nœud peuvent l'utiliser.",
   "From the hub": "Du hub",
   "Shared with nodes": "Partagée avec les nœuds",

@@ -133,7 +133,7 @@ var init_zh = __esm({
       "Share {name} with node Bots": "把 {name} 共享给节点 Bot",
       "Shared: every Bot on the joined nodes can use it": "已共享：已加入的节点上的所有 Bot 都能用",
       "Not shared: it stays on this machine": "未共享：只留在这台机器上",
-      "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "每个节点上会保存一份，和它自己的密钥一样加密保存。关掉开关或删除密钥后，节点会在几秒内丢掉它。",
+      "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "共享密钥仅保存在节点内存，不写入本地密钥文件；节点重启后重新获取。关闭共享或删除密钥后，节点会在几秒内移除它。",
       "This key comes from the hub. Change or delete it there; every Bot of this node can use it.": "这个密钥来自 hub。请在 hub 上修改或删除；本节点的所有 Bot 都能用它。",
       "From the hub": "来自 hub",
       "Shared with nodes": "已共享给节点",
@@ -5643,7 +5643,7 @@ var init_ja = __esm({
       "Share {name} with node Bots": "{name} をノードの Bot と共有",
       "Shared: every Bot on the joined nodes can use it": "共有中：参加しているノードのすべての Bot が使えます",
       "Not shared: it stays on this machine": "共有していません：このマシンにだけ残ります",
-      "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "各ノードに、そのノード自身のキーと同じく暗号化したコピーを保存します。オフにするかキーを削除すると、ノードは数秒以内にそれを破棄します。",
+      "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "共有キーはノードのメモリ内だけに保持され、ローカルのキー ファイルには書き込みません。再起動後に再取得します。共有をオフにするか削除すると、数秒以内にノードから削除されます。",
       "This key comes from the hub. Change or delete it there; every Bot of this node can use it.": "このキーはハブから届いたものです。変更や削除はハブで行ってください。このノードのすべての Bot が使えます。",
       "From the hub": "ハブから",
       "Shared with nodes": "ノードと共有中",
@@ -10278,7 +10278,7 @@ var init_ko = __esm({
       "Share {name} with node Bots": "{name}을(를) 노드 Bot과 공유",
       "Shared: every Bot on the joined nodes can use it": "공유 중: 참여한 노드의 모든 Bot이 사용할 수 있습니다",
       "Not shared: it stays on this machine": "공유 안 함: 이 컴퓨터에만 남습니다",
-      "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "각 노드에 해당 노드 자체 키와 같은 방식으로 암호화된 사본이 저장됩니다. 끄거나 키를 삭제하면 노드가 몇 초 안에 삭제합니다.",
+      "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "공유 키는 노드 메모리에만 보관되고 로컬 키 파일에는 기록되지 않습니다. 재시작 후 다시 요청하며 공유를 끄거나 삭제하면 몇 초 안에 제거됩니다.",
       "This key comes from the hub. Change or delete it there; every Bot of this node can use it.": "이 키는 허브에서 온 것입니다. 변경하거나 삭제하려면 허브에서 하세요. 이 노드의 모든 Bot이 사용할 수 있습니다.",
       "From the hub": "허브에서 옴",
       "Shared with nodes": "노드와 공유됨",
@@ -14925,7 +14925,7 @@ var init_es = __esm({
       "Share {name} with node Bots": "Compartir {name} con los Bots de los nodos",
       "Shared: every Bot on the joined nodes can use it": "Compartida: todos los Bots de los nodos unidos pueden usarla",
       "Not shared: it stays on this machine": "No compartida: se queda en esta máquina",
-      "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "Cada nodo guarda una copia, cifrada como sus propias claves. Si lo desactivas o borras la clave, los nodos la descartan en unos segundos.",
+      "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "La clave compartida solo queda en la memoria del nodo, no en un archivo local, y se solicita de nuevo al reiniciar. Desactiva el uso compartido o elimínala para retirarla en unos segundos.",
       "This key comes from the hub. Change or delete it there; every Bot of this node can use it.": "Esta clave viene del hub. Cámbiala o bórrala allí; todos los Bots de este nodo pueden usarla.",
       "From the hub": "Del hub",
       "Shared with nodes": "Compartida con nodos",
@@ -19539,7 +19539,7 @@ var init_fr = __esm({
       "Share {name} with node Bots": "Partager {name} avec les Bots des nœuds",
       "Shared: every Bot on the joined nodes can use it": "Partagée : tous les Bots des nœuds rattachés peuvent l'utiliser",
       "Not shared: it stays on this machine": "Non partagée : elle reste sur cette machine",
-      "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "Chaque nœud en garde une copie, chiffrée comme ses propres clés. Si vous désactivez l'option ou supprimez la clé, les nœuds l'abandonnent en quelques secondes.",
+      "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "La clé reste uniquement en mémoire du nœud, sans fichier local, et est redemandée au redémarrage. Désactivez le partage ou supprimez-la pour la retirer sous quelques secondes.",
       "This key comes from the hub. Change or delete it there; every Bot of this node can use it.": "Cette clé vient du hub. Modifiez-la ou supprimez-la là-bas ; tous les Bots de ce nœud peuvent l'utiliser.",
       "From the hub": "Du hub",
       "Shared with nodes": "Partagée avec les nœuds",
@@ -24174,7 +24174,7 @@ var init_de = __esm({
       "Share {name} with node Bots": "{name} mit Bots der Knoten teilen",
       "Shared: every Bot on the joined nodes can use it": "Geteilt: alle Bots der verbundenen Knoten können ihn nutzen",
       "Not shared: it stays on this machine": "Nicht geteilt: bleibt auf diesem Rechner",
-      "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "Jeder Knoten speichert eine Kopie, verschlüsselt wie seine eigenen Schlüssel. Schaltest du dies aus oder löschst den Schlüssel, verwerfen die Knoten ihn innerhalb weniger Sekunden.",
+      "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "Der freigegebene Schlüssel bleibt nur im Arbeitsspeicher des Knotens, nicht in einer lokalen Schlüsseldatei, und wird nach einem Neustart erneut angefordert. Deaktiviere die Freigabe oder lösche ihn, damit er binnen Sekunden entfernt wird.",
       "This key comes from the hub. Change or delete it there; every Bot of this node can use it.": "Dieser Schlüssel stammt vom Hub. Ändere oder lösche ihn dort; alle Bots dieses Knotens können ihn nutzen.",
       "From the hub": "Vom Hub",
       "Shared with nodes": "Mit Knoten geteilt",
@@ -68070,7 +68070,7 @@ function NodesEditor({ secret, onSave, disabled = false }) {
       } }),
       on2 ? t("Shared: every Bot on the joined nodes can use it") : t("Not shared: it stays on this machine")
     ),
-    on2 ? (0, import_react43.createElement)("div", { className: "bt-set-hint" }, t("A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.")) : null
+    on2 ? (0, import_react43.createElement)("div", { className: "bt-set-hint" }, t("The key stays in node memory and is not written to disk. Nodes request it again after restart. Turn this off or delete the key and nodes drop it within seconds.")) : null
   );
 }
 function PurposeEditor({ secret, onSave, disabled = false }) {
@@ -107499,26 +107499,46 @@ var RELEASE_NOTES = [
     }
   },
   {
-    "version": "0.4.13-fork.189.rc.11",
+    "version": "0.4.13-fork.189.rc.12",
     "date": "2026-12-17",
     "notes": {
       "zh": {
         "items": [
           "节点可本机运行共享工具，无须 Hub 代执行。",
-          "授权密钥自动同步，撤销后从节点移除。",
+          "共享密钥只留在节点内存，重启后重新获取。",
           "修复 Bot 市场无法加载模板的问题。",
-          "批准后可更新其他 Bot 正在使用的技能。"
+          "批准后可更新其他 Bot 正在使用的技能。",
+          "修复节点共享密钥明文落盘问题。"
         ],
         "intro": "共享能力现可在获授权的节点本机运行。"
       },
       "en": {
         "items": [
           "Nodes can run shared tools locally instead of routing calls through the Hub.",
-          "Explicitly shared credentials sync to nodes and are removed when access is revoked.",
+          "Shared credentials stay in node memory and are fetched again after restart.",
           "Fix the Bot Market loading error and add retry for catalog failures.",
-          "Approved skill updates can change skills used by another Bot."
+          "Approved skill updates can change skills used by another Bot.",
+          "Fix plaintext persistence of node-shared credentials."
         ],
         "intro": "Shared capabilities can now run locally on authorized nodes."
+      }
+    }
+  },
+  {
+    "version": "0.4.13-fork.189.rc.11",
+    "date": "2026-12-17",
+    "notes": {
+      "zh": {
+        "items": [
+          "统一 main、release 标签与安装包版本。"
+        ],
+        "intro": "修正 rc.10 发布元数据并收紧共享密钥测试。"
+      },
+      "en": {
+        "items": [
+          "Keep main, the release tag, and the install package on one version."
+        ],
+        "intro": "Align the release tag and package metadata."
       }
     }
   },

@@ -1468,7 +1468,7 @@ export const DE = {
   'Share {name} with node Bots': '{name} mit Bots der Knoten teilen',
   'Shared: every Bot on the joined nodes can use it': 'Geteilt: alle Bots der verbundenen Knoten können ihn nutzen',
   'Not shared: it stays on this machine': 'Nicht geteilt: bleibt auf diesem Rechner',
-  'A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.': 'Jeder Knoten speichert eine Kopie, verschlüsselt wie seine eigenen Schlüssel. Schaltest du dies aus oder löschst den Schlüssel, verwerfen die Knoten ihn innerhalb weniger Sekunden.',
+  'A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.': 'Der freigegebene Schlüssel bleibt nur im Arbeitsspeicher des Knotens, nicht in einer lokalen Schlüsseldatei, und wird nach einem Neustart erneut angefordert. Deaktiviere die Freigabe oder lösche ihn, damit er binnen Sekunden entfernt wird.',
   'This key comes from the hub. Change or delete it there; every Bot of this node can use it.': 'Dieser Schlüssel stammt vom Hub. Ändere oder lösche ihn dort; alle Bots dieses Knotens können ihn nutzen.',
   'From the hub': 'Vom Hub',
   'Shared with nodes': 'Mit Knoten geteilt',

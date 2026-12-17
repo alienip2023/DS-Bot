@@ -1648,6 +1648,32 @@ test('redactor handles large multiline secrets past V8 RegExp size limits withou
   assert.equal(manyRedact(`hit ${many[17].value.replace(/\n/g, '\r\n')} ok`), 'hit [secret:KEY_17] ok')
 })
 
+test('legacy Hub-imported keys are migrated out of plaintext files on load', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-legacy-hub-secret-'))
+  const value = fresh()
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [
+    { name: 'LEGACY_HUB_KEY', value, purpose: 'legacy imported', scope: 'all', requestedBy: null, createdAt: 1, updatedAt: 2, sharedFrom: 'hub' },
+    { name: 'LOCAL_KEY', value: fresh(), purpose: 'local', scope: 'all', requestedBy: null, createdAt: 1, updatedAt: 2 },
+  ] }))
+  const bench = start({ home, restart: true })
+  t.after(bench.stop)
+  await rt.loadSecrets()
+  assert.equal(rt.secretValue('LEGACY_HUB_KEY'), undefined, 'a restart does not trust a stale Hub-imported disk copy before reauthorization')
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const disk = readFileSync(join(home, 'secrets.json'), 'utf8')
+    if (!disk.includes(value)) break
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  const migrated = readFileSync(join(home, 'secrets.json'), 'utf8')
+  assert.equal(migrated.includes(value), false, 'legacy imported plaintext is removed from the file')
+  assert.equal(JSON.parse(migrated).secrets.some(secret => secret.name === 'LEGACY_HUB_KEY'), false)
+  assert.equal(JSON.parse(migrated).secrets.some(secret => secret.name === 'LOCAL_KEY'), true, 'local secrets are preserved')
+  assert.deepEqual(await rt.applyHubSecrets([{ name: 'LEGACY_HUB_KEY', value, purpose: 'legacy imported' }]), { added: 1, removed: 0, kept: 0 })
+  assert.equal(rt.secretValue('LEGACY_HUB_KEY'), value, 'fresh Hub authorization makes the key available in memory')
+  assert.equal(readFileSync(join(home, 'secrets.json'), 'utf8').includes(value), false, 'reauthorization still does not persist it')
+})
+
 // ── keys shared with the nodes (fork.132) ──
 test('a key the hub shares is in the shell of every Bot on the node as $DSH_SECRET_X, redacted like its own, and goes with the hub\'s switch', async (t) => {
   const bench = start()
@@ -1655,6 +1681,23 @@ test('a key the hub shares is in the shell of every Bot on the node as $DSH_SECR
   const value = fresh()
   const counts = await rt.applyHubSecrets([{ name: 'ERP_KEY', value, purpose: 'ERP' }])
   assert.deepEqual(counts, { added: 1, removed: 0, kept: 0 })
+  const disk = readFileSync(join(bench.home, 'secrets.json'), 'utf8')
+  assert.equal(disk.includes(value), false, 'Hub-imported values are not persisted on a node')
+  assert.equal(JSON.parse(disk).secrets.some(secret => secret.name === 'ERP_KEY'), false, 'Hub-imported entries are absent from the local vault file')
+  const localValue = fresh()
+  await bench.call('secret-set', { name: 'LOCAL_AFTER_HUB', value: localValue, scope: 'all' })
+  let persisted = readFileSync(join(bench.home, 'secrets.json'), 'utf8')
+  assert.equal(persisted.includes(value), false, 'another local vault write cannot persist the Hub-imported value')
+  assert.equal(JSON.parse(persisted).secrets.some(secret => secret.name === 'ERP_KEY'), false)
+  assert.equal(JSON.parse(persisted).secrets.some(secret => secret.name === 'LOCAL_AFTER_HUB'), true, 'ordinary local keys still persist')
+  const passphrase = fresh()
+  assert.equal((await bench.call('secret-encrypt', { passphrase })).ok, true)
+  persisted = readFileSync(join(bench.home, 'secrets.json'), 'utf8')
+  assert.equal(persisted.includes(value), false, 'encrypting local keys does not write the Hub-imported value')
+  assert.equal((await bench.call('secret-decrypt', { passphrase })).ok, true)
+  persisted = readFileSync(join(bench.home, 'secrets.json'), 'utf8')
+  assert.equal(persisted.includes(value), false, 'decrypting local keys also leaves the Hub import out of the file')
+  assert.equal(rt.secretValue('ERP_KEY'), value, 'the in-memory shared value remains usable after vault rewrites')
   const command = 'erp --key "$DSH_SECRET_ERP_KEY"'
   for (const id of ['m1', 'b2', 'c3']) {
     assert.equal(bench.env(id, command).DSH_SECRET_ERP_KEY, value, id)
@@ -1667,6 +1710,9 @@ test('a key the hub shares is in the shell of every Bot on the node as $DSH_SECR
   assert.equal(rt.redactSecrets(`x ${value} y`).includes(value), false)
   // the hub took it back
   assert.deepEqual(await rt.applyHubSecrets([]), { added: 0, removed: 1, kept: 0 })
+  persisted = readFileSync(join(bench.home, 'secrets.json'), 'utf8')
+  assert.equal(persisted.includes(value), false)
+  assert.equal(JSON.parse(persisted).secrets.some(secret => secret.name === 'ERP_KEY'), false)
   for (const id of ['m1', 'b2', 'c3']) assert.equal(bench.env(id, command).DSH_SECRET_ERP_KEY, undefined, id)
   assert.equal(rt.redactSecrets(`x ${value} y`).includes(value), true, 'a key that is gone is no longer something to hide')
 })

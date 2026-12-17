@@ -29,26 +29,46 @@ export const RELEASE_NOTES = [
     }
   },
   {
-    "version": "0.4.13-fork.189.rc.11",
+    "version": "0.4.13-fork.189.rc.12",
     "date": "2026-12-17",
     "notes": {
       "zh": {
         "items": [
           "节点可本机运行共享工具，无须 Hub 代执行。",
-          "授权密钥自动同步，撤销后从节点移除。",
+          "共享密钥只留在节点内存，重启后重新获取。",
           "修复 Bot 市场无法加载模板的问题。",
-          "批准后可更新其他 Bot 正在使用的技能。"
+          "批准后可更新其他 Bot 正在使用的技能。",
+          "修复节点共享密钥明文落盘问题。"
         ],
         "intro": "共享能力现可在获授权的节点本机运行。"
       },
       "en": {
         "items": [
           "Nodes can run shared tools locally instead of routing calls through the Hub.",
-          "Explicitly shared credentials sync to nodes and are removed when access is revoked.",
+          "Shared credentials stay in node memory and are fetched again after restart.",
           "Fix the Bot Market loading error and add retry for catalog failures.",
-          "Approved skill updates can change skills used by another Bot."
+          "Approved skill updates can change skills used by another Bot.",
+          "Fix plaintext persistence of node-shared credentials."
         ],
         "intro": "Shared capabilities can now run locally on authorized nodes."
+      }
+    }
+  },
+  {
+    "version": "0.4.13-fork.189.rc.11",
+    "date": "2026-12-17",
+    "notes": {
+      "zh": {
+        "items": [
+          "统一 main、release 标签与安装包版本。"
+        ],
+        "intro": "修正 rc.10 发布元数据并收紧共享密钥测试。"
+      },
+      "en": {
+        "items": [
+          "Keep main, the release tag, and the install package on one version."
+        ],
+        "intro": "Align the release tag and package metadata."
       }
     }
   },

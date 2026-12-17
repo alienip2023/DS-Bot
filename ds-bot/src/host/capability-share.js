@@ -258,6 +258,7 @@ export function install(rt) {
   let retryTimer
   let tries = 0
   let wanted
+  let loadedSecretsRev
   let runtimeLoadedRev
   let wantedRuntimeRev
   let runtimePulling = false
@@ -316,7 +317,7 @@ export function install(rt) {
   async function takeSecrets(rev) {
     if (stopped || !REV.test(rev ?? '')) return
     wanted = rev   // the newest fingerprint heard of: a frame that comes while a pull runs is taken right after it
-    if (pulling || rt.state.hubSecrets?.rev === rev) return
+    if (pulling || loadedSecretsRev === rev) return
     pulling = true
     clearTimeout(retryTimer)
     let done = false
@@ -331,6 +332,7 @@ export function install(rt) {
       const counts = await rt.applyHubSecrets(list)
       rt.state.hubSecrets = { rev, names: list.map(item => item?.name).filter(name => typeof name === 'string').sort(), at: Date.now() }
       await rt.save?.()
+      loadedSecretsRev = rev
       if (counts.kept > 0) rt.warn?.('ds-bot: %d key(s) the hub shares were not taken: this node has its own of the same name', counts.kept)
       done = true
     } catch (error) {

@@ -1450,7 +1450,7 @@ export const JA = {
   "Share {name} with node Bots": "{name} をノードの Bot と共有",
   "Shared: every Bot on the joined nodes can use it": "共有中：参加しているノードのすべての Bot が使えます",
   "Not shared: it stays on this machine": "共有していません：このマシンにだけ残ります",
-  "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "各ノードに、そのノード自身のキーと同じく暗号化したコピーを保存します。オフにするかキーを削除すると、ノードは数秒以内にそれを破棄します。",
+  "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "共有キーはノードのメモリ内だけに保持され、ローカルのキー ファイルには書き込みません。再起動後に再取得します。共有をオフにするか削除すると、数秒以内にノードから削除されます。",
   "This key comes from the hub. Change or delete it there; every Bot of this node can use it.": "このキーはハブから届いたものです。変更や削除はハブで行ってください。このノードのすべての Bot が使えます。",
   "From the hub": "ハブから",
   "Shared with nodes": "ノードと共有中",

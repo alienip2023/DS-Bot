@@ -634,15 +634,22 @@ export function install(rt) {
     if (loaded !== null && shouldReload()) loaded = null
     return loaded ??= readSecrets()
   }
+  const stripLegacyHubImports = parsed => {
+    if (loadedReadOnly || !parsed?.secrets?.some(secret => secret?.sharedFrom === 'hub')) return
+    queueMicrotask(() => {
+      void persist().catch(error => rt.warn('ds-bot: legacy node-shared keys could not be removed from the local secrets file: %s', reason(error)))
+    })
+  }
   // The parsed body becomes the map. Only entries that name a key are kept.
   const fillSecrets = (parsed) => {
+    const hubImported = [...secrets.values()].filter(secret => secret.sharedFrom === 'hub')
     secrets.clear()
     groupTombstones = (Array.isArray(parsed.groupTombstones) ? parsed.groupTombstones : [])
       .filter(entry => SECRET_NAME.test(entry?.name ?? '') && typeof entry.purpose === 'string'
         && (entry.value === undefined || typeof entry.value === 'string') && Array.isArray(entry.bots)
         && (entry.rooms === undefined || Array.isArray(entry.rooms) && entry.rooms.every(id => typeof id === 'string')))
     for (const entry of parsed.secrets) {
-      if (!SECRET_NAME.test(entry?.name ?? '')) continue
+      if (!SECRET_NAME.test(entry?.name ?? '') || entry.sharedFrom === 'hub') continue
       const common = {
         name: entry.name,
         purpose: typeof entry.purpose === 'string' ? entry.purpose : '',
@@ -672,6 +679,7 @@ export function install(rt) {
         })
       }
     }
+    for (const secret of hubImported) if (!secrets.has(secret.name)) secrets.set(secret.name, secret)
   }
   const setPlaintext = () => {
     store.mode = 'plaintext'
@@ -763,6 +771,7 @@ export function install(rt) {
       store.source = source ?? 'user'
       blocked = undefined
       fillSecrets(payload)
+      stripLegacyHubImports(payload)
       if (!loadedReadOnly) try { chmodSync(path, 0o600) } catch {}
       notify({ declare })
       return
@@ -804,6 +813,7 @@ export function install(rt) {
     blocked = undefined
     setPlaintext()
     fillSecrets(parsed)
+    stripLegacyHubImports(parsed)
     if (!loadedReadOnly) try { chmodSync(path, 0o600) } catch {}
     notify({ declare })
   }
@@ -864,7 +874,7 @@ export function install(rt) {
         if (currentReadOnly !== undefined) throw Object.assign(new Error(currentReadOnly), { code: 'bot/read-only' })
       }
     }
-    const payload = { version: 1, secrets: [...secrets.values()], ...(groupTombstones.length > 0 ? { groupTombstones } : {}) }
+    const payload = { version: 1, secrets: [...secrets.values()].filter(secret => secret.sharedFrom !== 'hub'), ...(groupTombstones.length > 0 ? { groupTombstones } : {}) }
     let snapshot
     try {
       snapshot = JSON.stringify(store.mode === 'encrypted' ? encryptSecrets(payload, store.passphrase) : payload, null, 2)
@@ -1922,8 +1932,8 @@ export function install(rt) {
       .map(secret => ({ name: secret.name, value: secret.value, purpose: secret.purpose }))
   }
 
-  // On a node: take what the hub shares. A key the hub no longer shares goes; a key of the node's own with the same
-  // name is never replaced. Kept like any key (encrypted when the store is), usable by every Bot of the node.
+  // On a node: keep shared values in memory only. A key the hub no longer shares goes; a key of the node's own with
+  // the same name is never replaced. The hub sends values again after restart over the authenticated channel.
   // Returns counts only.
   function applyHubSecrets(list) {
     return mutate(async () => {

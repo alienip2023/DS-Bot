@@ -85,7 +85,7 @@ export const ZH = {
   "Share {name} with node Bots": "把 {name} 共享给节点 Bot",
   "Shared: every Bot on the joined nodes can use it": "已共享：已加入的节点上的所有 Bot 都能用",
   "Not shared: it stays on this machine": "未共享：只留在这台机器上",
-  "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "每个节点上会保存一份，和它自己的密钥一样加密保存。关掉开关或删除密钥后，节点会在几秒内丢掉它。",
+  "A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.": "共享密钥仅保存在节点内存，不写入本地密钥文件；节点重启后重新获取。关闭共享或删除密钥后，节点会在几秒内移除它。",
   "This key comes from the hub. Change or delete it there; every Bot of this node can use it.": "这个密钥来自 hub。请在 hub 上修改或删除；本节点的所有 Bot 都能用它。",
   "From the hub": "来自 hub",
   "Shared with nodes": "已共享给节点",

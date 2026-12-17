@@ -1468,7 +1468,7 @@ export const KO = {
   'Share {name} with node Bots': '{name}을(를) 노드 Bot과 공유',
   'Shared: every Bot on the joined nodes can use it': '공유 중: 참여한 노드의 모든 Bot이 사용할 수 있습니다',
   'Not shared: it stays on this machine': '공유 안 함: 이 컴퓨터에만 남습니다',
-  'A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.': '각 노드에 해당 노드 자체 키와 같은 방식으로 암호화된 사본이 저장됩니다. 끄거나 키를 삭제하면 노드가 몇 초 안에 삭제합니다.',
+  'A copy is kept on each node, encrypted there like its own keys. Turn this off or delete the key and the nodes drop it within seconds.': '공유 키는 노드 메모리에만 보관되고 로컬 키 파일에는 기록되지 않습니다. 재시작 후 다시 요청하며 공유를 끄거나 삭제하면 몇 초 안에 제거됩니다.',
   'This key comes from the hub. Change or delete it there; every Bot of this node can use it.': '이 키는 허브에서 온 것입니다. 변경하거나 삭제하려면 허브에서 하세요. 이 노드의 모든 Bot이 사용할 수 있습니다.',
   'From the hub': '허브에서 옴',
   'Shared with nodes': '노드와 공유됨',
