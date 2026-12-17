@@ -1710,3 +1710,44 @@ test('W3 three Bot endpoints exchange simultaneous message streams across Hub an
   assert.deepEqual(failures, [])
   t.diagnostic(`48 parallel Bot messages across six Hub/node directions: ${Math.round(elapsed)} ms, zero duplicates, zero cross-routed replies`)
 })
+
+
+test('W3 twenty-four concurrent interjections stay in one active session and return independent answers', { skip }, async t => {
+  const { hub, n10, n11 } = await cluster(t)
+  const receiver = n10.w
+  const busy = userTurn(receiver, 'e10', 'private foreground work')
+  const a = userTurn(hub, 'chief', 'request twelve checks')
+  const b = userTurn(n11.w, 'e11', 'request twelve other checks')
+  const requests = Array.from({ length: 24 }, (_, i) => ({ i, world: i % 2 ? n11.w : hub, bot: i % 2 ? 'e11' : 'chief', name: i % 2 ? 'Exec11' : 'Chief' }))
+  const started = performance.now()
+  await Promise.all(requests.map(({ i, world, bot }) => messageBot(world.rt, bot, 'Exec10', `fan-in question ${i}`, `fan-in-${i}`, 'interject')))
+  a.end('requested twelve checks')
+  b.end('requested twelve other checks')
+  await until(() => receiver.steers.length === requests.length, 'all twenty-four messages entered the same active session', 10000)
+  const admitted = performance.now()
+  const ids = new Set()
+  for (const item of receiver.steers) {
+    assert.equal(item.sessionId, 'e10')
+    assert.equal(item.message.source.interject, true)
+    assert.equal(ids.has(item.message.source.exchangeId), false)
+    ids.add(item.message.source.exchangeId)
+    busy.take(item.message)
+  }
+  const tool = receiver.rt.teamTools.find(tool => tool.name === 'message_bot')
+  const answers = receiver.steers.slice().reverse().map(({ message }, i) => ({
+    to: message.source.senderName, message: `isolated-answer-${i}-end`, reply_to_exchange: message.source.exchangeId,
+  }))
+  for (const args of answers) assert.match(await tool.execute(args, { agent: { id: 'e10' }, callId: args.reply_to_exchange, signal: new AbortController().signal }), /replied/i)
+  await until(() => [[hub, 'Chief'], [n11.w, 'Exec11']].every(([world, name]) => answers.filter(answer => answer.to === name).every(answer => delivered(world).some(item => textOf(item.message).includes(answer.message)))), 'each source received all twelve addressed answers', 10000)
+  const duplicate = answers[0]
+  assert.match(await tool.execute(duplicate, { agent: { id: 'e10' }, callId: 'duplicate', signal: new AbortController().signal }), /not active/i)
+  busy.end('private foreground continuation')
+  await settle()
+  assert.equal(receiver.followups.length, 0)
+  for (const [world, name] of [[hub, 'Chief'], [n11.w, 'Exec11']]) {
+    const texts = delivered(world).map(item => textOf(item.message))
+    for (const answer of answers) assert.equal(texts.filter(text => text.includes(answer.message)).length, answer.to === name ? 1 : 0)
+    assert.equal(texts.some(text => text.includes('private foreground')), false)
+  }
+  t.diagnostic(`24 same-session interjections admitted in ${Math.round(admitted - started)} ms and independently answered in ${Math.round(performance.now() - started)} ms`)
+})

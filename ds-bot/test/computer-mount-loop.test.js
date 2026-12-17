@@ -11,7 +11,7 @@ import { output } from '../src/host/tools.js'
 
 const tick = (ms = 10) => new Promise(resolve => setTimeout(resolve, ms))
 
-async function bootHarness({ enabled = true, externalProvider = false, delayedTool = false, missingProviderPackages = [] } = {}) {
+async function bootHarness({ enabled = true, externalProvider = false, externalProviderName = 'cua-macos', delayedTool = false, missingProviderPackages = [] } = {}) {
   const root = new Context()
   await mountAgentLoopTestDependencies(root)
 
@@ -55,11 +55,11 @@ async function bootHarness({ enabled = true, externalProvider = false, delayedTo
     })
   }
 
-  const makeProvider = (withDelayedTool = false) => {
+  const makeProvider = (withDelayedTool = false, providerName = 'cua-macos') => {
     const plugin = (ctx) => {
       ctx.effect(() => {
         const disposers = [
-          ctx.computerUse.register('cua-macos'),
+          ctx.computerUse.register(providerName),
           ctx.systemPrompt.section({ name: 'computer-use:macos', order: 500, text: 'USE MACOS CUA' }),
         ]
         if (!withDelayedTool) {
@@ -92,7 +92,7 @@ async function bootHarness({ enabled = true, externalProvider = false, delayedTo
 
   if (externalProvider) {
     await root.plugin(makeRegistry()).await()
-    await root.plugin(makeProvider(delayedTool)).await()
+    await root.plugin(makeProvider(delayedTool, externalProviderName)).await()
   }
 
   root.provide('loader', {
@@ -322,6 +322,27 @@ test('refreshComputer prefers live registry agent when an undisposed old agent s
 
   const turn = await runTurn(newAgent, 'must stay masked')
   assert.deepEqual(turn.tools, [])
+})
+
+test('DSH 0.3 dsh-cua provider serves enabled Bots without taking a second provider slot', async (t) => {
+  const { root, rt, state, runTurn } = await bootHarness({ enabled: true, externalProvider: true, externalProviderName: 'dsh-cua' })
+  t.after(async () => root.fiber.dispose())
+
+  await tick(20)
+  assert.equal(rt.computerStatus().state, 'ready')
+  assert.equal(root.get('computerUse').providerName, 'dsh-cua')
+
+  const agent = await root.agentLoop.create(SessionId('bot-dsh-cua'), { provider: 'mock', model: 'm' })
+  state.bots['bot-dsh-cua'] = { id: 'bot-dsh-cua', name: 'DshCuaBot' }
+  await rt.save()
+  const allowed = await runTurn(agent, 'use official provider')
+  assert.deepEqual(allowed.tools, ['computer_handoff', 'cua'])
+  assert.match(allowed.sessionSystem, /## Using the computer/)
+
+  await rt.computerEndpoint('set-level', { botId: 'bot-dsh-cua', level: 'off' })
+  const denied = await runTurn(agent, 'per-Bot permission remains enforced')
+  assert.deepEqual(denied.tools, [])
+  assert.equal(root.get('computerUse').providerName, 'dsh-cua', 'DS Bot does not unmount DSH-owned provider')
 })
 
 test('plain DSH session keeps external computer provider tools when DS Bot switch is off', async (t) => {

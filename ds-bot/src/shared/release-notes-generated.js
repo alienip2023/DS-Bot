@@ -29,6 +29,28 @@ export const RELEASE_NOTES = [
     }
   },
   {
+    "version": "0.4.13-fork.189.rc.8",
+    "date": "2026-12-17",
+    "notes": {
+      "zh": {
+        "items": [
+          "突发多 Bot 通信更流畅，减少节点消息卡顿",
+          "同一会话可以同时接收多个独立插话请求",
+          "DSH 0.3 官方 Computer use 可供 Bot 使用，并保留逐 Bot 权限控制"
+        ],
+        "intro": "多节点消息更流畅，插话处理更灵活。"
+      },
+      "en": {
+        "items": [
+          "Reduced delays during burst messaging across Bot fleets",
+          "Multiple independent interjections can be handled in one session",
+          "Bots can use DSH 0.3 Computer use with per-Bot access controls"
+        ],
+        "intro": "Smoother fleet messaging and more flexible interjections."
+      }
+    }
+  },
+  {
     "version": "0.4.13-fork.189.rc.7",
     "date": "2026-12-17",
     "notes": {

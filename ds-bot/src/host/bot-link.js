@@ -122,11 +122,25 @@ function post(rt, nodeId, type, data, options) {
 export function postFrame(rt, nodeId, type, data) {
   try { return post(rt, nodeId, type, data) } catch { return false }
 }
+/** Durable awaitable admission, with compatibility for older AC installations. */
+async function postDurable(rt, nodeId, type, data, options) {
+  const network = networkOf(rt)
+  if (typeof network?.postAsync !== 'function') return post(rt, nodeId, type, data, options)
+  if (typeof nodeId !== 'string' || nodeId === '') return false
+  const sent = ownNodeId(rt) === HUB
+    ? await network.postAsync(nodeId, type, data, options)
+    : await network.postAsync(type, data, { ...options, ...(nodeId === HUB ? {} : { to: nodeId }) })
+  return sent !== false
+}
+
+export async function postFrameAsync(rt, nodeId, type, data) {
+  try { return await postDurable(rt, nodeId, type, data) } catch { return false }
+}
 // What two Bots of two nodes say to each other is also kept on the hub, where the user sees the whole team.
-function copyToHub(rt, nodeId, pair) {
+async function copyToHub(rt, nodeId, pair) {
   const own = ownNodeId(rt)
   if (own === undefined || own === HUB || nodeId === HUB) return
-  try { post(rt, HUB, 'team/pair', pair) } catch (error) { rt.warn?.('ds-bot: the hub copy of a message was not sent: %s', error?.message ?? error) }
+  try { await postDurable(rt, HUB, 'team/pair', pair) } catch (error) { rt.warn?.('ds-bot: the hub copy of a message was not sent: %s', error?.message ?? error) }
 }
 const notePair = async (rt, pair) => rt.recordPairMessage?.(pair)
 
@@ -214,8 +228,8 @@ async function sendPendingHandoff(rt, id, work) {
     const { rid, frame } = pending
     await notePair(rt, { from: work.from, to: work.to, id, role: 'request', text: frame.text })
     if (!wanted()) return false
-    if (!post(rt, remote.nodeId, 'work/handoff', frame, { rid })) return false
-    copyToHub(rt, remote.nodeId, { from: frame.from, to: frame.to, id, role: 'request', text: frame.text })
+    if (!await postDurable(rt, remote.nodeId, 'work/handoff', frame, { rid })) return false
+    await copyToHub(rt, remote.nodeId, { from: frame.from, to: frame.to, id, role: 'request', text: frame.text })
     delete remote.pendingHandoff
     await rt.save({ required: true })
     return true
@@ -261,11 +275,11 @@ async function sendPendingResult(rt, id, work) {
   try {
     await rt.save({ required: true })
     if (rt.state.works?.[id] !== work || rt.isStoppedWork?.(id)) return false
-    if (!post(rt, link.nodeId, 'work/result', { id, outcome, text, ...(artifacts !== undefined ? { artifacts } : {}) }, { rid })) return false
+    if (!await postDurable(rt, link.nodeId, 'work/result', { id, outcome, text, ...(artifacts !== undefined ? { artifacts } : {}) }, { rid })) return false
     await notePair(rt, { from: work.to, to: work.from, id: rid, role: 'reply', text, replyTo: id, outcome })
     await rt.markPairDelivered?.(work.to, work.from, rid)
     const me = rt.botOf(work.to)
-    if (me !== undefined && link.from !== undefined) copyToHub(rt, link.nodeId, { from: refOf(rt, me), to: link.from, id: rid, role: 'reply', text, replyTo: id, outcome })
+    if (me !== undefined && link.from !== undefined) await copyToHub(rt, link.nodeId, { from: refOf(rt, me), to: link.from, id: rid, role: 'reply', text, replyTo: id, outcome })
     if (rt.state.works?.[id] === work) rt.closeWork(id, me?.name ?? 'the other Bot', text)
     return true
   } finally {
@@ -327,7 +341,7 @@ async function sendPendingCancel(rt, id, pending) {
         void rt.kickScheduler?.().catch(error => rt.warn?.('ds-bot: resuming after cancelling %s failed: %s', id, error))
       }
     }
-    if (!post(rt, pending.nodeId, 'work/cancel', { id }, { rid: `${id}:cancel` })) return
+    if (!await postDurable(rt, pending.nodeId, 'work/cancel', { id }, { rid: `${id}:cancel` })) return
     delete rt.state.pendingWorkCancels[id]
     await rt.save({ required: true })
   } finally {
@@ -358,15 +372,15 @@ async function onHandoff(rt, msg) {
     return
   }
   if (rt.closedWorkOf?.(data.id) !== undefined) return
-  const refuse = text => {
-    if (!post(rt, msg.from, 'work/result', { id: data.id, outcome: 'failed', text }, { rid: `${data.id}:failed` })) {
+  const refuse = async text => {
+    if (!await postDurable(rt, msg.from, 'work/result', { id: data.id, outcome: 'failed', text }, { rid: `${data.id}:failed` })) {
       throw new Error('could not queue failed work result')
     }
   }
   // Its stop came first (the two took different ways, AC 0.4.40 direct links): it is not taken, and the asker hears so.
   if (wasCancelledAhead(rt, data.id, msg.from)) {
     await rt.save({ required: true })
-    if (!post(rt, msg.from, 'work/result', { id: data.id, outcome: 'stopped', text: 'Stopped before it started.' }, { rid: `${data.id}:stopped` })) {
+    if (!await postDurable(rt, msg.from, 'work/result', { id: data.id, outcome: 'stopped', text: 'Stopped before it started.' }, { rid: `${data.id}:stopped` })) {
       throw new Error('could not queue stopped work result')
     }
     ;(rt.state.stoppedWorks ??= {})[data.id] = Date.now()
@@ -376,11 +390,11 @@ async function onHandoff(rt, msg) {
   }
   const to = botOfRef(rt, data.to)
   if (to === undefined || isRemoteBot(to)) {
-    refuse(`${data.to?.name ?? 'That Bot'} is not on ${ownNodeId(rt) ?? 'this machine'} any more.`)
+    await refuse(`${data.to?.name ?? 'That Bot'} is not on ${ownNodeId(rt) ?? 'this machine'} any more.`)
     return
   }
   if (to.private === true) {
-    refuse('This Bot is private. Ask the user to pass the message on.')
+    await refuse('This Bot is private. Ask the user to pass the message on.')
     return
   }
   // Its stand-in may not be here yet (the team directory comes after the link): not handled, so not acked; the
@@ -392,11 +406,11 @@ async function onHandoff(rt, msg) {
   const chain = (Array.isArray(data.chain) ? data.chain : []).filter(ref => ref && typeof ref.id === 'string' && typeof ref.nodeId === 'string').slice(-CHAIN_MAX).map(ref => ({ id: ref.id, nodeId: ref.nodeId }))
   const own = refOf(rt, to)
   if (own !== undefined && chain.some(ref => sameRef(ref, own))) {
-    refuse(`Not taken: ${to.name} is already waiting for the result of this work, further up. It gets that answer by itself once the work is done; do not send the work back round.`)
+    await refuse(`Not taken: ${to.name} is already waiting for the result of this work, further up. It gets that answer by itself once the work is done; do not send the work back round.`)
     return
   }
   if (chain.length > WORK_DEPTH_MAX) {
-    refuse(`Not taken: this work has already passed through ${chain.length} Bots, more than the ${WORK_DEPTH_MAX} the team allows. Do it yourself, or give the user what you have.`)
+    await refuse(`Not taken: this work has already passed through ${chain.length} Bots, more than the ${WORK_DEPTH_MAX} the team allows. Do it yourself, or give the user what you have.`)
     return
   }
   const pendingRequest = {
@@ -428,7 +442,7 @@ async function admitPendingHandoff(rt, id, work, recovering) {
       if (result?.ok === false) throw new Error(result.error ?? 'Bot did not accept work')
     }
     if (!wanted()) return
-    if (!post(rt, work.link.nodeId, 'work/status', { id, status: 'queued' }, { rid: `${id}:queued` })) throw new Error('could not queue work status')
+    if (!await postDurable(rt, work.link.nodeId, 'work/status', { id, status: 'queued' }, { rid: `${id}:queued` })) throw new Error('could not queue work status')
     delete work.link.pendingRequest
     try { await rt.save({ required: true }) } catch (error) {
       work.link.pendingRequest = pending
@@ -486,7 +500,7 @@ async function sendPendingClarification(rt, id, work, pending) {
     await rt.save({ required: true })
     if (rt.state.works?.[id] !== work || rt.isStoppedWork?.(id) || work.clarification?.pending !== pending) return
     const { nodeId, rid, kind, sequence, text } = pending
-    if (!post(rt, nodeId, 'work/clarification', { id, kind, sequence, text }, { rid })) return
+    if (!await postDurable(rt, nodeId, 'work/clarification', { id, kind, sequence, text }, { rid })) return
     if (work.clarification?.pending !== pending) return
     delete work.clarification.pending
     try { await rt.save({ required: true }) } catch (error) {
